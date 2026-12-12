@@ -1,6 +1,7 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -499,9 +500,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
       TORCH_CHECK(q_a_proj_s.numel() == q_lora_rank);
       TORCH_CHECK(kv_a_proj_s.numel() == kv_lora_rank + qk_rope_head_dim);
 
-      auto buffer = at::empty({num_seqs * hidden_size + num_seqs * 4}, options.dtype(at::kByte));
-      uint8_t* __restrict__ Aq_data = buffer.data_ptr<uint8_t>();
-      float* __restrict__ As_data = (float*)((void*)(Aq_data + num_seqs * hidden_size));
+      cpu::Workspace ws;
+      const size_t off_aq = ws.reserve<uint8_t>(num_seqs * hidden_size);
+      const size_t off_as = ws.reserve<float>(num_seqs);
+      ws.allocate();
+      uint8_t* __restrict__ Aq_data = ws.ptr<uint8_t>(off_aq);
+      float* __restrict__ As_data = ws.ptr<float>(off_as);
       const scalar_t* __restrict__ A_data = hidden_states.data_ptr<scalar_t>();
 
       at::parallel_for(0, num_seqs, 0, [&](int64_t begin, int64_t end) {
@@ -535,7 +539,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
 
       const int BLOCK_N = block_size_n();
       const int num_threads = at::get_num_threads();
-      auto buffer = at::empty({num_threads, BLOCK_N * hidden_size}, options);
+      cpu::Workspace ws;
+      scalar_t* buffer = ws.alloc<scalar_t>(static_cast<int64_t>(num_threads) * BLOCK_N * hidden_size);
       segment_gemm_kernel_impl<scalar_t>(
           qa.data_ptr<scalar_t>(),
           k_input.data_ptr<scalar_t>(),
@@ -544,7 +549,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
           kv_a_proj_weight.data_ptr<at::Float8_e4m3fn>(),
           q_a_proj_s.data_ptr<float>(),
           kv_a_proj_s.data_ptr<float>(),
-          buffer.data_ptr<scalar_t>(),
+          buffer,
           num_seqs,
           q_lora_rank,
           kv_lora_rank + qk_rope_head_dim,

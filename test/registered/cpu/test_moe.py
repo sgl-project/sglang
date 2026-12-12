@@ -129,8 +129,9 @@ def make_mxfp4_weights(e, out_dim, in_dim, dtype, with_bias=False):
     weight_s = weight_s.reshape(e, out_dim, in_dim // 32)
     weight_dq = MXFP4QuantizeUtil.dequantize(weight_q, dtype, weight_s)
 
-    weight_packed = kernel.convert_weight_packed(weight_q)
-    weight_s_packed = kernel.convert_scale_packed(weight_s)
+    weight_packed, weight_s_packed, _ = kernel.convert_mxfp4_weight_packed(
+        weight_q, weight_s, CPUQuantMethod.MXFP4_W4A16
+    )
 
     if not with_bias:
         return weight_dq, weight_packed, weight_s_packed
@@ -425,7 +426,7 @@ class TestFusedExperts:
             w2_packed,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.MXFP4,
+            quant=CPUQuantMethod.MXFP4_W4A16,
             w1_scale=w1s_packed,
             w2_scale=w2s_packed,
             is_vnni=True,
@@ -451,7 +452,7 @@ class TestFusedExperts:
                 w2_packed,
                 topk_weight,
                 topk_ids,
-                quant=CPUQuantMethod.MXFP4,
+                quant=CPUQuantMethod.MXFP4_W4A16,
                 w1_scale=w1s_packed[..., :-1].contiguous(),
                 w2_scale=w2s_packed,
                 is_vnni=True,
@@ -496,7 +497,7 @@ class TestFusedExperts:
             w2_packed,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.MXFP4,
+            quant=CPUQuantMethod.MXFP4_W4A16,
             w1_scale=w1s_packed,
             w2_scale=w2s_packed,
             w1_bias=w1_b,
@@ -508,6 +509,72 @@ class TestFusedExperts:
         )
         atol = rtol = precision[torch_output.dtype]
         torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
+
+    @pytest.mark.parametrize("m", [1, 4, 32])
+    @pytest.mark.parametrize("activation", ["silu", "gelu", "swiglu"])
+    def test_mxfp4_w4a8_int8_moe(self, m, activation):
+        e, n, k, topk = 4, 128, 256, 2
+        with_bias = activation == "swiglu"
+        a = torch.randn((m, k), dtype=dtype) / 10
+        w1_u8 = torch.randint(0, 256, (e, 2 * n, k // 2), dtype=torch.uint8)
+        w1_s = torch.randint(123, 127, (e, 2 * n, k // 32), dtype=torch.uint8)
+        w2_u8 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8)
+        w2_s = torch.randint(123, 127, (e, k, n // 32), dtype=torch.uint8)
+        w1_b = torch.randn(e, 2 * n, dtype=torch.float32) * 0.05 if with_bias else None
+        w2_b = torch.randn(e, k, dtype=torch.float32) * 0.05 if with_bias else None
+        topk_weight, topk_ids = make_routing(m, e, topk, dtype=dtype)
+
+        w1_p16, w1_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        w2_p16, w2_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        ref_out = run_fused_experts(
+            a,
+            w1_p16,
+            w2_p16,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A16,
+            w1_scale=w1_s16,
+            w2_scale=w2_s16,
+            w1_bias=w1_b,
+            w2_bias=w2_b,
+            alpha=alpha if with_bias else None,
+            limit=limit if with_bias else None,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+
+        w1_p8, w1_cs, w1_sh = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        w2_p8, w2_cs, w2_sh = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        out = run_fused_experts(
+            a,
+            w1_p8,
+            w2_p8,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A8_INT8,
+            w1_scale=w1_cs,
+            w2_scale=w2_cs,
+            w1_zp=w1_sh,
+            w2_zp=w2_sh,
+            w1_bias=w1_b,
+            w2_bias=w2_b,
+            alpha=alpha if with_bias else None,
+            limit=limit if with_bias else None,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+        rel_l2 = (out.float() - ref_out.float()).norm() / ref_out.float().norm()
+        assert rel_l2 < 0.03, f"MXFP4_W4A8_INT8 rel_l2={rel_l2:.5f} exceeds 0.03"
 
     @pytest.mark.parametrize("M", [1, 6, 1024])
     @pytest.mark.parametrize("N", [512])

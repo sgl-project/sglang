@@ -305,59 +305,94 @@ inline void parallel_for(int n, const func_t& f) {
 #endif
 }
 
-// for 1d parallel, use `actual_nth`
-// for 2d parallel, use even nths, e.g. 43->42
-int inline adjust_num_threads(int m) {
-  int actual_nth = at::get_num_threads();
-  if (m == 1) {
-    return actual_nth;
-  }
-  return std::max(1, (actual_nth >> 1) * 2);
-}
-
+// Adaptive 2D/1D partition over [0, m) x [0, n) using the full OpenMP team
+// (never resizes the team via num_threads()). Picks the most balanced 2D grid
+// (tm * tn <= T, breaking ties by squareness with n_scale), and falls back to a
+// flat 1D split (<= 3 contiguous rectangles per thread) when 2D rounding inflates
+// max per-thread tiles by >10%.
 template <typename func_t>
-inline void parallel_2d(int m, int n, const func_t& f) {
-  // make sure we have even num_threads
-  int nth = adjust_num_threads(m);
+inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
+  if (m <= 0 || n <= 0) {
+    return;
+  }
+#if defined(_OPENMP)
+  const int nth = at::get_num_threads();
+  const int total = m * n;
+  const int max_1d = div_up(total, nth);
 
-  // [NOTE] thread blocking:
-  //
-  //   1) prefer square block per thread
-  //   2) use even number of CPU cores
-  //   3) use all `num_threads` cores
-  //
-  //   we have:
-  //     TM * TN = T
-  //     BM / TM = BN / TN
-  //   then:
-  //     TM = ((BM / BN) * T) ^ 0.5
-  //
-  float r = float(m) / n;
-  int nth_m = std::ceil(std::sqrt(r * nth));
-  int nth_n = 1;
-  for (; nth_m > 0; --nth_m) {
-    nth_n = nth / nth_m;
-    if (nth_m * nth_n == nth) {
-      break;
+  auto split = [](int len, int parts, int idx, int& begin, int& end) {
+    int q = len / parts;
+    int r = len % parts;
+    begin = idx * q + std::min(idx, r);
+    end = begin + q + (idx < r ? 1 : 0);
+  };
+
+  bool use_flat_1d = (m == 1 || n == 1 || total <= nth);
+  int nth_m = 1;
+  int nth_n = std::min(n, nth);
+
+  if (!use_flat_1d) {
+    int best_max = m * div_up(n, nth_n);
+    float best_aspect = 1e30f;
+    const int max_tm = std::min(m, nth);
+    for (int tm = 1; tm <= max_tm; ++tm) {
+      int tn = std::min(n, nth / tm);
+      if (tn <= 0) {
+        continue;
+      }
+      int mx = div_up(m, tm) * div_up(n, tn);
+      float tile_m = static_cast<float>(m) / tm;
+      float tile_n = static_cast<float>(n * n_scale) / tn;
+      float aspect = tile_m > tile_n ? (tile_m / tile_n) : (tile_n / tile_m);
+      if (mx < best_max || (mx == best_max && aspect < best_aspect)) {
+        best_max = mx;
+        nth_m = tm;
+        nth_n = tn;
+        best_aspect = aspect;
+      }
+    }
+    if (best_max * 10 > max_1d * 11) {
+      use_flat_1d = true;
     }
   }
 
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(nth)
+#pragma omp parallel
   {
-    int ith = omp_get_thread_num();
-    int ith_m = ith / nth_n;
-    int ith_n = ith % nth_n;
-
-    int thread_block_m = div_up(m, nth_m);
-    int thread_block_n = div_up(n, nth_n);
-
-    int begin_m = ith_m * thread_block_m;
-    int end_m = std::min(m, begin_m + thread_block_m);
-    int begin_n = ith_n * thread_block_n;
-    int end_n = std::min(n, begin_n + thread_block_n);
-
-    f(begin_m, end_m, begin_n, end_n);
+    const int ith = omp_get_thread_num();
+    const int active_nth = omp_get_num_threads();
+    if (use_flat_1d) {
+      int begin = 0, end = 0;
+      split(total, active_nth, ith, begin, end);
+      if (begin < end) {
+        int mb_first = begin / n;
+        int nb_first = begin % n;
+        int mb_last = (end - 1) / n;
+        int nb_last = (end - 1) % n + 1;
+        if (mb_first == mb_last) {
+          f(mb_first, mb_first + 1, nb_first, nb_last);
+        } else {
+          if (nb_first > 0) {
+            f(mb_first, mb_first + 1, nb_first, n);
+            ++mb_first;
+          }
+          if (nb_last == n) {
+            f(mb_first, mb_last + 1, 0, n);
+          } else {
+            if (mb_first < mb_last) {
+              f(mb_first, mb_last, 0, n);
+            }
+            f(mb_last, mb_last + 1, 0, nb_last);
+          }
+        }
+      }
+    } else if (ith < nth_m * nth_n) {
+      int ith_m = ith / nth_n;
+      int ith_n = ith % nth_n;
+      int begin_m, end_m, begin_n, end_n;
+      split(m, nth_m, ith_m, begin_m, end_m);
+      split(n, nth_n, ith_n, begin_n, end_n);
+      f(begin_m, end_m, begin_n, end_n);
+    }
   }
 #else
   f(0, m, 0, n);
@@ -366,7 +401,7 @@ inline void parallel_2d(int m, int n, const func_t& f) {
 
 // limit max cache blocks
 // when we need to do pre-unpack for weights, e.g. fp8
-#define MAX_CACHE_BLOCK_SIZE 4
+#define MAX_CACHE_BLOCK_SIZE 32
 
 template <typename T>
 inline int get_cache_blocks(int chunk_size) {
@@ -378,15 +413,15 @@ inline int get_cache_blocks(int chunk_size) {
 template <>
 inline int get_cache_blocks<at::Float8_e4m3fn>(int chunk_size) {
   // fp8 uses bf16 as accumulate type
-  int cache_block_size = get_cache_blocks<at::BFloat16>(chunk_size);
-  return std::min(MAX_CACHE_BLOCK_SIZE, cache_block_size);
+  int cache_block_size = std::min(MAX_CACHE_BLOCK_SIZE, get_cache_blocks<at::BFloat16>(chunk_size));
+  return cache_block_size > 4 ? (cache_block_size & ~1) : cache_block_size;
 }
 
 template <>
 inline int get_cache_blocks<uint8_t>(int chunk_size) {
-  // mxfp4 uses bf16 as accumulate type
-  int cache_block_size = get_cache_blocks<at::BFloat16>(chunk_size);
-  return std::min(MAX_CACHE_BLOCK_SIZE, cache_block_size);
+  // mxfp4 w4a16 unpacks to bf16; w4a8_int8 uses get_cache_blocks<int8_t> (1B/elem)
+  int cache_block_size = std::min(MAX_CACHE_BLOCK_SIZE, get_cache_blocks<at::BFloat16>(chunk_size));
+  return cache_block_size > 4 ? (cache_block_size & ~1) : cache_block_size;
 }
 
 // 2d sequential loop in range : [mb0, mb1), [nb0, nb1)

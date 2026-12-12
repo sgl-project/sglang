@@ -474,7 +474,6 @@ void fused_experts_int8_kernel_impl(
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
-    float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,
@@ -525,8 +524,8 @@ void fused_experts_int8_kernel_impl(
     // get local pointers
     int tid = get_thread_num();
     uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
-    int32_t* __restrict__ C0 = reinterpret_cast<int32_t*>(C_tmp) + tid * 2 * BLOCK_M * BLOCK_N;
-    int32_t* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
+    alignas(64) int32_t C0[BLOCK_M * BLOCK_N];
+    alignas(64) int32_t C1[BLOCK_M * BLOCK_N];
 
     alignas(64) float As[BLOCK_M];
 
@@ -631,10 +630,8 @@ void fused_experts_int8_kernel_impl(
 
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    int32_t* __restrict__ C32 = reinterpret_cast<int32_t*>(C + BLOCK_M * BLOCK_N);
+    alignas(64) float C[BLOCK_M * BLOCK_N];
+    alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
@@ -712,7 +709,6 @@ void fused_experts_int8_kernel_impl(
       TYPE* __restrict__ ic1,                         \
       TYPE* __restrict__ ic2,                         \
       uint8_t* __restrict__ A_tmp,                    \
-      float* __restrict__ C_tmp,                      \
       uint8_t* __restrict__ Aq_tmp,                   \
       float* __restrict__ As_tmp,                     \
       const TYPE* __restrict__ input,                 \
@@ -738,7 +734,6 @@ template <typename scalar_t>
 void shared_expert_int8_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic1,
-    float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,
@@ -778,10 +773,8 @@ void shared_expert_int8_kernel_impl(
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    int32_t* __restrict__ C0 = reinterpret_cast<int32_t*>(C_tmp) + tid * 2 * BLOCK_M * BLOCK_N;
-    int32_t* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
+    alignas(64) int32_t C0[BLOCK_M * BLOCK_N];
+    alignas(64) int32_t C1[BLOCK_M * BLOCK_N];
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       // nb_upper from top half and nb_lower from bottom half
@@ -873,10 +866,8 @@ void shared_expert_int8_kernel_impl(
 
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    int32_t* __restrict__ C32 = reinterpret_cast<int32_t*>(C + BLOCK_M * BLOCK_N);
+    alignas(64) float C[BLOCK_M * BLOCK_N];
+    alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
@@ -942,7 +933,6 @@ void shared_expert_int8_kernel_impl(
   template void shared_expert_int8_kernel_impl<TYPE>( \
       TYPE* __restrict__ output,                      \
       TYPE* __restrict__ ic1,                         \
-      float* __restrict__ C_tmp,                      \
       uint8_t* __restrict__ Aq_tmp,                   \
       float* __restrict__ As_tmp,                     \
       const TYPE* __restrict__ input,                 \

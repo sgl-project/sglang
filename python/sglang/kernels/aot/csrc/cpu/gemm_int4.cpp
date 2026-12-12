@@ -2,6 +2,7 @@
 
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -224,7 +225,6 @@ void _da8w4_linear_impl(
     const int8_t* __restrict__ weight_qzeros,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
-    float* __restrict__ output_temp,
     int8_t* __restrict__ dequant_weight_temp,
     int64_t M,
     int64_t N,
@@ -246,7 +246,7 @@ void _da8w4_linear_impl(
 
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    float* C_tmp = output_temp + tid * BLOCK_M * BLOCK_N;
+    alignas(64) float C_tmp[BLOCK_M * BLOCK_N];
     int8_t* dqB_thread = dequant_weight_temp + tid * dqB_size_per_thread;
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
@@ -426,46 +426,36 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor scales,   // awq: (*, K / group_size, N) ||  gptq: (*, K / group_size, N) , bfloat16
     int64_t quant_method_4bit,
     bool is_symmetric) {  // GPTQ only: true forces zero point 8; ignored for AWQ
-  at::Tensor _qweight;
-  at::Tensor _qzeros;
-
-  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
-  _qweight = std::get<0>(res);
-  _qzeros = std::get<1>(res);
-
-  auto _scales = scales;
-  _qzeros = _qzeros.transpose(-2, -1).contiguous();  // .T
-  _scales = _scales.transpose(-2, -1).contiguous();
-  if (_qweight.dim() == 3) {  // Dim=3 for MOE packing, TODO: refine a unified loop
-    int64_t E = _qweight.size(0);
-    int64_t K = _qweight.size(2);
-    int64_t G = _scales.size(2);
-    int64_t group_size = K / G;
-    int64_t _block_k = get_4bit_block_k_size(group_size);
-    int64_t block_n = block_size_n();
-    int64_t Nc = _qweight.size(1) / block_n;
-    int64_t Kc = K / _block_k;
-    int64_t buffer_size_nbytes = _block_k * block_n / 2 + block_n * sizeof(int32_t);
-    auto blocked_weight = at::empty({E, Nc, Kc, buffer_size_nbytes}, _qweight.options());
-    auto blocked_scales = at::empty({E, Nc, G, block_n}, _scales.options()).to(at::kFloat);
-    auto blocked_qzeros = at::empty({E, Nc, G, block_n}, _qzeros.options()).to(at::kChar);
-    for (int i = 0; i < _qweight.size(0); i++) {
-      auto res_ = convert_int4_weight_packed_with_compensation(_qweight[i], _scales[i], _qzeros[i]);
-      blocked_weight[i] = std::get<0>(res_);
-      blocked_scales[i] = std::get<1>(res_);
-      blocked_qzeros[i] = std::get<2>(res_);
+  if (qweight.dim() == 3) {
+    // Pack one expert at a time so 3D MoE weights do not materialize multi-GB int32 intermediates at once.
+    const int64_t E = qweight.size(0);
+    TORCH_CHECK(E > 0, "convert_weight_packed_scale_zp: expected non-empty expert dimension");
+    auto first = convert_weight_packed_scale_zp(qweight[0], qzeros[0], scales[0], quant_method_4bit, is_symmetric);
+    auto make_3d = [E](const at::Tensor& t) {
+      auto sizes = t.sizes().vec();
+      sizes.insert(sizes.begin(), E);
+      auto out = at::empty(sizes, t.options());
+      out[0].copy_(t);
+      return out;
+    };
+    auto blocked_weight = make_3d(std::get<0>(first));
+    auto blocked_qzeros = make_3d(std::get<1>(first));
+    auto blocked_scales = make_3d(std::get<2>(first));
+    for (int64_t i = 1; i < E; ++i) {
+      auto res = convert_weight_packed_scale_zp(qweight[i], qzeros[i], scales[i], quant_method_4bit, is_symmetric);
+      blocked_weight[i].copy_(std::get<0>(res));
+      blocked_qzeros[i].copy_(std::get<1>(res));
+      blocked_scales[i].copy_(std::get<2>(res));
     }
-    _qweight = blocked_weight;
-    _scales = blocked_scales;
-    _qzeros = blocked_qzeros;
-  } else {
-    auto res_ = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros);
-    _qweight = std::get<0>(res_);
-    _scales = std::get<1>(res_);
-    _qzeros = std::get<2>(res_);
+    return std::make_tuple(std::move(blocked_weight), std::move(blocked_qzeros), std::move(blocked_scales));
   }
 
-  return std::make_tuple(_qweight, _qzeros, _scales);
+  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
+  auto _qweight = std::get<0>(res);
+  auto _qzeros = std::get<1>(res).transpose(-2, -1).contiguous();
+  auto _scales = scales.transpose(-2, -1).contiguous();
+  auto packed = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros);
+  return std::make_tuple(std::get<0>(packed), std::get<2>(packed), std::get<1>(packed));
 }
 
 at::Tensor int4_scaled_mm_cpu_with_quant(
@@ -482,11 +472,6 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const auto st = input.scalar_type();
   TORCH_CHECK(
       st == at::kBFloat16 || st == at::kHalf, "int4_scaled_mm_cpu_with_quant: expect A to be bfloat16 or half.");
-
-  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
-  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
-  auto Aq_data = act_buffer.data_ptr<uint8_t>();
-  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
 
   auto out_sizes = input.sizes().vec();
   int64_t N = weight_scales.size(0) * weight_scales.size(-1);
@@ -509,11 +494,15 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
       cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) * BLOCK_N * K_a : _block_k * BLOCK_N;
-  int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
-                             /* weight dequant temp */ num_threads * dqB_size_per_thread;
-  auto c_temp_buffer = at::empty({temp_buffer_size}, input.options().dtype(at::kChar));
-  float* c_temp_ptr = reinterpret_cast<float*>(c_temp_buffer.data_ptr<int8_t>());
-  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * BLOCK_M * BLOCK_N);
+
+  cpu::Workspace ws;
+  const size_t off_dqB = ws.reserve<int8_t>(num_threads * dqB_size_per_thread);
+  const size_t off_aq = ws.reserve<uint8_t>(M_a * K_a);
+  const size_t off_as = ws.reserve<float>(M_a);
+  ws.allocate();
+  int8_t* dqB_temp_ptr = ws.ptr<int8_t>(off_dqB);
+  uint8_t* Aq_data = ws.ptr<uint8_t>(off_aq);
+  float* As_data = ws.ptr<float>(off_as);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
@@ -524,19 +513,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
       }
     });
     _da8w4_linear_impl<scalar_t>(
-        Aq_data,
-        As_data,
-        b_ptr,
-        b_scales_ptr,
-        b_qzeros_ptr,
-        bias_ptr,
-        c_ptr,
-        c_temp_ptr,
-        dqB_temp_ptr,
-        M_a,
-        N,
-        K_a,
-        num_groups);
+        Aq_data, As_data, b_ptr, b_scales_ptr, b_qzeros_ptr, bias_ptr, c_ptr, dqB_temp_ptr, M_a, N, K_a, num_groups);
   });
 
   return output;

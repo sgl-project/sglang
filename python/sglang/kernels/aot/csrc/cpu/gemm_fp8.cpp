@@ -1,6 +1,7 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -142,10 +143,11 @@ inline void unpack_B(
 
 template <typename scalar_t, typename packed_t, typename param_t, bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn {
+  template <typename out_t>
   static inline void apply(
       const scalar_t* __restrict__ A,
       const packed_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      out_t* __restrict__ C,
       const float* __restrict__ bias,
       const param_t* __restrict__ scale,
       int64_t K,
@@ -175,10 +177,11 @@ struct tinygemm_kernel_nn2 {
 #if defined(CPU_CAPABILITY_AVX512)
 template <bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOCK_M, BLOCK_N> {
+  template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::Float8_e4m3fn* __restrict__ B,
-      at::BFloat16* __restrict__ C,
+      out_t* __restrict__ C,
       const float* __restrict__ bias,
       const float* __restrict__ scale,
       int64_t K,
@@ -266,11 +269,15 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     auto storec = [&](auto i) {
       constexpr int row = i / COLS;
       constexpr int col = i % COLS;
-      // for COLS = 2,4 use 512bit store
-      if constexpr (col % 2 == 0) {
-        _mm512_storeu_si512(
-            reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
-            (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_storeu_ps(C + row * ldc + col * 16, vc[row * COLS + col]);
+      } else {
+        // for COLS = 2,4 use 512bit store
+        if constexpr (col % 2 == 0) {
+          _mm512_storeu_si512(
+              reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
+              (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+        }
       }
     };
     Unroll<ROWS * COLS>{}(storec);
@@ -398,10 +405,11 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
 
 template <typename scalar_t, typename packed_t, typename param_t, bool has_bias>
 struct brgemm {
+  template <typename out_t>
   static inline void apply(
       const scalar_t* __restrict__ A,
       const packed_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      out_t* __restrict__ C,
       scalar_t* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
@@ -440,10 +448,11 @@ struct brgemm2 {
 
 template <bool has_bias>
 struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
+  template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::Float8_e4m3fn* __restrict__ B,
-      at::BFloat16* __restrict__ C,
+      out_t* __restrict__ C,
       at::BFloat16* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
@@ -469,14 +478,23 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
       }
     }
 
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
-
-    // copy from Ctmp to C
-    for (int m = 0; m < M; ++m) {
+    if constexpr (std::is_same_v<out_t, float>) {
+      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ldc, /* add_C */ false, A, Btmp, C);
       if constexpr (has_bias) {
-        copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
-      } else {
-        copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+        for (int m = 0; m < M; ++m) {
+          add_bias_stub(C + m * ldc, bias, N);
+        }
+      }
+    } else {
+      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
+
+      // copy from Ctmp to C
+      for (int m = 0; m < M; ++m) {
+        if constexpr (has_bias) {
+          copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
+        } else {
+          copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+        }
       }
     }
   }
@@ -524,11 +542,11 @@ struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
   }
 };
 
-template <typename scalar_t, typename packed_t, typename param_t, bool has_bias>
+template <typename scalar_t, typename packed_t, typename param_t, bool has_bias, typename out_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const packed_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const param_t* __restrict__ scale,
@@ -711,7 +729,7 @@ void fp8_scaled_mm_kernel_impl(
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const param_t* scale_ptr = scales2 + scale_offset_per_block(nb);
@@ -777,7 +795,7 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         int64_t mb_start = mb * BLOCK_M;
@@ -815,11 +833,11 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
 }  // anonymous namespace
 
 // tinygemm interface
-template <typename scalar_t>
+template <typename scalar_t, typename out_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const at::Float8_e4m3fn* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
@@ -866,27 +884,29 @@ void tinygemm_kernel(
   });
 }
 
-#define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE_A, TYPE_B, TYPE_S) \
-  template void tinygemm_kernel<TYPE_A>(                      \
-      const TYPE_A* __restrict__ A,                           \
-      const TYPE_B* __restrict__ B,                           \
-      TYPE_A* __restrict__ C,                                 \
-      TYPE_A* __restrict__ Btmp,                              \
-      float* __restrict__ Ctmp,                               \
-      const float* __restrict__ Bbias,                        \
-      const TYPE_S* __restrict__ scale,                       \
-      int64_t M,                                              \
-      int64_t N,                                              \
-      int64_t K,                                              \
-      int64_t lda,                                            \
-      int64_t ldb,                                            \
-      int64_t ldc,                                            \
-      bool brg,                                               \
-      int64_t block_size_K,                                   \
+#define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE_A, TYPE_OUT, TYPE_B, TYPE_S) \
+  template void tinygemm_kernel<TYPE_A, TYPE_OUT>(                      \
+      const TYPE_A* __restrict__ A,                                     \
+      const TYPE_B* __restrict__ B,                                     \
+      TYPE_OUT* __restrict__ C,                                         \
+      TYPE_A* __restrict__ Btmp,                                        \
+      float* __restrict__ Ctmp,                                         \
+      const float* __restrict__ Bbias,                                  \
+      const TYPE_S* __restrict__ scale,                                 \
+      int64_t M,                                                        \
+      int64_t N,                                                        \
+      int64_t K,                                                        \
+      int64_t lda,                                                      \
+      int64_t ldb,                                                      \
+      int64_t ldc,                                                      \
+      bool brg,                                                         \
+      int64_t block_size_K,                                             \
       bool do_unpack)
 
-INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::Float8_e4m3fn, float);
-INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, float);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::BFloat16, at::Float8_e4m3fn, float);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, float, at::Float8_e4m3fn, float);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Half, at::Float8_e4m3fn, float);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, float, at::Float8_e4m3fn, float);
 
 #define INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(TYPE) \
   template void tinygemm_kernel<TYPE>(                 \
@@ -949,10 +969,8 @@ at::Tensor fp8_scaled_mm_cpu(
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales to be float32.");
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
-  constexpr int64_t BLOCK_M = block_size_m();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -960,6 +978,8 @@ at::Tensor fp8_scaled_mm_cpu(
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
     // used for lambda computing scale offset for each block
     //   fp8 block gemm sale shape: [N/128, K/128]
     //   for each block: [1, K/128]
@@ -972,7 +992,7 @@ at::Tensor fp8_scaled_mm_cpu(
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scales2.data_ptr<float>(),
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer,
         M,
         N,
         K,
@@ -980,7 +1000,7 @@ at::Tensor fp8_scaled_mm_cpu(
         out.stride(0),
         block_size_N,
         block_size_K,
-        buffer.size(-1),
+        size_per_thread,
         [&](int64_t nb) { return (nb / blocks_n_per_group) * scale_size_K; });
   });
 
@@ -1017,11 +1037,9 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
 
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
-  constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -1030,19 +1048,21 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 
   const float scale_val = scales2.item<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
     fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scale_val,
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer,
         M,
         N,
         K,
         mat1.stride(0),
         out.stride(0),
-        buffer.size(-1));
+        size_per_thread);
   });
 
   return out;
