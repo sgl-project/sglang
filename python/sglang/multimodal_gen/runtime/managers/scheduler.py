@@ -1063,6 +1063,14 @@ class Scheduler(
             logger.error(f"ZMQ error sending deferred reply: {e}")
         except Exception as e:
             logger.error("Deferred reply failed: %s", e, exc_info=True)
+        finally:
+            if self.metrics is not None:
+                self.metrics.finish(id(item[1]), error=True)
+
+    def _wait_inflight_finalizes(self) -> None:
+        """Block until pending deferred finalizes complete; keep the executor."""
+        while self._inflight_finalizes:
+            self._inflight_finalizes.popleft().result()
 
     def _wait_idle(self, timeout_s: float) -> None:
         """Wait up to timeout_s for a new request or an in-flight finalize."""
@@ -1088,8 +1096,7 @@ class Scheduler(
     def _drain_deferred_replies(self) -> None:
         if not self._async_output_save:
             return
-        while self._inflight_finalizes:
-            self._inflight_finalizes.popleft().result()
+        self._wait_inflight_finalizes()
         if self._finalize_executor is not None:
             self._finalize_executor.shutdown(wait=True)
 
@@ -1743,10 +1750,12 @@ class Scheduler(
                 ]
 
             # 3. return results
+            deferred_req_ids: set[int] = set()
             try:
                 for item, output_batch in zip(items, output_batches, strict=True):
                     if isinstance(output_batch, _DeferredOutput):
                         self._submit_deferred_reply(item=item, deferred=output_batch)
+                        deferred_req_ids.add(id(item[1]))
                     else:
                         self._return_item_result(item, output_batch)
             except zmq.ZMQError as e:
@@ -1756,7 +1765,8 @@ class Scheduler(
             finally:
                 if self.metrics is not None:
                     for _, req in items:
-                        self.metrics.finish(id(req), error=True)
+                        if id(req) not in deferred_req_ids:
+                            self.metrics.finish(id(req), error=True)
 
         self._drain_deferred_replies()
         self._log_batch_metrics_summary()
@@ -1768,6 +1778,10 @@ class Scheduler(
 
     def _handle_release_memory_occupation(self, _reqs: List[Any]) -> OutputBatch:
         logger.info(f"[SLEEP] handle_release_memory_occupation on rank={self.gpu_id}")
+        # Drain deferred finalizes that still pin GPU output tensors before
+        # releasing memory occupation; keep the finalize executor for resume.
+        if self._async_output_save:
+            self._wait_inflight_finalizes()
         return OutputBatch(output=self.worker.release_memory_occupation())
 
     def _handle_resume_memory_occupation(self, _reqs: List[Any]) -> OutputBatch:
