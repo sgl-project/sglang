@@ -8,6 +8,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.model_config import dsa_kv_source_layers
+from sglang.srt.layers.attention.dsa.ssmax_triton import ssmax_scale_query
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -16,6 +17,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _BLOCK_FP8_ALGOS,
     ModelOptMixedPrecisionConfig,
 )
+from sglang.srt.layers.rotary_embedding.factory import native_rope_only
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -29,9 +31,9 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV3ForCausalLM,
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import is_hip
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -110,8 +112,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.ssmax_scaling_s = self._sharded_head_param()
             self.ssmax_scaling_b = self._sharded_head_param()
         if self.indexer is not None:
+            # The checkpoint stores this norm in bf16; bf16 parameters let ROCm use
+            # aiter's fused layer_norm instead of a cast, an fp32 norm and a cast back.
             self.indexer.q_input_norm = LayerNorm(
-                self.hidden_size, eps=config.indexer_norm_eps
+                self.hidden_size, eps=config.indexer_norm_eps, dtype=torch.bfloat16
             )
 
     def _build_nope_projections(
@@ -155,6 +159,12 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def _apply_ssmax(self, q: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         if self.ssmax_scaling_s is None:
             return q
+        if q.is_cuda:
+            out = ssmax_scale_query(
+                q, positions, self.ssmax_scaling_s, self.ssmax_scaling_b
+            )
+            if out is not None:
+                return out
         factor = (
             torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
             * self.ssmax_scaling_s
@@ -232,7 +242,10 @@ class MistralLarge4Model(DeepseekV2Model):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> None:
-        super().__init__(config, quant_config, prefix=prefix)
+        # LeRoPE rewrites the cos/sin table in place once the checkpoint is loaded;
+        # aiter's rope (ROCm) has no such table, so build sglang's own.
+        with native_rope_only():
+            super().__init__(config, quant_config, prefix=prefix)
         self.lerope_alpha: Optional[nn.Parameter] = None
         if config.lerope:
             self.lerope_alpha = nn.Parameter(
@@ -294,6 +307,36 @@ MISTRAL_LARGE_4_REMAPPING = {
     r"lerope\.alpha": _LEROPE_ALPHA,
 }
 # fmt: on
+
+# A Quark export names modules by checkpoint tensor (``layers.1.attention.wq``) in
+# ``exclude`` and ``layer_quant_config``; QuarkConfig matches module prefixes, so
+# both are renamed to this model's modules. Names a rule leaves alone (MTP draft and
+# vision modules) are dropped: the draft ships BF16 and the vision tower is built
+# without a quant config.
+MISTRAL_LARGE_4_QUARK_MAPPER = WeightsMapper(
+    orig_to_new_substr={".attention.indexer.": ".self_attn.indexer."},
+    orig_to_new_prefix={
+        "layers.": "model.layers.",
+        "output": "lm_head",
+        "mtp_dspark.": None,
+        "vision_encoder.": None,
+        "patch_merger.": None,
+        "vision_language_adapter.": None,
+    },
+    orig_to_new_suffix={
+        ".attention.wq": ".self_attn.q_proj",
+        ".attention.wo": ".self_attn.o_proj",
+        ".attention.wkv_a_with_mqa": ".self_attn.kv_a_proj_with_mqa",
+        ".attention.wkv_b": ".self_attn.kv_b_proj",
+        ".feed_forward.w1": ".mlp.gate_proj",
+        ".feed_forward.w2": ".mlp.down_proj",
+        ".feed_forward.w3": ".mlp.up_proj",
+        ".shared_experts.w1": ".mlp.shared_experts.gate_proj",
+        ".shared_experts.w2": ".mlp.shared_experts.down_proj",
+        ".shared_experts.w3": ".mlp.shared_experts.up_proj",
+        ".gate": ".mlp.gate",
+    },
+)
 
 _ROUTED_EXPERTS = re.compile(r"layers\.(\d+)\.experts")
 _PACKED_SHARDS = {".gate_proj": ".gate_up_proj", ".up_proj": ".gate_up_proj"}
@@ -395,8 +438,29 @@ def _check_context_parallel_layout() -> None:
         )
 
 
+def _is_quark_checkpoint(hf_config: PretrainedConfig) -> bool:
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    quant_config = getattr(text_config, "quantization_config", None) or getattr(
+        hf_config, "quantization_config", None
+    )
+    if quant_config is not None and not isinstance(quant_config, dict):
+        quant_config = quant_config.to_dict()
+    return bool(quant_config) and quant_config.get("quant_method") == "quark"
+
+
 class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
     model_cls = MistralLarge4Model
+    # Fused modules a Quark config must unfuse to find the per-shard layer specs.
+    # Own dict: the DeepSeek base mutates its class-level mapping.
+    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+    @classmethod
+    def get_hf_to_sglang_mapper(
+        cls, hf_config: PretrainedConfig
+    ) -> Optional[WeightsMapper]:
+        # ModelOpt and FP8 configs already carry this model's module names (see
+        # mistral_large_4_modelopt_layers and _remap_mistral_large_4_args).
+        return MISTRAL_LARGE_4_QUARK_MAPPER if _is_quark_checkpoint(hf_config) else None
 
     def __init__(
         self,
@@ -409,11 +473,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 f"index_kv_dtype={config.index_kv_dtype!r} is not supported; "
                 "the DSA indexer cache is FP8."
             )
-        if is_hip():
-            raise ValueError(
-                "Mistral Large 4 is not supported on ROCm: its KV-sharing "
-                "attention implements only the CUDA MLA path."
-            )
         _check_context_parallel_layout()
         if isinstance(quant_config, ModelOptMixedPrecisionConfig):
             quant_config.quantized_layers = mistral_large_4_modelopt_layers(
@@ -422,9 +481,76 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
         super().__init__(config, quant_config, prefix=prefix)
         self.logits_processor.final_logit_softcapping = config.softmax_tanh_gating
 
+    # Params a correct checkpoint legitimately does not carry: KV-cache
+    # quantisation scales, which default to 1.0 unless kv_cache_dtype is fp8.
+    _LOAD_CHECK_EXEMPT_SUFFIXES = (".k_scale", ".v_scale")
+
+    def _stamp_params_for_load_check(self) -> tuple[dict[str, str], dict]:
+        # Poison every parameter so anything the loader never writes stays
+        # recognisable afterwards. Float tensors get NaN; uint8 (MXFP4 weights
+        # and their e8m0 scales) gets a byte a real checkpoint is vanishingly
+        # unlikely to fill an entire tensor with. Small tensors are backed up
+        # first so a legitimately-unwritten default can be restored -- without
+        # that, poisoning k_scale trips `assert layer.k_scale > 0.0`.
+        stamped: dict[str, str] = {}
+        backup: dict = {}
+        for name, param in self.named_parameters():
+            if name.endswith(self._LOAD_CHECK_EXEMPT_SUFFIXES):
+                continue
+            if param.numel() <= 1 << 20:
+                backup[name] = param.data.clone()
+            if param.dtype.is_floating_point:
+                param.data.fill_(float("nan"))
+                stamped[name] = "nan"
+            elif param.dtype == torch.uint8:
+                param.data.fill_(0xCD)
+                stamped[name] = "0xCD"
+        return stamped, backup
+
+    @staticmethod
+    def _probe_rank() -> object:
+        # Label only. Never let a diagnostic's cosmetics abort a real run.
+        try:
+            return get_parallel().tp_group.rank_in_group
+        except Exception:
+            import os
+
+            return os.environ.get("RANK", "?")
+
+    def _report_unloaded_params(self, stamped: dict[str, str], backup: dict) -> None:
+        rank = self._probe_rank()
+        params = dict(self.named_parameters())
+        unloaded = [
+            name
+            for name, param in params.items()
+            if (stamped.get(name) == "nan" and bool(torch.isnan(param.data).all()))
+            or (stamped.get(name) == "0xCD" and bool((param.data == 0xCD).all()))
+        ]
+        print(
+            f"[WEIGHTCHECK rank={rank}] stamped={len(stamped)} "
+            f"never_written={len(unloaded)}",
+            flush=True,
+        )
+        for name in unloaded[:40]:
+            restored = " (default restored)" if name in backup else " (STILL POISONED)"
+            print(f"[WEIGHTCHECK rank={rank}] UNLOADED {name}{restored}", flush=True)
+        # Put the poison back only where the loader wrote nothing; everything
+        # else now holds real checkpoint data we must not clobber.
+        for name in unloaded:
+            if name in backup:
+                params[name].data.copy_(backup[name])
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        import os
+
+        check_loaded = os.environ.get("SGLANG_CHECK_WEIGHTS_LOADED") == "1"
+        stamped, backup = (
+            self._stamp_params_for_load_check() if check_loaded else ({}, {})
+        )
         loaded_names: set[str] = set()
         super().load_weights(self._remap_weights(weights, loaded_names))
+        if check_loaded:
+            self._report_unloaded_params(stamped, backup)
         if self.model.lerope_alpha is not None:
             if _LEROPE_ALPHA not in loaded_names:
                 raise ValueError(
@@ -448,6 +574,10 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             and getattr(quant_config, "weight_block_size", None) is not None
         )
         mixed_precision = isinstance(quant_config, ModelOptMixedPrecisionConfig)
+        # Quark names every scale ``weight_scale``; block-FP8 modules (attention,
+        # shared experts, dense layer) keep theirs in ``weight_scale_inv``, while
+        # the routed MXFP4 experts keep ``weight_scale``.
+        is_block_fp8_layer = getattr(quant_config, "is_block_fp8_layer", None)
         for name, tensor in weights:
             target = mistral_large_4_weight_name(
                 name, kv_sources=kv_sources, block_quant=block_quant
@@ -464,6 +594,14 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 # ModelOpt stores block-FP8 scales as [out_blocks, 1, in_blocks, 1].
                 target = target.removesuffix(".weight_scale") + ".weight_scale_inv"
                 tensor = tensor.squeeze(-1).squeeze(1)
+            if (
+                is_block_fp8_layer is not None
+                and target is not None
+                and target.endswith(".weight_scale")
+                and ".mlp.experts." not in target
+                and is_block_fp8_layer(target.removesuffix(".weight_scale"))
+            ):
+                target = target.removesuffix(".weight_scale") + ".weight_scale_inv"
             if target is not None:
                 loaded_names.add(target)
                 yield target, tensor
