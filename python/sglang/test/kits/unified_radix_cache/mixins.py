@@ -275,6 +275,7 @@ class UnifiedRadixCacheFixtures:
         self.assertTrue(loaded)
         producer_id = cache.ready_to_load_host_cache()
         self.assertNotEqual(producer_id, -1)
+        cache.cache_controller.finish_load_submissions()
         for ack in list(cache.cache_controller.ack_load_queue):
             ack.finish_event.synchronize()
         cache.loading_check()
@@ -332,6 +333,7 @@ class UnifiedRadixCacheFixtures:
     def _finish_pending_loads(self, cache):
         producer_id = cache.ready_to_load_host_cache()
         self.assertNotEqual(producer_id, -1)
+        cache.cache_controller.finish_load_submissions()
         for ack in list(cache.cache_controller.ack_load_queue):
             ack.finish_event.synchronize()
         cache.loading_check()
