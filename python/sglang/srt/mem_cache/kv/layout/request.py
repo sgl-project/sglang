@@ -7,9 +7,10 @@ from typing import ClassVar, Dict, Tuple
 
 import torch
 
-from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+from sglang.srt.mem_cache.kv.decl import STATE_PART, TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+from sglang.srt.mem_cache.kv.layout.unit import SLOTS, UnitLayout
 from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 
 
@@ -56,6 +57,17 @@ class RequestSubPoolSpec(SubPoolSpec):
 
     def get_dtype(self) -> torch.dtype:
         return torch.uint8
+
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        """One request row; its parts are the state's request parts."""
+        assert page_size == 1, "a request sub-pool's unit is one row"
+        entry = self.entry_bytes()
+        return UnitLayout(
+            strategy=SLOTS,
+            page_size=1,
+            page_bytes=entry,
+            types=self.entry_layout().unit_types(part=STATE_PART, entry_bytes=entry),
+        )
 
     def part_views(self, arena) -> Dict[str, torch.Tensor]:
         """Each part as ``[layer, unit, *shape]`` (``[unit, *shape]`` without

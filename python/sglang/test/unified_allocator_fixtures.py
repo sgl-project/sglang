@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import encode_dtype
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement, _holds
@@ -1099,10 +1100,21 @@ def _consumer_facts(storage, raw_base: int) -> dict:
     }
 
 
+def _unit_layout_facts(plan) -> dict:
+    """Each sub-pool's unit layout, owner first, and the plan's identity."""
+    return {
+        "unit_layouts": {
+            s.name: msgspec.to_builtins(plan.unit_layout(s.name), enc_hook=encode_dtype)
+            for s in plan.owner_first()
+        },
+        "layout_identity": plan.layout_identity(),
+    }
+
+
 def unified_layout_summary(bundle) -> dict:
     """Plain data describing a built unified pool stack's byte layout: chain,
-    bands, entries, views, envelopes, slot bounds, what PD and HiCache take and
-    empty capacities."""
+    bands, entries, views, envelopes, slot bounds, what PD and HiCache take,
+    unit layouts and their identity, and empty capacities."""
     arena = bundle.arena
     plan = bundle.token_to_kv_pool_allocator.storage.plan
     specs = [plan.sub_pool(band.name).spec for band in arena.bands]
@@ -1124,6 +1136,7 @@ def unified_layout_summary(bundle) -> dict:
         "layer_maps": _layer_maps(bundle),
         "capacity": _capacity_summary(bundle),
         **_consumer_facts(bundle.storage, raw_base),
+        **_unit_layout_facts(plan),
     }
     if bundle.token_to_kv_pool_allocator.state is None:
         # Only a plan without state resizes after capture, where the backing
@@ -1361,8 +1374,9 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     address, read off the built views (offsets from the arena's first byte,
     shapes, strides, dtypes) rather than off layout specs: the chain, each
     band, the sink, the placement, the target's routed layers, state, request
-    parts (verify scratch among them), what PD and HiCache take, and each draft runner's
-    routed layers, state and id spaces."""
+    parts (verify scratch among them), what PD and HiCache take, the unit
+    layouts and their identity, and each draft runner's routed layers, state
+    and id spaces."""
     arena = bundle.arena
     allocator = bundle.token_to_kv_pool_allocator
     plan = allocator.plan
@@ -1402,6 +1416,7 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     if requests:
         out["target_requests"] = requests
     out.update(_consumer_facts(bundle.storage, raw_base))
+    out.update(_unit_layout_facts(plan))
     if placement is not None:
         out["placement"] = {
             "regions": {h: placement.region(h).lane_num for h in placement.hosts()},

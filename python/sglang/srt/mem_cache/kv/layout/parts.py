@@ -1,11 +1,12 @@
 """Typed entry parts with physical row alignment supplied by their consumers."""
 
 import math
-from typing import Mapping, Sequence
+from typing import Mapping, Sequence, Tuple
 
 import torch
 
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+from sglang.srt.mem_cache.kv.layout.unit import TypeRows
 
 # A row alignment that lets a kernel reach every row of a state arena through one
 # pool view whose slot stride is this many bytes: int32 slot indices then cover
@@ -67,6 +68,29 @@ class TensorEntryLayout:
             )
         pitch = math.lcm(self.alignment, pitch_multiple)
         self.entry_bytes = -(-offset // pitch) * pitch
+
+    def unit_types(
+        self, *, part: str, entry_bytes: int, offset: int = 0, owner: str = "target"
+    ) -> Tuple[TypeRows, ...]:
+        """Each tensor part's rows in slots of ``entry_bytes`` whose block
+        starts at byte ``offset``: one row per layer, or one for a part without
+        layers (`kv/layout/unit.py`)."""
+        return tuple(
+            TypeRows(
+                part=part,
+                family=p.name,
+                layer_offsets=tuple(
+                    offset + self.offsets[p.name] + i * self.layer_strides[p.name]
+                    for i in range(max(1, len(p.layer_ids)))
+                ),
+                row_stride=entry_bytes,
+                rows_per_page=1,
+                row_shape=p.shape,
+                dtype=p.dtype,
+                owner=owner,
+            )
+            for p in self.parts
+        )
 
     def views(
         self,

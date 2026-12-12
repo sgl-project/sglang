@@ -1,5 +1,5 @@
 {
- "source": "test/manual/mem_cache/gen_unified_layout_golden.py at fe6052efd2",
+ "source": "test/manual/mem_cache/gen_unified_layout_golden.py at a44867c2f4",
  "layouts": {
   "swa_p1": {
    "chain": [["window_32", "up"], ["full", "down"]],
@@ -75,6 +75,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 64,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 64,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "780de5685c743aca20bf374e",
    "bs1_floor_terms": [["window_32_window_kv", 2112], ["sink", 64]]
   },
   "swa_p16": {
@@ -151,6 +166,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "f21973bcb8384cfcb7b2db63",
    "bs1_floor_terms": [["window_32_window_kv", 3072], ["sink", 1024]]
   },
   "swa_p64": {
@@ -227,6 +257,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "ee8d35ae18f42d00a724c36a",
    "bs1_floor_terms": [["window_32_window_kv", 8192], ["sink", 4096]]
   },
   "swa_p16_asym": {
@@ -303,6 +348,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1, 2], "layer_offsets": [0, 48, 96], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1, 2], "layer_offsets": [16, 64, 112], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3, 4], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [3, 4], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "a7fa3d1f54677bb41fd3d610",
    "bs1_floor_terms": [["window_32_window_kv", 6144], ["sink", 2560]]
   },
   "swa_p16_fp8": {
@@ -379,6 +439,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}]
+    }
+   },
+   "layout_identity": "66f09f5c2c3dc25a524a2bbc",
    "bs1_floor_terms": [["window_32_window_kv", 3072], ["sink", 1024]]
   },
   "swa_p16_draft_full": {
@@ -457,6 +532,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-46a382f20cd691ae3886b9e2",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "6bdb720b4c34864f8dc13698",
    "bs1_floor_terms": [["window_32_window_kv", 3072], ["sink", 1536]]
   },
   "swa_p16_draft_full_swa": {
@@ -537,6 +627,21 @@
     "window_32": ["envelope", [129, 1536]]
    },
    "storage_format_tag": "declared-3ccc45ed02bf0ff5cbb64a82",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "8e540ddaaf53951f9a613d04",
    "bs1_floor_terms": [["window_32_window_kv", 4608], ["sink", 1536]]
   },
   "swa_p16_bytes": {
@@ -613,6 +718,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    }
+   },
+   "layout_identity": "f21973bcb8384cfcb7b2db63",
    "bs1_floor_terms": [["window_32_window_kv", 3072], ["sink", 1024]]
   },
   "mamba_p1": {
@@ -689,7 +809,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 64,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "3df0276535bfcf70ce67d3b8"
   },
   "mamba_p16": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -765,7 +900,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "7a510952cb011e6d8c3e6046"
   },
   "mamba_p64": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -841,7 +991,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "e5996001b640cba5b8df271a"
   },
   "mamba_p16_draft_full": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -919,7 +1084,22 @@
     "full": ["envelope", [67, 1536]],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": "declared-e350a21d0b7b8f1ebdcaced9"
+   "storage_format_tag": "declared-e350a21d0b7b8f1ebdcaced9",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "b017c8677c729ec41675ed53"
   },
   "mamba_p16_draft_state": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -997,7 +1177,22 @@
     "full": ["projection", 2],
     "mamba": ["envelope", [123, 576]]
    },
-   "storage_format_tag": "declared-e51c24d9a9fda75dd1faa38a"
+   "storage_format_tag": "declared-e51c24d9a9fda75dd1faa38a",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 576,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 576, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 576, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}, {"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [384], "row_stride": 576, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [448], "row_stride": 576, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "228f0a8caecb231bb501c7d9"
   },
   "mamba_p16_bytes": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1073,7 +1268,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "7a510952cb011e6d8c3e6046"
   },
   "mamba_p16_slice_axis": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1149,7 +1359,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "7a510952cb011e6d8c3e6046"
   },
   "mla_p1": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1223,7 +1448,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 96,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [0, 1], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 1, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "a65cb56146d471773377570c"
   },
   "mla_p16": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1297,7 +1537,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [0, 1], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "764b03fc9c5c63e2f9e55299"
   },
   "mla_p64": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1371,7 +1626,22 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 6144,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [0, 1], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 64, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "08824169ed2df87ce262a8e1"
   },
   "mla_p16_draft_full": {
    "chain": [["mamba", "up"], ["full", "down"]],
@@ -1447,7 +1717,22 @@
     "full": ["envelope", [66, 2048]],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": "declared-f2dd194988aa7bfa900fb4aa"
+   "storage_format_tag": "declared-f2dd194988aa7bfa900fb4aa",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [0, 1], "layer_offsets": [0, 48], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [112], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "3b7602b1441c0bd8d025ccae"
   },
   "tri_p1": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -1542,7 +1827,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 64,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 1,
+     "page_bytes": 64,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 1, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "663eb792c1c7de6600c36db3"
   },
   "tri_p16": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -1637,7 +1943,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "ab2c67a6967bc410b6145645"
   },
   "tri_p64": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -1732,7 +2059,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 64,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 64, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "e9fdeadf18cdebba5203b667"
   },
   "tri_p16_asym": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -1827,7 +2175,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "3c805d3914a3e1c79dccdfba"
   },
   "tri_p16_draft_full": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -1924,7 +2293,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": "declared-24a6bfc680353de7df564652"
+   "storage_format_tag": "declared-24a6bfc680353de7df564652",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "cc7d324fb60dbd3381df68d1"
   },
   "tri_p16_draft_swa": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -2021,7 +2411,28 @@
     "window_32": ["envelope", [109, 1536]],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": "declared-ee5d44fb430e34fdd66a894c"
+   "storage_format_tag": "declared-ee5d44fb430e34fdd66a894c",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "a886f6cb8d85d7bcb15a31ac"
   },
   "tri_p16_draft_state": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -2118,7 +2529,28 @@
     "window_32": ["projection", 2],
     "mamba": ["envelope", [237, 576]]
    },
-   "storage_format_tag": "declared-cf697b4ddee11bf943ab7712"
+   "storage_format_tag": "declared-cf697b4ddee11bf943ab7712",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 576,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 576, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 576, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}, {"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [384], "row_stride": 576, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [448], "row_stride": 576, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "f933fee5dac0eeb5fde72d7f"
   },
   "tri_p16_slice_axis": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -2213,7 +2645,28 @@
     "window_32": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 384, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [128, 256], "row_stride": 384, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "ab2c67a6967bc410b6145645"
   },
   "gdn_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
@@ -2310,7 +2763,28 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "mamba.intermediate_ssm", "layer_ids": [2, 3], "layer_offsets": [0, 4096], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [2, 3], "layer_offsets": [8192, 9056], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 3, 48], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [9920], "row_stride": 12288, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 288], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 48], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [4096, 8192], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "2168b70ffa864f9c2d9e2dba"
   },
   "kda_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
@@ -2409,7 +2883,28 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "mamba.intermediate_ssm", "layer_ids": [2, 3], "layer_offsets": [0, 4096], "row_stride": 12288, "rows_per_page": 1, "row_shape": [4, 2, 8, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [2, 3], "layer_offsets": [8192, 8576], "row_stride": 12288, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.intermediate_conv_window.1", "layer_ids": [2, 3], "layer_offsets": [8960, 9344], "row_stride": 12288, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.intermediate_conv_window.2", "layer_ids": [2, 3], "layer_offsets": [9728, 10112], "row_stride": 12288, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [10496], "row_stride": 12288, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 96], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [2, 3], "layer_offsets": [192, 288], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [2, 3], "layer_offsets": [384, 480], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [4096, 8192], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "2085dd59832a49b4e8a39855"
   },
   "mamba2_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
@@ -2506,7 +3001,28 @@
     "full": ["projection", 2],
     "mamba": ["projection", 2]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "mamba.intermediate_ssm", "layer_ids": [2, 3], "layer_offsets": [0, 4096], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 2, 4, 8], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [2, 3], "layer_offsets": [8192, 8480], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [8768], "row_stride": 12288, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2, 3], "layer_offsets": [0, 144], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2, 3], "layer_offsets": [4096, 8192], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "66f6e4618d41804fb8125f24"
   },
   "pitch_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
@@ -2603,7 +3119,28 @@
     "full": ["projection", 2],
     "mamba": ["projection", 1]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "mamba.intermediate_ssm", "layer_ids": [2], "layer_offsets": [0], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 1, 3, 8], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [2], "layer_offsets": [4096], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [4240], "row_stride": 12288, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 8192,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2], "layer_offsets": [0], "row_stride": 8192, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2], "layer_offsets": [4096], "row_stride": 8192, "rows_per_page": 1, "row_shape": [1, 3, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "5f78c728bb282e269af6211b"
   },
   "tri_spec_p16_draft_state": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["request", "float"], ["full", "down"]],
@@ -2721,7 +3258,34 @@
     "window_32": ["projection", 2],
     "mamba": ["envelope", [17, 20480]]
    },
-   "storage_format_tag": "declared-65922a1d586c425dadcdcd5f"
+   "storage_format_tag": "declared-65922a1d586c425dadcdcd5f",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "mamba.intermediate_ssm", "layer_ids": [0, 2], "layer_offsets": [0, 4096], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 1, 4, 8], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [0, 2], "layer_offsets": [8192, 8336], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [8480], "row_stride": 12288, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 20480,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 48], "row_stride": 20480, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [4096, 8192], "row_stride": 20480, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}, {"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [12288], "row_stride": 20480, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [16384], "row_stride": 20480, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "71144eaf6d1026992353471c"
   },
   "tri_pp_stage": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["full", "down"]],
@@ -2816,7 +3380,28 @@
     "window_32": ["projection", 1],
     "mamba": ["projection", 1]
    },
-   "storage_format_tag": null
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [2], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.float16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 192,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2], "layer_offsets": [0], "row_stride": 192, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2], "layer_offsets": [64], "row_stride": 192, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "80467ed498003a87dde9c06a"
   }
  },
  "bs1_floors": {
@@ -2906,6 +3491,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "14175a287dac4b98dc74c183",
    "drafts": []
   },
   "plain_mla_kda": {
@@ -2962,6 +3562,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "9c4341c76dcdc6ec2816e7e8",
    "drafts": []
   },
   "plain_gdn": {
@@ -3015,6 +3630,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 2112,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 2112, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "ce27c138c1eb7c32187379ed",
    "drafts": []
   },
   "plain_dsa": {
@@ -3077,6 +3707,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "layer_major",
+     "page_size": 16,
+     "page_bytes": 9440,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 2560], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 160], "dtype": "torch.float8_e4m3fn"}, {"part": "index_k", "family": "index_k", "layer_ids": [1, 3], "layer_offsets": [5120, 7232], "row_stride": 128, "rows_per_page": 16, "row_shape": [128], "dtype": "torch.float8_e4m3fn"}, {"part": "index_k", "family": "index_k_scale", "layer_ids": [1, 3], "layer_offsets": [7168, 9280], "row_stride": 4, "rows_per_page": 16, "row_shape": [1], "dtype": "torch.float32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "4b365b00d669a23199d440f7",
    "drafts": []
   },
   "plain_mxfp8": {
@@ -3152,6 +3797,92 @@
     "window_32": ["envelope", [13, 17408]]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 9216,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 288], "row_stride": 576, "rows_per_page": 16, "row_shape": [1, 128], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [128, 416], "row_stride": 576, "rows_per_page": 16, "row_shape": [1, 128], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "k_scale", "layer_ids": [0, 1], "layer_offsets": [256, 544], "row_stride": 576, "rows_per_page": 16, "row_shape": [1, 4], "dtype": "torch.float8_e8m0fnu"}, {"part": "kv", "family": "v_scale", "layer_ids": [0, 1], "layer_offsets": [272, 560], "row_stride": 576, "rows_per_page": 16, "row_shape": [1, 4], "dtype": "torch.float8_e8m0fnu"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 17408,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 544], "row_stride": 1088, "rows_per_page": 16, "row_shape": [2, 128], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [256, 800], "row_stride": 1088, "rows_per_page": 16, "row_shape": [2, 128], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "k_scale", "layer_ids": [2, 3], "layer_offsets": [512, 1056], "row_stride": 1088, "rows_per_page": 16, "row_shape": [2, 4], "dtype": "torch.float8_e8m0fnu"}, {"part": "kv", "family": "v_scale", "layer_ids": [2, 3], "layer_offsets": [528, 1072], "row_stride": 1088, "rows_per_page": 16, "row_shape": [2, 4], "dtype": "torch.float8_e8m0fnu"}]
+    }
+   },
+   "layout_identity": "a1b96c7225113063af1e80f0",
+   "drafts": []
+  },
+  "plain_mla_fp8": {
+   "chain": [["mamba", "up"], ["full", "down"]],
+   "bands": {
+    "mamba": [1600, 1, "up", false, false],
+    "full": [64, 16, "down", true, false]
+   },
+   "sink_bytes": 1600,
+   "target": {
+    "layers": {
+     "1": {
+      "sub_pool": "full",
+      "index": 0,
+      "key": [0, [240, 1, 32], [64, 32, 1], "torch.float8_e4m3fn"],
+      "value": [0, [240, 1, 24], [64, 32, 1], "torch.float8_e4m3fn"]
+     },
+     "3": {
+      "sub_pool": "full",
+      "index": 1,
+      "key": [32, [240, 1, 32], [64, 32, 1], "torch.float8_e4m3fn"],
+      "value": [32, [240, 1, 24], [64, 32, 1], "torch.float8_e4m3fn"]
+     }
+    },
+    "views": {
+     "full": {
+      "layer_ids": [1, 3],
+      "token_replicas": 1,
+      "head_num": null,
+      "head_dim": null,
+      "dtype": "torch.float8_e4m3fn"
+     }
+    }
+   },
+   "target_state": {
+    "conv": [[0, [2, 10, 3, 16], [48, 800, 16, 1], "torch.bfloat16"], [192, [2, 10, 3, 16], [48, 800, 16, 1], "torch.bfloat16"], [384, [2, 10, 3, 16], [48, 800, 16, 1], "torch.bfloat16"]],
+    "temporal": [576, [2, 10, 2, 8, 8], [128, 400, 64, 8, 1], "torch.float32"]
+   },
+   "pd": {
+    "kv": {
+     "ptrs": [0],
+     "lens": [16192],
+     "item_lens": [1024],
+     "dim_per_tensor": [],
+     "conv_shard_groups": [],
+     "slice_outer_counts": [],
+     "layer_ids": [],
+     "kv_layout": null
+    },
+    "entries": [["mamba", "mamba", "mamba", "state", {"ptrs": [0], "lens": [16192], "item_lens": [1600], "dim_per_tensor": [], "conv_shard_groups": [], "slice_outer_counts": [], "layer_ids": [], "kv_layout": null}]]
+   },
+   "host": {
+    "full": ["projection", 2],
+    "mamba": ["projection", 2]
+   },
+   "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 32], "value_width": 24, "dtype": "torch.float8_e4m3fn"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "6aac799ac693e3f26da73e85",
    "drafts": []
   },
   "gdn_decode_ring": {
@@ -3209,6 +3940,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 7168,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 7168, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 7168, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "replayssm_d", "layer_ids": [0, 1, 2], "layer_offsets": [1984, 3008, 4032], "row_stride": 7168, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.float32"}, {"part": "state", "family": "replayssm_k", "layer_ids": [0, 1, 2], "layer_offsets": [5056, 5568, 6080], "row_stride": 7168, "rows_per_page": 1, "row_shape": [1, 16, 8], "dtype": "torch.float32"}, {"part": "state", "family": "replayssm_g", "layer_ids": [0, 1, 2], "layer_offsets": [6592, 6720, 6848], "row_stride": 7168, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.float32"}, {"part": "state", "family": "replayssm_write_pos", "layer_offsets": [6976], "row_stride": 7168, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [6980, 7044], "row_stride": 7168, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "4d6ada4143f107c930573ec4",
    "drafts": []
   },
   "gdn_spec_ring": {
@@ -3274,6 +4020,27 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 6752,
+     "types": [{"part": "state", "family": "mamba.replayssm_d", "layer_ids": [0, 1, 2], "layer_offsets": [0, 512, 1024], "row_stride": 6752, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_k", "layer_ids": [0, 1, 2], "layer_offsets": [1536, 1792, 2048], "row_stride": 6752, "rows_per_page": 1, "row_shape": [1, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_g", "layer_ids": [0, 1, 2], "layer_offsets": [2304, 2432, 2560], "row_stride": 6752, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.replayssm_rawv", "layer_ids": [0, 1, 2], "layer_offsets": [2688, 3200, 3712], "row_stride": 6752, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_rawk", "layer_ids": [0, 1, 2], "layer_offsets": [4224, 4480, 4736], "row_stride": 6752, "rows_per_page": 1, "row_shape": [1, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_spec_write_pos", "layer_offsets": [4992], "row_stride": 6752, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}, {"part": "state", "family": "mamba.replayssm_cache_base", "layer_offsets": [4996], "row_stride": 6752, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}, {"part": "state", "family": "mamba.replayssm_is_flush", "layer_offsets": [5000], "row_stride": 6752, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int8"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [0, 1, 2], "layer_offsets": [5008, 5584, 6160], "row_stride": 6752, "rows_per_page": 1, "row_shape": [4, 3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [6736], "row_stride": 6752, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 16384,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 16384, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [4096, 8192, 12288], "row_stride": 16384, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "78efb8cf5a1d5519338c255a",
    "drafts": []
   },
   "kda_spec_ring": {
@@ -3345,6 +4112,27 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": null,
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}]
+    },
+    "request": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 8736,
+     "types": [{"part": "state", "family": "mamba.replayssm_d", "layer_ids": [0, 2], "layer_offsets": [0, 512], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_k", "layer_ids": [0, 2], "layer_offsets": [1024, 1536], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_g", "layer_ids": [0, 2], "layer_offsets": [2048, 3072], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.replayssm_rawv", "layer_ids": [0, 2], "layer_offsets": [4096, 4608], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_rawk", "layer_ids": [0, 2], "layer_offsets": [5120, 5632], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.replayssm_beta", "layer_ids": [0, 2], "layer_offsets": [6144, 6272], "row_stride": 8736, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.float32"}, {"part": "state", "family": "mamba.intermediate_conv_window.0", "layer_ids": [0, 2], "layer_offsets": [6400, 6784], "row_stride": 8736, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.intermediate_conv_window.1", "layer_ids": [0, 2], "layer_offsets": [7168, 7552], "row_stride": 8736, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.intermediate_conv_window.2", "layer_ids": [0, 2], "layer_offsets": [7936, 8320], "row_stride": 8736, "rows_per_page": 1, "row_shape": [4, 3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "mamba.accept_count", "layer_offsets": [8704], "row_stride": 8736, "rows_per_page": 1, "row_shape": [], "dtype": "torch.int32"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 12288,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 12288, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [4096, 8192], "row_stride": 12288, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "efb31112963ac50e77e579de",
    "drafts": []
   },
   "mha_asym_v_in_mha": {
@@ -3416,6 +4204,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-38d4a71795a3208b5b897f25",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 3584,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 224, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 224, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 224, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [192], "row_stride": 224, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "36d7eb0dbc395e2e02a10e34",
    "placement": {
     "regions": {
      "full": 1
@@ -3502,6 +4305,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-490d418678a019fe27dfef13",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 4608,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 288, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 288, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [128, 208], "row_stride": 288, "rows_per_page": 16, "row_shape": [3, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [176, 256], "row_stride": 288, "rows_per_page": 16, "row_shape": [3, 4], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "661e60afabaefab65405a405",
    "placement": {
     "regions": {
      "full": 2
@@ -3573,6 +4391,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-824570c5995e90d0403978ce",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [96], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [128], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "556227ee9bb5b8c8f847bb73",
    "placement": {
     "regions": {
      "full": 1
@@ -3644,6 +4477,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-b4ca7c66038ae45b0522aeda",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [96], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "157cc4b710d543f835cb4939",
    "placement": {
     "regions": {
      "full": 1
@@ -3709,6 +4557,21 @@
     "mamba": ["projection", 1]
    },
    "storage_format_tag": "declared-606b67f8e3a180af618638b6",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1], "layer_offsets": [0], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 192,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [0], "row_stride": 192, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [64], "row_stride": 192, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "55ddc368f939905060d7bd5c",
    "placement": {
     "regions": {
      "full": 1
@@ -3774,6 +4637,21 @@
     "mamba": ["projection", 1]
    },
    "storage_format_tag": "declared-57c3acb79a7165cf7bd729ed",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 3072,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1], "layer_offsets": [0], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [48], "row_stride": 96, "rows_per_page": 32, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 32, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 192,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [0], "row_stride": 192, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [64], "row_stride": 192, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "9d5fc9ca5fea51c59b2cb2e8",
    "placement": {
     "regions": {
      "full": 1
@@ -3860,6 +4738,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-40a4559070bdae5641f8a761",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 3072,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [128], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "ebbcc51486a2b45d7ef745ab",
    "placement": {
     "regions": {
      "full": 1
@@ -3928,6 +4821,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": "declared-b5b0aeb96d4f9e1b4cc99892",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [192], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 2112,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 2112, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "32bc9baff286f640e7e92fb2",
    "placement": {
     "regions": {
      "full": 1
@@ -3999,6 +4907,21 @@
     "mamba": ["envelope", [11, 3200]]
    },
    "storage_format_tag": "declared-e3901cd4746adba364fdd62a",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [96], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [128], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [112], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [144], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 3200,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 3200, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [1600], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "conv.0", "layer_ids": [1], "layer_offsets": [1696], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "state", "family": "conv.1", "layer_ids": [0], "layer_offsets": [1792], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "conv.1", "layer_ids": [1], "layer_offsets": [1888], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "state", "family": "conv.2", "layer_ids": [0], "layer_offsets": [1984], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "state", "family": "conv.2", "layer_ids": [1], "layer_offsets": [2080], "row_stride": 3200, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [2176], "row_stride": 3200, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32", "owner": "draft.0"}, {"part": "state", "family": "temporal", "layer_ids": [1], "layer_offsets": [2688], "row_stride": 3200, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32", "owner": "draft.1"}]
+    }
+   },
+   "layout_identity": "c9030c7dc245b7f93c8eb9d5",
    "placement": {
     "regions": {
      "full": 2,
@@ -4069,6 +4992,21 @@
     "mamba": ["envelope", [19, 3520]]
    },
    "storage_format_tag": "declared-e7e795547f0a16d87477dfa6",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 6144,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [256], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [192], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [320], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.1"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 3520,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 3520, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.0", "layer_ids": [0], "layer_offsets": [2112], "row_stride": 3520, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "state", "family": "conv.0", "layer_ids": [1], "layer_offsets": [2256], "row_stride": 3520, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.float16", "owner": "draft.1"}, {"part": "state", "family": "conv.1", "layer_ids": [0], "layer_offsets": [2400], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 8], "dtype": "torch.float16", "owner": "draft.0"}, {"part": "state", "family": "conv.1", "layer_ids": [1], "layer_offsets": [2432], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 8], "dtype": "torch.float16", "owner": "draft.1"}, {"part": "state", "family": "temporal", "layer_ids": [0], "layer_offsets": [2496], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32", "owner": "draft.0"}, {"part": "state", "family": "temporal", "layer_ids": [1], "layer_offsets": [3008], "row_stride": 3520, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32", "owner": "draft.1"}]
+    }
+   },
+   "layout_identity": "7c60df4cfe33687c8d5bb2fb",
    "placement": {
     "regions": {
      "full": 2,
@@ -4157,6 +5095,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-a2de4dd3a30ebfbab134d43f",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [144], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "53474523ad757399b1cce11d",
    "placement": {
     "regions": {
      "full": 1
@@ -4243,6 +5196,21 @@
     "window_32": ["projection", 2]
    },
    "storage_format_tag": "declared-b57f164f8af3165e7e67f1ce",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 32], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [16, 48], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.float8_e4m3fn"}]
+    }
+   },
+   "layout_identity": "b194cc183af6b56c88bc4532",
    "placement": {
     "regions": {
      "full": 1
@@ -4314,6 +5282,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-2b42eac4558ac0ff360e124b",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.float8_e4m3fn", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "a29f540011904d07e3e7315b",
    "placement": {
     "regions": {
      "full": 1
@@ -4382,6 +5365,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": "declared-aed1c004aac6fd7de6c5ca80",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [128], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 32, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 32, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 2112,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 2112, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "c150754180fc4b916caa66c7",
    "placement": {
     "regions": {
      "full": 1
@@ -4450,6 +5448,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": "declared-37cbe9070fa32e091fe81fcf",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 8192,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 512, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [128], "row_stride": 512, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 64, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 64, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 2112,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 2112, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "00fd1127b41cdc5321284939",
    "placement": {
     "regions": {
      "full": 1
@@ -4521,6 +5534,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-e2912bacd943104c37c862b9",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 3072,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 96], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [48], "row_stride": 96, "rows_per_page": 32, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "1fada95e0120c4fb9058fdaf",
    "placement": {
     "regions": {
      "full": 1
@@ -4592,6 +5620,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-ba263c1c8328838952071014",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 8192,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 128], "row_stride": 512, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [48], "row_stride": 128, "rows_per_page": 64, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 128, "rows_per_page": 64, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "52453859169e9c33740be240",
    "placement": {
     "regions": {
      "full": 1
@@ -4660,6 +5703,21 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": "declared-534fdea941e5ad5f8081e13f",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 5120,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [3], "layer_offsets": [0], "row_stride": 320, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [3], "layer_offsets": [64], "row_stride": 320, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [128, 160], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [192, 224], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "kv", "family": "k", "layer_ids": [4, 5], "layer_offsets": [256, 288], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.2"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [144, 176], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [208, 240], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "kv", "family": "v", "layer_ids": [4, 5], "layer_offsets": [272, 304], "row_stride": 320, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.2"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 2112,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 144, 288], "row_stride": 2112, "rows_per_page": 1, "row_shape": [3, 24], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [448, 960, 1472], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}, {"part": "state", "family": "short_conv", "layer_ids": [0, 2], "layer_offsets": [1984, 2048], "row_stride": 2112, "rows_per_page": 1, "row_shape": [2, 16], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "21ee42a6b9ea122cec7147b5",
    "placement": {
     "regions": {
      "full": 6
@@ -4731,6 +5789,21 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-632073758aa2b0ce23d8d717",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 3072,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [96], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "kv", "layer_ids": [1], "layer_offsets": [144], "row_stride": 192, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.1"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "baa473763d5e31ee7b769a35",
    "placement": {
     "regions": {
      "full": 2
@@ -4817,6 +5890,21 @@
     "window_32": ["envelope", [32, 1536]]
    },
    "storage_format_tag": "declared-f988f7d8c685ef4716a79b53",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 4096,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [192], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.2"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [160], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [224], "row_stride": 256, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.2"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.1"}]
+    }
+   },
+   "layout_identity": "85f248f6d1ef4fc292e91d5a",
    "placement": {
     "regions": {
      "full": 2,
@@ -4905,6 +5993,21 @@
     "window_32": ["envelope", [26, 1536]]
    },
    "storage_format_tag": "declared-66a875d235a4134692548d34",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 3072,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [160], "row_stride": 192, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "efb4c314c7e52332823a7e39",
    "placement": {
     "regions": {
      "full": 1,
@@ -4996,6 +6099,33 @@
     "mamba": ["projection", 1]
    },
    "storage_format_tag": "declared-e31634676cd77bb4b5f63a13",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [16], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [32], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [48], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_64": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [32], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 192,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [2], "layer_offsets": [0], "row_stride": 192, "rows_per_page": 1, "row_shape": [3, 8], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [2], "layer_offsets": [64], "row_stride": 192, "rows_per_page": 1, "row_shape": [1, 4, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "be0453c2cf221fe20f200e65",
    "placement": {
     "regions": {
      "full": 1,
@@ -5078,6 +6208,27 @@
     "mamba": ["projection", 2]
    },
    "storage_format_tag": "declared-db37126526993b73b61bad46",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [1, 3], "layer_offsets": [0, 48], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16"}, {"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [96], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_128": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "kv", "layer_ids": [0], "layer_offsets": [0], "row_stride": 64, "rows_per_page": 16, "row_shape": [1, 24], "value_width": 16, "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1600,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 2], "layer_offsets": [0, 96], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 2], "layer_offsets": [192, 288], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 2], "layer_offsets": [384, 480], "row_stride": 1600, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 2], "layer_offsets": [576, 1088], "row_stride": 1600, "rows_per_page": 1, "row_shape": [2, 8, 8], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "a11c7e71fd83fcdc5662eaba",
    "placement": {
     "regions": {
      "full": 1,
@@ -5175,6 +6326,27 @@
     "window_128": ["envelope", [17, 2560]]
    },
    "storage_format_tag": "declared-314d2052e5b60eed86439629",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [32], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_128": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 64], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [32, 96], "row_stride": 160, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [144], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "8e37f1a0cf308771423c965d",
    "placement": {
     "regions": {
      "full": 1,
@@ -5281,6 +6453,33 @@
     "window_128": ["projection", 2]
    },
    "storage_format_tag": "declared-021cd7353b342885bf31e084",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [32], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_64": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 512,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [16], "row_stride": 32, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_128": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "f608cf04d32ecb36e04ded6d",
    "placement": {
     "regions": {
      "full": 1,
@@ -5369,6 +6568,21 @@
     "window_32": ["envelope", [15, 2560]]
    },
    "storage_format_tag": "declared-180c82c092f35d717661cce9",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2560,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 32], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [16, 48], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0, 1, 2], "layer_offsets": [64, 96, 128], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0, 1, 2], "layer_offsets": [80, 112, 144], "row_stride": 160, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "ed8319262c543592ecdbb687",
    "placement": {
     "regions": {
      "window_32": 3
@@ -5464,6 +6678,27 @@
     "window_128": ["projection", 2]
    },
    "storage_format_tag": "declared-b4f26e8b379eae55ec5a47f0",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1024,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [0], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [32], "row_stride": 64, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}]
+    },
+    "window_32": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 1536,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [0], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [16], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [32, 64], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [48, 80], "row_stride": 96, "rows_per_page": 16, "row_shape": [1, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_128": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [2, 3], "layer_offsets": [0, 64], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [2, 3], "layer_offsets": [32, 96], "row_stride": 128, "rows_per_page": 16, "row_shape": [2, 8], "dtype": "torch.bfloat16"}]
+    }
+   },
+   "layout_identity": "a60ffc305f3496996cef1852",
    "placement": {
     "regions": {
      "window_32": 2
@@ -5550,6 +6785,27 @@
     "mamba": ["projection", 3]
    },
    "storage_format_tag": "declared-20c643563805b676b356ddba",
+   "unit_layouts": {
+    "full": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 6144,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 2], "layer_offsets": [0, 128], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 2], "layer_offsets": [64, 192], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [256], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [320], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "window_127": {
+     "strategy": "token_major",
+     "page_size": 16,
+     "page_bytes": 2048,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [1], "layer_offsets": [0], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [1], "layer_offsets": [32], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [64], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [96], "row_stride": 128, "rows_per_page": 16, "row_shape": [1, 16], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    },
+    "mamba": {
+     "strategy": "slots",
+     "page_size": 1,
+     "page_bytes": 1872,
+     "types": [{"part": "state", "family": "conv.0", "layer_ids": [0, 1, 2], "layer_offsets": [0, 192, 384], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 32], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.1", "layer_ids": [0, 1, 2], "layer_offsets": [576, 768, 960], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 32], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.2", "layer_ids": [0, 1, 2], "layer_offsets": [1152, 1248, 1344], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.3", "layer_ids": [0, 1, 2], "layer_offsets": [1440, 1536, 1632], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 16], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.4", "layer_ids": [0, 1, 2], "layer_offsets": [1728, 1752, 1776], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 4], "dtype": "torch.bfloat16"}, {"part": "state", "family": "conv.5", "layer_ids": [0, 1, 2], "layer_offsets": [1800, 1824, 1848], "row_stride": 1872, "rows_per_page": 1, "row_shape": [3, 4], "dtype": "torch.bfloat16"}, {"part": "state", "family": "temporal", "layer_ids": [0, 1, 2], "layer_offsets": [1872, 1872, 1872], "row_stride": 1872, "rows_per_page": 1, "row_shape": [0, 0, 0], "dtype": "torch.float32"}]
+    }
+   },
+   "layout_identity": "7b1f71d90d4b25d6720ad05b",
    "placement": {
     "regions": {
      "full": 1,
