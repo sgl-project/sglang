@@ -20,7 +20,9 @@
 // "On (NVMe file)" PLE Offload chip). NVFP4 also runs on one 96 GB
 // RTX PRO 6000 Blackwell (SM120) once the 47.7 GiB FP8 N-gram table is offloaded
 // to pinned host memory (--ple-offload-embedding), leaving the other 78 GiB of the checkpoint on
-// the card.
+// the card. On a 4x RTX PRO 6000 workstation (384 GiB GDDR7), both NVFP4 (~126 GiB,
+// TP4xEP4 low-latency and DEP4 high-throughput) and FP8 (~224 GB, TP4xEP4) run
+// single-node with the 47.7 GiB PLE table sharded 4-ways in GDDR7 (--no-ple-offload-embedding).
 //
 // A hardware x quantization x strategy combination with no launch recipe has no
 // cell, and the engine greys it out.
@@ -67,10 +69,13 @@ export const config = {
     { id: "high-throughput", label: "High Throughput" },
   ],
   // `multi-N` id carries the node count for `--nnodes N`; only the DGX Spark
-  // NVFP4 cells use it.
+  // NVFP4 cells use it. `single-4gpu` is RTX PRO 6000 workstation only (4x 96 GB
+  // single-node TP4xEP4 / DEP4, nnodes=1).
   nodesOptions: [
-    { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Node"  },
+    { id: "single",      label: "Single Node" },
+    { id: "single-4gpu", label: "Single Node (4× GPU)",
+      showWhen: (sel) => sel.hw === "rtxpro6000" },
+    { id: "multi-2",     label: "Multi-Node"  },
   ],
 
   // Orthogonal knobs — layered onto the matched cell, never part of the cell
@@ -96,35 +101,44 @@ export const config = {
       // checkpoint boots on one 128 GB Spark. The engine snaps to the single
       // usable option in each case.
       //
-      // RTX PRO 6000 is the opposite case: on a 96 GB discrete card the FP8
-      // N-gram table (47.7 GiB) has to leave the GPU for the remaining 78 GiB
-      // of weights plus the pools to fit, so Auto and Off are greyed out and On
-      // is the only pick — the forced chip appends --ple-offload-embedding, so
-      // the cells do not list it themselves.
+      // RTX PRO 6000 depends on card count: on a single 96 GB card the 47.7 GiB
+      // FP8 N-gram table must leave the GPU for the remaining 78 GiB of weights
+      // plus pools to fit, so Auto and Off are greyed out and On is the only pick
+      // (appending --ple-offload-embedding). On a 4x RTX PRO 6000 workstation
+      // (384 GiB GDDR7, `nodes: "single-4gpu"`), the opposite holds: offloading
+      // per rank would pin 4 x 47.7 = 190.8 GiB of host RAM and OOM 96-128 GiB
+      // single-socket hosts, so Auto and On are greyed out and Off keeps the table
+      // sharded 4-ways in GDDR7 (11.9 GiB/GPU via --no-ple-offload-embedding).
       showWhen: (sel) => !["mi350x", "mi355x"].includes(sel.hw),
       default: "auto",
       options: [
         { id: "auto", label: "Auto",
           disabled: (sel) => sel.hw === "dgx-spark" || sel.hw === "rtxpro6000",
           disableReason: (sel) => sel.hw === "rtxpro6000"
-            ? "RTX PRO 6000 (96 GB) only fits this checkpoint with the 47.7 GiB FP8 N-gram table in pinned host RAM; the verified cells pass --ple-offload-embedding explicitly, so On is the only pick."
+            ? (sel.nodes === "single-4gpu"
+                ? "4x RTX PRO 6000 (384 GiB GDDR7) shards the 47.7 GiB FP8 N-gram table 4-ways in GDDR7 (11.9 GiB/GPU) via --no-ple-offload-embedding, so Off is the only pick."
+                : "Single RTX PRO 6000 (96 GB) only fits this checkpoint with the 47.7 GiB FP8 N-gram table in pinned host RAM; the verified 1x cells pass --ple-offload-embedding explicitly, so On is the only pick.")
             : "DGX Spark is unified memory: PLE offload to RAM frees nothing (the pinned table shares the 128 GB pool with the weights). The verified settings are Off for the two-node cells and On (NVMe file) for a single Spark.",
           hints: (sel) => sel.hw === "gb300" && sel.quant === "nvfp4-nvda" && sel.strategy === "low-latency"
             ? ["PLE Offload: enabled in the GB300 base recipe; reserve approximately 48 GiB of host RAM in addition to the 224 GiB HiCache pool."]
             : ["PLE Offload: auto-enabled for BF16 on CUDA, off otherwise"] },
         { id: "on",   label: "On",
-          disabled: (sel) => sel.hw === "dgx-spark",
-          disableReason: "DGX Spark is unified memory: PLE offload to RAM frees nothing (the pinned table shares the 128 GB pool with the weights). The verified settings are Off for the two-node cells and On (NVMe file) for a single Spark.",
+          disabled: (sel) => sel.hw === "dgx-spark" || (sel.hw === "rtxpro6000" && sel.nodes === "single-4gpu"),
+          disableReason: (sel) => sel.hw === "rtxpro6000"
+            ? "On 4x RTX PRO 6000 (384 GiB GDDR7), offloading the 47.7 GiB PLE table per rank would consume ~190.8 GiB of pinned host RAM and OOM 96-128 GiB workstations; shard it 4-ways in GDDR7 instead (Off)."
+            : "DGX Spark is unified memory: PLE offload to RAM frees nothing (the pinned table shares the 128 GB pool with the weights). The verified settings are Off for the two-node cells and On (NVMe file) for a single Spark.",
           stripPrefixes: (sel) => sel.hw === "gb300" && sel.quant === "nvfp4-nvda" && sel.strategy === "low-latency"
             ? ["--ple-offload-embedding"] : [],
           flags: ["--ple-offload-embedding"] },
         { id: "off",  label: "Off",
-          disabled: (sel) => sel.hw === "rtxpro6000" || (sel.hw === "dgx-spark" && sel.nodes === "single"),
+          disabled: (sel) => (sel.hw === "rtxpro6000" && sel.nodes !== "single-4gpu") || (sel.hw === "dgx-spark" && sel.nodes === "single"),
           disableReason: (sel) => sel.hw === "dgx-spark"
             ? "A single DGX Spark cannot hold the 126 GiB checkpoint in its 128 GB of unified memory; the verified single-Spark cells keep the 47.7 GiB FP8 N-gram table in a file on the local NVMe (On (NVMe file))."
-            : "RTX PRO 6000 (96 GB) cannot hold the 47.7 GiB FP8 N-gram table alongside the other 78 GiB of the checkpoint; the table must be offloaded to pinned host RAM (On).",
+            : "Single RTX PRO 6000 (96 GB) cannot hold the 47.7 GiB FP8 N-gram table alongside the other 78 GiB of the checkpoint; offload to pinned host RAM (On) or pick Single Node (4x GPU).",
           stripPrefixes: (sel) => sel.hw === "gb300" && sel.quant === "nvfp4-nvda" && sel.strategy === "low-latency"
-            ? ["--ple-offload-embedding", "--ple-offload-backend"] : [],
+            ? ["--ple-offload-embedding", "--ple-offload-backend"]
+            : sel.hw === "rtxpro6000" && sel.nodes === "single-4gpu"
+              ? ["--no-ple-offload-embedding"] : [],
           flags: ["--no-ple-offload-embedding"] },
         // File-backed table (sgl-project/sglang#37068, merged into qwen4-main-squashed):
         // a sparse 47.7 GiB file under $SGLANG_CACHE_DIR/ple/<model> (override
@@ -214,7 +228,7 @@ export const config = {
     // #36811/#38290 router PDL fix for the GB10 MTP collapse); none of them run
     // on the qwen38flashnext image.
     "dgx-spark": "lmsysorg/sglang:dev-qwen38-next-local",
-    rtxpro6000: "lmsysorg/sglang:dev-qwen38-next-local",
+    rtxpro6000: "lmsysorg/sglang:latest",
     b200:   "lmsysorg/sglang:latest",
     b300:   "lmsysorg/sglang:latest",
     gb300:  "lmsysorg/sglang:latest",
@@ -240,6 +254,7 @@ export const config = {
     attention: {
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2, 4, 8] },
+        { id: "dpAttn", label: "DP-Attention", values: [null, false, 2, 4] },
       ],
     },
 
@@ -1415,6 +1430,267 @@ export const config = {
         "--mamba-ssm-dtype bfloat16",
         "--reasoning-parser qwen3",
         "--mem-fraction-static 0.93",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // ==== 4x RTX PRO 6000 Blackwell (SM120, 4x 96 GB = 384 GiB GDDR7, PCIe Gen5) ====
+    // A 4-GPU RTX PRO 6000 workstation holds both NVFP4 (~126 GiB) and FP8 (~224 GB)
+    // checkpoints with the 47.7 GiB FP8 PLE N-gram table sharded 4-ways in GDDR7
+    // (11.9 GiB/GPU via --no-ple-offload-embedding) rather than offloaded to pinned
+    // host RAM (which would consume 4 x 47.7 = 190.8 GiB and OOM 96-128 GiB single-socket
+    // workstations). SM120 lacks SM100 tcgen05 UMMA kernels and NVLink, so every cell pins
+    // --moe-a2a-backend none (NCCL over PCIe), --attention-backend triton (QwenSparseAttnBackend;
+    // leaves --qsa-indexer-dtype at auto/bfloat16 since fp8_e4m3 requires SM90/SM100),
+    // --max-mamba-cache-size explicitly (preventing the 0.9 Mamba ratio fallback from
+    // carving out 47.4% of remaining GDDR7), and --disable-prefill-cuda-graph (+3.14 GiB/GPU).
+    //
+    // NVFP4 (RDXA) Low Latency: TP4 x EP4 (~32.6 GB/GPU weights, ~51.6 GB/GPU KV) +
+    // in-checkpoint NEXTN MTP (3/1/4) with ReplaySSM verify. EP=4 keeps moe_intermediate_size=640
+    // unsplit (128-aligned) on SM120 flashinfer_cutlass.
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "low-latency", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node). Uses SGLang main / lmsysorg/sglang:latest and shards the 47.7 GiB FP8 PLE N-gram table across all 4 cards (11.9 GiB/GPU via --no-ple-offload-embedding) to avoid 190.8 GiB host RAM offload on 96-128 GiB workstations. See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep 4",
+        "--quantization modelopt_fp4",
+        "--moe-runner-backend flashinfer_cutlass",
+        "--fp4-gemm-backend flashinfer_cutlass",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--linear-attn-verify-backend triton",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 64",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 8192",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--enable-linear-replayssm-spec",
+        "--max-running-requests 16",
+        "--cuda-graph-max-bs-decode 16",
+        "--mem-fraction-static 0.85",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // NVFP4 (RDXA) High Throughput: DEP4 (--tp 4 --attn-dp-size 4 --ep 4 --enable-dp-lm-head),
+    // eliminating 49 PCIe Gen5 attention AllReduces per decode step while multiplying aggregate
+    // KV capacity across 4 independent DP ranks (~36.8 GB/GPU weights, ~50.0 GB/GPU KV).
+    // Slot alignment: max-running-requests (48) % attn-dp-size (4) == 0 and 48 // 4 = 12 >= cuda-graph-max-bs-decode (12);
+    // max-mamba-cache-size (192) // 4 = 48 slots/rank (12 concurrent x 4 lazy slots).
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "high-throughput", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node DEP4). Uses SGLang main / lmsysorg/sglang:latest with --chunked-prefill-size 16384 (4,096 tokens/DP rank) and --mem-fraction-static 0.82. Front with sglang-router (--policy consistent_hashing --dp-aware --request-id-headers x-correlation-id) to preserve multi-turn prefix reuse across DP ranks. See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--attn-dp-size 4",
+        "--ep 4",
+        "--enable-dp-lm-head",
+        "--quantization modelopt_fp4",
+        "--moe-runner-backend flashinfer_cutlass",
+        "--fp4-gemm-backend flashinfer_cutlass",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 192",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 16384",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--max-running-requests 48",
+        "--cuda-graph-max-bs-decode 12",
+        "--mem-fraction-static 0.82",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // NVFP4 (NVDA) Low Latency on 4x RTX PRO 6000: ModelOpt MIXED_PRECISION export
+    // (omit --quantization so modelopt_mixed auto-resolves; EP=4 keeps 640-wide MTP
+    // expert intermediate dims unsplit and aligned to 128-wide FP8 block scales).
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node). Uses SGLang main / lmsysorg/sglang:latest; omit --quantization so modelopt_mixed resolves automatically. EP=4 keeps each expert's 640-wide intermediate dim unsplit (128-aligned). See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep 4",
+        "--moe-runner-backend flashinfer_cutlass",
+        "--fp4-gemm-backend flashinfer_cutlass",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--linear-attn-verify-backend triton",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 64",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 8192",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--enable-linear-replayssm-spec",
+        "--max-running-requests 16",
+        "--cuda-graph-max-bs-decode 16",
+        "--mem-fraction-static 0.85",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // NVFP4 (NVDA) High Throughput on 4x RTX PRO 6000: DEP4 with slot-aligned admission.
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node DEP4). Uses SGLang main / lmsysorg/sglang:latest with --chunked-prefill-size 16384 (4,096 tokens/DP rank) and --mem-fraction-static 0.82; omit --quantization so modelopt_mixed resolves automatically. Front with sglang-router (--policy consistent_hashing --dp-aware) for prefix affinity. See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--attn-dp-size 4",
+        "--ep 4",
+        "--enable-dp-lm-head",
+        "--moe-runner-backend flashinfer_cutlass",
+        "--fp4-gemm-backend flashinfer_cutlass",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 192",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 16384",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--max-running-requests 48",
+        "--cuda-graph-max-bs-decode 12",
+        "--mem-fraction-static 0.82",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // ==== FP8 on 4x RTX PRO 6000 Blackwell (SM120, 4x 96 GB = 384 GiB GDDR7) ====
+    // Qwen/Qwen3.8-Flash-Next-FP8 is ~224 GB (~58.7 GB/GPU at TP4 x EP4 with MTP,
+    // ~57.5 GB/GPU without), fitting cleanly inside 4 x 96 GiB = 384 GiB with the
+    // 47.7 GiB FP8 PLE N-gram table sharded 4-ways in GDDR7 (--no-ple-offload-embedding),
+    // leaving ~25.3-26.5 GB/GPU (~1.22M-1.32M FP8 KV tokens) and ~11.8 GiB/GPU activation
+    // headroom at --mem-fraction-static 0.85. Uses SM120 auto FP8 kernels (CUTLASS dense
+    // FP8 GEMM + Triton FP8 MoE) and --attention-backend triton (BF16 QSA indexer).
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "fp8", strategy: "low-latency", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node). Requires SGLang main / v0.5.24+ for --disable-prefill-cuda-graph. 224 GB FP8 weights shard to ~58.7 GB/GPU at TP4 x EP4 with the 47.7 GiB PLE table GPU-sharded (--no-ple-offload-embedding), leaving ~25.3 GB/GPU (~1.22M FP8 KV tokens) and ~11.8 GiB/GPU activation headroom. See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep 4",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--linear-attn-verify-backend triton",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 64",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 8192",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--enable-linear-replayssm-spec",
+        "--max-running-requests 16",
+        "--cuda-graph-max-bs-decode 16",
+        "--mem-fraction-static 0.85",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single-4gpu" },
+      verified: false,
+      verificationStatus: "unverified",
+      warn: "4x RTX PRO 6000 Blackwell (SM120, 384 GiB GDDR7, single node). Requires SGLang main / v0.5.24+ for --disable-prefill-cuda-graph. 224 GB FP8 weights shard to ~57.5 GB/GPU at TP4 x EP4 with the 47.7 GiB PLE table GPU-sharded (--no-ple-offload-embedding), leaving ~26.5 GB/GPU (~1.32M FP8 KV tokens) and ~11.8 GiB/GPU activation headroom. See [RTX PRO 6000 notes](#rtx6000-note).",
+      env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep 4",
+        "--moe-a2a-backend none",
+        "--attention-backend triton",
+        "--linear-attn-prefill-backend triton",
+        "--linear-attn-decode-backend flashinfer",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--max-mamba-cache-size 192",
+        "--no-ple-offload-embedding",
+        "--kv-cache-dtype fp8_e4m3",
+        "--page-size 64",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 8192",
+        "--context-length 262144",
+        "--disable-prefill-cuda-graph",
+        "--max-running-requests 48",
+        "--cuda-graph-max-bs-decode 48",
+        "--mem-fraction-static 0.85",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
