@@ -2494,16 +2494,22 @@ class TestRefreshGraphSeqMetadata(CustomTestCase):
         backend._seq_lens_cpu_int_view = lambda rows: torch.zeros(
             rows, dtype=torch.int32
         )
-        live_mask = torch.zeros(2, dtype=torch.bool)
+        live_mask = torch.zeros(4, dtype=torch.bool)
         fm = self._fm(live_mask)
         ctx = SimpleNamespace(
             fm=fm,
-            ragged_layout=SimpleNamespace(qo_indptr_device=_i32([0, 2, 4])),
+            ragged_layout=SimpleNamespace(
+                qo_indptr_device=_i32([0, 2, 4]),
+                graph_num_tokens=4,
+            ),
             live_seq_lens=_i32([3, 0]),
             graph_mode=_replay_mode(target_verify=True),
             final_seq_lens_cpu=torch.tensor([5, 2]),
             live_seq_lens_cpu=torch.tensor([3, 0]),
             bs=2,
+            raw_bs=2,
+            is_idle_replay=False,
+            forward_batch=SimpleNamespace(out_cache_loc=_i32([10, 11, 12, 13])),
             tokens_per_bs=1,
             device=torch.device("cpu"),
         )
@@ -2513,7 +2519,7 @@ class TestRefreshGraphSeqMetadata(CustomTestCase):
         self.assertEqual(fm.actual_seq_lengths_q_pa.tolist(), [0, 2, 4])
         self.assertEqual(fm.seq_lens_cpu_int.tolist(), [5, 0])
         self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [5, 1])
-        self.assertEqual(live_mask.tolist(), [True, True])
+        self.assertEqual(live_mask.tolist(), [True, True, False, False])
 
 
 class TestRefreshCompressPageTables(CustomTestCase):
@@ -3911,7 +3917,10 @@ class TestInitDs41GraphMetadata(CustomTestCase):
 
     def test_allocates_without_candidates(self):
         backend = self._lr_backend()
-        metadata = SimpleNamespace(block_tables=torch.zeros(2, 4))
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros(2, 4),
+            actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
+        )
         ops = SimpleNamespace(
             mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
@@ -3925,7 +3934,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
             patch.object(dsv4, "is_npu_arch35", return_value=True),
         ):
             backend._init_dsv41_graph_metadata(
-                metadata, bs=2, tokens_per_req=2, device="cpu"
+                metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
             )
         self.assertTrue(hasattr(metadata, "positions_cmp_padding_c1"))
         self.assertIn("win_metadata", metadata.kernel_metadata)
@@ -3936,7 +3945,10 @@ class TestInitDs41GraphMetadata(CustomTestCase):
         backend = self._lr_backend()
         backend._dsv41_candidate_source_layer = 0
         backend._dsv41_candidate_block_size = 0
-        metadata = SimpleNamespace(block_tables=None)
+        metadata = SimpleNamespace(
+            block_tables=None,
+            actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
+        )
         ops = SimpleNamespace(
             mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
@@ -3951,7 +3963,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
         ):
             with self.assertRaises(RuntimeError):
                 backend._init_dsv41_graph_metadata(
-                    metadata, bs=2, tokens_per_req=2, device="cpu"
+                    metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
                 )
 
 
@@ -3982,8 +3994,10 @@ class TestRefreshGraphDs41(CustomTestCase):
         fm.c1_loc = torch.zeros(2, dtype=torch.int32)
         fm.positions_cmp_padding_c2 = torch.zeros(2, dtype=torch.int64)
         fm.c2_loc = torch.zeros(2, dtype=torch.int32)
+        fm.dsv41_live_mask_buf = torch.tensor([True, False])
         ctx = SimpleNamespace(
             fm=fm,
+            ragged_layout=None,
             bs=2,
             tokens_per_bs=1,
             live_seq_lens=torch.tensor([4, 0], dtype=torch.int32),
@@ -4002,6 +4016,7 @@ class TestRefreshGraphDs41(CustomTestCase):
         fm: Any = dsv4.ForwardMetadata()
         ctx = SimpleNamespace(
             fm=fm,
+            ragged_layout=None,
             bs=2,
             tokens_per_bs=2,
             live_seq_lens=torch.zeros(2, dtype=torch.int32),

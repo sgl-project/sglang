@@ -27,6 +27,9 @@ from PIL import ImageOps
 
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import DEFAULT_FPS
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.server_warmup import (
+    MINIMUM_PICTURE_BASE64_FOR_WARMUP,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     failure_locations,
     init_logger,
@@ -164,7 +167,11 @@ def _case_warmup_sampling_params(case: DiffusionTestCase) -> dict[str, Any]:
     if sampling.num_outputs_per_prompt > 1:
         overrides["num_outputs_per_prompt"] = sampling.num_outputs_per_prompt
     if isinstance(sampling.image_path, (list, tuple)):
-        overrides["image_path"] = ["warmup"] * len(sampling.image_path)
+        # Explicit paths bypass the server's synthetic image. Preserve the
+        # reference count without reading user inputs during calibration.
+        overrides["image_path"] = [MINIMUM_PICTURE_BASE64_FOR_WARMUP] * len(
+            sampling.image_path
+        )
     return overrides
 
 
