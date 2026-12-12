@@ -14,12 +14,14 @@ from sglang.srt.utils import (
     get_device_name,
     is_cuda,
     is_gfx1250_supported,
+    is_musa,
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_gfx1250 = is_gfx1250_supported()
+_is_musa = is_musa()
 logger = logging.getLogger(__name__)
 
 
@@ -659,6 +661,11 @@ def w8a8_block_fp8_matmul_triton(
             "num_warps": 4,
             "num_stages": 3,
         }
+
+    if _is_musa and config.get("num_stages", 1) >= 2:
+        # Triton software pipelining (num_stages >= 2) miscompiles
+        # _w8a8_block_fp8_matmul on MUSA and causes illegal memory accesses.
+        config = {**config, "num_stages": 1}
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
