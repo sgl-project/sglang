@@ -1,0 +1,263 @@
+"""Gate for FlashInfer's batch-invariant attention under deterministic inference.
+
+Decided once at startup; nothing falls back per request.
+"""
+
+from __future__ import annotations
+
+import logging
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Optional
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils import is_flashinfer_available
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_HEAD_DIMS = (64, 128, 256)
+MAX_KV_PAGE_SIZE = 128
+
+_CUDA_GRAPH_WRAPPERS = (
+    "BatchDecodeWithPagedKVCacheWrapper",
+    "BatchPrefillWithPagedKVCacheWrapper",
+)
+
+_OPT_OUT_HINT = (
+    "Set SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION=0 to use the fixed-split "
+    "FA2 deterministic path."
+)
+
+
+@lru_cache(maxsize=1)
+def flashinfer_unsupported_reason() -> Optional[str]:
+    """Why the installed FlashInfer cannot be used, or None if it can."""
+    if not is_flashinfer_available():
+        return "FlashInfer is not available"
+    import flashinfer
+
+    try:
+        import flashinfer.batch_invariant as capabilities
+    except ImportError:
+        capabilities = None
+    cuda_graph_wrappers = getattr(capabilities, "ATTENTION_CUDA_GRAPH_WRAPPERS", ())
+    if not all(name in cuda_graph_wrappers for name in _CUDA_GRAPH_WRAPPERS):
+        return (
+            f"FlashInfer {flashinfer.__version__} has no batch-invariant attention "
+            "with CUDA graph support"
+        )
+    return None
+
+
+def _static_unsupported_reason(
+    cfg: Any, model_config: ModelConfig, backends: Optional[tuple]
+) -> Optional[str]:
+    reason = flashinfer_unsupported_reason()
+    if reason is not None:
+        return reason
+    if not get_platform().is_sm100:
+        return "the GPU is not compute capability 10.x"
+    if backends is None:
+        backends = (
+            cfg.prefill_attention_backend or cfg.attention_backend,
+            cfg.decode_attention_backend or cfg.attention_backend,
+        )
+    prefill_backend, decode_backend = backends
+    if prefill_backend != "flashinfer" or decode_backend != "flashinfer":
+        return (
+            "prefill and decode must both use the flashinfer attention backend "
+            f"(got {prefill_backend} / {decode_backend})"
+        )
+    if model_config.dtype != torch.bfloat16:
+        return f"the model dtype is {model_config.dtype}, not bfloat16"
+    if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        return f"the KV cache dtype is {cfg.kv_cache_dtype}, not bf16"
+    if (
+        model_config.head_dim not in SUPPORTED_HEAD_DIMS
+        or model_config.v_head_dim != model_config.head_dim
+    ):
+        return (
+            f"head dims {model_config.head_dim} / {model_config.v_head_dim} are "
+            f"outside {SUPPORTED_HEAD_DIMS}"
+        )
+    if not model_config.is_generation:
+        return "the model is not a causal generation model"
+    if model_config.is_encoder_decoder:
+        return "cross-attention is not supported"
+    if model_config.is_hybrid_swa or model_config.attention_chunk_size is not None:
+        return "sliding-window attention is not supported"
+    if cfg.speculative_algorithm is not None:
+        return "speculative decoding is not supported"
+    if cfg.enable_mis:
+        return "multi-item scoring is not supported"
+    if cfg.dllm_algorithm is not None:
+        return "diffusion LLMs are not supported"
+    if cfg.enable_prefill_cp or cfg.attn_cp_size > 1 or cfg.dcp_size > 1:
+        return "context parallelism is not supported"
+    return None
+
+
+def use_flashinfer_batch_invariant_attention(
+    cfg: Any,
+    model_config: ModelConfig,
+    *,
+    backends: Optional[tuple] = None,
+    log: bool = False,
+) -> bool:
+    """`backends` is the resolved (prefill, decode) pair. Pass it when `cfg` is
+    the raw server arguments, whose backend fields are None until resolved."""
+    if not cfg.enable_deterministic_inference:
+        return False
+    if not envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get():
+        return False
+    reason = _static_unsupported_reason(cfg, model_config, backends)
+    if reason is not None:
+        if log:
+            logger.info(
+                f"FlashInfer batch-invariant attention is not used: {reason}. "
+                "Deterministic inference keeps the fixed-split FA2 path."
+            )
+        return False
+    return True
+
+
+def check_radix_cache_for_fixed_split_attention(*, radix_cache_enabled: bool) -> None:
+    """Fixed-split FA2 is not invariant to the cached prefix."""
+    if (
+        radix_cache_enabled
+        and envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get()
+    ):
+        raise ValueError(
+            "The final server arguments rule out FlashInfer batch-invariant "
+            f"attention, but the radix cache was kept for it. {_OPT_OUT_HINT}"
+        )
+
+
+def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> float:
+    """Fail startup when the built model has attention the wrappers do not cover.
+
+    Returns the softmax scale of the attention layers: the wrappers fix it at
+    plan() and refuse any other one at forward()."""
+    from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+
+    reason = None
+    scales = set()
+    if model_runner.sliding_window_size is not None:
+        reason = "the model uses sliding-window attention"
+    for name, module in model_runner.model.named_modules():
+        if reason is not None:
+            break
+        if not isinstance(module, RadixAttention):
+            continue
+        scales.add(module.scaling)
+        if module.logit_cap > 0:
+            reason = f"{name} uses a logits soft cap"
+        elif module.sliding_window_size != -1:
+            reason = f"{name} uses sliding-window attention"
+        elif module.is_cross_attention:
+            reason = f"{name} is cross-attention"
+        elif module.attn_type != AttentionType.DECODER:
+            reason = f"{name} is not causal ({module.attn_type.value})"
+        elif (
+            module.head_dim not in SUPPORTED_HEAD_DIMS
+            or module.v_head_dim != module.head_dim
+        ):
+            reason = f"{name} has head dims {module.head_dim} / {module.v_head_dim}"
+    if reason is None and len(scales) != 1:
+        reason = f"the attention layers use {len(scales)} softmax scales, not one"
+    if reason is not None:
+        raise ValueError(
+            f"FlashInfer batch-invariant attention does not support this model: "
+            f"{reason}. {_OPT_OUT_HINT}"
+        )
+    return next(iter(scales))
+
+
+def kv_page_size_for_batch_invariant_attention(model_runner: ModelRunner) -> int:
+    """Page size FlashInfer plans with: --page-size on a plain paged pool, where
+    position t of a request sits at offset t % P of its page t // P; otherwise 1."""
+    from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    page_size = model_runner.page_size
+    if page_size == 1:
+        return 1
+    allocator = model_runner.token_to_kv_pool_allocator
+    pool = model_runner.token_to_kv_pool
+    reason = None
+    if page_size > MAX_KV_PAGE_SIZE or page_size & (page_size - 1):
+        reason = (
+            f"FlashInfer takes power-of-two page sizes up to {MAX_KV_PAGE_SIZE}, "
+            f"not {page_size}"
+        )
+    elif (
+        not isinstance(allocator, PagedTokenToKVPoolAllocator)
+        or allocator.page_size != page_size
+    ):
+        reason = (
+            f"{type(allocator).__name__} does not hand out pages of {page_size} slots"
+        )
+    elif type(pool) is not MHATokenToKVPool or pool.use_hnd:
+        reason = f"{type(pool).__name__} is not a token-major bf16 KV pool"
+    elif model_runner.runner_ids.reads_are_translated:
+        reason = "req_to_token holds virtual KV ids"
+    if reason is not None:
+        logger.warning(
+            "FlashInfer batch-invariant attention reads one KV index per token "
+            f"instead of pages of {page_size}: {reason}."
+        )
+        return 1
+    logger.info(
+        f"FlashInfer batch-invariant attention reads KV pages of {page_size} tokens."
+    )
+    return page_size
+
+
+def pack_kv_pages(
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    seq_lens_cpu: Optional[torch.Tensor],
+    page_size: int,
+    kv_indptr: torch.Tensor,
+    kv_indices: Optional[torch.Tensor] = None,
+):
+    """Returns (kv_indptr, kv_indices, host kv_indptr, host last-page lengths)."""
+    bs = seq_lens.numel()
+    if seq_lens_cpu is None:
+        seq_lens_cpu = seq_lens.cpu()
+    seq_lens_cpu = seq_lens_cpu[:bs].to(torch.int64)
+    kv_indptr_cpu = torch.zeros(bs + 1, dtype=torch.int32)
+    kv_indptr_cpu[1:] = torch.cumsum((seq_lens_cpu + page_size - 1) // page_size, 0)
+    # A request without keys has no page; its entry is not read.
+    last_page_len_cpu = ((seq_lens_cpu - 1) % page_size + 1).to(torch.int32)
+    num_pages_sum = int(kv_indptr_cpu[-1])
+
+    device = seq_lens.device
+    num_pages = (seq_lens.to(torch.int64) + page_size - 1) // page_size
+    page_ends = torch.cumsum(num_pages, 0)
+    kv_indptr = kv_indptr[: bs + 1]
+    kv_indptr[1:] = page_ends
+    owner = torch.repeat_interleave(
+        torch.arange(bs, device=device), num_pages, output_size=num_pages_sum
+    )
+    page_in_req = (
+        torch.arange(num_pages_sum, device=device) - (page_ends - num_pages)[owner]
+    )
+    pages = (
+        req_to_token[
+            req_pool_indices[:bs].to(torch.int64)[owner], page_in_req * page_size
+        ]
+        // page_size
+    )
+    if kv_indices is None:
+        kv_indices = pages.to(torch.int32)
+    else:
+        kv_indices[:num_pages_sum] = pages
+    return kv_indptr, kv_indices, kv_indptr_cpu, last_page_len_cpu
