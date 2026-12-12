@@ -31,6 +31,7 @@ from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.forward_inputs import (
     BeamForwardInputs,
     asks_logits_in_lm_head_dtype,
+    beam_vocab_shards_enabled,
 )
 from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
@@ -262,10 +263,12 @@ class BeamGraphInputs:
             FixedWidthSharedContextInput | VariableWidthSharedContextInput
         ],
         logits_in_lm_head_dtype: bool,
+        vocab_shards: bool = False,
     ):
         self.trie_levels_input = trie_levels_input
         self.shared_context_input = shared_context_input
         self._logits_in_lm_head_dtype = logits_in_lm_head_dtype
+        self.vocab_shards = vocab_shards
 
     def _inputs_with_batch_values(self, beam: BeamForwardInputs):
         return (
@@ -283,6 +286,7 @@ class BeamGraphInputs:
 
     def prepare_capture_inputs(self, graph_size: int) -> BeamForwardInputs:
         return BeamForwardInputs(
+            vocab_shards=self.vocab_shards,
             trie_levels=(
                 None
                 if self.trie_levels_input is None
@@ -297,6 +301,8 @@ class BeamGraphInputs:
         )
 
     def can_replay(self, beam: BeamForwardInputs, *, graph_size: int) -> bool:
+        if beam.vocab_shards != self.vocab_shards:
+            return False
         for graph_input, batch_value in self._inputs_with_batch_values(beam):
             if graph_input is None:
                 # The batch runs a fast path the graphs do not hold.
@@ -335,7 +341,12 @@ class BeamGraphInputs:
             if model_runner.beam_trie_compact_enabled
             else None
         )
-        if trie_levels_input is None and shared_context_input is None:
+        vocab_shards = beam_vocab_shards_enabled(model_runner)
+        if (
+            trie_levels_input is None
+            and shared_context_input is None
+            and not vocab_shards
+        ):
             logger.info(
                 "No beam decode graphs captured; all-beam batches run neither the "
                 "compact trie head nor shared-context attention and replay the "
@@ -345,6 +356,7 @@ class BeamGraphInputs:
         return cls(
             trie_levels_input=trie_levels_input,
             shared_context_input=shared_context_input,
+            vocab_shards=vocab_shards,
             logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
                 model_runner.model_config,
                 runs_shared_context_attention=shared_context_input is not None,
@@ -391,10 +403,11 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         if captured_sizes:
             logger.info(
                 "Beam decode graphs captured for %s rows (compact trie head %s, "
-                "shared-context attention %s).",
+                "shared-context attention %s, TP beam selection %s).",
                 captured_sizes,
                 "on" if graph_inputs.trie_levels_input is not None else "off",
                 "on" if graph_inputs.shared_context_input is not None else "off",
+                "on" if graph_inputs.vocab_shards else "off",
             )
         else:
             width = graph_inputs.shared_context_input.config.beam_width
