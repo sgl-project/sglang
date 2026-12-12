@@ -423,6 +423,28 @@ class TestStateEntryAgreement(CustomTestCase):
                     ):
                         align_window_tails(kv_args, [[1, 2]], [[0, 0, 0]])
 
+    def test_window_labels_are_cut_as_the_window_kv_they_label(self):
+        """A window's canary labels pair with the pages the window KV entry
+        they label keeps, on a named sub-pool and a static pool alike; the
+        full band's labels, at the KV suffix pages, are never cut."""
+        kv_args = SimpleNamespace(
+            state_types=[
+                StateType.SWA,
+                StateType.KV_CANARY_SWA,
+                StateType.SWA,
+                StateType.KV_CANARY_SWA,
+                StateType.KV_CANARY,
+            ],
+            state_sub_pools=["window_8", "window_8", None, None, None],
+        )
+        # Pages a, b, c of each window entry, and a label per page.
+        aligned = align_window_tails(
+            kv_args,
+            [[1, 2, 3], [101, 102, 103], [1, 2, 3], [101, 102, 103], [7, 8, 9]],
+            [[0, 0]] * 5,
+        )
+        self.assertEqual(aligned, [[2, 3], [102, 103], [2, 3], [102, 103], [7, 8, 9]])
+
     def test_bootstrap_compares_each_pipeline_stage(self):
         stage_wires = [
             _wire({"window_16": 16, "window_8": 8}),

@@ -59,7 +59,10 @@ KV_CANARY_STATE_TYPES = frozenset((StateType.KV_CANARY, StateType.KV_CANARY_SWA)
 
 # Entries indexed by a window's pages. Each side sends the pages of its own
 # window range, which ends at the request's last page (`align_window_tails`).
-WINDOW_PAGED_STATE_TYPES = frozenset((StateType.SWA, StateType.BLOCK_SCALE_SWA))
+# A window band's canary labels pair as the window KV they label.
+WINDOW_PAGED_STATE_TYPES = frozenset(
+    (StateType.SWA, StateType.BLOCK_SCALE_SWA, StateType.KV_CANARY_SWA)
+)
 
 
 @dataclasses.dataclass
