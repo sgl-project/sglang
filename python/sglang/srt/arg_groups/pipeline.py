@@ -55,9 +55,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
             server_args, "prefill_token_default", max_prefill_tokens=16384
         )
 
-    from sglang.srt.arg_groups.validation_hook import validate_removed_options
+    from sglang.srt.arg_groups.validation_hook import (
+        validate_flashinfer_backends,
+        validate_removed_options,
+    )
 
     run_hook(validate_removed_options, server_args)
+    run_hook(validate_flashinfer_backends, server_args)
 
     from sglang.srt.arg_groups.mega_moe_hook import handle_mega_moe
 
@@ -433,6 +437,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    run_hook(validate_flashinfer_backends, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

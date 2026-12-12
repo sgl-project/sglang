@@ -21,7 +21,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import override_platform, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
@@ -74,7 +74,8 @@ class TestSchedulerMoeConfig(CustomTestCase):
             speculative_draft_model_path=self.paths[draft],
             **kwargs,
         )
-        publish(server_args, role="test")
+        with override_platform(has_flashinfer=True):
+            publish(server_args, role="test")
         scheduler = object.__new__(Scheduler)
         scheduler.server_args = server_args
         scheduler.spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)

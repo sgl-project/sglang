@@ -750,7 +750,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         )
         return declared
 
-    if is_glm_sm12_fp8:
+    if is_glm_sm12_fp8 and get_platform().has_flashinfer:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
@@ -805,7 +805,9 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared["dsa_decode_backend"] = "triton"
     elif kv_cache_dtype == "fp8_e4m3":
         # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
-        default = "trtllm" if major >= 10 else "flashmla_kv"
+        default = (
+            "trtllm" if major >= 10 and get_platform().has_flashinfer else "flashmla_kv"
+        )
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = default
         if not user_set_decode:
@@ -815,7 +817,12 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = "flashmla_sparse"
         if not user_set_decode:
-            declared["dsa_decode_backend"] = "trtllm" if major >= 10 else "fa3"
+            if major >= 10:
+                declared["dsa_decode_backend"] = (
+                    "trtllm" if get_platform().has_flashinfer else "flashmla_sparse"
+                )
+            else:
+                declared["dsa_decode_backend"] = "fa3"
 
     prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
     decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
@@ -866,6 +873,7 @@ def _kimi_k31_default_dsa_backend(view: Any) -> str:
         not view.enable_hisparse
         and not view.enable_unified_memory
         and platform.is_sm100
+        and platform.has_flashinfer
         and platform.device_sm in (100, 103, 107)
     ):
         return "prims_ts"
@@ -1015,6 +1023,7 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
         if (
             view.moe_a2a_backend == "none"
             and view.moe_runner_backend == "auto"
+            and get_platform().has_flashinfer
             # LongCat top-k spans the zero-expert logits, which trtllm-gen's
             # fused routing cannot see.
             and not model_arch.startswith("LongcatFlash")
@@ -1037,6 +1046,7 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
         if (
             model_arch in ["LongcatFlashForCausalLM", "LongcatFlashForCausalLMNextN"]
             and view.fp8_gemm_runner_backend == "auto"
+            and get_platform().has_flashinfer
             and quantization in ["fp8", "modelopt_fp8"]
             and quant_cfg.get("scale_fmt", None) != "ue8m0"
         ):
@@ -1162,6 +1172,9 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
+    if not get_platform().has_flashinfer:
+        return {}
+
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1420,7 +1433,7 @@ def _deterministic_attention_backend(view: Any) -> dict:
                 backend = "triton"
             else:
                 # fallback to flashinfer on Blackwell for non-DeepSeek models
-                backend = "flashinfer"
+                backend = "flashinfer" if get_platform().has_flashinfer else "triton"
         else:
             # Hopper (SM90) and older architectures
             backend = "fa3"
@@ -1929,6 +1942,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     if (
         moe_runner_backend == "auto"
         and view.quantization == "modelopt_fp4"
+        and get_platform().has_flashinfer
         and (get_platform().is_sm120 or get_platform().is_sm110)
     ):
         moe_runner_backend = "flashinfer_cutlass"

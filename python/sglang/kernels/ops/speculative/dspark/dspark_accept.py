@@ -14,6 +14,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
@@ -328,9 +329,12 @@ def accept_sampling_triton(
     return correct_len, bonus, cap_trim_lens
 
 
-try:
-    from flashinfer.sampling import softmax as _flashinfer_softmax
-except ImportError:
+if get_platform().has_flashinfer:
+    try:
+        from flashinfer.sampling import softmax as _flashinfer_softmax
+    except ImportError:
+        _flashinfer_softmax = None
+else:
     _flashinfer_softmax = None
 
 

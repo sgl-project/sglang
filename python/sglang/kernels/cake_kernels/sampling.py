@@ -6,17 +6,20 @@ from functools import lru_cache
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
+from sglang.srt.runtime_context import get_platform
+
 if TYPE_CHECKING:
     import torch
 
 
 @lru_cache(maxsize=None)
 def _device_supported(device_index: int) -> bool:
-    import torch
+    from sglang.srt.platforms import current_platform
 
     # SM100 and SM103: the architectures of FlashInfer's Blackwell softmax routes.
     return (
-        torch.cuda.get_device_capability(device_index) in ((10, 0), (10, 3))
+        get_platform().has_flashinfer
+        and current_platform.get_device_capability(device_index) in ((10, 0), (10, 3))
         and find_spec("flashinfer.jit.cake_blackwell_softmax") is not None
     )
 
@@ -27,7 +30,6 @@ def supports_softmax(logits: torch.Tensor) -> bool:
 
     return (
         logits.is_cuda
-        and torch.version.cuda is not None
         and logits.dtype == torch.float32
         and logits.ndim == 2
         and 1 <= logits.shape[0] <= 64

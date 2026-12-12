@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     resolving_view,
 )
@@ -40,6 +41,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         is_attention_backend_not_set(cfg)
         and not deterministic
+        and get_platform().has_flashinfer
         and (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
         )
@@ -63,7 +65,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
         quantization = quant_config.get("quant_algo")
     if (
         quantization in ("modelopt_fp4", "NVFP4")
-        and cfg.moe_runner_backend == "auto"
+        and can_default_to_flashinfer_moe(cfg)
         and cfg.moe_a2a_backend == "none"
     ):
         # trtllm-gen MoE kernels are SM100-only; SM120 runs FlashInfer's CUTLASS

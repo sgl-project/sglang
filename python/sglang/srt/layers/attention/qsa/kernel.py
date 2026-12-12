@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
@@ -48,6 +49,8 @@ def qsa_fast_topk(
 
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
+            if not get_platform().has_flashinfer:
+                raise ValueError("Batch-invariant CUDA QSA top-k requires FlashInfer")
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
