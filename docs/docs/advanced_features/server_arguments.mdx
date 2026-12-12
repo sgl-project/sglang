@@ -2564,6 +2564,21 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
   </tbody>
 </table>
 
+### Adaptive expert placement
+
+By default the GPU computes the first `--kt-num-gpu-experts` experts of every MoE layer and the CPU computes the rest. With `SGLANG_ENABLE_KT_ADAPTIVE_PLACEMENT=1`, SGLang moves experts between the GPU slots and the CPU while it serves, so that the GPU holds the experts the recent traffic routed to most. Every second it reads the routing counts of all layers and updates a moving average of them. A CPU expert replaces the coldest GPU expert of its layer only when it is clearly hotter, and each decision moves a bounded number of experts.
+
+- **When to enable it:** when the hot experts are not the first N and change with the traffic, for example when math and chat prompts alternate over minutes. It does not help a model whose routing is flat, nor traffic whose mix stays fixed: a fixed set of experts chosen on that mix serves it as well.
+- **Memory:** kt-kernel then holds every expert of every layer in host memory, the GPU's experts included. Host memory grows by the GPU experts' share of the expert weights, about 11 GB for Qwen3-30B-A3B in BF16 with 24 of its 128 experts per layer on the GPU. The engine also pins host staging buffers for 16 experts. GPU memory does not change.
+- **Cost of a move:** one copy of the expert's weights from host memory into its GPU slot, on a side stream; the device keeps serving. Until the copy completes, the CPU computes both the outgoing and the incoming expert.
+- **Requirements:** `--kt-method BF16` with `--kt-weight-path` set to the model's safetensors checkpoint, which the engine copies the experts from; unquantized GPU experts; no `--init-expert-location`; `--ep-size 1`; and a breakable or disabled decode graph (`--cuda-graph-backend-decode breakable`), not a full one. It cannot be combined with `SGLANG_KT_GPU_INITIATED_MAX_TOKENS`. With `--tp` above 1, the ranks agree every 4 forwards on which moves to apply.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SGLANG_ENABLE_KT_ADAPTIVE_PLACEMENT` | `false` | Move experts between the GPU and the CPU as routing shifts. |
+| `SGLANG_KT_ADAPTIVE_PLACEMENT_INTERVAL_S` | `1.0` | Seconds between reads of the routing counts, each followed by a decision. |
+| `SGLANG_KT_ADAPTIVE_PLACEMENT_MAX_MOVES` | `64` | Most moves one decision starts, over all layers; at most 32 moves are in flight at a time. |
+
 ## Diffusion LLM
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

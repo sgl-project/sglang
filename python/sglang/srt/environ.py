@@ -1142,6 +1142,21 @@ class Envs:
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
+    # KTransformers hybrid MoE on XPU: a MoE step with at most this many tokens hands its
+    # CPU experts over from GPU kernels through kt-kernel's mailbox (kt_kernel.kt_xpu_mailbox)
+    # instead of the stream bridge, so the step records into a full decode graph. 0 keeps
+    # the stream bridge for every step.
+    SGLANG_KT_GPU_INITIATED_MAX_TOKENS = EnvInt(0)
+    # Bound on the GPU's wait for the CPU experts of one step, in polls of the completion
+    # word (about 0.25 us each, so about 1 s by default); a wait that runs out counts a timeout.
+    SGLANG_KT_GPU_INITIATED_MAX_POLLS = EnvInt(4_000_000)
+    # KTransformers hybrid MoE: move experts between the GPU slots and the CPU as routing
+    # shifts (layers/moe/kt_adaptive_placement.py). kt-kernel then holds every expert.
+    SGLANG_ENABLE_KT_ADAPTIVE_PLACEMENT = EnvBool(False)
+    # Seconds between reads of the routing counts, each followed by a placement decision.
+    SGLANG_KT_ADAPTIVE_PLACEMENT_INTERVAL_S = EnvFloat(1.0)
+    # Most expert moves one decision starts, over all layers.
+    SGLANG_KT_ADAPTIVE_PLACEMENT_MAX_MOVES = EnvInt(64)
 
     # ===================================================================
     # AMD, ROCm, and AITER
