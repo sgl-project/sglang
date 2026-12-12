@@ -159,6 +159,7 @@ class _PrefillAdmission:
     # The chunk limit the memory budget priced the request at: its shape
     # check, load-back and commitment price the same chunk.
     chunk_limit: Optional[int] = None
+    branch_cut: bool = False
 
 
 def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
@@ -909,15 +910,15 @@ class PrefillAdder:
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
     @capacity_decision
-    def add_chunked_req(self, req: Req):
+    def add_chunked_req(self, req: Req, truncation_align_size: Optional[int] = None):
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. Returned but not added, it waits and closes this pass."""
-        result = self._add_chunked_req(req)
+        result = self._add_chunked_req(req, truncation_align_size)
         if result is req and not any(r is req for r in self.can_run_list):
             self.chunked_req_waits = True
         return result
 
-    def _add_chunked_req(self, req: Req):
+    def _add_chunked_req(self, req: Req, truncation_align_size: Optional[int]):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -963,13 +964,15 @@ class PrefillAdder:
             _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        _rem_tokens = self._mamba_branch_chunk_limit(
+        branch_cut = self._mamba_branch_cut(
             req,
             prefix_len=req.prefix_len,
             chunk_limit=_rem_tokens,
-            cut_alignment=self.mamba_chunk_grid,
+            cut_alignment=math.lcm(self.mamba_chunk_grid, truncation_align_size or 1),
         )
-        _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
+        _rem_tokens = self.grid_continuation_limit(
+            branch_cut or _rem_tokens, cand_extend_input_len
+        )
         prefix_tokens = 0
         if is_cp_sharded_padded():
             # Existing prefix padding can supply part of this chunk's KV rows.
@@ -1047,9 +1050,9 @@ class PrefillAdder:
                 else 0
             ),
             admitted_chunk_limit=_rem_tokens,
-            # Under a chunk cap, requests are admitted after a chunk cut short;
-            # holding its rest and decode keeps them off the KV later passes need.
-            commit_unfinished=truncated and self.chunked_req_limit is not None,
+            # A planner cap or branch cut leaves room for another prefill.
+            commit_unfinished=truncated
+            and (self.chunked_req_limit is not None or branch_cut is not None),
         )
 
         # Return if chunked prefill not finished
@@ -1454,6 +1457,7 @@ class PrefillAdder:
                         is_chunked,
                         self._replay_len(req, prefix_len),
                         admission.chunk_limit,
+                        admission.branch_cut,
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -1507,7 +1511,7 @@ class PrefillAdder:
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
 
-    def _mamba_branch_chunk_limit(
+    def _mamba_branch_cut(
         self,
         req: Req,
         *,
@@ -1517,7 +1521,7 @@ class PrefillAdder:
     ) -> Optional[int]:
         grid = self.mamba_branch_checkpoint_grid
         if not grid:
-            return chunk_limit
+            return None
         branch = req.mamba_branching_seqlen
         end = len(req.full_untruncated_fill_ids)
         if (
@@ -1530,9 +1534,11 @@ class PrefillAdder:
             # One extend tracks one state: leave the prompt-end snapshot to
             # the next chunk instead of replacing it with the branch snapshot.
             cut = -(-(branch - prefix_len) // cut_alignment) * cut_alignment
-            if end - prefix_len - cut >= grid:
-                return cut if chunk_limit is None else min(cut, chunk_limit)
-        return chunk_limit
+            if end - prefix_len - cut >= grid and not self._cuts_bidir_prompt(
+                req, prefix_len + cut
+            ):
+                return cut
+        return None
 
     def _select_prefill_admission(
         self,
@@ -1561,13 +1567,15 @@ class PrefillAdder:
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
+        branch_cut = None
         if not has_chunked_req:
-            chunk_limit = self._mamba_branch_chunk_limit(
+            branch_cut = self._mamba_branch_cut(
                 req,
                 prefix_len=prefix_len,
                 chunk_limit=chunk_limit,
                 cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
             )
+            chunk_limit = branch_cut or chunk_limit
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
             extend_input_len=extend_len,
@@ -1668,6 +1676,7 @@ class PrefillAdder:
             is_chunked,
             replay_len,
             chunk_tokens_limit,
+            branch_cut=branch_cut is not None,
         )
 
     def _commit_prefill_admission(
@@ -1709,6 +1718,7 @@ class PrefillAdder:
                 else 0
             ),
             admitted_chunk_limit=admission.chunk_limit,
+            commit_unfinished=admission.is_chunked and admission.branch_cut,
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
