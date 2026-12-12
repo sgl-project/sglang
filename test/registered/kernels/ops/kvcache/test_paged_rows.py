@@ -173,6 +173,20 @@ def test_head_offsets_stay_exact_past_2_31_elements():
     assert out.tolist() == [t * 16 + h * 2**30 for t, h in zip(tokens, heads)]
 
 
+@triton.jit
+def _head_offsets_block_kernel(out_ptr, HEAD_STRIDE: tl.constexpr, HEADS: tl.constexpr):
+    heads = tl.arange(0, HEADS)
+    tl.store(out_ptr + heads, head_offset(heads, HEAD_STRIDE))
+
+
+def test_head_offsets_of_a_block_at_a_constexpr_stride():
+    """The stores hand `head_offset` a block of heads and a compile-time stride;
+    at a stride of 2**30, heads 2 and 3 sit at and past element 2**31."""
+    out = torch.empty(4, dtype=torch.int64, device=_DEVICE)
+    _head_offsets_block_kernel[(1,)](out, HEAD_STRIDE=2**30, HEADS=4)
+    assert out.tolist() == [head * 2**30 for head in range(4)]
+
+
 def test_layout_of_flat_packed_and_paged_buffers():
     flat = torch.zeros(24, 1, 96, dtype=torch.uint8)
     assert paged_rows(flat) == PagedRows(1, 96, 96)

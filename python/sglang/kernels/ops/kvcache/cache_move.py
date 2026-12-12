@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import head_offset
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
@@ -54,7 +55,7 @@ def set_kv_buffer_prefix_valid_tiled(
     dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
 
     dst_off = (
-        (byte_off // HEAD_BYTES) * HEAD_STRIDE
+        head_offset(byte_off // HEAD_BYTES, HEAD_STRIDE)
         + byte_off % HEAD_BYTES
         + (loc % PAGE) * TOKEN_STRIDE
     )
@@ -132,7 +133,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     src_row = bid * block_size + row
 
     dst_off = (
-        (elem_off // HEAD_ELEMS) * HEAD_STRIDE
+        head_offset(elem_off // HEAD_ELEMS, HEAD_STRIDE)
         + elem_off % HEAD_ELEMS
         + (loc % PAGE) * TOKEN_STRIDE
     )
