@@ -78,7 +78,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
             ),
             patch("sglang.srt.managers.scheduler.get_serving"),
             patch("sglang.srt.managers.scheduler.get_exec") as get_exec,
-            patch("sglang.srt.managers.scheduler.get_device") as get_device,
+            patch("sglang.srt.runtime_context.get_device") as get_device,
             patch("sglang.srt.managers.scheduler.get_parallel"),
         ):
             get_exec.return_value.kernel.sampling_backend = "flashinfer"

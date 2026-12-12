@@ -692,7 +692,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             return_value=SimpleNamespace(allow_auto_truncate=False),
                         ),
                         patch(
-                            "sglang.srt.managers.scheduler.get_device",
+                            "sglang.srt.runtime_context.get_device",
                             return_value=SimpleNamespace(mlx_enable_sampling=False),
                         ),
                         patch(
