@@ -429,7 +429,19 @@ class SchedulePlanner:
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        # A full match can hide a shorter replayable prefix at admission's limit.
+        key_limit = None
+        if self.tree_cache.swa_recompute_len is not None:
+            key_limit = r._compute_max_prefix_len(
+                len(r.origin_input_ids) + len(r.output_ids)
+            )
+        match_kv_cache(
+            r,
+            self.tree_cache,
+            token_ids,
+            max_prefix_len=key_limit,
+            probe_external=probe,
+        )
         if not self.tree_cache.probes_external_store():
             return
         if probe:
@@ -511,12 +523,12 @@ class SchedulePlanner:
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
+            # Recompute work already includes any feasible replay, which is page-aligned.
             charge = ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
+            if not req.swa_recompute_hit_length:
+                # Encoder replay is charged separately at admission.
+                cached = len(req.origin_input_ids) + len(req.output_ids) - work
+                charge += PrefillAdder._replay_len(req, cached, self.tree_cache)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size

@@ -830,6 +830,7 @@ class TboForwardBatchPreparer:
                 # sharding verdict; its counts above are already per-child.
                 attn_tp_sequence_sharded=batch.attn_tp_sequence_sharded,
                 encoder_swa_replay=batch.encoder_swa_replay,
+                swa_recompute=batch.swa_recompute,
                 tbo_split_seq_index=None,
                 tbo_parent_token_range=(start_token_index, end_token_index),
                 tbo_children=None,

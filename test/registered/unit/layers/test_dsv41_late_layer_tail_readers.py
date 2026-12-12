@@ -125,6 +125,7 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
             capture=hidden,
         )
         forward_batch.seq_lens_cpu = torch.tensor([400] * len(extend_lens))
+        forward_batch.swa_recompute = False
         schedule_batch = SimpleNamespace(
             extend_lens=extend_lens,
             extend_logprob_start_lens=starts,

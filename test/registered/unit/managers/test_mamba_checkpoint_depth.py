@@ -287,6 +287,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 num_matched_prefix_tokens=0,
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
+                swa_recompute_hit_length=0,
             )
             limit = planner.chunked_req_limit(
                 chunked, [arrival], 64, 16, processed_tokens=0

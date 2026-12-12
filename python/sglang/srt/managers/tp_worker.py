@@ -60,6 +60,10 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.model_executor.swa_recompute import (
+    run_swa_recompute,
+    swa_recompute_batch,
+)
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -692,9 +696,11 @@ class TpModelWorker(BaseTpWorker):
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
         input_ids_from_graph: bool = False,
+        swa_recompute_replay: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
+        swa_recompute_outputs = None
         if batch is not None:
             # update the consumer index of hicache to the running batch
             self.set_hicache_consumer(batch.hicache_consumer_index)
@@ -712,6 +718,17 @@ class TpModelWorker(BaseTpWorker):
                 else:
                     # Replay reads restored main/indexer KV before the normal extend.
                     run_encoder_swa_replay(self, batch)
+
+            if batch.swa_recompute_starts is not None:
+                swa_recompute_outputs = run_swa_recompute(
+                    runner=self.model_runner,
+                    replay=(
+                        swa_recompute_replay
+                        if swa_recompute_replay is not None
+                        else swa_recompute_batch(batch, self.model_runner)
+                    ),
+                    capture_hidden_mode=capture_hidden_mode,
+                )
 
             forward_batch = ForwardBatch.init_new(
                 batch if folded is None else folded.batch,
@@ -773,6 +790,7 @@ class TpModelWorker(BaseTpWorker):
                     output=out.routed_experts_output, relayed=relayed_routed_experts
                 ),
                 indexer_topk_output=out.indexer_topk_output,
+                swa_recompute_outputs=swa_recompute_outputs,
                 iteration_ids=(
                     None
                     if not return_iteration_ids

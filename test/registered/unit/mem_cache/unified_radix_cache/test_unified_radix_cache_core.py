@@ -10,6 +10,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -39,6 +40,12 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import EvictLayer
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    init_swa_recompute,
+    release_swa_recompute_workspace,
+    swa_recompute_hit_length,
+    validate_swa_recompute,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedLRUList,
     UnifiedTreeNode,
@@ -657,6 +664,207 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
         cache.unlock(req.lock)
         cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_evicts_another_window_when_the_pool_is_short(self):
+        """With too few free SWA rows for the replay, binding evicts another
+        prefix's window and still publishes the recomputed prefix."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        cache.swa_recompute_len = 8
+        window_pool = cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW))
+        tokens = self._make_seq(1, 32)
+        self._insert(cache, allocator, req_to_token_pool, tokens)
+        cache.evict(EvictParams(window_num_tokens={window_pool: len(tokens)}))
+        self._insert(cache, allocator, req_to_token_pool, self._make_seq(1000, 32))
+        held = allocator.swa_attn_allocator.alloc(allocator.swa_available_size() - 2)
+        self.assertEqual(allocator.swa_available_size(), 2)
+        prefix_len = len(tokens) - self.cfg.sliding_window_size
+        match = match_prefix(cache, tokens)
+        key = RadixKey(array("q", tokens))
+        req = SimpleNamespace(
+            prefix_len=0, last_node=match.last_device_node, swa_recompute=None
+        )
+
+        gained, _, req.swa_recompute = init_swa_recompute(cache, req, key)
+
+        self.assertEqual(gained, prefix_len)
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, prefix_len)
+        release_swa_recompute_workspace(cache, req)
+        allocator.swa_attn_allocator.free(held)
+        cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_reopens_a_full_prefix_past_its_window(self):
+        """A FULL prefix whose window was evicted reports a replay hit, and binding
+        the replay rows lets later matches reach its end."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        cache.swa_recompute_len = 8
+        tokens = self._make_seq(1, 32)
+        self._insert(cache, allocator, req_to_token_pool, tokens)
+        # The leaf holding the live window goes; the tombstoned prefix stays.
+        cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW)): len(
+                        tokens
+                    )
+                }
+            )
+        )
+        prefix_len = len(tokens) - self.cfg.sliding_window_size
+        match = match_prefix(cache, tokens)
+        self.assertEqual(match.device_prefix_len, 0)
+
+        key = RadixKey(array("q", tokens))
+        self.assertEqual(
+            swa_recompute_hit_length(cache, key, 0, len(tokens)), prefix_len
+        )
+        req = SimpleNamespace(
+            prefix_len=0, last_node=match.last_device_node, swa_recompute=None
+        )
+        gained, _, req.swa_recompute = init_swa_recompute(cache, req, key)
+
+        self.assertEqual(gained, prefix_len)
+        self.assertEqual(req.swa_recompute.start, prefix_len - 8)
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, prefix_len)
+        release_swa_recompute_workspace(cache, req)
+        cache.sanity_check()
+
+    def _bound_swa_recompute(self, cache, allocator, req_to_token_pool, tokens):
+        cache.swa_recompute_len = 8
+        self._insert(cache, allocator, req_to_token_pool, tokens)
+        window_pool = cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW))
+        cache.evict(EvictParams(window_num_tokens={window_pool: len(tokens)}))
+        req = SimpleNamespace(
+            prefix_len=0,
+            last_node=match_prefix(cache, tokens).last_device_node,
+            swa_recompute=None,
+        )
+        _, _, req.swa_recompute = init_swa_recompute(
+            cache, req, RadixKey(array("q", tokens))
+        )
+        return req
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_refuses_rows_another_replay_still_maps(self):
+        """A shorter prefix whose replay overlaps an unreleased replay's rows is not
+        bound; re-pointing them would send that replay's writes to the new rows."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 32)
+        first = self._bound_swa_recompute(cache, allocator, req_to_token_pool, tokens)
+        # Its window is the first replay's workspace, which the tree still tombstones.
+        shorter = tokens[: len(tokens) - 2 * self.cfg.sliding_window_size]
+        req = SimpleNamespace(
+            prefix_len=0,
+            last_node=match_prefix(cache, shorter).last_device_node,
+            swa_recompute=None,
+        )
+
+        self.assertIsNone(init_swa_recompute(cache, req, RadixKey(array("q", shorter))))
+        release_swa_recompute_workspace(cache, first)
+        cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_pins_full_rows_until_release(self):
+        """An unlocked (retracted) request's replay rows keep their FULL KV under
+        eviction until the workspace is released."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 32)
+        req = self._bound_swa_recompute(cache, allocator, req_to_token_pool, tokens)
+        key = RadixKey(array("q", tokens))
+
+        cache.evict(EvictParams(num_tokens=len(tokens)))
+
+        self.assertEqual(
+            cache.tree_core.match_full_device_prefix(key)[0],
+            len(tokens) - self.cfg.sliding_window_size,
+        )
+        release_swa_recompute_workspace(cache, req)
+        cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.assertEqual(cache.tree_core.match_full_device_prefix(key)[0], 0)
+        cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_release_keeps_a_window_inserted_over_its_rows(self):
+        """An insert that re-points a workspace row at its own window, while the
+        replay is in flight, keeps that window when the replay is released."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 32)
+        req = self._bound_swa_recompute(cache, allocator, req_to_token_pool, tokens)
+        workspace = req.swa_recompute.workspace
+        inserted = allocator.swa_attn_allocator.alloc(1)
+        allocator.set_full_to_swa_mapping(workspace[:1], inserted)
+        available = allocator.swa_available_size()
+
+        release_swa_recompute_workspace(cache, req)
+
+        mapping = allocator.full_to_swa_index_mapping
+        self.assertEqual(mapping[workspace[0]].item(), inserted.item())
+        self.assertEqual(mapping[workspace[1:]].tolist(), [0] * (len(workspace) - 1))
+        self.assertEqual(allocator.swa_available_size(), available + len(workspace))
+        allocator.clear_full_to_swa_mapping(workspace[:1])
+        allocator.swa_attn_allocator.free(inserted)
+        cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_workspace_is_replay_held_until_release(self):
+        """The busy memory check balances a window pool; a bound replay's workspace
+        rows sit outside the tree and the requests until its release."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        window_pool = cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW))
+        tokens = self._make_seq(1, 32)
+        self._insert(cache, allocator, req_to_token_pool, tokens)
+
+        def accounted():
+            return (
+                allocator.swa_available_size()
+                + cache.window_evictable_size(window_pool)
+                + cache.window_protected_size(window_pool)
+                + cache.window_replay_held_size(window_pool)
+            )
+
+        total = accounted()
+        cache.swa_recompute_len = 8
+        cache.evict(EvictParams(window_num_tokens={window_pool: len(tokens)}))
+        req = SimpleNamespace(
+            prefix_len=0,
+            last_node=match_prefix(cache, tokens).last_device_node,
+            swa_recompute=None,
+        )
+        _, _, req.swa_recompute = init_swa_recompute(
+            cache, req, RadixKey(array("q", tokens))
+        )
+        self.assertEqual(accounted(), total)
+
+        release_swa_recompute_workspace(cache, req)
+
+        self.assertEqual(cache.window_replay_held_size(window_pool), 0)
+        self.assertEqual(accounted(), total)
+        cache.sanity_check()
+
+    @requires_swa_only
+    @requires_paged
+    def test_free_swa_rows_frees_whole_pages_by_their_own_ids(self):
+        """Pages go back by their own SWA ids, so a row re-pointed at another page
+        keeps that mapping while every page of the freed rows returns."""
+        _, allocator, _ = build_fixture(self.cfg)
+        rows = 2 * self.cfg.page_size
+        full = allocator.full_attn_allocator.alloc(rows)
+        swa = allocator.swa_attn_allocator.alloc(rows)
+        inserted = allocator.swa_attn_allocator.alloc(self.cfg.page_size)
+        allocator.set_full_to_swa_mapping(full, swa)
+        allocator.set_full_to_swa_mapping(full[:1], inserted[:1])
+        available = allocator.swa_available_size()
+
+        allocator.free_swa_rows(full_indices=full, swa_indices=swa)
+
+        mapping = allocator.full_to_swa_index_mapping
+        self.assertEqual(mapping[full[0]].item(), inserted[0].item())
+        self.assertEqual(mapping[full[1:]].tolist(), [0] * (rows - 1))
+        self.assertEqual(allocator.swa_available_size(), available + rows)
+        allocator.clear_full_to_swa_mapping(full[:1])
+        allocator.swa_attn_allocator.free(inserted)
+        allocator.full_attn_allocator.free(full)
 
     @requires_swa_only
     @requires_ps1_window4
@@ -2328,6 +2536,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="scheduler")
         cache = object.__new__(UnifiedRadixCache)
         cache.disable = False
+        cache.swa_recompute_len = None
         cache.session = mock.Mock()
         cache.session.try_match_prefix.return_value = None
         cache.tree_core = mock.Mock()
@@ -2680,6 +2889,25 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                     cache.window_reprefill_tail_tokens(), 128 if bounded_replay else 0
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
+
+
+class TestSWARecomputePoolFloor(CustomTestCase):
+    def _allocator(self, size_swa):
+        allocator = mock.MagicMock(spec=SWATokenToKVPoolAllocator)
+        allocator.swa_req_ring = False
+        allocator.size_swa = size_swa
+        return allocator
+
+    def test_refuses_a_pool_one_replay_cannot_fit(self):
+        """A pool that cannot hold one replay beside a decode window and a page
+        of extend never admits the hit when drained; locked prefix rows are
+        charged at admission."""
+        v4_flash = dict(
+            is_swa_enabled=True, replay_len=5632, sliding_window=128, page_size=256
+        )
+        validate_swa_recompute(self._allocator(6400), **v4_flash)
+        with self.assertRaisesRegex(ValueError, "at least 6400 tokens, got 6399"):
+            validate_swa_recompute(self._allocator(6399), **v4_flash)
 
 
 if __name__ == "__main__":

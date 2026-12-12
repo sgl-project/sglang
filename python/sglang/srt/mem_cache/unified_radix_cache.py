@@ -116,6 +116,10 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    swa_recompute_hit_length,
+    validate_swa_recompute,
+)
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
@@ -335,6 +339,17 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_mamba_extra_buffer = (
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
+        self.swa_recompute_len = params.swa_recompute_len
+        # Window rows bound to replays that have not been released yet.
+        self.swa_recompute_held_tokens = 0
+        if self.swa_recompute_len is not None:
+            validate_swa_recompute(
+                params.token_to_kv_pool_allocator,
+                is_swa_enabled=self.is_swa_enabled,
+                replay_len=self.swa_recompute_len,
+                sliding_window=params.sliding_window_size,
+                page_size=params.page_size,
+            )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
@@ -813,6 +828,19 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.probes_external_store()
         ):
             result = self.linker.match(params.key, params.req, result)
+        if (
+            self.swa_recompute_len is not None
+            and result.host_hit_length == 0
+            and not any(result.window_host_hit_lengths.values())
+        ):
+            result = result._replace(
+                swa_recompute_hit_length=swa_recompute_hit_length(
+                    self,
+                    params.key,
+                    result.device_prefix_len,
+                    result.full_kv_hit_length,
+                )
+            )
         if self._heals_storage_swa_gap:
             result = self._branch_at_storage_swa_gap(params, result)
         return result
@@ -5647,6 +5675,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.linker is not None
             else 0
         )
+
+    def window_replay_held_size(self, sub_pool: str) -> int:
+        if not self.swa_recompute_held_tokens or sub_pool != (
+            self.window_sub_pool_of_slot(self.slot_id(TREE_WINDOW))
+        ):
+            return 0
+        return self.swa_recompute_held_tokens
 
     def mamba_protected_size(self) -> int:
         return self.tree_core.mamba_protected_size() + (

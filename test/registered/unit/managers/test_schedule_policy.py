@@ -11,7 +11,7 @@ from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.common import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -355,6 +355,63 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             self.assertIsNone(
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
             )
+
+    def test_recompute_ranks_as_a_miss_until_replay_and_one_page_fit(self):
+        """A fresh chunk too small for replay forces ordinary prefill."""
+        self.planner.tree_cache.page_size = 256
+        self.planner.tree_cache.swa_recompute_len = 5632
+        hit = self.make_req("hit", 12289)
+        hit.swa_recompute_hit_length = 12288
+        miss = self.make_req("miss", 6144)
+        for chunk in (4096, 5887, 5888, 0, -1, None):
+            with (
+                self.subTest(chunk=chunk),
+                get_schedule().override(chunked_prefill_size=chunk),
+            ):
+                expected = ["miss", "hit"] if chunk in (4096, 5887) else ["hit", "miss"]
+                self.assertEqual(self.rank([hit, miss]), expected)
+
+    def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
+        """A full hit loses the final page at admission, but the preceding
+        pages are still recoverable by replay."""
+        page, replay = 256, 5632
+        tree = RadixCache.create_simulated(page_size=page)
+        tree.swa_recompute_len = replay
+        planner = _make_planner("shortest-prefill-first", tree_cache=tree)
+        hit = self.make_req("hit", 12288)
+        tree.insert(InsertParams(key=RadixKey(hit.origin_input_ids)))
+        match = tree.match_prefix
+
+        def evicted_window(params):
+            result = match(params)
+            return result._replace(
+                device_prefix_len=0, swa_recompute_hit_length=result.device_prefix_len
+            )
+
+        with patch.object(tree, "match_prefix", side_effect=evicted_window):
+            planner.calc_priority([hit])
+        cap = planner.chunked_req_limit(
+            self.make_req("continuation", 16384), [hit], 8192, page, processed_tokens=0
+        )
+        self.assertEqual(cap, 8192 - page - replay)
+
+    def test_chunk_limit_reserves_a_recompute_hit_as_its_suffix_and_replay(self):
+        """A recompute hit ranks by the suffix past its recoverable prefix plus one
+        replay, and reserves the page-rounded suffix plus the replay, as admission does."""
+        page, replay = 256, 5632
+        continuation = self.make_req("continuation", 16384)
+        hit = self.make_req("hit", 12288 + 1)
+        hit.swa_recompute_hit_length = 12288
+        self.planner.tree_cache.swa_recompute_len = replay
+
+        def limit(continuation):
+            return self.planner.chunked_req_limit(
+                continuation, [hit], 8192, page, processed_tokens=0
+            )
+
+        self.assertEqual(limit(continuation), 8192 - page - replay)
+        # Ranked by suffix plus replay, it does not cap a shorter continuation.
+        self.assertIsNone(limit(self.make_req("short_continuation", 4096)))
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):

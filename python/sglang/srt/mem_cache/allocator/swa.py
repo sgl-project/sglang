@@ -599,6 +599,26 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         self._free_swa_pages(free_index, start_pos=start_pos)
 
+    def free_swa_rows(
+        self, *, full_indices: torch.Tensor, swa_indices: torch.Tensor
+    ) -> None:
+        """Free whole SWA pages, given in page order, by their own rows; clear only
+        the mappings of ``full_indices`` that still point at them."""
+        assert full_indices.numel() == swa_indices.numel()
+        if swa_indices.numel() == 0:
+            return
+        full_indices = full_indices.to(torch.int64)
+        swa_indices = swa_indices.to(self.full_to_swa_index_mapping.dtype)
+        current = self.full_to_swa_index_mapping[full_indices]
+        self.full_to_swa_index_mapping[full_indices] = torch.where(
+            current == swa_indices, 0, current
+        )
+        swa_pages = swa_indices[:: self.page_size] // self.page_size
+        if self.free_group is not None:
+            self.swa_page_ids_group.append(swa_pages)
+            return
+        self.swa_attn_allocator.free_page_ids(swa_pages)
+
     def _free_swa_pages(self, free_index: torch.Tensor, start_pos: int):
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"

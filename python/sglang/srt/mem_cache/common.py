@@ -226,9 +226,10 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len)
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
-            key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
+            key=key,
             cow_mamba=cow_mamba,
             defer_cow_slot=defer_cow_slot,
             req=req,
@@ -273,6 +274,12 @@ def match_kv_cache(
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
+    hit_length = match_result.swa_recompute_hit_length
+    if hit_length and req.prefix_len + hit_length > max_len:
+        # Admission rematches under this limit, so the hit would not recur there.
+        hit_length = 0
+    req.swa_recompute_hit_length = hit_length
+    req.swa_recompute_key = key if hit_length else None
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen

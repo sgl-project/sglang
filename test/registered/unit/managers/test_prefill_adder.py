@@ -170,6 +170,7 @@ class TestPrefillAdder(CustomTestCase):
         req.retracted_stain = False
         req.host_hit_length = 0
         req.window_host_hit_lengths = {}
+        req.swa_recompute_hit_length = 0
         req.mamba_host_hit_length = 0
         req.storage_hit_length = 0
         req.storage_hit_start = None
@@ -239,6 +240,7 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
         req.sampling_params.ignore_eos = False
         req.window_host_hit_lengths = {}
+        req.swa_recompute_hit_length = 0
         req.last_node = MagicMock()
         req.full_untruncated_fill_ids = list(range(12))
         return req
@@ -1942,6 +1944,117 @@ class TestPrefillAdder(CustomTestCase):
         req.last_node = MagicMock()
         req.sampling_params.ignore_eos = False
         return req
+
+    def _swa_recompute_case(self, *, chunk_tokens, bind):
+        """A request whose 4096-token resident FULL prefix needs a 512-token replay."""
+        self.mock_token_allocator.available_size.return_value = 100_000
+        self.mock_tree_cache.swa_recompute_len = 512
+        node = MagicMock()
+        patcher = patch(
+            "sglang.srt.managers.scheduler_components.prefill_admission.init_swa_recompute",
+            return_value=(4096, node, SimpleNamespace(start=3584)) if bind else None,
+        )
+        self.init_swa_recompute = patcher.start()
+        self.addCleanup(patcher.stop)
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=256, rem_chunk_tokens=chunk_tokens
+        )
+        req = self._create_delayer_req(4096 + 512, rid="recompute")
+        req.swa_recompute_hit_length = 4096
+        req.swa_recompute_key = object()
+        req.swa_recompute = None
+        return adder, req, node
+
+    def test_swa_recompute_charges_the_replay_to_the_prefill_budgets(self):
+        adder, req, node = self._swa_recompute_case(chunk_tokens=8192, bind=True)
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual((req.prefix_len, req.extend_end), (4096, 4608))
+        self.assertIs(req.last_node, node)
+        self.assertEqual(adder.rem_chunk_tokens, 8192 - 512 - 512)
+        self.assertEqual(adder.rem_input_tokens, 10000 - 512 - 512)
+        self.assertEqual(adder.log_replay_tokens, 512)
+
+    def test_swa_recompute_bind_failure_admits_without_the_gain(self):
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=False)
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual((req.prefix_len, req.extend_end), (0, 4608))
+        self.assertEqual(adder.rem_chunk_tokens, 8192 - 4608)
+        self.assertEqual(adder.log_replay_tokens, 0)
+
+    def test_swa_recompute_skipped_when_the_replay_cannot_fit_a_chunk(self):
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=512, bind=True)
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.init_swa_recompute.assert_not_called()
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual((req.prefix_len, req.extend_end), (0, 512))
+        self.assertEqual(adder.log_replay_tokens, 0)
+
+    def test_swa_recompute_hit_that_never_fits_an_idle_pool_prefills_instead(self):
+        """On an idle server nothing frees window rows, so a refused replay
+        would wait forever; the request is admitted without the gain."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=True)
+        check = adder._check_prefill_budget
+
+        def refuse_the_replay(req, **kwargs):
+            if kwargs["host_hit_tokens"]:
+                return False, None
+            return check(req, **kwargs)
+
+        adder._check_prefill_budget = refuse_the_replay
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.init_swa_recompute.assert_not_called()
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual((req.prefix_len, req.extend_end), (0, 4608))
+        self.assertEqual(adder.log_replay_tokens, 0)
+
+    def test_swa_recompute_hit_waits_while_running_work_can_free_rows(self):
+        """While decodes run they can free window rows, so a refused replay
+        waits instead of giving up its gain."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=True)
+        adder.running_batch = self.create_running_batch(
+            [self._create_delayer_req(16, rid="decoding")]
+        )
+        check = adder._check_prefill_budget
+
+        def refuse_the_replay(req, **kwargs):
+            if kwargs["host_hit_tokens"]:
+                return False, None
+            return check(req, **kwargs)
+
+        adder._check_prefill_budget = refuse_the_replay
+
+        result = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(req.swa_recompute_hit_length, 4096)
+
+    def test_swa_recompute_replay_counts_against_the_unchunked_input_cap(self):
+        """Without chunking, a later request joins the batch only if its extend
+        and its replay rows both fit what is left of the input cap."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=None, bind=True)
+        adder.can_run_list = [self._create_delayer_req(16, rid="first")]
+        adder.rem_input_tokens = 1000
+
+        result = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.init_swa_recompute.assert_not_called()
+        self.assertNotIn(req, adder.can_run_list)
 
     def test_swa_never_fits_only_when_the_whole_pool_cannot_hold_it(self):
         """The escape hatch that shrinks a chunk instead of waiting fires only

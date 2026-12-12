@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.mem_cache.unified_cache.swa_recompute import swa_recompute_len
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
@@ -440,6 +441,26 @@ def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> 
     )
 
 
+def _swa_recompute_len(
+    *,
+    token_to_kv_pool: object,
+    is_hybrid_swa: bool,
+    sliding_window: int,
+    num_layers: int,
+    page_size: int,
+):
+    if not get_exec().features.enable_swa_recompute:
+        return None
+    # The replay floor and the compressor bypass exist only in the DeepSeek-V4 path.
+    if not (is_hybrid_swa and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)):
+        raise ValueError(
+            "--enable-swa-recompute needs DeepSeek-V4 with a hybrid SWA KV pool"
+        )
+    return swa_recompute_len(
+        sliding_window=sliding_window, num_layers=num_layers, page_size=page_size
+    )
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -554,6 +575,13 @@ def build_kv_cache(
         attn_cp_size=parallel.attn_cp_size,
         chunked_prefill_size=effective_chunked_prefill_size,
         sliding_window_size=sliding_window_size,
+        swa_recompute_len=_swa_recompute_len(
+            token_to_kv_pool=token_to_kv_pool,
+            is_hybrid_swa=is_hybrid_swa,
+            sliding_window=sliding_window_size,
+            num_layers=model_config.num_hidden_layers,
+            page_size=page_size,
+        ),
         swa_gates_prefix_match=swa_gates_prefix_match,
         mtp_draft_device_pools=mtp_draft_device_pools,
         mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
