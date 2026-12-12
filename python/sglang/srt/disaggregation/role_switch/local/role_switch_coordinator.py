@@ -126,6 +126,7 @@ class RoleSwitchCoordinator:
         self.snapshot_event = asyncio.Event()
         self.control_waiters = {}
         self.failure_count, self.retry_at = 0, 0.0
+        self.stall_logged = False  # Log dedup only.
 
     @property
     def settings(self):
@@ -531,13 +532,30 @@ class RoleSwitchCoordinator:
                 except asyncio.TimeoutError:
                     pass
                 self.snapshot_event.clear()
-                async with self.control_lock:
-                    status = await self.observe()
-                    target = (
-                        self.policy.choose_target(status, self.settings)
-                        if time.monotonic() >= self.retry_at
-                        else None
-                    )
+                try:
+                    async with self.control_lock:
+                        status = await self.observe()
+                        target = (
+                            self.policy.choose_target(status, self.settings)
+                            if time.monotonic() >= self.retry_at
+                            else None
+                        )
+                except asyncio.TimeoutError:
+                    # A stall (startup warmup, long collective, host hiccup) is
+                    # not a failure: fail safe by keeping the current role and
+                    # retrying on the next frame.
+                    if not self.stall_logged:
+                        logger.warning(
+                            "Local role switch observation stalled (no snapshot "
+                            "for %.1f s); keeping role=%s",
+                            self.settings.observe_timeout_s,
+                            self.role,
+                        )
+                        self.stall_logged = True
+                    continue
+                if self.stall_logged:
+                    logger.info("Local role switch observation resumed")
+                    self.stall_logged = False
                 if status["unhealthy"]:
                     raise RuntimeError("scheduler reports unhealthy local state")
                 if target:
