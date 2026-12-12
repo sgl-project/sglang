@@ -34,9 +34,13 @@ class PackedSequenceMetadata(VisionAttentionMetadata):
     cu_seqlens_host: tuple[int, ...] = ()
 
     @classmethod
-    def from_cu_seqlens(cls, cu_seqlens: torch.Tensor) -> PackedSequenceMetadata:
-        bounds = tuple(int(value) for value in cu_seqlens.tolist())
-        return cls._from_bounds(cu_seqlens, bounds)
+    def from_bounds(
+        cls, bounds: list[int], device: torch.device
+    ) -> PackedSequenceMetadata:
+        cu_seqlens = torch.tensor(bounds, dtype=torch.int32).to(
+            device, non_blocking=True
+        )
+        return cls._from_bounds(cu_seqlens, tuple(bounds))
 
     @classmethod
     def for_layout(
@@ -46,9 +50,8 @@ class PackedSequenceMetadata(VisionAttentionMetadata):
         max_seqlen: int,
         host_ends: Optional[list[int]],
     ) -> PackedSequenceMetadata:
-        if host_ends is None:
-            return cls.from_cu_seqlens(cu_seqlens)
-        return cls._from_bounds(cu_seqlens, (0, *host_ends))
+        bounds = tuple(cu_seqlens.tolist()) if host_ends is None else (0, *host_ends)
+        return cls._from_bounds(cu_seqlens, bounds)
 
     @classmethod
     def _from_bounds(

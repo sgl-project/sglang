@@ -158,6 +158,20 @@ def sparse_attention_fwd_kernel_v1(
         REPLICATE_H = 1
 
     H_per_block = padded_H if REPLICATE_H == 1 else 64
+    preserve_sum_order = _is_sm90 and threads == 128 and H_per_block == 16 and BI == 64
+    if preserve_sum_order:
+        # FullCol MMA lays out two 8-column tiles per warp, with two
+        # adjacent columns per lane for each of two heads.
+        score_shape = [H_per_block, 4, 4, 2, 2]
+        score_layout = T.Fragment(
+            score_shape,
+            forward_thread_fn=lambda h, warp, lane, tile, pair: (
+                warp * 32 + (h % 8) * 4 + lane
+            ),
+            forward_index_fn=lambda h, warp, lane, tile, pair: (
+                (h // 8) * 4 + tile * 2 + pair
+            ),
+        )
 
     @T.prim_func
     def main(
@@ -188,6 +202,12 @@ def sparse_attention_fwd_kernel_v1(
             alpha = T.alloc_fragment([H_per_block], accum_dtype)
             m_i = T.alloc_fragment([H_per_block], accum_dtype)
             m_i_prev = T.alloc_fragment([H_per_block], accum_dtype)
+            if preserve_sum_order:
+                scores_by_warp = T.alloc_fragment(score_shape, accum_dtype)
+                pair_sum = T.alloc_fragment([H_per_block, 4, 4, 2], accum_dtype)
+                warp_sum = T.alloc_fragment([H_per_block, 4, 2], accum_dtype)
+                lane_sum = T.alloc_fragment([H_per_block, 4], accum_dtype)
+                T.annotate_layout({scores_by_warp: score_layout})
 
             T.fill(acc_o, 0)
             T.fill(sumexp, 0)
@@ -247,12 +267,32 @@ def sparse_attention_fwd_kernel_v1(
                     acc_s[h_i, bi_i] = T.exp2(
                         acc_s[h_i, bi_i] * sm_scale - m_i[h_i] * sm_scale
                     )
-                T.reduce_sum(acc_s, sumexp_i, dim=1)  # is this a accumulate operator?
+                if preserve_sum_order:
+                    # Separate the two tiles through warp XOR 2, 1, then
+                    # combine them before the lane reduction. This preserves
+                    # the original kernel's logical warp XOR 4, 2, 1 order.
+                    for h, warp, lane, tile, pair in T.Parallel(
+                        H_per_block, 4, 4, 2, 2
+                    ):
+                        scores_by_warp[h, warp, lane, tile, pair] = acc_s[
+                            h, warp * 16 + tile * 8 + lane * 2 + pair
+                        ]
+                    T.reduce_sum(scores_by_warp, pair_sum, dim=4)
+                    # Batch both tiles for both heads to share CTA barriers.
+                    T.reduce_sum(pair_sum, warp_sum, dim=1, batch=4)
+                    T.reduce_sum(warp_sum, lane_sum, dim=2)
+                    T.reduce_sum(lane_sum, sumexp_i, dim=1)
+                else:
+                    T.reduce_sum(acc_s, sumexp_i, dim=1)
                 for h_i in T.Parallel(H_per_block):
                     sumexp[h_i] = sumexp[h_i] * alpha[h_i] + sumexp_i[h_i]
                 for h_i, d_i in T.Parallel(H_per_block, D):
                     acc_o[h_i, d_i] = acc_o[h_i, d_i] * alpha[h_i]
 
+                if preserve_sum_order:
+                    # TileLang can reuse the reduction workspace for S_shared.
+                    # Finish its cross-warp reads before overwriting it.
+                    T.sync_threads()
                 T.copy(acc_s, S_shared)
                 T.gemm(S_shared, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
 
@@ -1321,6 +1361,24 @@ def tilelang_sparse_fwd(
                 sm_scale=sm_scale,
                 block_I=32,
                 head_tile=16,
+            )
+        elif (
+            _is_sm90
+            and tail_dim == 0
+            and d_v == 512
+            and num_heads == 8
+            and q.shape[0] >= 1024
+        ):
+            # For larger 8-head batches, use four warps and one KV stage to
+            # reduce shared memory per CTA.
+            kernel = kernel_factory(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                num_stages=1,
+                threads=128,
             )
         else:
             kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
