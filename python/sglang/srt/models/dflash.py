@@ -668,11 +668,13 @@ class DFlashKDAAttention(KimiK3DeltaAttention):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> None:
-        self.forward(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=None,
+        if self.do_fuse_qkvbfg or self.use_full_rank_gate:
+            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg_fused(hidden_states)
+        else:
+            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg(hidden_states)
+        forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
+        self.attn(
+            forward_batch, mixed_qkv=mixed_qkv, a=forget_gate, b=beta.unsqueeze(0)
         )
 
 
@@ -1514,6 +1516,8 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+            elif isinstance(layer.self_attn, DFlashKDAAttention):
+                layer.self_attn._merge_bfa_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):
