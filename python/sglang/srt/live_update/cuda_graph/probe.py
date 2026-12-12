@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
     materialize_value,
     region_nodes,
     region_site,
+    schedule_trace,
     stage_signature,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -547,6 +548,71 @@ def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
 
 
+def verify_schedule_swap(
+    swap: RegionSwap, old_fn: Callable, new_fn: Callable, samples: Sequence[tuple]
+) -> RegionSwap:
+    """Verify a local, host-only fork elision. No kernel may change.
+
+    The old DAG must already have a unique kernel order. The new capture
+    must be exactly that chain, including the original adjacent CUDA ports.
+    Use preloaded trusted launchers with immutable inputs, no communication
+    and no persistent side effects. Return all variable intermediates too.
+    """
+    if not samples or swap.covered_kernel_paths or swap.preserve_internal_pdl:
+        raise GraphUpdateRefused("schedule verification needs local host-only samples")
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+        raise GraphUpdateRefused("schedule verification requires a single rank")
+
+    def capture(fn, args):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with get_registry().suspended(), torch.cuda.graph(g):
+            result = fn(*args)
+        raw = driver.as_graph(g.raw_cuda_graph())
+        site = region_site(swap.region, tuple(driver.nodes(raw)), args, result)
+        outputs = result if isinstance(result, tuple) else (result,)
+        return g, raw, outputs, schedule_trace(raw, site)
+
+    def replay(raw):
+        executable = driver.instantiate(raw)
+        try:
+            driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+            torch.cuda.synchronize()
+        finally:
+            driver.destroy_exec(executable)
+
+    verified, bad = {}, []
+    for i, sample in enumerate(samples):
+        try:
+            args = tuple(t.clone() for t in sample)
+            old, raw, got, (source, target, waits) = capture(old_fn, args)
+            new, fresh, want, (actual, _, remaining) = capture(new_fn, args)
+            if not waits or remaining or actual != target:
+                raise ValueError("not a wait-only change to the same kernel chain")
+            replay(fresh)
+            if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
+                raise ValueError("new schedule modified inputs")
+            for pruned in (False, True):
+                if pruned:
+                    for edge in waits:
+                        driver.remove_edge(raw, *edge)
+                for dst, src in zip(got, want, strict=True):
+                    dst.reshape(-1).view(torch.uint8).copy_(
+                        src.reshape(-1).view(torch.uint8).bitwise_not()
+                    )
+                replay(raw)
+                if not all(_same_bytes(a, b) for a, b in zip(got, want)):
+                    raise ValueError("schedule output mismatch")
+                if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
+                    raise ValueError("schedule modified inputs")
+            del old, new
+            verified[source] = target
+        except (GraphUpdateRefused, ValueError, RuntimeError, TypeError) as exc:
+            bad.append(f"sample {i}: {exc}")
+    return msgspec.structs.replace(
+        swap, schedule_only=True, verified=verified, mismatches=tuple(bad)
+    )
+
+
 def _canonical_rows(outputs: tuple, group: tuple[int, ...]) -> tuple:
     """Sort unique per-row indices and their payloads together; keep -1 padding in place."""
     if not group:
@@ -593,6 +659,8 @@ def verify_region_swap(
     ``unordered_rows`` names one index output followed by any outputs that must undergo the
     same per-row permutation. All other outputs remain byte-exact. Ties with different IDs fail.
     """
+    if swap.schedule_only:
+        raise GraphUpdateRefused("use verify_schedule_swap for schedule changes")
     verified, bad = {}, []
     for i, sample in enumerate(samples):
         try:

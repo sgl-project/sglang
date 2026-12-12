@@ -116,6 +116,7 @@ class OpSite:
     kwargs: dict
     # Only regions record the original return buffers (as the launcher's out= tuple).
     region_signature: str = ""
+    schedule_only: bool = False
 
     @property
     def node(self):
@@ -203,6 +204,41 @@ def region_nodes(graph, nodes: tuple) -> tuple:
             if is_collective(name) or any(tag in name for tag in RANDOM_KERNEL_MARKERS):
                 raise ValueError("region contains a collective or RNG kernel")
     return tuple(ordered)
+
+
+def schedule_trace(graph, site: OpSite) -> tuple:
+    """Fingerprint the actual DAG and the same launches without the extra waits."""
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+        raise ValueError("schedule verification requires a single rank")
+    ordered, chain, extra = driver.ordered_schedule(graph, site.nodes)
+    positions = {int(node): i for i, node in enumerate(ordered)}
+    slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    launches = []
+    for node in ordered:
+        k = driver.kernel_node_at(node)
+        if is_collective(k.name) or any(tag in k.name for tag in RANDOM_KERNEL_MARKERS):
+            raise ValueError("schedule contains a collective or RNG kernel")
+        launches.append((k.func, k.launch, driver.OwnedArgs(k).normalized(slots)))
+
+    def signature(edges):
+        return sorted(
+            (
+                positions[int(f)],
+                positions[int(t)],
+                int(d.type),
+                int(d.from_port),
+                int(d.to_port),
+            )
+            for f, t, d in edges
+        )
+
+    base = hashlib.sha256(
+        repr((site.region_signature, launches, signature(chain))).encode()
+    )
+    target = "schedule:" + base.hexdigest()
+    if extra:
+        base.update(repr(signature(extra)).encode())
+    return "schedule:" + base.hexdigest(), target, extra
 
 
 @dataclass(eq=False)
@@ -301,14 +337,20 @@ class GraphRegistry:
         return self._record(op_id, fn, args, kwargs, region=False)
 
     def record_region(self, name: str, fn: Callable, *args, **kwargs) -> Any:
-        """Record a pure positional tensor function returning one tensor or a flat tuple.
+        """Record a positional tensor function returning one tensor or a flat tuple.
 
-        The function may allocate its outputs. It must not mutate inputs, communicate, use RNG,
-        or expose any additional state. Inputs stay alive until all outputs have been produced.
+        The function may allocate its outputs. Any input mutations must be declared at verification.
+        No communication, RNG or hidden side effects. Inputs stay alive until all outputs are produced.
         """
         return self._record(name, fn, args, kwargs, region=True)
 
-    def _record(self, op_id, fn, args, kwargs, *, region: bool):
+    def record_schedule(self, name: str, fn: Callable, *args, **kwargs) -> Any:
+        """Record a local region whose only permitted edit is removing verified waits."""
+        return self._record(name, fn, args, kwargs, region=True, schedule_only=True)
+
+    def _record(
+        self, op_id, fn, args, kwargs, *, region: bool, schedule_only: bool = False
+    ):
         if (
             self._suspended
             or _GLOBAL_SUSPENDED
@@ -327,6 +369,7 @@ class GraphRegistry:
                 if kwargs:
                     raise ValueError("region inputs must be positional")
                 site = region_site(op_id, tuple(added), args, out)
+                site.schedule_only = schedule_only
                 self._pending_sites.setdefault(int(cap_graph), []).append(site)
             except (ValueError, _Unfreezable) as exc:
                 self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
@@ -367,7 +410,10 @@ class GraphRegistry:
                     continue
             if site.region_signature:
                 try:
-                    nodes = region_nodes(raw, nodes)
+                    if site.schedule_only:
+                        nodes, _, _ = driver.ordered_schedule(raw, nodes)
+                    else:
+                        nodes = region_nodes(raw, nodes)
                 except ValueError as exc:
                     errors[site.op] = str(exc)
                     continue
@@ -459,7 +505,15 @@ class GraphRegistry:
                 )
                 for site in e.sites:
                     if site.region_signature and site.op in regions:
-                        signatures[site.op].append(site.region_signature)
+                        try:
+                            sig = (
+                                schedule_trace(e.template, site)[0]
+                                if site.schedule_only
+                                else site.region_signature
+                            )
+                            signatures[site.op].append(sig)
+                        except (ValueError, RuntimeError) as exc:
+                            errors[site.op] = str(exc)
             hits = {}
             for k in driver.kernel_nodes(e.template) if names else ():
                 if k.name in names:

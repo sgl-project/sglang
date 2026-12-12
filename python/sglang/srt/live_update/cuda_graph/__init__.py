@@ -59,4 +59,17 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.
   Missing or unsafe sites force RECAPTURE; a stale plan at apply time raises GraphUpdateRefused.
   See ``test/manual/live_update/test_cuda_graph_region.py`` for a complete example.
+
+Removing redundant stream waits (single rank only):
+
+- Use ``registry.record_schedule("route", old_fn, *inputs)`` for the entire fork/join sequence,
+  including repeated uses of the same side stream. Return the variable intermediates too.
+  This is only for trusted host scheduling changes: no kernel or launch attribute edits, input
+  mutation, communication, RNG, or hidden state changes. The kernels must already have a unique
+  order. Actual parallel branches and dependencies into or out of the interior are refused.
+- ``verify_schedule_swap(RegionSwap(region="route"), old_fn, new_fn, samples)`` checks the
+  captured launches, argument bytes and CUDA dependency ports, then replays the new, original
+  and pruned scratch graphs. The new graph must be exactly the original consecutive chain.
+  Pass this swap to ``decide`` as above but omit it from ``op_impls``: rebuild removes only
+  the verified extra edges on a clone. See ``test/manual/live_update/test_cuda_graph_mega.py``.
 """

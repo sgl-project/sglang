@@ -285,14 +285,28 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Reproduce only the new launcher's verified kernel-to-kernel edges
     # inside the region. Both external boundaries remain full dependencies.
     preserve_internal_pdl: bool = False
+    # A verified host schedule change keeps all kernels, arguments and adjacent
+    # dependencies. Only the nonconsecutive edges missing in the new trace go.
+    schedule_only: bool = False
 
     def refusal(self, signatures: Sequence[str]) -> Optional[str]:
         if self.mismatches:
             return "canary failed: " + ", ".join(self.mismatches)
         if not signatures:
             return "no recorded region"
+        if self.schedule_only and (
+            self.covered_kernel_paths or self.preserve_internal_pdl
+        ):
+            return "schedule edits cannot replace kernels or change PDL settings"
+        if any(s.startswith("schedule:") != self.schedule_only for s in signatures):
+            return "wrong region verification mode"
         if any(sig not in self.verified for sig in signatures):
             return "not all recorded I/O signatures passed the canary"
+        if self.schedule_only and any(
+            not self.verified[s].startswith("schedule:") or self.verified[s] == s
+            for s in signatures
+        ):
+            return "expected a verified change to the schedule"
         return None
 
 
