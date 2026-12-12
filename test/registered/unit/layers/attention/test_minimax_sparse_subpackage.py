@@ -49,13 +49,16 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         subprocess.run([sys.executable, "-c", code], check=True)
 
     def test_prefill_layers_share_one_plan_and_one_block_layout(self):
-        """One prefill plans its SM90 batch once for all layers, and builds the generic
-        block layout once, only if some layer takes the generic path."""
+        """One prefill plans its SM90 batch once for all layers; a batch without a
+        plan builds the generic block layout once and passes it to every layer."""
         ops = "sglang.kernels.ops.attention.minimax_sparse.common.utils"
         layers = "sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse"
         lens = torch.tensor([3, 5], dtype=torch.int32)
-        for generic_layers, layouts in (((), 0), ((1, 2), 1)):
+        layout = (torch.tensor([0, 3, 8]), 5, 8)
+        for plan, layouts in ((object(), 0), (None, 1)):
             backend = object.__new__(MiniMaxBF16SparseAttnBackend)
+            workspace = MagicMock()
+            workspace.plan.return_value = plan
             vars(backend).update(
                 _linear_verify=False,
                 disable_value_layer_ids={0, 1, 2},
@@ -73,7 +76,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                 use_msa=False,
                 page_size=128,
                 _loc_mapping=None,
-                _sm90_prefill_workspace=MagicMock(),
+                _sm90_prefill_workspace=workspace,
             )
             batch = SimpleNamespace(
                 forward_mode=ForwardMode.EXTEND,
@@ -85,12 +88,6 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                 req_pool_indices=torch.arange(2),
             )
             q = torch.zeros(8, 8, 128)
-
-            def prefill(*args, **kwargs):
-                if layer.layer_id in generic_layers:
-                    kwargs["seqblocks_fn"]()
-                return None, q
-
             with (
                 patch.object(
                     MiniMaxBF16SparseAttnBackend,
@@ -102,16 +99,29 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                     "_get_layer_caches",
                     return_value=(None,) * 4,
                 ),
-                patch(f"{layers}.minimax_sparse_prefill", side_effect=prefill),
-                patch(f"{ops}.get_cu_seqblocks", return_value=(None,) * 6) as layout,
+                patch(
+                    f"{layers}.minimax_sparse_prefill", return_value=(None, q)
+                ) as prefill,
+                patch(f"{ops}.get_cu_seqblocks", return_value=layout * 2) as build,
             ):
                 for layer_id in range(3):
-                    layer = MagicMock(layer_id=layer_id)
                     backend.forward_extend(
-                        q, None, None, layer, batch, idx_q=q, idx_k=None, idx_v=None
+                        q,
+                        None,
+                        None,
+                        MagicMock(layer_id=layer_id),
+                        batch,
+                        idx_q=q,
+                        idx_k=None,
+                        idx_v=None,
                     )
-            backend._sm90_prefill_workspace.plan.assert_called_once()
-            self.assertEqual(layout.call_count, layouts)
+            workspace.plan.assert_called_once()
+            self.assertEqual(workspace.plan.call_args.kwargs["num_tokens"], 8)
+            self.assertEqual(build.call_count, layouts)
+            for call in prefill.call_args_list:
+                self.assertIs(call.kwargs["sm90_prefill_plan"], plan)
+                passed = call.kwargs["cu_seqblocks_q"]
+                self.assertIs(passed, None if plan is not None else layout[0])
 
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,

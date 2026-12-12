@@ -166,9 +166,6 @@ def minimax_sparse_prefill(
     # without a plan the call takes the generic path.
     sm90_prefill_plan: Optional[UnionTileFp8Plan] = None,
     sm90_prefill_scratch: Optional[UnionTileFp8Scratch] = None,
-    # Returns the cu_seqblocks_q trio above; called only on the generic path, so a
-    # memoizing caller builds it once per batch and never for a fused one.
-    seqblocks_fn: Optional[Callable[[], Tuple[torch.Tensor, int, int]]] = None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -225,9 +222,9 @@ def minimax_sparse_prefill(
             return None, o, topk_idx
         return None, o
 
-    if seqblocks_fn is not None:
-        cu_seqblocks_q, max_seqblock_q, all_seqblock_q = seqblocks_fn()
-    elif cu_seqblocks_q is None or max_seqblock_q is None or all_seqblock_q is None:
+    # A batch with an SM90 plan comes without the layout; a layer the plan does not
+    # admit (non-unit scales, other dtypes) builds it here, sync-free via seqlens_cpu.
+    if cu_seqblocks_q is None or max_seqblock_q is None or all_seqblock_q is None:
         cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
             cu_seqlens, max_seqlen_q, block_size_q, block_size_k, seqlens_cpu
         )
