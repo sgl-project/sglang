@@ -17,6 +17,7 @@ set -euxo pipefail
 : "${PIP_CMD:?must be set}"
 : "${CI_CACHE_DIR:?must be set}"
 
+max_attempts=5
 FLASHINFER_JIT_CACHE_INSTALLED=false
 if [ "$UNINSTALL_JIT_CACHE" = false ]; then
     FLASHINFER_JIT_CACHE_INSTALLED=true
@@ -44,7 +45,7 @@ if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
     fi
 
     if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
-        for i in {1..5}; do
+        for ((i = 1; i <= max_attempts; i++)); do
             # Download wheel to cache directory (use pip directly as uv pip doesn't support download)
             if timeout 600 pip download "flashinfer-jit-cache==${FLASHINFER_PYTHON_REQUIRED}" \
                 --index-url "https://flashinfer.ai/whl/${CU_VERSION}" \
@@ -60,15 +61,21 @@ if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
                 else
                     echo "Warning: Download succeeded but wheel file not found"
                 fi
+            elif df --output=avail -- "$FLASHINFER_CACHE_DIR" 2>/dev/null | grep -qx '[[:space:]]*0'; then
+                echo "ERROR: No space left on the filesystem containing $FLASHINFER_CACHE_DIR" >&2
+                exit 1
             fi
-            echo "Attempt $i to download flashinfer-jit-cache failed, retrying in 10 seconds..."
-            sleep 10
+
+            if (( i < max_attempts )); then
+                echo "Attempt $i to download flashinfer-jit-cache failed, retrying in 10 seconds..."
+                sleep 10
+            fi
         done
     fi
 fi
 
 if [ "$FLASHINFER_JIT_CACHE_INSTALLED" = false ]; then
-    echo "ERROR: Failed to install flashinfer-jit-cache after 5 attempts"
+    echo "ERROR: Failed to install flashinfer-jit-cache after $max_attempts attempts"
     exit 1
 fi
 
