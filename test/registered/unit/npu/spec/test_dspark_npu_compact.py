@@ -72,7 +72,7 @@ def _backend_method(name="init_forward_metadata", **extra):
     # torch_npu / sgl_kernel_npu on CPU CI. Only the device boundary is replaced;
     # no copy of the metadata implementation is maintained in this test.
     path = (
-        Path(__file__).resolve().parents[4]
+        Path(__file__).resolve().parents[5]
         / "python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py"
     )
     tree = ast.parse(path.read_text())

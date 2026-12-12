@@ -38,11 +38,17 @@ SUPPORTED_ML_FEATURE_SCHEMAS = (ML_FEATURE_NAMES, ML_FEATURE_NAMES_V2)
 
 
 def extract_ml_features(
-    extend_lengths: Sequence[int], past_kv_lengths: Sequence[int]
+    extend_lengths: Sequence[int],
+    past_kv_lengths: Sequence[int],
+    *,
+    is_decode: bool | None = None,
 ) -> list[float]:
     """Build the ordered 18-feature vector consumed by ``MLTimePredictor``."""
     return extract_ml_features_for_schema(
-        extend_lengths, past_kv_lengths, ML_FEATURE_NAMES
+        extend_lengths,
+        past_kv_lengths,
+        ML_FEATURE_NAMES,
+        prefill=None if is_decode is None else not is_decode,
     )
 
 
@@ -173,6 +179,8 @@ STEP_FEATURE_NAMES = (
 
 def extract_step_features(
     rank_lengths: Sequence[tuple[Sequence[int], Sequence[int]]],
+    *,
+    is_decode: bool | None = None,
 ) -> list[float]:
     """Global token work for the shared MoE plus the busiest attention replica."""
     extend, past = [], []
@@ -183,7 +191,7 @@ def extract_step_features(
         tokens.append(sum(exts))
         flops.append(sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True)))
         sizes.append(len(exts))
-    return extract_ml_features(extend, past) + [
+    return extract_ml_features(extend, past, is_decode=is_decode) + [
         len(sizes),
         sum(size > 0 for size in sizes),
         max(tokens),
