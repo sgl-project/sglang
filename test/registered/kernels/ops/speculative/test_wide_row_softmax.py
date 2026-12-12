@@ -23,7 +23,9 @@ class TestWideRowSoftmaxAndUnoLse(CustomTestCase):
         )
 
         # First 4096-element block is all -inf; second block has finite logits.
-        logits = torch.full((2, 8192), -float("inf"), device=self.device, dtype=torch.float32)
+        logits = torch.full(
+            (2, 8192), -float("inf"), device=self.device, dtype=torch.float32
+        )
         logits[:, 4096:4100] = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device)
         out = torch.empty_like(logits)
 
