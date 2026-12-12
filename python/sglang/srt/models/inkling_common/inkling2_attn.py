@@ -11,7 +11,10 @@ from sglang.kernels.ops.attention.inkling2_attn import (
     gate_sink,
     pad_head_groups,
 )
-from sglang.kernels.ops.attention.inkling2_attn_prologue import attention_prologue
+from sglang.kernels.ops.attention.inkling2_attn_prologue import (
+    attention_prologue,
+    attention_prologue_extend,
+)
 from sglang.kernels.ops.communication.inkling2_comm import (
     all_reduce,
     oneshot_all_reduce,
@@ -80,6 +83,8 @@ QKVR_PROJECTION_NAMES = (
 )
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
+# The same crossover on MI355X.
+SLICED_QKVR_MIN_TOKENS_HIP = 512
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -240,6 +245,9 @@ class Inkling2Attention(nn.Module):
             self.kvqr.weight.data[-qkvr_pad_size:].zero_()
         if self.kvqr.bias is not None:
             self.kvqr.bias.data.zero_()
+        self.sliced_qkvr_min_tokens = (
+            SLICED_QKVR_MIN_TOKENS_HIP if self.hip else SLICED_QKVR_MIN_TOKENS
+        )
         self.wo_ud = RowParallelLinear(
             self.head_dim * self.num_total_heads,
             config.hidden_size,
@@ -250,6 +258,10 @@ class Inkling2Attention(nn.Module):
             prefix=add_prefix("wo_ud", prefix),
         )
         self.rel_logits_proj = RelLogitsProj(self.d_rel, self.rel_extent)
+        # ROCm gfx950 prefill: rel_logits_proj.proj transposed, filled after loading
+        self.ua_proj_t = None
+        # set once ua_proj_t is filled: a direct weight update would leave it stale
+        self._direct_weight_update_error = None
         self.q_l2_clip = QKL2Clip(
             self.head_dim,
             config.qk_l2_clip_threshold,
@@ -357,6 +369,8 @@ class Inkling2Attention(nn.Module):
             )
         )
         _check_mxfp8_decode_prologue(self.fused_decode_prologue)
+        # attention_prologue_extend has the decode prologue's requirements
+        self.fused_extend_prologue = self.hip and self.fused_decode_prologue
         self.attn_padded = (
             nn.ModuleList(
                 RadixAttention(
@@ -511,6 +525,61 @@ class Inkling2Attention(nn.Module):
             kv_pool=kv_pool,
         )
 
+    def _extend_prologue(
+        self, q, k, v, r, sources, positions, forward_batch, *, kv_pool=None
+    ):
+        """_prologue for an extend batch in two launches (attention_prologue_extend):
+        the K/V conv-cache writes included. kv_pool (k_buffer, v_buffer, loc) also
+        stores K and V into the KV cache."""
+        meta = self.k_sconv._conv_state(forward_batch)
+        if self.is_local:
+            k_weight, v_weight = self.k_sconv._weight_2d(), self.v_sconv._weight_2d()
+            k_dynamic = v_dynamic = None
+        else:
+            k_weight, v_weight = self.k_sconv.static_w, self.v_sconv.static_w
+            k_dynamic = linear(
+                sources.k.to(k.dtype), self.k_sconv.weight_proj.to(k.dtype)
+            )
+            v_dynamic = linear(
+                sources.v.to(v.dtype), self.v_sconv.weight_proj.to(v.dtype)
+            )
+        track = None
+        if meta.track_conv_indices is not None:
+            track = (
+                meta.track_conv_indices,
+                forward_batch.mamba_track_mask,
+                meta.track_cache_indices,
+            )
+        tau = not self.is_local and self.log_scaling_n_floor is not None
+        return attention_prologue_extend(
+            q,
+            k,
+            v,
+            r,
+            self.num_tp_heads,
+            self.num_tp_kv_heads,
+            self.d_rel,
+            k_weight,
+            v_weight,
+            self.k_sconv._sconv_cache(),
+            self.v_sconv._sconv_cache(),
+            meta.precomputed,
+            (meta.cache_indices, meta.has_initial_state, meta.query_start_loc),
+            self.q_l2_clip.scale,
+            self.rel_l2_clip.scale,
+            self.q_l2_clip.threshold,
+            self.rel_l2_clip.threshold,
+            self.q_l2_clip.eps,
+            self.v_norm.eps,
+            k_dynamic=k_dynamic,
+            v_dynamic=v_dynamic,
+            positions=positions if tau else None,
+            tau_floor=self.log_scaling_n_floor,
+            tau_alpha=self.log_scaling_alpha,
+            track=track,
+            kv_pool=kv_pool,
+        )
+
     @torch.no_grad()
     def kvqr_to_canonical(self, tensor: torch.Tensor) -> torch.Tensor:
         """Permute rank-local [k, v, q, r, gate, sink(, pad)] rows to [q, k, v, ...]."""
@@ -579,7 +648,7 @@ class Inkling2Attention(nn.Module):
             bias is None
             and q.is_cuda
             and q.ndim == 2
-            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and q.shape[0] >= self.sliced_qkvr_min_tokens
             and k.shape == q.shape
             and v.shape == q.shape
             and weight.ndim == 2
@@ -621,15 +690,20 @@ class Inkling2Attention(nn.Module):
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            sm120 = get_platform().is_sm120
+            if (sm120 or self.hip) and self._can_use_qkvr_fast_path():
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    sm120
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,

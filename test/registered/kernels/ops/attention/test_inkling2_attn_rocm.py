@@ -360,6 +360,132 @@ def test_prologue_stores_kv_pool(m, local):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+@pytest.mark.parametrize("track", [False, True])
+@pytest.mark.parametrize("local", [False, True])
+def test_prologue_extend_matches_separate_kernels(local, track):
+    """The ROCm extend prologue against the separate kernels the prefill ran before it,
+    over sequences shorter and longer than the conv window, with and without cached
+    state, an empty sequence and padding slots: the conv caches bitwise, the KV pool
+    rows its own K and V with the reserved slot 0 untouched, and q, k, v and r within
+    two bf16 roundings of the separate L2 clips and RMSNorm."""
+    import itertools
+
+    from sglang.kernels.ops.attention.inkling2_attn import compute_log_scaling_tau
+    from sglang.kernels.ops.attention.inkling2_attn_prologue import (
+        attention_prologue_extend,
+    )
+    from sglang.kernels.ops.kvcache.kvcache import store_cache
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip, rms_norm
+    from sglang.kernels.ops.mamba.inkling2_sconv import short_convolution
+    from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+        precompute_helion_extend_metadata,
+        update_sconv_cache,
+    )
+    from sglang.srt.models.inkling_common.sconv import (
+        fused_gather_scatter_to_sconv_cache,
+    )
+
+    torch.manual_seed(2 * local + track)
+    KVH, DR, W, QK, REL, EPS = 1, 16, 4, 22.627416997969522, 8.0, 1e-6
+    # the separate conv runs its prefill kernel from 2048 rows, as an 8192-token step does
+    lens, has_state, pad = [1500, 1, 2, 7, 0, 600], [1, 1, 0, 1, 0, 1], 3
+    B, T = len(lens) + pad, sum(lens)
+    sizes = [H * D, KVH * D, KVH * D, H * DR]
+    proj = (torch.randn(T, sum(sizes) + 8, device="cuda") * 3).bfloat16()
+    q, k, v, r = proj[:, : sum(sizes)].split(sizes, dim=1)
+    qsl = torch.tensor([0, *itertools.accumulate(lens)] + [T] * pad, device="cuda")
+    qsl = qsl.to(torch.int32)
+    cache_indices = torch.tensor(
+        [*range(1, len(lens) + 1), *[-1] * pad], device="cuda", dtype=torch.int32
+    )
+    has_initial = torch.tensor([*has_state, *[0] * pad], device="cuda").bool()
+    meta = precompute_helion_extend_metadata(
+        B=B, T=T, W=W, cache_indices=cache_indices, has_initial_state=has_initial,
+        query_start_loc=qsl,
+    )  # fmt: skip
+    # track rows of the long sequences into slots no sequence works in
+    track_rows = torch.zeros(B, W - 1, device="cuda", dtype=torch.int64)
+    track_rows[0] = torch.tensor([997, 998, 999])
+    track_rows[5] = qsl[6] - torch.tensor([3, 2, 1], device="cuda")
+    track_mask = torch.zeros(B, device="cuda", dtype=torch.bool)
+    track_mask[[0, 5]] = True
+    track_dst = torch.full((B,), len(lens) + 1, device="cuda", dtype=torch.int64)
+    track_dst[5] = len(lens) + 2
+    if local:
+        kw, vw = (torch.randn(KVH * D, W, device="cuda").bfloat16() for _ in range(2))
+        k_dyn = v_dyn = positions = None
+    else:
+        kw, vw = (torch.randn(W, KVH * D, device="cuda").bfloat16() for _ in range(2))
+        k_dyn, v_dyn = (
+            torch.randn(T, KVH * W, device="cuda").bfloat16() for _ in range(2)
+        )
+        positions = torch.randint(0, 40000, (T,), device="cuda")
+    q_scale = (torch.rand(H, D, device="cuda") * 2).bfloat16()
+    r_scale = (torch.rand(H, DR, device="cuda") * 2).bfloat16()
+    slots, pool_slots = B + 4, T + 16
+    loc = (torch.randperm(pool_slots - 1, device="cuda") + 1)[:T]
+    loc[[5, T - 1]] = 0  # rows bound for the reserved padding slot
+    caches = [
+        torch.randn(slots, W - 1, KVH * D, device="cuda").bfloat16() for _ in range(2)
+    ]
+    pool = torch.zeros(2, pool_slots, KVH, D, device="cuda", dtype=torch.bfloat16)
+    pool[:, 0] = 7.0
+
+    def separate(kc, vc, k_pool, v_pool):
+        conv = []
+        for x, w, cache, dyn in ((k, kw, kc, k_dyn), (v, vw, vc, v_dyn)):
+            if track:
+                fused_gather_scatter_to_sconv_cache(
+                    hidden_states=x, sconv_cache=cache, track_conv_indices=track_rows,
+                    mask=track_mask, dst_indices=track_dst,
+                )  # fmt: skip
+            conv.append(
+                short_convolution(
+                    x,
+                    w,
+                    cache,
+                    meta,
+                    dynamic_weights=None if local else dyn.view(T, KVH, W),
+                )  # fmt: skip
+            )
+            update_sconv_cache(
+                x=x, sconv_cache=cache, cache_indices=cache_indices,
+                has_initial_state=has_initial, query_start_loc=qsl,
+            )  # fmt: skip
+        tau = None if local else compute_log_scaling_tau(positions, 8192, 0.1)
+        out = (
+            l2_clip(q.reshape(T, H, D), QK, EPS, scale=q_scale, output_scale=tau),
+            l2_clip(conv[0].reshape(T, KVH, D), QK, EPS),
+            rms_norm(conv[1].reshape(T, KVH, D), None, EPS),
+            l2_clip(r.reshape(T, H, DR), REL, EPS, scale=r_scale, output_scale=tau),
+        )
+        store_cache(out[1].reshape(T, -1), out[2].reshape(T, -1),
+                    k_pool.view(-1, KVH * D), v_pool.view(-1, KVH * D), loc)  # fmt: skip
+        return out
+
+    def fused(kc, vc, k_pool, v_pool):
+        return attention_prologue_extend(
+            q, k, v, r, H, KVH, DR, kw, vw, kc, vc, meta,
+            (cache_indices, has_initial, qsl), q_scale, r_scale, QK, REL, EPS, EPS,
+            k_dynamic=k_dyn, v_dynamic=v_dyn, positions=positions, tau_floor=8192,
+            tau_alpha=0.1, track=(track_rows, track_mask, track_dst) if track else None,
+            kv_pool=(k_pool, v_pool, loc),
+        )  # fmt: skip
+
+    want_state, got_state = (
+        [c.clone() for c in caches] + [p.clone() for p in pool] for _ in range(2)
+    )
+    want, got = separate(*want_state), fused(*got_state)
+    for a, b in zip(got_state[:2], want_state[:2]):
+        assert torch.equal(a, b)
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a.float(), b.float(), rtol=2**-6, atol=2**-6)
+    real = loc != 0
+    for p, rows in zip(got_state[2:], got[1:3]):
+        assert torch.equal(p[loc[real]], rows[real])
+        assert (p[0] == 7.0).all()
+
+
 @pytest.mark.parametrize("inkling", [True, False])
 @pytest.mark.parametrize(
     "batch,seq,splits,bound",
@@ -541,6 +667,537 @@ def test_verify_indptrs_matches_torch(bs, dtype, window):
     assert lens.dtype == ref_lens.dtype and torch.equal(lens, ref_lens)
     assert start.dtype == ref_start.dtype and torch.equal(start, ref_start)
     assert torch.equal(win, ref_win) and torch.equal(offsets, ref_offsets)
+
+
+@pytest.mark.parametrize("window", [None, 1023])
+def test_rel_extend_int32_indptr_is_bitwise(window):
+    """The extend kernel gives bitwise the same output and LSE from an int32 qo_indptr
+    (the Triton backend's dtype for Inkling2 on ROCm) as from an int64 one."""
+    from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
+
+    prefix, ext = ((0, 300, 0), (2000, 600, 3000))
+    q, k_ext, v_ext, kc, vc, bias, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, window
+    )
+    outs = []
+    for indptr in (qo.long(), qo.int()):
+        o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+        lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+        attention_hip.rel_extend_attention(
+            q, k_ext, v_ext, kc, vc, bias, o, lse, indptr, kvp, kvi, max(ext), D**-0.5,
+            window=-1 if window is None else window, page_size=128,
+        )  # fmt: skip
+        outs.append((o, lse))
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
+
+
+def _is_gfx950():
+    return (
+        torch.cuda.is_available()
+        and "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+    )
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize(
+    "prefix, ext",
+    [
+        ((0, 300, 2000, 5000), (7, 129, 600, 1100)),
+        ((0, 0), (4096, 4096)),
+        ((1029, 5003), (300, 17)),
+    ],
+)
+def test_ua_local_extend_matches_reference(prefix, ext):
+    """The UA-Gluon local fork, its prefix reached through
+    the window rail: o and LSE no farther from float64 than the extend kernel, the gated
+    output gate_sink's of its own o and LSE, run-to-run identical; the sheared producer
+    bitwise equal to the einsum, and the fork over its bias within rounding of the fork's own."""
+    from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+    from sglang.kernels.ops.attention.inkling2_attn import gate_sink
+    from sglang.test.kernels.inkling2_ua_reference import rel_bias_sheared
+
+    window = 1023
+    q, k_ext, v_ext, kc, vc, _, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, window
+    )
+    tokens = q.shape[0]
+    r = torch.randn(tokens, H, 16, device="cuda", dtype=torch.bfloat16)
+    proj = (torch.randn(16, EXT, device="cuda") * 0.5).to(torch.bfloat16)
+    bias = torch.einsum("thd,de->the", r, proj)
+    positions = torch.cat(
+        [torch.arange(p, p + e, device="cuda") for p, e in zip(prefix, ext)]
+    )
+    seq_lens = torch.tensor(seq, device="cuda", dtype=torch.int64)
+    gate = torch.randn(tokens, 3 * H * D, device="cuda", dtype=torch.bfloat16)[
+        :, H * D : 2 * H * D
+    ]
+    sinks = torch.randn(tokens, 2 * H, device="cuda", dtype=torch.bfloat16)[:, :H]
+
+    sheared = rel_bias_sheared(r, proj, positions)
+    col = (positions % 8 + ua.E_PAD - 8)[:, None] - torch.arange(EXT, device="cuda")[
+        None, :
+    ]
+    assert torch.equal(sheared.gather(2, col[:, None, :].expand(tokens, H, EXT)), bias)
+
+    def fork(o=None, lse=None, y=None):
+        return ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
+                                  kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens, r=r,
+                                  proj_t=proj.t().contiguous(), gate=gate, sinks=sinks,
+                                  scale=D**-0.5, window=window, o=o, lse=lse, y=y)  # fmt: skip
+
+    o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+    lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+    y = fork(o, lse)
+    assert torch.equal(fork(), y) and torch.equal(fork(), y)
+    # the producer's bias read from memory: the same attention, accumulated in another order
+    y_sheared = ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
+                                   kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens,
+                                   rel_bias=sheared, gate=gate, sinks=sinks, scale=D**-0.5,
+                                   window=window)  # fmt: skip
+    assert _rel(y_sheared, y) < 4e-3
+    # written into the caller's buffer (a prefill graph's attention output): same bits
+    y_buf = torch.empty_like(y)
+    y_into = fork(y=y_buf)
+    assert y_into.data_ptr() == y_buf.data_ptr() and torch.equal(y_buf, y)
+    o_cur = torch.empty_like(o)
+    lse_cur = torch.empty_like(lse)
+    attention_hip.rel_extend_attention(q, k_ext, v_ext, kc, vc, bias, o_cur, lse_cur, qo, kvp,
+                                       kvi, max(ext), D**-0.5, window=window, page_size=128)  # fmt: skip
+    errs = {"fork": [], "cur": []}
+    for b, (p, e) in enumerate(zip(prefix, ext)):
+        s0 = qo[b].item()
+        want_o, want_lse = _attention_reference(
+            q[s0 : s0 + e], kc[slots[b]], vc[slots[b]], bias[s0 : s0 + e],
+            torch.arange(p, p + e, device="cuda"), window=window,
+        )  # fmt: skip
+        for name, (oo, ll) in (("fork", (o, lse)), ("cur", (o_cur, lse_cur))):
+            errs[name].append((_rel(oo[s0 : s0 + e], want_o),
+                               (ll[s0 : s0 + e].double() - want_lse).abs().max().item()))  # fmt: skip
+    for (fo, fl), (co, cl) in zip(errs["fork"], errs["cur"]):
+        assert fo <= 1.1 * co + 1e-5 and fl <= 1.1 * cl + 1e-6, errs
+    want_y = gate_sink(
+        o.view(tokens, -1), gate, lse, sinks, output_dtype=torch.bfloat16
+    )
+    assert _rel(y, want_y) < 4e-3
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize(
+    "prefix, ext",
+    [
+        ((0, 300, 2000, 5000), (7, 129, 600, 1100)),
+        ((0, 0), (2048, 2048)),
+        ((3000,), (1500,)),
+    ],
+)
+def test_ua_global_extend_matches_reference(prefix, ext):
+    """The UA-Gluon fork on full-attention layers: the full
+    paged pool through a block table, the bias only on near key tiles; o and LSE no farther
+    from float64 than the extend kernel, the gated output gate_sink's, run-to-run identical."""
+    from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+    from sglang.kernels.ops.attention.inkling2_attn import gate_sink
+
+    q, k_ext, v_ext, kc, vc, _, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, None
+    )
+    tokens = q.shape[0]
+    r = torch.randn(tokens, H, 16, device="cuda", dtype=torch.bfloat16)
+    proj = (torch.randn(16, EXT, device="cuda") * 0.5).to(torch.bfloat16)
+    bias = torch.einsum("thd,de->the", r, proj)
+    gate = torch.randn(tokens, 3 * H * D, device="cuda", dtype=torch.bfloat16)[
+        :, H * D : 2 * H * D
+    ]
+    sinks = torch.randn(tokens, 2 * H, device="cuda", dtype=torch.bfloat16)[:, :H]
+    pages = max(-(-s // 128) for s in seq)
+    block_table = torch.zeros(len(seq), pages + 2, device="cuda", dtype=torch.int32)
+    for b, sl in enumerate(slots):
+        pg = sl[::128] // 128
+        block_table[b, : pg.numel()] = pg.int()
+
+    def fork(o=None, lse=None):
+        return ua.ua_global_extend(q=q, k_pool=kc, v_pool=vc, block_table=block_table, qo_indptr=qo,
+                                   seq_lens=torch.tensor(seq, device="cuda"), r=r, proj_t=proj.t().contiguous(),
+                                   gate=gate, sinks=sinks, scale=D**-0.5, o=o, lse=lse)  # fmt: skip
+
+    o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+    lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+    y = fork(o, lse)
+    assert torch.equal(fork(), y) and torch.equal(fork(), y)
+    o_cur = torch.empty_like(o)
+    lse_cur = torch.empty_like(lse)
+    attention_hip.rel_extend_attention(q, k_ext, v_ext, kc, vc, bias, o_cur, lse_cur, qo, kvp, kvi,
+                                       max(ext), D**-0.5, window=-1, page_size=128)  # fmt: skip
+    for b, (p, e) in enumerate(zip(prefix, ext)):
+        s0 = qo[b].item()
+        want_o, want_lse = _attention_reference(
+            q[s0 : s0 + e], kc[slots[b]], vc[slots[b]], bias[s0 : s0 + e],
+            torch.arange(p, p + e, device="cuda"),
+        )  # fmt: skip
+        errs = [
+            (
+                _rel(oo[s0 : s0 + e], want_o),
+                (ll[s0 : s0 + e].double() - want_lse).abs().max().item(),
+            )
+            for oo, ll in ((o, lse), (o_cur, lse_cur))
+        ]
+        (fo, fl), (co, cl) = errs
+        assert fo <= 1.1 * co + 1e-5 and fl <= 1.1 * cl + 1e-6, errs
+    want_y = gate_sink(
+        o.view(tokens, -1), gate, lse, sinks, output_dtype=torch.bfloat16
+    )
+    assert _rel(y, want_y) < 4e-3
+
+
+def _ua_problem(prefix, ext, window):
+    """A UA prefill's inputs over _paged_problem: r, the transposed projection, gate, sinks and
+    the global layers' block table."""
+    q, k_ext, v_ext, kc, vc, _, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, window
+    )
+    tokens = q.shape[0]
+    r = torch.randn(tokens, H, 16, device="cuda", dtype=torch.bfloat16)
+    proj_t = (torch.randn(EXT, 16, device="cuda") * 0.5).to(torch.bfloat16)
+    gate = torch.randn(tokens, H * D, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.randn(tokens, H, device="cuda", dtype=torch.bfloat16)
+    pages = max(-(-s // 128) for s in seq)
+    block_table = torch.zeros(len(seq), pages + 2, device="cuda", dtype=torch.int32)
+    for b, sl in enumerate(slots):
+        pg = sl[::128] // 128
+        block_table[b, : pg.numel()] = pg.int()
+    seq_lens = torch.tensor(seq, device="cuda", dtype=torch.int64)
+    return (
+        q,
+        k_ext,
+        v_ext,
+        kc,
+        vc,
+        qo,
+        kvp,
+        kvi,
+        seq_lens,
+        r,
+        proj_t,
+        gate,
+        sinks,
+        block_table,
+    )
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize(
+    "prefix, ext, pad", [((0, 300, 2000), (7, 129, 600), 37), ((1500,), (300,), 12)]
+)
+def test_ua_padded_request_slots(prefix, ext, pad, local):
+    """A full-graph prefill replays the UA fork on a bucket: padded token rows and empty request
+    slots (no queries, no keys, seq_len 0) leave the real rows' gated output bitwise unchanged,
+    and the padded rows come back zero even from a buffer holding NaN (stale graph-pool memory)."""
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+
+    slots = 16
+    window = 1023 if local else None
+    (q, k_ext, v_ext, kc, vc, qo, kvp, kvi, seq_lens, r, proj_t, gate, sinks,
+     block_table) = _ua_problem(prefix, ext, window)  # fmt: skip
+
+    def run(q, k, v, r, gate, sinks, qo, kvp, seq_lens, block_table, y=None):
+        common = dict(q=q, qo_indptr=qo, seq_lens=seq_lens, r=r, proj_t=proj_t, gate=gate,
+                      sinks=sinks, scale=D**-0.5, y=y)  # fmt: skip
+        if local:
+            return ua.ua_local_extend(k=k, v=v, k_pool=kc, v_pool=vc, kv_indptr=kvp,
+                                      kv_indices=kvi, window=window, **common)  # fmt: skip
+        return ua.ua_global_extend(
+            k_pool=kc, v_pool=vc, block_table=block_table, **common
+        )
+
+    rows = q.shape[0]
+    y = run(q, k_ext, v_ext, r, gate, sinks, qo, kvp, seq_lens, block_table)
+    padded = lambda t: torch.cat([t, torch.randn_like(t[:pad])])  # noqa: E731
+    empty = (
+        lambda t, fill: torch.cat(  # noqa: E731
+            [
+                t,
+                torch.full(
+                    (slots - len(ext), *t.shape[1:]),
+                    fill,
+                    dtype=t.dtype,
+                    device=t.device,
+                ),
+            ]
+        )
+    )
+    stale = torch.full((rows + pad, H * D), float("nan"), device="cuda", dtype=y.dtype)
+    y_padded = run(
+        padded(q), padded(k_ext), padded(v_ext), padded(r), padded(gate), padded(sinks),
+        empty(qo, qo[-1].item()), empty(kvp, kvp[-1].item()), empty(seq_lens, 0),
+        empty(block_table, 0), y=stale,
+    )  # fmt: skip
+    assert torch.equal(y_padded[:rows], y)
+    assert torch.equal(y_padded[rows:], torch.zeros_like(y_padded[rows:]))
+
+
+def _ua_backend(**values):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        page_size=values.pop("page_size"),
+        enable_deterministic=values.pop("enable_deterministic"),
+        forward_metadata=SimpleNamespace(max_extend_len=values.pop("max_extend_len")),
+        runner_ids=SimpleNamespace(is_translating=values.pop("is_translating")),
+        token_to_kv_pool=SimpleNamespace(dtype=values.pop("kv_dtype")),
+    )
+
+
+@pytest.mark.parametrize(
+    "change, takes",
+    [
+        ({}, True),
+        ({"mode": "MIXED"}, True),
+        ({"is_local": False}, True),
+        # Inkling-2-Small's config: sliding_window_size 1024, a 1023-key window
+        ({"sliding_window_size": 512}, True),
+        ({"gfx95": False}, False),
+        ({"mode": "DECODE"}, False),
+        ({"mode": "TARGET_VERIFY"}, False),
+        ({"mode": "DRAFT_EXTEND_V2"}, False),
+        # the window staging rows are one KV head wide: more crashed the first long prefill
+        ({"num_tp_kv_heads": 2, "num_tp_heads": 12}, False),
+        ({"num_tp_heads": 8}, False),
+        ({"head_dim": 64}, False),
+        ({"d_rel": 8}, False),
+        ({"sliding_window_size": 1025}, False),
+        ({"is_local": False, "page_size": 64}, False),
+        ({"kv_dtype": torch.float8_e4m3fn}, False),
+        ({"ua_proj_t": None}, False),
+        ({"max_extend_len": 16}, False),
+        ({"enable_deterministic": True}, False),
+        # the global block table reads req_to_token, untranslated under unified memory
+        ({"is_translating": True}, False),
+        ({"available": False}, False),
+    ],
+)
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
+    """A layer's prefill takes the UA fork only on gfx950, for plain or mixed extends past the
+    verify kernel's limit, after loading, outside deterministic mode and id translation, at the
+    geometry it is tested at (one KV head and 6 query heads per rank, head dim 128, d_rel 16, a
+    bf16 KV cache, a window of at most 1023 keys behind the query, which a config
+    sliding_window_size of 1024 gives, 128-token pages on global layers), and when its kernel
+    imports; also through a hybrid backend's full-attention backend."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention import triton_backend_hip
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.inkling_common import inkling2_attn_hip
+
+    values = dict(is_local=True, num_tp_heads=6, num_tp_kv_heads=1, head_dim=128, d_rel=16,
+                  sliding_window_size=1024, ua_proj_t=torch.empty(0), page_size=128,
+                  kv_dtype=torch.bfloat16, max_extend_len=4096, enable_deterministic=False,
+                  is_translating=False, gfx95=True, available=True, mode="EXTEND")  # fmt: skip
+    values.update(change)
+    mode = getattr(ForwardMode, values.pop("mode"))
+    monkeypatch.setattr(inkling2_attn_hip, "_IS_GFX95", values.pop("gfx95"))
+    available = values.pop("available")
+    monkeypatch.setattr(triton_backend_hip, "ua_available", lambda: available)
+    backend = _ua_backend(
+        **{k: values.pop(k) for k in ("page_size", "kv_dtype", "max_extend_len",
+                                      "enable_deterministic", "is_translating")}
+    )  # fmt: skip
+    if hybrid:
+        wrapper = object.__new__(HybridLinearAttnBackend)
+        wrapper.full_attn_backend = backend
+        backend = wrapper
+    monkeypatch.setattr(inkling2_attn_hip, "get_attn_backend", lambda: backend)
+    sliding_window_size = values.pop("sliding_window_size")
+    # as Inkling2Attention builds it: the window excludes the query's own key
+    attn = RadixAttention(
+        values["num_tp_heads"], values["head_dim"], 1.0, values["num_tp_kv_heads"], 0,
+        sliding_window_size=sliding_window_size - 1 if values["is_local"] else -1,
+    )  # fmt: skip
+    attention = SimpleNamespace(**values)
+    assert inkling2_attn_hip.takes_ua(attention, attn, mode) is takes
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA projection is filled on gfx950")
+def test_prepare_loop_refills_ua_proj_t_in_place():
+    """A weight reload copies into the projection's storage without rebinding it; prepare_loop
+    then refreshes the transposed projection the UA fork reads in place, so a captured graph's
+    pointer sees the new weights instead of a stale transpose. A direct weight update, which
+    skips prepare_loop, is refused once the transpose exists."""
+    from types import SimpleNamespace
+
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _direct_weight_update_error,
+    )
+    from sglang.srt.models.inkling2 import Inkling2CausalLLM
+
+    proj = torch.nn.Parameter(torch.randn(16, EXT, device="cuda").bfloat16())
+    attn = torch.nn.Module()
+    attn.rel_logits_proj = SimpleNamespace(proj=proj)
+    attn.ua_proj_t = None
+    attn._direct_weight_update_error = None
+    layer = torch.nn.Module()
+    layer.attn = attn
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([layer])
+    model.config = SimpleNamespace(loop_config=None)
+    assert _direct_weight_update_error(model) is None
+    Inkling2CausalLLM.prepare_loop(model)
+    first = attn.ua_proj_t
+    assert first.is_contiguous() and torch.equal(first, proj.data.t())
+    assert "load_format='direct'" in _direct_weight_update_error(model)
+    proj.data.copy_(torch.randn_like(proj.data))
+    Inkling2CausalLLM.prepare_loop(model)
+    assert attn.ua_proj_t.data_ptr() == first.data_ptr()
+    assert torch.equal(attn.ua_proj_t, proj.data.t())
+
+
+def _fp32_out_layer():
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    return RadixAttention(num_heads=H, head_dim=D, scaling=D**-0.5, num_kv_heads=HKV,
+                          layer_id=0, out_dtype=torch.float32)  # fmt: skip
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_prefill_graph_attention_buffer_follows_q_when_gated(monkeypatch, gated):
+    """A gated (gate_sink) attention returns its output in q's dtype, so RadixAttention's
+    eager prefill-graph region allocates its buffer in q's dtype even where the layer
+    declares an FP32 out_dtype; without the gate, out_dtype wins."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers import radix_attention
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    for name in ("is_in_prefill_graph_scope", "is_in_breakable_cuda_graph"):
+        monkeypatch.setattr(radix_attention, name, lambda: True)
+    monkeypatch.setattr(radix_attention, "is_in_full_prefill_graph", lambda: False)
+    seen = {}
+
+    def eager(self, q, k, v, output, *args, **kwargs):
+        seen["dtype"] = output.dtype
+
+    monkeypatch.setattr(radix_attention.RadixAttention, "_eager_attention", eager)
+    layer = _fp32_out_layer()
+    q = torch.zeros(4, H, D, device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros(4, HKV, D, device="cuda", dtype=torch.bfloat16)
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, mha_return_lse=False)
+    extra = {"gate_sink": (None, None)} if gated else {}
+    layer.forward(q, kv, kv, batch, **extra)
+    assert seen["dtype"] == (torch.bfloat16 if gated else torch.float32)
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_padded_rows_attention_buffer_follows_q_when_gated(monkeypatch, gated):
+    """On a padded batch's real rows, the output buffer handed to the backend follows q's
+    dtype for a gated attention and the layer's FP32 out_dtype otherwise."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention import graph_utils
+
+    seen = {}
+
+    class Backend:
+        def forward(self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs):
+            seen["dtype"] = forward_batch._attn_output.dtype
+            return forward_batch._attn_output
+
+    monkeypatch.setattr(graph_utils, "get_attn_backend", lambda: Backend())
+    layer = _fp32_out_layer()
+    q = torch.zeros(6, H, D, device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros(6, HKV, D, device="cuda", dtype=torch.bfloat16)
+    batch = SimpleNamespace(mha_return_lse=False, _attn_output=None,
+                            out_cache_loc=torch.zeros(6, dtype=torch.int64, device="cuda"),
+                            positions=None)  # fmt: skip
+    extra = {"gate_sink": (None, None)} if gated else {}
+    graph_utils._attention_on_real_rows(layer, 4, q, kv, kv, batch, True, **extra)
+    assert seen["dtype"] == (torch.bfloat16 if gated else torch.float32)
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize("local", [True, False])
+def test_forward_ua_builds_inputs_from_the_backend(local):
+    """The backend's UA call: the global layers' block table from req_to_token at the batch's
+    request pool slots (in any order), the local layers' window rail from kv_indptr and
+    kv_indices; the result is bitwise the launcher's on hand-built inputs."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+    from sglang.srt.layers.attention import triton_backend_hip
+
+    prefix, ext = (300, 2000, 0), (129, 600, 700)
+    window = 1023 if local else None
+    (q, k_ext, v_ext, kc, vc, qo, kvp, kvi, seq_lens, r, proj_t, gate, sinks,
+     block_table) = _ua_problem(prefix, ext, window)  # fmt: skip
+    _, _, _, _, _, _, _, _, _, slots, seq = _paged_problem(prefix, ext, window)
+    pool_slots = torch.tensor([5, 1, 3], device="cuda")
+    req_to_token = torch.zeros(8, 4096, dtype=torch.int64, device="cuda")
+    for b, sl in enumerate(slots):
+        req_to_token[pool_slots[b], : sl.numel()] = sl
+    kv_layer = SimpleNamespace(key=lambda: kc, value=lambda: vc)
+    backend = SimpleNamespace(
+        kv_layers=SimpleNamespace(read=lambda layer_id: kv_layer),
+        forward_metadata=SimpleNamespace(qo_indptr=qo),
+        page_size=128,
+        req_to_token=req_to_token,
+    )
+    layer = SimpleNamespace(layer_id=0, tp_q_head_num=H, tp_k_head_num=HKV,
+                            tp_v_head_num=HKV, qk_head_dim=D, v_head_dim=D, scaling=D**-0.5)  # fmt: skip
+    batch = SimpleNamespace(req_pool_indices=pool_slots, seq_lens=seq_lens)
+    got = triton_backend_hip._forward_ua(
+        backend=backend, q=q, k=k_ext, v=v_ext, layer=layer, kv_indptr=kvp,
+        kv_indices=kvi, window=window if local else -1, causal=True, r=r, proj_t=proj_t,
+        gate_sink=(gate, sinks), forward_batch=batch, o=None,
+    )  # fmt: skip
+    common = dict(q=q, qo_indptr=qo, seq_lens=seq_lens, r=r, proj_t=proj_t, gate=gate,
+                  sinks=sinks, scale=D**-0.5)  # fmt: skip
+    if local:
+        want = ua.ua_local_extend(k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, kv_indptr=kvp,
+                                  kv_indices=kvi, window=window, **common)  # fmt: skip
+    else:
+        want = ua.ua_global_extend(
+            k_pool=kc, v_pool=vc, block_table=block_table, **common
+        )
+    assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+def test_ua_local_extend_ignores_rail_keys_beyond_the_window():
+    """The backend's window rail for an extend holds window + 1 keys, the oldest of which no
+    query attends to and the window sub-pool may already have released (its id then reads back
+    as the -1 tombstone). The local fork must not read it: same output as the window-long rail,
+    and the staging path's staged lengths without it."""
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+
+    window = 1023
+    prefix, ext = (2047, 5000, 1500), (300, 129, 7)
+    (q, k_ext, v_ext, kc, vc, qo, kvp, kvi, seq_lens, r, proj_t, gate, sinks,
+     _) = _ua_problem(prefix, ext, window)  # fmt: skip
+    _, _, _, _, _, _, _, _, _, slots, _ = _paged_problem(prefix, ext, window)
+    # the backend's rail: window + 1 keys, the oldest released (-1)
+    long_kvp = torch.tensor([0, *torch.tensor([window + 1] * len(prefix)).cumsum(0).tolist()],
+                            device="cuda", dtype=torch.int32)  # fmt: skip
+    long_kvi = torch.cat([
+        torch.cat([torch.full((1,), -1, device="cuda"), sl[p - window : p]])
+        for sl, p in zip(slots, prefix)
+    ]).long()  # fmt: skip
+    common = dict(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo, seq_lens=seq_lens,
+                  r=r, proj_t=proj_t, gate=gate, sinks=sinks, scale=D**-0.5, window=window)  # fmt: skip
+    want = ua.ua_local_extend(kv_indptr=kvp, kv_indices=kvi, **common)
+    got = ua.ua_local_extend(kv_indptr=long_kvp, kv_indices=long_kvi, **common)
+    assert torch.equal(got, want)
+    # the staging launch also zeroes the output's padded rows, so it takes the output
+    y = torch.empty(q.shape[0], H * D, device="cuda", dtype=q.dtype)
+    _, _, _, staged = ua._stage_window_kv(k_ext, v_ext, kc, vc, qo, long_kvp, long_kvi,
+                                         seq_lens, window, y, None, None)  # fmt: skip
+    _, _, _, want_staged = ua._stage_window_kv(k_ext, v_ext, kc, vc, qo, kvp, kvi, seq_lens,
+                                               window, y, None, None)  # fmt: skip
+    assert torch.equal(staged, want_staged)
 
 
 if __name__ == "__main__":
