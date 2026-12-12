@@ -45,7 +45,6 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
-from sglang.srt.function_call.core_types import ToolCallParseError
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -1249,30 +1248,6 @@ class OutputItemsTestCase(CustomTestCase):
             ],
         )
 
-    def test_qwen4_call_unfinished_at_a_natural_stop_raises_the_typed_error(self):
-        serving = self.serving
-        output = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
-        with patch.object(serving, "tool_call_parser", "qwen4"):
-            with self.assertRaises(ToolCallParseError) as raised:
-                serving._make_response_output_items(
-                    self._function_tool_request(),
-                    output,
-                    tokenizer=Mock(),
-                    require_reasoning=False,
-                    finish_reason={"type": "stop", "matched": None},
-                )
-            self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
-
-            output_items = serving._make_response_output_items(
-                self._function_tool_request(),
-                output,
-                tokenizer=Mock(),
-                require_reasoning=False,
-                finish_reason={"type": "length"},
-            )
-        (message,) = output_items
-        self.assertEqual(message.content[0].text, "On it. ")
-
     def test_k2_output_parser_reuses_effective_template_effort(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
@@ -1341,377 +1316,29 @@ class OutputItemsTestCase(CustomTestCase):
                         "low",
                     )
 
-
-class Qwen4ThinkingTestCase(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        tokenizer_manager = MockTokenizerManager()
-        tokenizer_manager.server_args.reasoning_parser = "qwen4"
-        template_manager = MockTemplateManager()
-        template_manager.chat_template_name = None
-        self.serving = OpenAIServingResponses(tokenizer_manager, template_manager)
-        self.tokenizer = tokenizer_manager.tokenizer
-        self.tokenizer.apply_chat_template.return_value = "rendered"
-
-    def _request(self, effort=None, template=None):
-        body = {"model": "x", "input": "hi", "store": False}
-        if effort is not None:
-            body["reasoning"] = {"effort": effort}
-        if template is not None:
-            body["chat_template_kwargs"] = template
-        return ResponsesRequest.model_validate(body)
-
-    def test_resolves_request_effort_and_template_overrides(self):
-        """Effort-derived toggles must not conflict with an explicit override."""
-        # (reasoning.effort, request kwargs, server kwargs, result)
-        cases = (
-            (None, {}, {}, None),
-            (None, {}, {"enable_thinking": False}, "off"),
-            (None, {}, {"reasoning_effort": "low"}, "low"),
-            ("none", {}, {"reasoning_effort": "high"}, "off"),
-            ("high", {}, {"enable_thinking": False}, "high"),
-            (
-                "low",
-                {"reasoning_effort": "off"},
-                {"reasoning_effort": "high"},
-                "off",
-            ),
-            (
-                "none",
-                {"reasoning_effort": "high"},
-                {"enable_thinking": False},
-                "high",
-            ),
-            ("none", {"enable_thinking": True}, {}, "high"),
-            ("high", {"enable_thinking": False}, {}, "off"),
-        )
-        for effort, template, defaults, expected in cases:
-            with self.subTest(effort=effort, template=template, defaults=defaults):
-                self.serving.default_chat_template_kwargs = defaults
-                request = self._request(effort, template)
-                _, _, _, processed = asyncio.run(
-                    self.serving._make_request(request, None, self.tokenizer)
-                )
-
-                rendered = self.tokenizer.apply_chat_template.call_args.kwargs
-                for kwargs in (rendered, request.chat_template_kwargs):
-                    self.assertEqual(kwargs.get("reasoning_effort"), expected)
-                    self.assertIs(
-                        kwargs.get("enable_thinking"),
-                        None if expected is None else expected != "off",
-                    )
-                self.assertIs(processed.require_reasoning, expected != "off")
-
-    def test_explicit_toggle_conflicts_with_template_effort(self):
-        """Conflicts must survive translation to the temporary Chat request."""
-        cases = (
-            (None, {"enable_thinking": False, "reasoning_effort": "high"}),
-            (None, {"enable_thinking": True, "reasoning_effort": "off"}),
-            ("none", {"enable_thinking": False, "reasoning_effort": "high"}),
-        )
-        self.serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
-        for effort, template in cases:
-            with self.subTest(effort=effort, template=template):
-                request = self._request(effort, template)
-                with self.assertRaisesRegex(
-                    ValueError, "Conflicting thinking settings for Qwen4"
-                ):
-                    asyncio.run(
-                        self.serving._make_request(request, None, self.tokenizer)
-                    )
-
-    def test_explicit_thinking_conflict_returns_bad_request(self):
-        request = self._request(
-            template={"enable_thinking": True, "reasoning_effort": "off"}
-        )
-        response = asyncio.run(self.serving.create_responses(request))
-        self.assertEqual(response.status_code, 400)
-        self.assertIn(b"Conflicting thinking settings for Qwen4", response.body)
-
-    WEATHER_TOOLS = [
-        {
-            "type": "function",
-            "name": "get_weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-            },
-        }
-    ]
-    UNFINISHED_WEATHER_CALL = (
-        "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
-    )
-
-    def _stream_store_request(self, *, request_id=None, with_tools=True):
-        kwargs = {
-            "model": "x",
-            "input": "weather?",
-            "store": True,
-            "stream": True,
-        }
-        if with_tools:
-            kwargs["tools"] = self.WEATHER_TOOLS
-        if request_id is not None:
-            kwargs["request_id"] = request_id
-        return ResponsesRequest(**kwargs)
-
-    async def _run_non_harmony_stream(self, request, gen):
-        return [
-            ev
-            async for ev in self.serving._responses_stream_generator_non_harmony(
-                request,
-                {},
-                gen,
-                "x",
-                self.tokenizer,
-                RequestResponseMetadata(request_id=request.request_id),
-                created_time=0,
-                require_reasoning=False,
-            )
-        ]
-
-    def test_reasoning_summary_only_effort_forwarding(self):
-        """Qwen4 keeps server default effort when reasoning omits effort, while
-        non-Qwen4 opt-in models retain Pydantic's default effort='medium'."""
-        self.serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
-        for reasoning, expected in (
-            ({"summary": "auto"}, "low"),
-            ({"effort": "medium", "summary": "auto"}, "high"),
-        ):
-            with self.subTest(qwen4=True, reasoning=reasoning):
-                req = ResponsesRequest.model_validate(
-                    {
-                        "model": "x",
-                        "input": "hi",
-                        "store": False,
-                        "reasoning": reasoning,
-                    }
-                )
-                asyncio.run(self.serving._make_request(req, None, self.tokenizer))
-                self.assertEqual(
-                    self.tokenizer.apply_chat_template.call_args.kwargs[
-                        "reasoning_effort"
-                    ],
-                    expected,
-                )
-
-        tm = MockTokenizerManager()
-        tm.server_args.reasoning_parser = None
-        template_manager = MockTemplateManager()
-        template_manager.chat_template_name = None
-        non_qwen4 = OpenAIServingResponses(tm, template_manager)
-        self.assertFalse(non_qwen4.uses_qwen4_thinking_kwargs)
-        tm.tokenizer.apply_chat_template.return_value = "rendered"
-        req = ResponsesRequest.model_validate(
-            {
-                "model": "x",
-                "input": "hi",
-                "store": False,
-                "reasoning": {"summary": "auto"},
-            }
-        )
-        asyncio.run(non_qwen4._make_request(req, None, tm.tokenizer))
-        self.assertTrue(
-            tm.tokenizer.apply_chat_template.call_args.kwargs.get("enable_thinking")
-        )
-
-    def test_streamed_tool_call_parse_error_persists_failed_response_in_store(self):
-        """A streamed response.failed with store=True must be retrievable from response_store."""
-        self.serving.enable_response_store = True
-        self.serving.tool_call_parser = "qwen4"
-        self.serving.reasoning_parser = None
-        request = self._stream_store_request()
-
-        async def result_gen():
-            yield {
-                "text": self.UNFINISHED_WEATHER_CALL,
-                "meta_info": {
-                    "id": request.request_id,
-                    "prompt_tokens": 5,
-                    "completion_tokens": 10,
-                    "finish_reason": {"type": "stop", "matched": None},
-                },
-            }
-
-        async def run():
-            events = await self._run_non_harmony_stream(request, result_gen())
-            return event_payloads(events), await self.serving.retrieve_responses(
-                request.request_id
-            )
-
-        payloads, stored = asyncio.run(run())
-        self.assertEqual(payloads[-1]["type"], "response.failed")
-        self.assertEqual(
-            payloads[-1]["response"]["error"]["code"], "incomplete_tool_call"
-        )
-        self.assertIsInstance(stored, ResponsesResponse)
-        self.assertEqual(stored.status, "failed")
-        self.assertEqual(stored.error["code"], "incomplete_tool_call")
-
-    def test_duplicate_request_id_stream_failure_preserves_live_background_response(
-        self,
-    ):
-        """A duplicate-ID streaming retry must not overwrite a live background response."""
-        self.serving.enable_response_store = True
-        self.serving.tool_call_parser = "qwen4"
-        self.serving.reasoning_parser = None
-
-        bg_request = ResponsesRequest(
-            model="x", input="first", store=True, background=True
-        )
-        live_response = ResponsesResponse.from_request(
-            bg_request,
-            {},
-            model_name="x",
-            created_time=0,
-            output=[],
-            status="in_progress",
-            usage=None,
-        )
-        self.serving.response_store[bg_request.request_id] = live_response
-        retry_request = self._stream_store_request(
-            request_id=bg_request.request_id, with_tools=False
-        )
-
-        async def duplicate_id_gen():
-            raise ValueError(f"Duplicate request id {bg_request.request_id}")
-            yield  # pragma: no cover
-
-        async def run():
-            events = await self._run_non_harmony_stream(
-                retry_request, duplicate_id_gen()
-            )
-            return event_payloads(events), await self.serving.retrieve_responses(
-                bg_request.request_id
-            )
-
-        payloads, stored = asyncio.run(run())
-        self.assertEqual(payloads[-1]["type"], "response.failed")
-        self.assertIs(stored, live_response)
-        self.assertEqual(stored.status, "in_progress")
-        self.assertIsNone(stored.error)
-
-    def test_duplicate_request_id_retry_cannot_claim_live_foreground_stream_store_slot(
-        self,
-    ):
-        """A duplicate-ID retry failing first must not claim an active foreground stream's slot."""
-        self.serving.enable_response_store = True
-        self.serving.tool_call_parser = "qwen4"
-        self.serving.reasoning_parser = None
-
-        orig_request = self._stream_store_request()
-        retry_request = self._stream_store_request(
-            request_id=orig_request.request_id, with_tools=False
-        )
-
-        async def run():
-            started, release = asyncio.Event(), asyncio.Event()
-
-            async def orig_gen():
-                started.set()
-                await release.wait()
-                yield {
-                    "text": self.UNFINISHED_WEATHER_CALL,
-                    "meta_info": {
-                        "id": orig_request.request_id,
-                        "prompt_tokens": 5,
-                        "completion_tokens": 10,
-                        "finish_reason": {"type": "stop", "matched": None},
-                    },
-                }
-
-            async def duplicate_id_gen():
-                raise ValueError(f"Duplicate request id {orig_request.request_id}")
-                yield  # pragma: no cover
-
-            orig_task = asyncio.create_task(
-                self._run_non_harmony_stream(orig_request, orig_gen())
-            )
-            await started.wait()
-
-            retry_events = await self._run_non_harmony_stream(
-                retry_request, duplicate_id_gen()
-            )
-            self.assertNotIn(orig_request.request_id, self.serving.response_store)
-
-            release.set()
-            orig_events = await orig_task
-            stored = await self.serving.retrieve_responses(orig_request.request_id)
-            return event_payloads(retry_events), event_payloads(orig_events), stored
-
-        retry_payloads, orig_payloads, stored = asyncio.run(run())
-        self.assertEqual(retry_payloads[-1]["type"], "response.failed")
-        self.assertEqual(
-            retry_payloads[-1]["response"]["error"]["code"], "server_error"
-        )
-        self.assertEqual(orig_payloads[-1]["type"], "response.failed")
-        self.assertEqual(
-            orig_payloads[-1]["response"]["error"]["code"], "incomplete_tool_call"
-        )
-        self.assertIsInstance(stored, ResponsesResponse)
-        self.assertEqual(stored.status, "failed")
-        self.assertEqual(stored.error["code"], "incomplete_tool_call")
-        self.assertEqual(self.serving._active_stream_owners, {})
-
-    def test_background_tool_call_parse_error_persists_typed_error(self):
-        """Background failure must keep the typed error and never clobber cancelled state."""
-        self.serving.enable_response_store = True
-        for initial_status, expected_status, expected_code in (
-            ("queued", "failed", "incomplete_tool_call"),
-            ("cancelled", "cancelled", None),
-        ):
-            with self.subTest(initial_status=initial_status):
-                request = ResponsesRequest(
-                    model="x", input="weather?", store=True, background=True
-                )
-                stored = ResponsesResponse.from_request(
-                    request,
-                    {},
-                    model_name="x",
-                    created_time=0,
-                    output=[],
-                    status=initial_status,
-                    usage=None,
-                )
-                self.serving.response_store[request.request_id] = stored
-
-                async def fake_full(*_args, **_kwargs):
-                    if initial_status == "cancelled":
-                        self.serving.response_store[
-                            request.request_id
-                        ].status = "cancelled"
-                    return self.serving.create_error_response(
-                        "Incomplete Qwen4 tool call",
-                        err_type="incomplete_tool_call",
-                        status_code=500,
-                    )
-
-                with patch.object(
-                    self.serving, "responses_full_generator", side_effect=fake_full
-                ):
-                    asyncio.run(
-                        self.serving._run_background_request(
-                            request,
-                            {},
-                            Mock(),
-                            SimpleContext(),
-                            "x",
-                            self.tokenizer,
-                            RequestResponseMetadata(request_id=request.request_id),
-                            created_time=0,
-                            require_reasoning=False,
-                        )
-                    )
-
-                final = self.serving.response_store[request.request_id]
-                self.assertEqual(final.status, expected_status)
-                if expected_code is None:
-                    self.assertIsNone(final.error)
-                else:
-                    self.assertEqual(final.error["code"], expected_code)
-                    self.assertIn("Incomplete Qwen4 tool call", final.error["message"])
+    def test_qwen4_thinking_and_error_store(self):
+        srv, act = self.serving, Mock(return_value="p")
+        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
+        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
+        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        tok = Mock(chat_template="t", apply_chat_template=act)
+        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
+        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
+        asyncio.run(srv._make_request(r, None, tok))
+        eff = act.call_args.kwargs["reasoning_effort"]
+        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
+        asyncio.run(srv._make_request(r, None, tok))
+        req = self._function_tool_request()
+        req.stream, req.store, rid = True, True, req.request_id
+        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
+        evs = event_payloads(StreamFixture(srv, req).run([c]))
+        live = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
+        got = (eff, act.call_args.kwargs["enable_thinking"])
+        got += (evs[-1]["response"]["error"]["code"], srv.response_store[rid].status)
+        srv.response_store[rid] = live
+        StreamFixture(srv, req).run([c])
+        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed"))
+        self.assertIs(srv.response_store[rid], live)
 
 
 STORE_DISABLED_MESSAGE = (

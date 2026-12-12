@@ -431,14 +431,18 @@ _QWEN4_REASONING_EFFORTS = {
 
 
 def _qwen4_reasoning_effort(effort) -> str:
-    if isinstance(effort, str) and effort.lower() in _QWEN4_REASONING_EFFORTS:
-        return _QWEN4_REASONING_EFFORTS[effort.lower()]
-    # Numbers share the range of the top-level reasoning_effort field.
-    if isinstance(effort, (int, float)) and not isinstance(effort, bool):
-        if 0 <= effort <= 0.99:
-            if effort == 0:
-                return "off"
-            return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
+    if isinstance(effort, str) and (
+        mapped := _QWEN4_REASONING_EFFORTS.get(effort.lower())
+    ):
+        return mapped
+    if (
+        isinstance(effort, (int, float))
+        and not isinstance(effort, bool)
+        and 0 <= effort <= 0.99
+    ):
+        if effort == 0:
+            return "off"
+        return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
     raise ValueError(
         f"Unsupported reasoning_effort {effort!r} for Qwen4; expected one of "
         f"{sorted(_QWEN4_REASONING_EFFORTS)} or a number in [0, 0.99]"
@@ -446,8 +450,6 @@ def _qwen4_reasoning_effort(effort) -> str:
 
 
 def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | None]:
-    """The thinking toggle and Qwen4 effort in a set of template kwargs, rejecting
-    the pairs the Qwen4 encoder rejects."""
     enable = template_kwargs.get("enable_thinking")
     if enable is not None and not isinstance(enable, bool):
         raise ValueError(
@@ -468,13 +470,7 @@ def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | No
 def _normalize_qwen4_request(
     request: ChatCompletionRequest, default_template_kwargs: dict
 ) -> None:
-    """Resolve the request's thinking inputs into Qwen4's two template kwargs.
-
-    The template toggle takes precedence over thinking.type. A template effort
-    wins over the request's effort tier and must agree with the chosen toggle.
-    Without a template effort, an explicit toggle outranks the request's
-    effort tier. Server defaults fill in the remaining settings.
-    """
+    """Resolve thinking inputs into Qwen4's template kwargs; explicit kwargs win over defaults."""
     kwargs = dict(request.chat_template_kwargs or {})
     if request._enable_thinking_from_effort:
         kwargs.pop("enable_thinking", None)
@@ -487,14 +483,14 @@ def _normalize_qwen4_request(
         elif enable is True and effort == "off":
             effort = None
     if effort is None:
-        default_enable, default_effort = _qwen4_thinking_kwargs(default_template_kwargs)
-        if default_effort is None and default_enable is False:
-            default_effort = "off"
-        if enable is None:
-            effort = default_effort
-        else:
-            # Thinking is on with no tier named; "high" is the encoder's default.
-            effort = default_effort if default_effort not in (None, "off") else "high"
+        def_enable, def_effort = _qwen4_thinking_kwargs(default_template_kwargs)
+        if def_effort is None and def_enable is False:
+            def_effort = "off"
+        effort = (
+            def_effort
+            if enable is None
+            else (def_effort if def_effort not in (None, "off") else "high")
+        )
     if effort is not None:
         kwargs["reasoning_effort"] = effort
         kwargs["enable_thinking"] = effort != "off"
@@ -505,44 +501,13 @@ def _normalize_qwen4_request(
     request._enable_thinking_from_effort = False
 
 
-def _is_qwen4_effort_off(effort: Any) -> bool:
-    return (isinstance(effort, str) and effort.lower() in ("off", "none")) or (
-        isinstance(effort, (int, float))
-        and not isinstance(effort, bool)
-        and effort == 0
-    )
-
-
-def _find_token_subsequence(seq: list[int], sub: list[int], start: int = 0) -> int:
-    first, sub_len = sub[0], len(sub)
-    if sub_len == 1:
-        try:
-            return seq.index(first, start)
-        except ValueError:
-            return -1
-    for idx in range(start, len(seq) - sub_len + 1):
-        if seq[idx] == first and seq[idx : idx + sub_len] == sub:
-            return idx
-    return -1
-
-
-def _rfind_token_subsequence(seq: list[int], sub: list[int]) -> int:
-    first, sub_len = sub[0], len(sub)
-    for idx in range(len(seq) - sub_len, -1, -1):
-        if seq[idx] == first and (sub_len == 1 or seq[idx : idx + sub_len] == sub):
-            return idx
-    return -1
-
-
-def _resolve_structural_token_ids(tokenizer: Any, token: str) -> list[int] | None:
+def _token_ids_for(tokenizer: Any, token: str) -> list[int] | None:
     unk_id = getattr(tokenizer, "unk_token_id", None)
-    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
-    if callable(convert):
+    if callable(convert := getattr(tokenizer, "convert_tokens_to_ids", None)):
         tid = convert(token)
         if type(tid) is int and tid >= 0 and tid != unk_id:
             return [tid]
-    encode = getattr(tokenizer, "encode", None)
-    if not callable(encode):
+    if not callable(encode := getattr(tokenizer, "encode", None)):
         return None
     try:
         ids = encode(token, add_special_tokens=False)
@@ -565,53 +530,96 @@ def _resolve_structural_token_ids(tokenizer: Any, token: str) -> list[int] | Non
     return None
 
 
-def _prompt_text_opens_inline_reasoning(
-    prompt: str, start_token: str, end_token: str
-) -> bool:
+def _text_opens_inline_reasoning(prompt: str, start_tok: str, end_tok: str) -> bool:
     if not prompt:
         return False
-    turn_start = max(prompt.rfind("<|im_start|>"), prompt.rfind("<|im_end|>"))
-    tail = prompt[turn_start:] if turn_start != -1 else prompt
-    first_start = tail.find(start_token)
-    if first_start == -1:
+    turn = max(prompt.rfind("<|im_start|>"), prompt.rfind("<|im_end|>"))
+    tail = prompt[turn:] if turn != -1 else prompt
+    pos = tail.find(start_tok)
+    return pos != -1 and end_tok not in tail[pos + len(start_tok) :]
+
+
+def _prompt_opens_inline_reasoning(
+    tokenizer: Any,
+    prompt_ids: list[int],
+    start_tok: str,
+    end_tok: str,
+    fallback_prompt: str = "",
+) -> bool:
+    """Infer in token-ID space whether a prompt leaves generation inside <think>."""
+    if not prompt_ids or tokenizer is None:
+        return _text_opens_inline_reasoning(fallback_prompt, start_tok, end_tok)
+
+    start_seq = _token_ids_for(tokenizer, start_tok)
+    end_seq = _token_ids_for(tokenizer, end_tok)
+    if start_seq and end_seq and start_seq != end_seq:
+
+        def _find(sub: list[int], start: int) -> int:
+            n = len(sub)
+            if n == 1:
+                try:
+                    return prompt_ids.index(sub[0], start)
+                except ValueError:
+                    return -1
+            for i in range(start, len(prompt_ids) - n + 1):
+                if prompt_ids[i : i + n] == sub:
+                    return i
+            return -1
+
+        turn = 0
+        for btok in ("<|im_start|>", "<|im_end|>"):
+            bseq = _token_ids_for(tokenizer, btok)
+            if bseq and bseq not in (start_seq, end_seq):
+                n = len(bseq)
+                for i in range(len(prompt_ids) - n, -1, -1):
+                    if prompt_ids[i : i + n] == bseq:
+                        turn = max(turn, i + n)
+                        break
+        pos = _find(start_seq, turn)
+        return pos != -1 and _find(end_seq, pos + len(start_seq)) == -1
+
+    if fallback_prompt:
+        return _text_opens_inline_reasoning(fallback_prompt, start_tok, end_tok)
+    if not callable(decode := getattr(tokenizer, "decode", None)):
         return False
-    return end_token not in tail[first_start + len(start_token) :]
+    try:
+        decoded = decode(prompt_ids, skip_special_tokens=False)
+    except TypeError:
+        decoded = decode(prompt_ids)
+    return (
+        _text_opens_inline_reasoning(decoded, start_tok, end_tok)
+        if isinstance(decoded, str)
+        else False
+    )
 
 
 class _InlineThinkSplitter:
     """Keep a Qwen4 think span inline in content while shielding tool parsing."""
 
-    __slots__ = (
-        "_end_token",
-        "_end_first",
-        "_max_prefix_len",
-        "in_reasoning",
-        "_buffer",
-    )
+    __slots__ = ("_end_token", "_end_first", "_max_prefix_len", "in_reasoning", "_buf")
 
     def __init__(self, end_token: str, in_reasoning: bool):
         self._end_token = end_token
         self._end_first = end_token[0]
         self._max_prefix_len = len(end_token) - 1
         self.in_reasoning = in_reasoning
-        self._buffer = ""
+        self._buf = ""
 
     def feed(self, delta: str, *, finishing: bool) -> tuple[str, str]:
         if not self.in_reasoning:
             return "", delta
-        text = self._buffer + delta if self._buffer else delta
-        self._buffer = ""
+        text = self._buf + delta if self._buf else delta
+        self._buf = ""
         if self._end_token in text:
             head, sep, tail = text.partition(self._end_token)
             self.in_reasoning = False
             return head + sep, tail
         if finishing or not self._max_prefix_len:
             return text, ""
-        tail_start = max(0, len(text) - self._max_prefix_len)
-        pos = text.find(self._end_first, tail_start)
+        pos = text.find(self._end_first, max(0, len(text) - self._max_prefix_len))
         while pos != -1:
             if self._end_token.startswith(text[pos:]):
-                self._buffer = text[pos:]
+                self._buf = text[pos:]
                 return text[:pos], ""
             pos = text.find(self._end_first, pos + 1)
         return text, ""
@@ -1411,62 +1419,15 @@ class OpenAIServingChat(OpenAIServingBase):
             if enable is not None:
                 return bool(enable)
             if effort is not None:
-                return not _is_qwen4_effort_off(effort)
-        return True
-
-    def _prompt_ids_open_inline_reasoning(
-        self,
-        prompt_ids: list[int],
-        start_token: str,
-        end_token: str,
-        *,
-        fallback_prompt: str = "",
-    ) -> bool:
-        """Infer in token-ID space whether a prompt leaves generation inside <think>."""
-        tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
-        if not prompt_ids or tokenizer is None:
-            return _prompt_text_opens_inline_reasoning(
-                fallback_prompt, start_token, end_token
-            )
-
-        start_seq = _resolve_structural_token_ids(tokenizer, start_token)
-        end_seq = _resolve_structural_token_ids(tokenizer, end_token)
-        if start_seq is not None and end_seq is not None and start_seq != end_seq:
-            turn_start = 0
-            for boundary_tok in ("<|im_start|>", "<|im_end|>"):
-                boundary_seq = _resolve_structural_token_ids(tokenizer, boundary_tok)
-                if boundary_seq is not None and boundary_seq not in (
-                    start_seq,
-                    end_seq,
-                ):
-                    pos = _rfind_token_subsequence(prompt_ids, boundary_seq)
-                    if pos != -1:
-                        turn_start = max(turn_start, pos + len(boundary_seq))
-            first_start = _find_token_subsequence(prompt_ids, start_seq, turn_start)
-            return (
-                first_start != -1
-                and _find_token_subsequence(
-                    prompt_ids, end_seq, first_start + len(start_seq)
+                return not (
+                    (isinstance(effort, str) and effort.lower() in ("off", "none"))
+                    or (
+                        isinstance(effort, (int, float))
+                        and not isinstance(effort, bool)
+                        and effort == 0
+                    )
                 )
-                == -1
-            )
-
-        if fallback_prompt:
-            return _prompt_text_opens_inline_reasoning(
-                fallback_prompt, start_token, end_token
-            )
-        decode = getattr(tokenizer, "decode", None)
-        if not callable(decode):
-            return False
-        try:
-            decoded = decode(prompt_ids, skip_special_tokens=False)
-        except TypeError:
-            decoded = decode(prompt_ids)
-        return (
-            _prompt_text_opens_inline_reasoning(decoded, start_token, end_token)
-            if isinstance(decoded, str)
-            else False
-        )
+        return True
 
     def _starts_in_inline_reasoning(
         self,
@@ -1474,7 +1435,6 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         tool_call_parsing: bool | None = None,
     ) -> bool:
-        """Whether a Qwen4 request without separate reasoning opens inside <think>."""
         if (
             not self.uses_qwen4_thinking_kwargs
             or (self.reasoning_parser and request.separate_reasoning)
@@ -1487,10 +1447,13 @@ class OpenAIServingChat(OpenAIServingBase):
             return False
         if request._inline_reasoning_open is not None:
             return request._inline_reasoning_open
-        start_token, end_token = self._inline_think_tokens()
+        start_tok, end_tok = self._inline_think_tokens()
         if request.input_ids is not None:
-            return self._prompt_ids_open_inline_reasoning(
-                request.input_ids, start_token, end_token
+            return _prompt_opens_inline_reasoning(
+                getattr(self.tokenizer_manager, "tokenizer", None),
+                request.input_ids,
+                start_tok,
+                end_tok,
             )
         force_reasoning = self.template_manager.force_reasoning or (
             self._get_reasoning_from_request(request)
@@ -1504,7 +1467,7 @@ class OpenAIServingChat(OpenAIServingBase):
             request.continue_final_message
             and request.messages
             and request.messages[-1].role == "assistant"
-            and end_token in request.continuation_prefix()
+            and end_tok in request.continuation_prefix()
         )
 
     def _validate_request(
@@ -2320,12 +2283,13 @@ class OpenAIServingChat(OpenAIServingBase):
         # Share one prompt-derived state across XGrammar and inline output parsing.
         prompt_opens_reasoning = False
         if self.uses_qwen4_thinking_kwargs:
-            start_token, end_token = self._inline_think_tokens()
-            prompt_opens_reasoning = self._prompt_ids_open_inline_reasoning(
+            start_tok, end_tok = self._inline_think_tokens()
+            prompt_opens_reasoning = _prompt_opens_inline_reasoning(
+                getattr(self.tokenizer_manager, "tokenizer", None),
                 result.prompt_ids,
-                start_token,
-                end_token,
-                fallback_prompt=result.prompt if isinstance(result.prompt, str) else "",
+                start_tok,
+                end_tok,
+                result.prompt if isinstance(result.prompt, str) else "",
             )
             request._inline_reasoning_open = prompt_opens_reasoning
 

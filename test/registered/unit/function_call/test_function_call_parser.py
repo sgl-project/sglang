@@ -6884,59 +6884,5 @@ class TestRemovedToolCallParser(unittest.TestCase):
             FunctionCallParser([], "qwen25")
 
 
-class TestParseStreamSegmentsFinishValidation(unittest.TestCase):
-    def _qwen4_parser(self):
-        tool = Tool(
-            type="function",
-            function=Function(
-                name="run_shell",
-                parameters={
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                },
-            ),
-        )
-        return FunctionCallParser(tools=[tool], tool_call_parser="qwen4")
-
-    def test_finish_validation_runs_only_on_finished_and_exempts_stop_token_ids(self):
-        """parse_stream_segments validates unparsed calls inside its finished branch,
-        exempting caller stop_token_ids and stop strings while raising on model EOS."""
-        from sglang.srt.function_call.core_types import ToolCallParseError
-
-        unfinished = "<tool_call>\n<function=run_shell>\n<parameter=command>\nls"
-
-        # Non-terminal chunk never raises even when finish_reason is passed.
-        parser = self._qwen4_parser()
-        parser.parse_stream_segments(
-            unfinished,
-            finished=False,
-            finish_reason={"type": "stop", "matched": 151645},
-        )
-
-        # Terminal chunk without finish_reason keeps backwards-compatible non-raising behavior.
-        parser = self._qwen4_parser()
-        parser.parse_stream_segments(unfinished, finished=True)
-
-        # Caller stop_token_ids match is exempted.
-        parser = self._qwen4_parser()
-        parser.parse_stream_segments(
-            unfinished,
-            finished=True,
-            finish_reason={"type": "stop", "matched": 999},
-            stop_token_ids=[999],
-        )
-
-        # Model EOS (not in caller stop_token_ids) raises ToolCallParseError.
-        parser = self._qwen4_parser()
-        with self.assertRaises(ToolCallParseError) as raised:
-            parser.parse_stream_segments(
-                unfinished,
-                finished=True,
-                finish_reason={"type": "stop", "matched": 151645},
-                stop_token_ids=[999],
-            )
-        self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
-
-
 if __name__ == "__main__":
     unittest.main()

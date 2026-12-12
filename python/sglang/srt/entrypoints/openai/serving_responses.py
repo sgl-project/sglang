@@ -2806,48 +2806,66 @@ class OpenAIServingResponses(OpenAIServingChat):
             bool(self._response_tools_to_chat_tools(request))
             and request.effective_tool_choice() != "none"
         )
-        async for event in self._responses_stream_generator_non_harmony(
-            request,
-            sampling_params,
-            result_generator,
-            model_name,
-            tokenizer,
-            request_metadata,
-            created_time,
-            require_reasoning=require_reasoning,
-            tool_adapter=tool_adapter,
-        ):
-            if not event:
-                continue
-            if not can_call_tools:
-                yield event
-                continue
-            payload = orjson.loads(event.split("data: ", 1)[1])
-            event_type = payload["type"]
-            item_type = payload.get("item", {}).get("type")
-            opens_item = event_type == "response.output_item.added"
-            if pending or (opens_item and item_type == "message"):
-                pending.append(payload)
-                tool_follows = opens_item and item_type in (
-                    "function_call",
-                    "custom_tool_call",
-                    "shell_call",
-                    "tool_search_call",
-                )
-                terminal = event_type in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                )
-                if tool_follows or terminal:
-                    phase = "commentary" if tool_follows else "final_answer"
-                    for buffered in pending:
-                        if buffered.get("item", {}).get("type") == "message":
-                            buffered["item"]["phase"] = phase
-                        yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
-                    pending.clear()
-            else:
-                yield event
+        response_id = request.request_id
+        stream_owner: object | None = None
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                if (
+                    response_id not in self.response_store
+                    and response_id not in self._active_stream_owners
+                ):
+                    stream_owner = object()
+                    self._active_stream_owners[response_id] = stream_owner
+        try:
+            async for event in self._responses_stream_generator_non_harmony(
+                request,
+                sampling_params,
+                result_generator,
+                model_name,
+                tokenizer,
+                request_metadata,
+                created_time,
+                require_reasoning=require_reasoning,
+                tool_adapter=tool_adapter,
+                stream_owner=stream_owner,
+            ):
+                if not event:
+                    continue
+                if not can_call_tools:
+                    yield event
+                    continue
+                payload = orjson.loads(event.split("data: ", 1)[1])
+                event_type = payload["type"]
+                item_type = payload.get("item", {}).get("type")
+                opens_item = event_type == "response.output_item.added"
+                if pending or (opens_item and item_type == "message"):
+                    pending.append(payload)
+                    tool_follows = opens_item and item_type in (
+                        "function_call",
+                        "custom_tool_call",
+                        "shell_call",
+                        "tool_search_call",
+                    )
+                    terminal = event_type in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    )
+                    if tool_follows or terminal:
+                        phase = "commentary" if tool_follows else "final_answer"
+                        for buffered in pending:
+                            if buffered.get("item", {}).get("type") == "message":
+                                buffered["item"]["phase"] = phase
+                            yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
+                        pending.clear()
+                else:
+                    yield event
+        finally:
+            if (
+                stream_owner is not None
+                and self._active_stream_owners.get(response_id) is stream_owner
+            ):
+                del self._active_stream_owners[response_id]
 
     async def _responses_stream_generator_non_harmony(
         self,
@@ -2861,6 +2879,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         *,
         require_reasoning: bool,
         tool_adapter=None,
+        stream_owner: object | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream a /v1/responses response as typed OpenAI SSE events for
         non-harmony models. Each engine chunk is run through the reasoning
@@ -2901,871 +2920,836 @@ class OpenAIServingResponses(OpenAIServingChat):
             status="in_progress",
             usage=None,
         )
-        response_id = request.request_id
-        stream_owner: object | None = None
-        if self.enable_response_store and request.store:
-            async with self.response_store_lock:
-                if (
-                    response_id not in self.response_store
-                    and response_id not in self._active_stream_owners
-                ):
-                    stream_owner = object()
-                    self._active_stream_owners[response_id] = stream_owner
-        try:
-            for event_type in ("response.created", "response.in_progress"):
-                yield _send_event(
-                    ResponsesLifecycleEvent(type=event_type, response=initial_response)
-                )
-
-            chat_tools = self._response_tools_to_chat_tools(request)
-            custom_names = self._custom_tool_names(request)
-            namespace_names = (
-                namespace_function_names(request.tools)
-                if self.tool_call_parser == "muse"
-                else {}
+        for event_type in ("response.created", "response.in_progress"):
+            yield _send_event(
+                ResponsesLifecycleEvent(type=event_type, response=initial_response)
             )
-            tool_choice = request.effective_tool_choice()
-            required_json = self._uses_required_tool_json(request, chat_tools)
-            client_tool_search = self._client_tool_search(request)
-            encoding_output = self._encoding_output()
-            token_stream = (
-                encoding_output.new_responses_stream(
-                    request=request,
-                    require_reasoning=require_reasoning,
-                    separate_reasoning=bool(self.reasoning_parser),
-                    parse_tool_calls=(
-                        self._tool_call_parsing_enabled(request, chat_tools)
-                        and not required_json
-                    ),
-                )
-                if encoding_output is not None
-                else None
+
+        chat_tools = self._response_tools_to_chat_tools(request)
+        custom_names = self._custom_tool_names(request)
+        namespace_names = (
+            namespace_function_names(request.tools)
+            if self.tool_call_parser == "muse"
+            else {}
+        )
+        tool_choice = request.effective_tool_choice()
+        required_json = self._uses_required_tool_json(request, chat_tools)
+        client_tool_search = self._client_tool_search(request)
+        encoding_output = self._encoding_output()
+        token_stream = (
+            encoding_output.new_responses_stream(
+                request=request,
+                require_reasoning=require_reasoning,
+                separate_reasoning=bool(self.reasoning_parser),
+                parse_tool_calls=(
+                    self._tool_call_parsing_enabled(request, chat_tools)
+                    and not required_json
+                ),
             )
-            tool_parser: Optional[Union[FunctionCallParser, JsonArrayParser]] = None
-            if required_json:
-                tool_parser = JsonArrayParser()
-            elif (
-                token_stream is None
-                and self._tool_call_parsing_enabled(request, chat_tools)
-                and not request._response_parser_json_response_format
-            ):
-                tool_parser = FunctionCallParser(
-                    chat_tools,
-                    self.tool_call_parser,
-                    tokenizer=self.tokenizer_manager.tokenizer,
-                    tool_choice=tool_choice,
-                    prefix=request._response_parser_prefix,
-                    constrained=grammar_holds_calls(
-                        request._response_parser_tool_grammar,
-                        request._response_parser_grammar_start,
-                    ),
-                )
-            reasoning_parser_obj: Optional[ReasoningParser] = None
-            if token_stream is None and self.reasoning_parser:
-                reasoning_parser_obj = ReasoningParser(
-                    model_type=self.reasoning_parser,
-                    stream_reasoning=True,
-                    # A template that prefills <think> forces the parser open even
-                    # when the request itself did not ask for reasoning, same as chat.
-                    force_reasoning=(
-                        self.template_manager.force_reasoning or require_reasoning
-                    ),
-                    request=request,
-                    tokenizer=self.tokenizer_manager.tokenizer,
-                    tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
-                )
-
-            current_output_index = -1
-            reasoning_state = {
-                "open": False,
-                "item_id": "",
-                "output_index": -1,
-                "text": "",
-            }
-            message_state = {
-                "open": False,
-                "item_id": "",
-                "output_index": -1,
-                "text": "",
-            }
-            tool_call_states: dict[int, dict[str, Any]] = {}
-            # Items closed during the stream, in wire order. Feeds the final
-            # ``response.completed`` snapshot and the stored response.
-            emitted_items: list = []
-
-            prompt_tokens = 0
-            completion_tokens = 0
-            cached_tokens = 0
-            total_tokens_meta = 0
-            reasoning_tokens_meta = 0
-            finish_reason: Optional[dict[str, Any]] = None
-            flushed = False
-            # Template parsers can finalize what an aborted generation produced.
-            flushes_on_abort = (
-                reasoning_parser_obj is not None
-                and isinstance(
-                    reasoning_parser_obj.detector, ResponseTemplateReasoningDetector
-                )
-            ) or (
-                tool_parser is not None
-                and not isinstance(tool_parser, JsonArrayParser)
-                and isinstance(tool_parser.detector, ResponseTemplateToolDetector)
+            if encoding_output is not None
+            else None
+        )
+        tool_parser: Optional[Union[FunctionCallParser, JsonArrayParser]] = None
+        if required_json:
+            tool_parser = JsonArrayParser()
+        elif (
+            token_stream is None
+            and self._tool_call_parsing_enabled(request, chat_tools)
+            and not request._response_parser_json_response_format
+        ):
+            tool_parser = FunctionCallParser(
+                chat_tools,
+                self.tool_call_parser,
+                tokenizer=self.tokenizer_manager.tokenizer,
+                tool_choice=tool_choice,
+                prefix=request._response_parser_prefix,
+                constrained=grammar_holds_calls(
+                    request._response_parser_tool_grammar,
+                    request._response_parser_grammar_start,
+                ),
             )
-            stream_offset = 0
-            incremental = get_serving().incremental_streaming_output
-            generated_parts: list[str] = []
+        reasoning_parser_obj: Optional[ReasoningParser] = None
+        if token_stream is None and self.reasoning_parser:
+            reasoning_parser_obj = ReasoningParser(
+                model_type=self.reasoning_parser,
+                stream_reasoning=True,
+                # A template that prefills <think> forces the parser open even
+                # when the request itself did not ask for reasoning, same as chat.
+                force_reasoning=(
+                    self.template_manager.force_reasoning or require_reasoning
+                ),
+                request=request,
+                tokenizer=self.tokenizer_manager.tokenizer,
+                tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
+            )
 
-            def _open_reasoning_item() -> str:
-                nonlocal current_output_index
-                current_output_index += 1
-                item_id = f"rs_{random_uuid()}"
-                reasoning_state.update(
-                    open=True,
-                    item_id=item_id,
-                    output_index=current_output_index,
-                    text="",
-                )
-                return item_id
+        current_output_index = -1
+        reasoning_state = {
+            "open": False,
+            "item_id": "",
+            "output_index": -1,
+            "text": "",
+        }
+        message_state = {
+            "open": False,
+            "item_id": "",
+            "output_index": -1,
+            "text": "",
+        }
+        tool_call_states: dict[int, dict[str, Any]] = {}
+        # Items closed during the stream, in wire order. Feeds the final
+        # ``response.completed`` snapshot and the stored response.
+        emitted_items: list = []
 
-            wants_summary = self._wants_reasoning_summary(request)
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        total_tokens_meta = 0
+        reasoning_tokens_meta = 0
+        finish_reason: Optional[dict[str, Any]] = None
+        flushed = False
+        # Template parsers can finalize what an aborted generation produced.
+        flushes_on_abort = (
+            reasoning_parser_obj is not None
+            and isinstance(
+                reasoning_parser_obj.detector, ResponseTemplateReasoningDetector
+            )
+        ) or (
+            tool_parser is not None
+            and not isinstance(tool_parser, JsonArrayParser)
+            and isinstance(tool_parser.detector, ResponseTemplateToolDetector)
+        )
+        stream_offset = 0
+        incremental = get_serving().incremental_streaming_output
+        generated_parts: list[str] = []
 
-            def _close_reasoning_item():
-                if not reasoning_state["open"]:
-                    return []
-                text = reasoning_state["text"]
-                completed_item = self._make_reasoning_item(
-                    request,
-                    text,
-                    item_id=reasoning_state["item_id"],
-                    status="completed",
-                )
-                events: list = []
-                if wants_summary:
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseReasoningSummaryTextDoneEvent(
-                                type="response.reasoning_summary_text.done",
-                                item_id=reasoning_state["item_id"],
-                                sequence_number=-1,
-                                output_index=reasoning_state["output_index"],
-                                summary_index=0,
-                                text=text,
-                            )
-                        )
-                    )
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseReasoningSummaryPartDoneEvent(
-                                type="response.reasoning_summary_part.done",
-                                item_id=reasoning_state["item_id"],
-                                sequence_number=-1,
-                                output_index=reasoning_state["output_index"],
-                                summary_index=0,
-                                part=ResponseReasoningSummaryDonePart(
-                                    type="summary_text", text=text
-                                ),
-                            )
-                        )
-                    )
-                else:
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseReasoningTextDoneEvent(
-                                type="response.reasoning_text.done",
-                                item_id=reasoning_state["item_id"],
-                                sequence_number=-1,
-                                output_index=reasoning_state["output_index"],
-                                content_index=0,
-                                text=text,
-                            )
-                        )
-                    )
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseContentPartDoneEvent(
-                                type="response.content_part.done",
-                                item_id=reasoning_state["item_id"],
-                                sequence_number=-1,
-                                output_index=reasoning_state["output_index"],
-                                content_index=0,
-                                part=ResponseReasoningTextDonePart(
-                                    type="reasoning_text", text=text
-                                ),
-                            )
-                        )
-                    )
-                events += [
+        def _open_reasoning_item() -> str:
+            nonlocal current_output_index
+            current_output_index += 1
+            item_id = f"rs_{random_uuid()}"
+            reasoning_state.update(
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
+            )
+            return item_id
+
+        wants_summary = self._wants_reasoning_summary(request)
+
+        def _close_reasoning_item():
+            if not reasoning_state["open"]:
+                return []
+            text = reasoning_state["text"]
+            completed_item = self._make_reasoning_item(
+                request,
+                text,
+                item_id=reasoning_state["item_id"],
+                status="completed",
+            )
+            events: list = []
+            if wants_summary:
+                events.append(
                     _send_event(
-                        openai_responses_types.ResponseOutputItemDoneEvent(
-                            type="response.output_item.done",
+                        openai_responses_types.ResponseReasoningSummaryTextDoneEvent(
+                            type="response.reasoning_summary_text.done",
+                            item_id=reasoning_state["item_id"],
                             sequence_number=-1,
                             output_index=reasoning_state["output_index"],
-                            item=completed_item,
+                            summary_index=0,
+                            text=text,
                         )
-                    ),
-                ]
-                emitted_items.append(completed_item)
-                reasoning_state["open"] = False
-                return events
-
-            def _open_message_item() -> str:
-                nonlocal current_output_index
-                current_output_index += 1
-                item_id = f"msg_{random_uuid()}"
-                message_state.update(
-                    open=True,
-                    item_id=item_id,
-                    output_index=current_output_index,
-                    text="",
+                    )
                 )
-                return item_id
-
-            def _close_message_item():
-                if not message_state["open"]:
-                    return []
-                text = message_state["text"]
-                text_content = openai_responses_types.ResponseOutputText(
-                    type="output_text", text=text, annotations=[], logprobs=None
-                )
-                completed_item = ResponseOutputMessage(
-                    id=message_state["item_id"],
-                    type="message",
-                    role="assistant",
-                    content=[text_content],
-                    status="completed",
-                    phase="final_answer",
-                )
-                events = [
+                events.append(
                     _send_event(
-                        openai_responses_types.ResponseTextDoneEvent(
-                            type="response.output_text.done",
+                        openai_responses_types.ResponseReasoningSummaryPartDoneEvent(
+                            type="response.reasoning_summary_part.done",
+                            item_id=reasoning_state["item_id"],
                             sequence_number=-1,
-                            output_index=message_state["output_index"],
+                            output_index=reasoning_state["output_index"],
+                            summary_index=0,
+                            part=ResponseReasoningSummaryDonePart(
+                                type="summary_text", text=text
+                            ),
+                        )
+                    )
+                )
+            else:
+                events.append(
+                    _send_event(
+                        openai_responses_types.ResponseReasoningTextDoneEvent(
+                            type="response.reasoning_text.done",
+                            item_id=reasoning_state["item_id"],
+                            sequence_number=-1,
+                            output_index=reasoning_state["output_index"],
                             content_index=0,
                             text=text,
-                            logprobs=[],
-                            item_id=message_state["item_id"],
                         )
-                    ),
+                    )
+                )
+                events.append(
                     _send_event(
                         openai_responses_types.ResponseContentPartDoneEvent(
                             type="response.content_part.done",
+                            item_id=reasoning_state["item_id"],
                             sequence_number=-1,
-                            item_id=message_state["item_id"],
-                            output_index=message_state["output_index"],
+                            output_index=reasoning_state["output_index"],
                             content_index=0,
-                            part=text_content,
-                        )
-                    ),
-                    _send_event(
-                        openai_responses_types.ResponseOutputItemDoneEvent(
-                            type="response.output_item.done",
-                            sequence_number=-1,
-                            output_index=message_state["output_index"],
-                            item=completed_item,
-                        )
-                    ),
-                ]
-                emitted_items.append(completed_item)
-                message_state["open"] = False
-                return events
-
-            def _namespace_field(state: dict) -> dict:
-                return {"namespace": state["namespace"]} if state["namespace"] else {}
-
-            def _close_tool_call_state(tool_index: int):
-                state = tool_call_states.get(tool_index)
-                if state is None or state.get("done"):
-                    return []
-                arguments = state["arguments"]
-                events: list = []
-                done_event = openai_responses_types.ResponseOutputItemDoneEvent
-                if state["search"]:
-                    completed_item = _tool_search_call(
-                        state["item_id"], state["call_id"], arguments
-                    )
-                    done_event = ResponseToolSearchCallEvent
-                elif state["custom"]:
-                    payload = decode_custom_tool_input(arguments)
-                    # Deltas cannot be retracted, so a payload that no longer
-                    # extends what was already streamed defers to the streamed text.
-                    if not payload.startswith(state["payload"]):
-                        payload = state["payload"] or payload
-                    remainder = payload[len(state["payload"]) :]
-                    if remainder:
-                        state["payload"] = payload
-                        events.append(
-                            _send_event(
-                                openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
-                                    type="response.custom_tool_call_input.delta",
-                                    sequence_number=-1,
-                                    item_id=state["item_id"],
-                                    output_index=state["output_index"],
-                                    delta=remainder,
-                                )
-                            )
-                        )
-                    completed_item = ResponseCustomToolCall(
-                        type="custom_tool_call",
-                        id=state["item_id"],
-                        call_id=state["call_id"],
-                        **response_tool_name(state["name"], request._tool_state.names),
-                        input=payload,
-                    )
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseCustomToolCallInputDoneEvent(
-                                type="response.custom_tool_call_input.done",
-                                sequence_number=-1,
-                                item_id=state["item_id"],
-                                output_index=state["output_index"],
-                                input=payload,
-                            )
-                        )
-                    )
-                else:
-                    item_status = (
-                        "incomplete"
-                        if tool_index in _incomplete_tool_call_indices(tool_parser)
-                        or not _complete_function_arguments(arguments)
-                        else "completed"
-                    )
-                    completed_item = ResponseFunctionToolCall(
-                        arguments=arguments,
-                        call_id=state["call_id"],
-                        **response_tool_name(state["name"], request._tool_state.names),
-                        type="function_call",
-                        id=state["item_id"],
-                        status=item_status,
-                        **_namespace_field(state),
-                    )
-                    events.append(
-                        _send_event(
-                            openai_responses_types.ResponseFunctionCallArgumentsDoneEvent(
-                                type="response.function_call_arguments.done",
-                                sequence_number=-1,
-                                item_id=state["item_id"],
-                                output_index=state["output_index"],
-                                arguments=arguments,
-                                **response_tool_name(
-                                    state["name"], request._tool_state.names
-                                ),
-                            )
-                        )
-                    )
-                events.append(
-                    _send_event(
-                        done_event(
-                            type="response.output_item.done",
-                            sequence_number=-1,
-                            output_index=state["output_index"],
-                            item=completed_item,
+                            part=ResponseReasoningTextDonePart(
+                                type="reasoning_text", text=text
+                            ),
                         )
                     )
                 )
-                emitted_items.append(completed_item)
-                state["done"] = True
-                return events
+            events += [
+                _send_event(
+                    openai_responses_types.ResponseOutputItemDoneEvent(
+                        type="response.output_item.done",
+                        sequence_number=-1,
+                        output_index=reasoning_state["output_index"],
+                        item=completed_item,
+                    )
+                ),
+            ]
+            emitted_items.append(completed_item)
+            reasoning_state["open"] = False
+            return events
 
-            is_arr = isinstance(tool_parser, JsonArrayParser)
-            step_segments = (
-                None if is_arr else getattr(token_stream, "step_segments", None)
+        def _open_message_item() -> str:
+            nonlocal current_output_index
+            current_output_index += 1
+            item_id = f"msg_{random_uuid()}"
+            message_state.update(
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
-            seg: Any = None
+            return item_id
 
-            async def _iter_segments(src):
-                nonlocal seg
-                async for raw in src:
-                    c = (
-                        raw
-                        if isinstance(raw, dict)
-                        else getattr(raw, "last_output", None)
+        def _close_message_item():
+            if not message_state["open"]:
+                return []
+            text = message_state["text"]
+            text_content = openai_responses_types.ResponseOutputText(
+                type="output_text", text=text, annotations=[], logprobs=None
+            )
+            completed_item = ResponseOutputMessage(
+                id=message_state["item_id"],
+                type="message",
+                role="assistant",
+                content=[text_content],
+                status="completed",
+                phase="final_answer",
+            )
+            events = [
+                _send_event(
+                    openai_responses_types.ResponseTextDoneEvent(
+                        type="response.output_text.done",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        content_index=0,
+                        text=text,
+                        logprobs=[],
+                        item_id=message_state["item_id"],
                     )
-                    if not isinstance(c, dict):
-                        continue
-                    fr = (c.get("meta_info") or {}).get(
-                        "finish_reason"
-                    ) or finish_reason
-                    for i, seg in enumerate(step_segments(c, fr) or (None,)):
-                        yield c if i == 0 else {}
-
-            if step_segments is not None:
-                result_generator = _iter_segments(result_generator)
-            try:
-                async for ctx in result_generator:
-                    if isinstance(ctx, dict):
-                        chunk = ctx
-                    else:
-                        chunk = getattr(ctx, "last_output", None)
-                    if not isinstance(chunk, dict):
-                        continue
-                    meta = chunk.get("meta_info") or {}
-                    prompt_tokens = meta.get("prompt_tokens", prompt_tokens)
-                    completion_tokens = meta.get("completion_tokens", completion_tokens)
-                    cached_tokens = meta.get("cached_tokens", cached_tokens)
-                    total_tokens_meta = meta.get("total_tokens", total_tokens_meta)
-                    reasoning_tokens_meta = meta.get(
-                        "reasoning_tokens", reasoning_tokens_meta
+                ),
+                _send_event(
+                    openai_responses_types.ResponseContentPartDoneEvent(
+                        type="response.content_part.done",
+                        sequence_number=-1,
+                        item_id=message_state["item_id"],
+                        output_index=message_state["output_index"],
+                        content_index=0,
+                        part=text_content,
                     )
-                    finish_reason = meta.get("finish_reason") or finish_reason
+                ),
+                _send_event(
+                    openai_responses_types.ResponseOutputItemDoneEvent(
+                        type="response.output_item.done",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        item=completed_item,
+                    )
+                ),
+            ]
+            emitted_items.append(completed_item)
+            message_state["open"] = False
+            return events
 
-                    token_calls: list[ToolCallItem] = []
-                    if step_segments is not None:
-                        if seg is None:
-                            continue
-                        kind, val = seg
-                        reasoning_chunk = val if kind == "reasoning" else None
-                        delta = val if kind == "content" else ""
-                        token_calls = [val] if kind == "tool_call" else []
-                        flush = False
-                    elif token_stream is not None:
-                        reasoning_chunk, delta, token_calls = token_stream.step(
-                            chunk, finish_reason
+        def _namespace_field(state: dict) -> dict:
+            return {"namespace": state["namespace"]} if state["namespace"] else {}
+
+        def _close_tool_call_state(tool_index: int):
+            state = tool_call_states.get(tool_index)
+            if state is None or state.get("done"):
+                return []
+            arguments = state["arguments"]
+            events: list = []
+            done_event = openai_responses_types.ResponseOutputItemDoneEvent
+            if state["search"]:
+                completed_item = _tool_search_call(
+                    state["item_id"], state["call_id"], arguments
+                )
+                done_event = ResponseToolSearchCallEvent
+            elif state["custom"]:
+                payload = decode_custom_tool_input(arguments)
+                # Deltas cannot be retracted, so a payload that no longer
+                # extends what was already streamed defers to the streamed text.
+                if not payload.startswith(state["payload"]):
+                    payload = state["payload"] or payload
+                remainder = payload[len(state["payload"]) :]
+                if remainder:
+                    state["payload"] = payload
+                    events.append(
+                        _send_event(
+                            openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
+                                type="response.custom_tool_call_input.delta",
+                                sequence_number=-1,
+                                item_id=state["item_id"],
+                                output_index=state["output_index"],
+                                delta=remainder,
+                            )
                         )
-                        flush = False
+                    )
+                completed_item = ResponseCustomToolCall(
+                    type="custom_tool_call",
+                    id=state["item_id"],
+                    call_id=state["call_id"],
+                    **response_tool_name(state["name"], request._tool_state.names),
+                    input=payload,
+                )
+                events.append(
+                    _send_event(
+                        openai_responses_types.ResponseCustomToolCallInputDoneEvent(
+                            type="response.custom_tool_call_input.done",
+                            sequence_number=-1,
+                            item_id=state["item_id"],
+                            output_index=state["output_index"],
+                            input=payload,
+                        )
+                    )
+                )
+            else:
+                item_status = (
+                    "incomplete"
+                    if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
+                    else "completed"
+                )
+                completed_item = ResponseFunctionToolCall(
+                    arguments=arguments,
+                    call_id=state["call_id"],
+                    **response_tool_name(state["name"], request._tool_state.names),
+                    type="function_call",
+                    id=state["item_id"],
+                    status=item_status,
+                    **_namespace_field(state),
+                )
+                events.append(
+                    _send_event(
+                        openai_responses_types.ResponseFunctionCallArgumentsDoneEvent(
+                            type="response.function_call_arguments.done",
+                            sequence_number=-1,
+                            item_id=state["item_id"],
+                            output_index=state["output_index"],
+                            arguments=arguments,
+                            **response_tool_name(
+                                state["name"], request._tool_state.names
+                            ),
+                        )
+                    )
+                )
+            events.append(
+                _send_event(
+                    done_event(
+                        type="response.output_item.done",
+                        sequence_number=-1,
+                        output_index=state["output_index"],
+                        item=completed_item,
+                    )
+                )
+            )
+            emitted_items.append(completed_item)
+            state["done"] = True
+            return events
+
+        is_arr = isinstance(tool_parser, JsonArrayParser)
+        step_segments = None if is_arr else getattr(token_stream, "step_segments", None)
+        seg: Any = None
+
+        async def _iter_segments(src):
+            nonlocal seg
+            async for raw in src:
+                c = raw if isinstance(raw, dict) else getattr(raw, "last_output", None)
+                if not isinstance(c, dict):
+                    continue
+                fr = (c.get("meta_info") or {}).get("finish_reason") or finish_reason
+                for i, seg in enumerate(step_segments(c, fr) or (None,)):
+                    yield c if i == 0 else {}
+
+        if step_segments is not None:
+            result_generator = _iter_segments(result_generator)
+        try:
+            async for ctx in result_generator:
+                if isinstance(ctx, dict):
+                    chunk = ctx
+                else:
+                    chunk = getattr(ctx, "last_output", None)
+                if not isinstance(chunk, dict):
+                    continue
+                meta = chunk.get("meta_info") or {}
+                prompt_tokens = meta.get("prompt_tokens", prompt_tokens)
+                completion_tokens = meta.get("completion_tokens", completion_tokens)
+                cached_tokens = meta.get("cached_tokens", cached_tokens)
+                total_tokens_meta = meta.get("total_tokens", total_tokens_meta)
+                reasoning_tokens_meta = meta.get(
+                    "reasoning_tokens", reasoning_tokens_meta
+                )
+                finish_reason = meta.get("finish_reason") or finish_reason
+
+                token_calls: list[ToolCallItem] = []
+                if step_segments is not None:
+                    if seg is None:
+                        continue
+                    kind, val = seg
+                    reasoning_chunk = val if kind == "reasoning" else None
+                    delta = val if kind == "content" else ""
+                    token_calls = [val] if kind == "tool_call" else []
+                    flush = False
+                elif token_stream is not None:
+                    reasoning_chunk, delta, token_calls = token_stream.step(
+                        chunk, finish_reason
+                    )
+                    flush = False
+                else:
+                    text = chunk.get("text", "") or ""
+                    if incremental:
+                        delta = text
+                        if (
+                            request._response_parser_grammar_start is not None
+                            or request._response_parser_tool_grammar
+                        ):
+                            generated_parts.append(delta)
                     else:
-                        text = chunk.get("text", "") or ""
-                        if incremental:
-                            delta = text
-                            if (
-                                request._response_parser_grammar_start is not None
-                                or request._response_parser_tool_grammar
-                            ):
-                                generated_parts.append(delta)
-                        else:
-                            delta = text[stream_offset:]
-                            stream_offset = len(text)
-                        if finish_reason is not None:
-                            generated = (
-                                "".join(generated_parts) if incremental else text
+                        delta = text[stream_offset:]
+                        stream_offset = len(text)
+                    if finish_reason is not None:
+                        generated = "".join(generated_parts) if incremental else text
+                        delta = self._settle_response_template_stop(
+                            delta, finish_reason, request, generated
+                        )
+                    if not delta and finish_reason is None:
+                        continue
+                    # finish_reason is sticky, so it would otherwise re-flush.
+                    flush = (
+                        not flushed
+                        and finish_reason is not None
+                        and (finish_reason.get("type") != "abort" or flushes_on_abort)
+                    )
+                    flushed = flushed or flush
+
+                    if reasoning_parser_obj is not None:
+                        reasoning_chunk, delta = (
+                            reasoning_parser_obj.parse_stream_chunk(delta)
+                        )
+                        if flush:
+                            end_reasoning, end_normal = (
+                                reasoning_parser_obj.parse_stream_end()
                             )
-                            delta = self._settle_response_template_stop(
-                                delta, finish_reason, request, generated
-                            )
-                        if not delta and finish_reason is None:
-                            continue
-                        # finish_reason is sticky, so it would otherwise re-flush.
-                        flush = (
-                            not flushed
-                            and finish_reason is not None
-                            and (
-                                finish_reason.get("type") != "abort" or flushes_on_abort
+                            if end_reasoning:
+                                reasoning_chunk = (
+                                    reasoning_chunk or ""
+                                ) + end_reasoning
+                            if end_normal:
+                                delta = (delta or "") + end_normal
+                    else:
+                        reasoning_chunk = None
+
+                if reasoning_chunk:
+                    if not reasoning_state["open"]:
+                        if message_state["open"]:
+                            for ev in _close_message_item():
+                                yield ev
+                        for tool_index in list(tool_call_states):
+                            for ev in _close_tool_call_state(tool_index):
+                                yield ev
+                        item_id = _open_reasoning_item()
+                        yield _send_event(
+                            openai_responses_types.ResponseOutputItemAddedEvent(
+                                type="response.output_item.added",
+                                sequence_number=-1,
+                                output_index=reasoning_state["output_index"],
+                                item=ResponseReasoningItem(
+                                    id=item_id,
+                                    type="reasoning",
+                                    summary=[],
+                                    content=[],
+                                    status="in_progress",
+                                ),
                             )
                         )
-                        flushed = flushed or flush
-
-                        if reasoning_parser_obj is not None:
-                            reasoning_chunk, delta = (
-                                reasoning_parser_obj.parse_stream_chunk(delta)
-                            )
-                            if flush:
-                                end_reasoning, end_normal = (
-                                    reasoning_parser_obj.parse_stream_end()
+                        # Clients that opt into ``reasoning.summary`` render
+                        # off the ``reasoning_summary_text.*`` event stream,
+                        # so mirror the trace into a summary part.
+                        if wants_summary:
+                            yield _send_event(
+                                openai_responses_types.ResponseReasoningSummaryPartAddedEvent(
+                                    type="response.reasoning_summary_part.added",
+                                    item_id=item_id,
+                                    output_index=reasoning_state["output_index"],
+                                    summary_index=0,
+                                    part=ResponseReasoningSummaryAddedPart(
+                                        type="summary_text", text=""
+                                    ),
+                                    sequence_number=-1,
                                 )
-                                if end_reasoning:
-                                    reasoning_chunk = (
-                                        reasoning_chunk or ""
-                                    ) + end_reasoning
-                                if end_normal:
-                                    delta = (delta or "") + end_normal
+                            )
                         else:
-                            reasoning_chunk = None
+                            yield _send_event(
+                                openai_responses_types.ResponseContentPartAddedEvent(
+                                    type="response.content_part.added",
+                                    item_id=item_id,
+                                    output_index=reasoning_state["output_index"],
+                                    content_index=0,
+                                    part=ResponseReasoningTextAddedPart(
+                                        type="reasoning_text", text=""
+                                    ),
+                                    sequence_number=-1,
+                                )
+                            )
+                    reasoning_state["text"] += reasoning_chunk
+                    if wants_summary:
+                        yield _send_event(
+                            openai_responses_types.ResponseReasoningSummaryTextDeltaEvent(
+                                type="response.reasoning_summary_text.delta",
+                                item_id=reasoning_state["item_id"],
+                                output_index=reasoning_state["output_index"],
+                                summary_index=0,
+                                delta=reasoning_chunk,
+                                sequence_number=-1,
+                            )
+                        )
+                    else:
+                        yield _send_event(
+                            openai_responses_types.ResponseReasoningTextDeltaEvent(
+                                type="response.reasoning_text.delta",
+                                item_id=reasoning_state["item_id"],
+                                output_index=reasoning_state["output_index"],
+                                content_index=0,
+                                delta=reasoning_chunk,
+                                sequence_number=-1,
+                            )
+                        )
 
-                    if reasoning_chunk:
-                        if not reasoning_state["open"]:
-                            if message_state["open"]:
-                                for ev in _close_message_item():
-                                    yield ev
-                            for tool_index in list(tool_call_states):
-                                for ev in _close_tool_call_state(tool_index):
-                                    yield ev
-                            item_id = _open_reasoning_item()
+                if not delta and not flush and not token_calls:
+                    continue
+
+                # Each segment is (text, calls); segments are in generation
+                # order.
+                if isinstance(tool_parser, JsonArrayParser):
+                    results = tool_parser.parse_streaming_segments(delta, chat_tools)
+                    if flush:
+                        results.append(tool_parser.finish(chat_tools))
+                    segments = [(r.normal_text, r.calls) for r in results]
+                elif token_stream is not None:
+                    segments = [(delta, token_calls)]
+                elif tool_parser is not None and not self._answer_started(
+                    reasoning_parser_obj
+                ):
+                    segments = tool_parser.parse_stream_segments(
+                        delta, finished=flush, finish_reason=finish_reason
+                    )
+                else:
+                    segments = [(delta, [])]
+
+                def _emit_tool_calls(calls):
+                    nonlocal current_output_index
+                    if calls:
+                        if reasoning_state["open"]:
+                            for ev in _close_reasoning_item():
+                                yield ev
+                        if message_state["open"]:
+                            for ev in _close_message_item():
+                                yield ev
+
+                    if calls:
+                        for item in emitted_items:
+                            if isinstance(item, ResponseOutputMessage):
+                                item.phase = "commentary"
+
+                    for call in calls:
+                        tool_index = call.tool_index
+                        state = tool_call_states.get(tool_index)
+                        if state is None or state.get("done"):
+                            # Close other open calls first, so their
+                            # output_item.done precedes the next added.
+                            for other_index in list(tool_call_states):
+                                if other_index != tool_index:
+                                    for ev in _close_tool_call_state(other_index):
+                                        yield ev
+                            current_output_index += 1
+                            name = call.name or ""
+                            is_custom = name in custom_names
+                            is_search = client_tool_search and name == TOOL_SEARCH
+                            namespace, name = namespace_names.get(name, (None, name))
+                            prefix = (
+                                "ctc" if is_custom else "tsc" if is_search else "fc"
+                            )
+                            state = {
+                                "item_id": f"{prefix}_{random_uuid()[:8]}",
+                                "call_id": f"call_{random_uuid()[:24]}",
+                                "output_index": current_output_index,
+                                "name": name,
+                                "namespace": namespace,
+                                "arguments": "",
+                                "custom": is_custom,
+                                "search": is_search,
+                                "payload": "",
+                                "added": False,
+                                "done": False,
+                            }
+                            tool_call_states[tool_index] = state
+                            self._record_called_name(
+                                request, state["call_id"], call.name or ""
+                            )
+                        if not state["added"]:
+                            state["added"] = True
+                            added_event = (
+                                openai_responses_types.ResponseOutputItemAddedEvent
+                            )
+                            if state["search"]:
+                                # Search arguments are reported whole when it completes.
+                                added_item = ResponseToolSearchCall(
+                                    id=state["item_id"],
+                                    call_id=state["call_id"],
+                                    arguments={},
+                                    status="in_progress",
+                                )
+                                added_event = ResponseToolSearchCallEvent
+                            elif state["custom"]:
+                                added_item = ResponseCustomToolCall(
+                                    type="custom_tool_call",
+                                    id=state["item_id"],
+                                    call_id=state["call_id"],
+                                    **response_tool_name(
+                                        state["name"], request._tool_state.names
+                                    ),
+                                    input="",
+                                )
+                            else:
+                                added_item = ResponseFunctionToolCall(
+                                    arguments="",
+                                    call_id=state["call_id"],
+                                    **response_tool_name(
+                                        state["name"], request._tool_state.names
+                                    ),
+                                    type="function_call",
+                                    id=state["item_id"],
+                                    status="in_progress",
+                                    **_namespace_field(state),
+                                )
+                            yield _send_event(
+                                added_event(
+                                    type="response.output_item.added",
+                                    sequence_number=-1,
+                                    output_index=state["output_index"],
+                                    item=added_item,
+                                )
+                            )
+                        if call.parameters:
+                            state["arguments"] += call.parameters
+                            if state["custom"]:
+                                # The payload is a JSON string value inside the
+                                # shim arguments, so un-escape what has arrived
+                                # so far and stream only the new suffix.
+                                decoded = decode_custom_tool_input_prefix(
+                                    state["arguments"]
+                                )
+                                if decoded.startswith(state["payload"]) and len(
+                                    decoded
+                                ) > len(state["payload"]):
+                                    delta = decoded[len(state["payload"]) :]
+                                    state["payload"] = decoded
+                                    yield _send_event(
+                                        openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
+                                            type="response.custom_tool_call_input.delta",
+                                            sequence_number=-1,
+                                            item_id=state["item_id"],
+                                            output_index=state["output_index"],
+                                            delta=delta,
+                                        )
+                                    )
+                            elif not state["search"]:
+                                yield _send_event(
+                                    openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
+                                        type="response.function_call_arguments.delta",
+                                        sequence_number=-1,
+                                        item_id=state["item_id"],
+                                        output_index=state["output_index"],
+                                        delta=call.parameters,
+                                    )
+                                )
+
+                def _emit_normal_text():
+                    if normal_text and _should_emit_normal_text_as_message(
+                        normal_text,
+                        any_tool_call_in_progress=any(
+                            not s.get("done") for s in tool_call_states.values()
+                        ),
+                    ):
+                        if reasoning_state["open"]:
+                            for ev in _close_reasoning_item():
+                                yield ev
+                        for tool_index in list(tool_call_states):
+                            for ev in _close_tool_call_state(tool_index):
+                                yield ev
+                        if not message_state["open"]:
+                            item_id = _open_message_item()
                             yield _send_event(
                                 openai_responses_types.ResponseOutputItemAddedEvent(
                                     type="response.output_item.added",
                                     sequence_number=-1,
-                                    output_index=reasoning_state["output_index"],
-                                    item=ResponseReasoningItem(
+                                    output_index=message_state["output_index"],
+                                    item=ResponseOutputMessage(
                                         id=item_id,
-                                        type="reasoning",
-                                        summary=[],
+                                        type="message",
+                                        role="assistant",
                                         content=[],
                                         status="in_progress",
+                                        phase="final_answer",
                                     ),
                                 )
                             )
-                            # Clients that opt into ``reasoning.summary`` render
-                            # off the ``reasoning_summary_text.*`` event stream,
-                            # so mirror the trace into a summary part.
-                            if wants_summary:
-                                yield _send_event(
-                                    openai_responses_types.ResponseReasoningSummaryPartAddedEvent(
-                                        type="response.reasoning_summary_part.added",
-                                        item_id=item_id,
-                                        output_index=reasoning_state["output_index"],
-                                        summary_index=0,
-                                        part=ResponseReasoningSummaryAddedPart(
-                                            type="summary_text", text=""
-                                        ),
-                                        sequence_number=-1,
-                                    )
-                                )
-                            else:
-                                yield _send_event(
-                                    openai_responses_types.ResponseContentPartAddedEvent(
-                                        type="response.content_part.added",
-                                        item_id=item_id,
-                                        output_index=reasoning_state["output_index"],
-                                        content_index=0,
-                                        part=ResponseReasoningTextAddedPart(
-                                            type="reasoning_text", text=""
-                                        ),
-                                        sequence_number=-1,
-                                    )
-                                )
-                        reasoning_state["text"] += reasoning_chunk
-                        if wants_summary:
                             yield _send_event(
-                                openai_responses_types.ResponseReasoningSummaryTextDeltaEvent(
-                                    type="response.reasoning_summary_text.delta",
-                                    item_id=reasoning_state["item_id"],
-                                    output_index=reasoning_state["output_index"],
-                                    summary_index=0,
-                                    delta=reasoning_chunk,
+                                openai_responses_types.ResponseContentPartAddedEvent(
+                                    type="response.content_part.added",
                                     sequence_number=-1,
-                                )
-                            )
-                        else:
-                            yield _send_event(
-                                openai_responses_types.ResponseReasoningTextDeltaEvent(
-                                    type="response.reasoning_text.delta",
-                                    item_id=reasoning_state["item_id"],
-                                    output_index=reasoning_state["output_index"],
-                                    content_index=0,
-                                    delta=reasoning_chunk,
-                                    sequence_number=-1,
-                                )
-                            )
-
-                    if not delta and not flush and not token_calls:
-                        continue
-
-                    # Each segment is (text, calls); segments are in generation
-                    # order.
-                    if isinstance(tool_parser, JsonArrayParser):
-                        results = tool_parser.parse_streaming_segments(
-                            delta, chat_tools
-                        )
-                        if flush:
-                            results.append(tool_parser.finish(chat_tools))
-                        segments = [(r.normal_text, r.calls) for r in results]
-                    elif token_stream is not None:
-                        segments = [(delta, token_calls)]
-                    elif tool_parser is not None and not self._answer_started(
-                        reasoning_parser_obj
-                    ):
-                        segments = tool_parser.parse_stream_segments(
-                            delta, finished=flush, finish_reason=finish_reason
-                        )
-                    else:
-                        segments = [(delta, [])]
-
-                    def _emit_tool_calls(calls):
-                        nonlocal current_output_index
-                        if calls:
-                            if reasoning_state["open"]:
-                                for ev in _close_reasoning_item():
-                                    yield ev
-                            if message_state["open"]:
-                                for ev in _close_message_item():
-                                    yield ev
-
-                        if calls:
-                            for item in emitted_items:
-                                if isinstance(item, ResponseOutputMessage):
-                                    item.phase = "commentary"
-
-                        for call in calls:
-                            tool_index = call.tool_index
-                            state = tool_call_states.get(tool_index)
-                            if state is None or state.get("done"):
-                                # Close other open calls first, so their
-                                # output_item.done precedes the next added.
-                                for other_index in list(tool_call_states):
-                                    if other_index != tool_index:
-                                        for ev in _close_tool_call_state(other_index):
-                                            yield ev
-                                current_output_index += 1
-                                name = call.name or ""
-                                is_custom = name in custom_names
-                                is_search = client_tool_search and name == TOOL_SEARCH
-                                namespace, name = namespace_names.get(
-                                    name, (None, name)
-                                )
-                                prefix = (
-                                    "ctc" if is_custom else "tsc" if is_search else "fc"
-                                )
-                                state = {
-                                    "item_id": f"{prefix}_{random_uuid()[:8]}",
-                                    "call_id": f"call_{random_uuid()[:24]}",
-                                    "output_index": current_output_index,
-                                    "name": name,
-                                    "namespace": namespace,
-                                    "arguments": "",
-                                    "custom": is_custom,
-                                    "search": is_search,
-                                    "payload": "",
-                                    "added": False,
-                                    "done": False,
-                                }
-                                tool_call_states[tool_index] = state
-                                self._record_called_name(
-                                    request, state["call_id"], call.name or ""
-                                )
-                            if not state["added"]:
-                                state["added"] = True
-                                added_event = (
-                                    openai_responses_types.ResponseOutputItemAddedEvent
-                                )
-                                if state["search"]:
-                                    # Search arguments are reported whole when it completes.
-                                    added_item = ResponseToolSearchCall(
-                                        id=state["item_id"],
-                                        call_id=state["call_id"],
-                                        arguments={},
-                                        status="in_progress",
-                                    )
-                                    added_event = ResponseToolSearchCallEvent
-                                elif state["custom"]:
-                                    added_item = ResponseCustomToolCall(
-                                        type="custom_tool_call",
-                                        id=state["item_id"],
-                                        call_id=state["call_id"],
-                                        **response_tool_name(
-                                            state["name"], request._tool_state.names
-                                        ),
-                                        input="",
-                                    )
-                                else:
-                                    added_item = ResponseFunctionToolCall(
-                                        arguments="",
-                                        call_id=state["call_id"],
-                                        **response_tool_name(
-                                            state["name"], request._tool_state.names
-                                        ),
-                                        type="function_call",
-                                        id=state["item_id"],
-                                        status="in_progress",
-                                        **_namespace_field(state),
-                                    )
-                                yield _send_event(
-                                    added_event(
-                                        type="response.output_item.added",
-                                        sequence_number=-1,
-                                        output_index=state["output_index"],
-                                        item=added_item,
-                                    )
-                                )
-                            if call.parameters:
-                                state["arguments"] += call.parameters
-                                if state["custom"]:
-                                    # The payload is a JSON string value inside the
-                                    # shim arguments, so un-escape what has arrived
-                                    # so far and stream only the new suffix.
-                                    decoded = decode_custom_tool_input_prefix(
-                                        state["arguments"]
-                                    )
-                                    if decoded.startswith(state["payload"]) and len(
-                                        decoded
-                                    ) > len(state["payload"]):
-                                        delta = decoded[len(state["payload"]) :]
-                                        state["payload"] = decoded
-                                        yield _send_event(
-                                            openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
-                                                type="response.custom_tool_call_input.delta",
-                                                sequence_number=-1,
-                                                item_id=state["item_id"],
-                                                output_index=state["output_index"],
-                                                delta=delta,
-                                            )
-                                        )
-                                elif not state["search"]:
-                                    yield _send_event(
-                                        openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
-                                            type="response.function_call_arguments.delta",
-                                            sequence_number=-1,
-                                            item_id=state["item_id"],
-                                            output_index=state["output_index"],
-                                            delta=call.parameters,
-                                        )
-                                    )
-
-                    def _emit_normal_text():
-                        if normal_text and _should_emit_normal_text_as_message(
-                            normal_text,
-                            any_tool_call_in_progress=any(
-                                not s.get("done") for s in tool_call_states.values()
-                            ),
-                        ):
-                            if reasoning_state["open"]:
-                                for ev in _close_reasoning_item():
-                                    yield ev
-                            for tool_index in list(tool_call_states):
-                                for ev in _close_tool_call_state(tool_index):
-                                    yield ev
-                            if not message_state["open"]:
-                                item_id = _open_message_item()
-                                yield _send_event(
-                                    openai_responses_types.ResponseOutputItemAddedEvent(
-                                        type="response.output_item.added",
-                                        sequence_number=-1,
-                                        output_index=message_state["output_index"],
-                                        item=ResponseOutputMessage(
-                                            id=item_id,
-                                            type="message",
-                                            role="assistant",
-                                            content=[],
-                                            status="in_progress",
-                                            phase="final_answer",
-                                        ),
-                                    )
-                                )
-                                yield _send_event(
-                                    openai_responses_types.ResponseContentPartAddedEvent(
-                                        type="response.content_part.added",
-                                        sequence_number=-1,
-                                        output_index=message_state["output_index"],
-                                        item_id=message_state["item_id"],
-                                        content_index=0,
-                                        part=openai_responses_types.ResponseOutputText(
-                                            type="output_text",
-                                            text="",
-                                            annotations=[],
-                                            logprobs=None,
-                                        ),
-                                    )
-                                )
-                            message_state["text"] += normal_text
-                            yield _send_event(
-                                openai_responses_types.ResponseTextDeltaEvent(
-                                    type="response.output_text.delta",
-                                    sequence_number=-1,
-                                    content_index=0,
                                     output_index=message_state["output_index"],
                                     item_id=message_state["item_id"],
-                                    delta=normal_text,
-                                    logprobs=[],
+                                    content_index=0,
+                                    part=openai_responses_types.ResponseOutputText(
+                                        type="output_text",
+                                        text="",
+                                        annotations=[],
+                                        logprobs=None,
+                                    ),
                                 )
                             )
+                        message_state["text"] += normal_text
+                        yield _send_event(
+                            openai_responses_types.ResponseTextDeltaEvent(
+                                type="response.output_text.delta",
+                                sequence_number=-1,
+                                content_index=0,
+                                output_index=message_state["output_index"],
+                                item_id=message_state["item_id"],
+                                delta=normal_text,
+                                logprobs=[],
+                            )
+                        )
 
-                    # The parser's (text, calls) tuple is unordered, but positions
-                    # are recoverable: continuing arguments precede this segment's
-                    # text, a newly opened call follows it. Classify first --
-                    # emitting mutates tool_call_states.
-                    def _is_continuing(call):
-                        state = tool_call_states.get(call.tool_index)
-                        return state is not None and not state.get("done")
+                # The parser's (text, calls) tuple is unordered, but positions
+                # are recoverable: continuing arguments precede this segment's
+                # text, a newly opened call follows it. Classify first --
+                # emitting mutates tool_call_states.
+                def _is_continuing(call):
+                    state = tool_call_states.get(call.tool_index)
+                    return state is not None and not state.get("done")
 
-                    for normal_text, tool_calls in segments:
-                        continuing = [c for c in tool_calls if _is_continuing(c)]
-                        opening = [c for c in tool_calls if not _is_continuing(c)]
+                for normal_text, tool_calls in segments:
+                    continuing = [c for c in tool_calls if _is_continuing(c)]
+                    opening = [c for c in tool_calls if not _is_continuing(c)]
 
-                        for ev in _emit_tool_calls(continuing):
-                            yield ev
-                        for ev in _emit_normal_text():
-                            yield ev
-                        for ev in _emit_tool_calls(opening):
-                            yield ev
-            except Exception as e:
-                logger.exception(
-                    "Error while streaming /v1/responses %s", request.request_id
-                )
-                failed = ResponsesResponse.from_request(
-                    request,
-                    sampling_params,
-                    model_name=model_name,
-                    created_time=created_time,
-                    output=[],
-                    status="failed",
-                    usage=None,
-                )
-                failed.error = {
-                    "code": (
-                        e.error_type
-                        if isinstance(e, ToolCallParseError)
-                        else "server_error"
-                    ),
-                    "message": str(e),
-                }
-                if stream_owner is not None:
-                    async with self.response_store_lock:
-                        if (
-                            self._active_stream_owners.get(failed.id) is stream_owner
-                            and failed.id not in self.response_store
-                        ):
-                            self.response_store[failed.id] = failed
-                yield _send_event(
-                    ResponsesLifecycleEvent(type="response.failed", response=failed)
-                )
-                return
-
-            for ev in _close_reasoning_item():
-                yield ev
-            for ev in _close_message_item():
-                yield ev
-            for tool_index in list(tool_call_states):
-                for ev in _close_tool_call_state(tool_index):
-                    yield ev
-
-            final_output_items = list(emitted_items)
-
-            usage = UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens_meta or (prompt_tokens + completion_tokens),
-                reasoning_tokens=reasoning_tokens_meta,
+                    for ev in _emit_tool_calls(continuing):
+                        yield ev
+                    for ev in _emit_normal_text():
+                        yield ev
+                    for ev in _emit_tool_calls(opening):
+                        yield ev
+        except Exception as e:
+            logger.exception(
+                "Error while streaming /v1/responses %s", request.request_id
             )
-            if self.enable_prompt_tokens_details and cached_tokens:
-                usage.prompt_tokens_details = PromptTokenUsageInfo(
-                    cached_tokens=cached_tokens
-                )
-            request_metadata.final_usage_info = usage
-
-            final_response = self._build_response(
+            failed = ResponsesResponse.from_request(
                 request,
                 sampling_params,
-                tool_adapter=tool_adapter,
                 model_name=model_name,
                 created_time=created_time,
-                output=final_output_items,
-                status=self._status_from_finish_reason(finish_reason),
-                usage=usage,
+                output=[],
+                status="failed",
+                usage=None,
             )
-            final_response.error = (
-                self._error_from_finish_reason(finish_reason) or final_response.error
-            )
+            failed.error = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
             if stream_owner is not None:
                 async with self.response_store_lock:
-                    stored = self.response_store.get(final_response.id)
-                    if self._active_stream_owners.get(
-                        final_response.id
-                    ) is stream_owner and (
-                        stored is None or stored.status != "cancelled"
+                    if (
+                        self._active_stream_owners.get(failed.id) is stream_owner
+                        and failed.id not in self.response_store
                     ):
-                        self.response_store[final_response.id] = final_response
-                        self._store_history(request, final_response.output)
-
+                        self.response_store[failed.id] = failed
             yield _send_event(
-                ResponsesLifecycleEvent(
-                    type=f"response.{final_response.status}", response=final_response
-                )
+                ResponsesLifecycleEvent(type="response.failed", response=failed)
             )
-        finally:
-            if (
-                stream_owner is not None
-                and self._active_stream_owners.get(response_id) is stream_owner
-            ):
-                del self._active_stream_owners[response_id]
+            return
+
+        for ev in _close_reasoning_item():
+            yield ev
+        for ev in _close_message_item():
+            yield ev
+        for tool_index in list(tool_call_states):
+            for ev in _close_tool_call_state(tool_index):
+                yield ev
+
+        final_output_items = list(emitted_items)
+
+        usage = UsageInfo(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens_meta or (prompt_tokens + completion_tokens),
+            reasoning_tokens=reasoning_tokens_meta,
+        )
+        if self.enable_prompt_tokens_details and cached_tokens:
+            usage.prompt_tokens_details = PromptTokenUsageInfo(
+                cached_tokens=cached_tokens
+            )
+        request_metadata.final_usage_info = usage
+
+        final_response = self._build_response(
+            request,
+            sampling_params,
+            tool_adapter=tool_adapter,
+            model_name=model_name,
+            created_time=created_time,
+            output=final_output_items,
+            status=self._status_from_finish_reason(finish_reason),
+            usage=usage,
+        )
+        final_response.error = (
+            self._error_from_finish_reason(finish_reason) or final_response.error
+        )
+        if stream_owner is not None:
+            async with self.response_store_lock:
+                stored = self.response_store.get(final_response.id)
+                if self._active_stream_owners.get(
+                    final_response.id
+                ) is stream_owner and (stored is None or stored.status != "cancelled"):
+                    self.response_store[final_response.id] = final_response
+                    self._store_history(request, final_response.output)
+
+        yield _send_event(
+            ResponsesLifecycleEvent(
+                type=f"response.{final_response.status}", response=final_response
+            )
+        )
 
     async def _generate_with_builtin_tools(
         self,
