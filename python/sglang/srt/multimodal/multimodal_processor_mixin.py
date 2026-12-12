@@ -12,6 +12,7 @@ from sglang.srt.multimodal.media_budget import (
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
+    GPUImageDecodeMode,
     configure_worker_media_policy,
     load_audio,
     load_image,
@@ -221,21 +222,25 @@ class MultimodalProcessorMixin:
         audio_sample_rate: Optional[int] = None,
         discard_alpha_channel=True,
         video_decode_device: Optional[str] = None,
+        gpu_image_decode: Optional[GPUImageDecodeMode] = None,
     ):
         """
         Load a single multimodal data.
 
         If data is processor_output or precomputed embedding, return directly.
 
-        Class method that can be pickled for multiprocessing
+        Class method that can be pickled for multiprocessing. ``gpu_image_decode``
+        is the instance's resolved mode; None falls back to the class default.
         """
         if cls._is_preprocessed_input(data):
             return data
+        if gpu_image_decode is None:
+            gpu_image_decode = cls.gpu_image_decode
         try:
             if modality == Modality.IMAGE:
                 img, _ = load_image(
                     data,
-                    cls.gpu_image_decode,
+                    gpu_image_decode,
                     apply_exif_orientation=cls.apply_exif_orientation,
                 )
                 if isinstance(img, torch.Tensor):
@@ -265,6 +270,20 @@ class MultimodalProcessorMixin:
         else:
             return None
         raise error from cause
+
+    @staticmethod
+    def _chosen_load_kwargs(
+        *,
+        video_decode_device: Optional[str],
+        gpu_image_decode: Optional[GPUImageDecodeMode],
+    ) -> dict:
+        # Legacy loader overrides predate these arguments, so only chosen ones are sent.
+        load_kwargs = {}
+        if video_decode_device is not None:
+            load_kwargs["video_decode_device"] = video_decode_device
+        if gpu_image_decode is not None:
+            load_kwargs["gpu_image_decode"] = gpu_image_decode
+        return load_kwargs
 
     @staticmethod
     def _get_preprocessed_input_format(data):
@@ -300,6 +319,7 @@ class MultimodalProcessorMixin:
         audio_sample_rate: Optional[int],
         discard_alpha_channel: bool,
         video_decode_device: Optional[str] = None,
+        gpu_image_decode: Optional[GPUImageDecodeMode] = None,
     ) -> List[Tuple[Modality, int, concurrent.futures.Future]]:
         """
         Simple version: For one modal data submit IO load task.
@@ -315,11 +335,8 @@ class MultimodalProcessorMixin:
             )
             return futures
 
-        # Legacy loader overrides predate the argument, so only a chosen device is sent.
-        load_kwargs = (
-            {}
-            if video_decode_device is None
-            else {"video_decode_device": video_decode_device}
+        load_kwargs = self._chosen_load_kwargs(
+            video_decode_device=video_decode_device, gpu_image_decode=gpu_image_decode
         )
         for idx, data in enumerate(data_list):
             logger.debug(
@@ -395,6 +412,7 @@ class MultimodalProcessorMixin:
         audio_sample_rate: Optional[int],
         discard_alpha_channel: bool,
         video_decode_device: Optional[str] = None,
+        gpu_image_decode: Optional[GPUImageDecodeMode] = None,
     ) -> Tuple[List[Any], List[Any], List[Any]]:
         futures: List[Tuple[Modality, int, concurrent.futures.Future]] = []
 
@@ -412,6 +430,7 @@ class MultimodalProcessorMixin:
                     audio_sample_rate,
                     discard_alpha_channel,
                     video_decode_device=video_decode_device,
+                    gpu_image_decode=gpu_image_decode,
                 )
             )
 

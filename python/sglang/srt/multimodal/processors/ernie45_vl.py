@@ -284,9 +284,11 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
             hasattr(processor, "image_processor")
             and isinstance(processor.image_processor, BaseImageProcessor)
             and not self.disable_fast_image_processor
+            and not _is_npu
         ):
-            if not _is_npu:
-                kwargs["device"] = "cuda"
+            device = self._fast_image_processor_device(processor)
+            if device is not None:
+                kwargs["device"] = device
 
         result = processor.__call__(
             text=[input_text],
