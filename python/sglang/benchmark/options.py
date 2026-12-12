@@ -63,6 +63,7 @@ class ServerEndpointArgs(OptionGroup):
     base_url: Optional[str] = None
 
     BACKENDS: ClassVar[Tuple[str, ...]] = ("sglang", "vllm")
+    BACKEND_HELP: ClassVar[str] = "Backend server type."
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -71,7 +72,7 @@ class ServerEndpointArgs(OptionGroup):
             type=str,
             choices=list(cls.BACKENDS),
             default=cls.backend,
-            help="Backend server type.",
+            help=cls.BACKEND_HELP,
         )
         parser.add_argument(
             "--base-url",
