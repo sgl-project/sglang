@@ -315,6 +315,33 @@ plus rename rather than `fsync`. The module docstring of
 `sglang/srt/mem_cache/storage/fast_file/fast_file_store.py` lists every
 extra-config key.
 
+#### Reuse file pages after an upgrade
+
+`fast_file` and the unified key scheme keep their existing paths.
+With legacy `file` keys, the backend now uses a `model-<digest>` subdirectory
+when the storage model name contains `/` or `-`. This includes names with an
+appended `-dtype_...` tag. The digest uses the full storage name before slash
+replacement. The page filenames stay the same.
+
+An old flat file can belong to either `org/model` or `org-model`. If the old
+directory was shared or you cannot verify the writer, let SGLang rebuild the
+cache. It never searches the flat directory on a miss in the new subdirectory.
+
+If the old directory held only one model and the weights, KV format, page size
+and parallel layout are unchanged, you can reuse its pages without copying
+data. On Linux, start the upgraded server without traffic, record the
+`HiCacheFile model directory` path from the log, then stop all workers.
+Use an empty destination on the same filesystem as the old directory.
+
+```bash
+OLD_ROOT=/mnt/nvme/hicache
+MODEL_DIR=/mnt/nvme/hicache/model-REPLACE_WITH_LOGGED_DIGEST
+find "$OLD_ROOT" -maxdepth 1 -type f -name '*.bin' -exec ln -t "$MODEL_DIR" -- {} +
+```
+
+Restart the workers with the original storage root so they index the linked
+pages. Hard links keep disk blocks allocated until the last link is removed.
+
 ### Deployment with HF3FS
 
 Here is an example of deploying DeepSeek-R1 with HiCache-HF3FS. For more details, see the [HF3FS Documentation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/hf3fs/docs/README.md).

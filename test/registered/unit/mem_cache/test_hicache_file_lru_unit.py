@@ -597,7 +597,7 @@ class TestDcpStorage(unittest.TestCase):
                 ),
                 rank < 2,
             )
-        self.assertEqual(len(list(Path(self.directory).glob("*.bin"))), 2)
+        self.assertEqual(len(list(Path(backend.file_path).glob("*.bin"))), 2)
         # Independent backends model fresh engines, including replica readers.
         readers = [HiCacheFile(_dcp_config(rank)) for rank in range(4)]
         for rank, backend in enumerate(readers):
@@ -661,7 +661,7 @@ class TestDcpStorage(unittest.TestCase):
                     self.assertEqual(cc.backup_skip, rank >= dcp)
                     # Old MLA state keys must miss, even when KV exists.
                     backend.set("page", _t(2))
-                    legacy_path = Path(self.directory) / (
+                    legacy_path = Path(backend.file_path) / (
                         f"page.mamba{backend.config_suffix}.bin"
                     )
                     legacy_path.write_bytes(bytes([99, 99]))
@@ -769,7 +769,7 @@ class TestDcpStorage(unittest.TestCase):
                 _t(2, 1),
             )
         )
-        self.assertFalse((Path(self.directory) / f"{owned}.bin").exists())
+        self.assertFalse((Path(backend.file_path) / f"{owned}.bin").exists())
         self.assertTrue(writer.exists("kv"))
         self.assertTrue(writer.exists(writer._log_key(PoolName.MAMBA, "state0")))
         self.assertEqual(backend._evictor._total_bytes, 2)

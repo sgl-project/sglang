@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import random
@@ -1007,10 +1008,8 @@ class HiCacheFile(HiCacheStorage):
             return
         if self._unified_chunk_spans is not None:
             raise ValueError("Unified chunk spans require unified storage suffixes.")
-        # Keep the legacy slash separator, but disambiguate literal dashes and
-        # escape the escape character first so "org%2Dmodel" stays distinct.
-        model_name = (storage_config.model_name or "").replace("%", "%25")
-        model_name = model_name.replace("-", "%2D").replace("/", "-")
+        model_name = storage_config.model_name
+        model_name = "-".join(model_name.split("/")) if model_name else ""
         shard_suffix = ""
         if storage_config.pp_size > 1:
             shard_suffix += f"_{storage_config.pp_size}_{storage_config.pp_rank}"
@@ -1075,7 +1074,16 @@ class HiCacheFile(HiCacheStorage):
         tp_rank = storage_config.tp_rank
         attn_cp_rank = storage_config.attn_cp_rank
 
-        if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
+        # Both "org/model" and "org-model" used to own the same flat file.
+        # Isolate both sides, including LRU scans, without changing filenames.
+        # Unified keys and fast_file already have their own model namespaces.
+        model = storage_config.model_name or ""
+        if self._unified_suffixes is None and ("/" in model or "-" in model):
+            digest = hashlib.sha256(model.encode("utf-8")).hexdigest()[:24]
+            self.file_path = os.path.join(self.file_path, f"model-{digest}")
+            os.makedirs(self.file_path, exist_ok=True)
+            logger.info("HiCacheFile model directory: %s", self.file_path)
+        elif tp_rank == 0 and attn_cp_rank == 0 and not os.path.exists(self.file_path):
             os.makedirs(self.file_path, exist_ok=True)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
