@@ -2,7 +2,7 @@ import logging
 from abc import ABC
 from contextlib import contextmanager
 
-from sglang.srt.utils.device import is_xpu
+from sglang.srt.utils.device import get_device_module, is_xpu
 
 try:
     import torch_memory_saver
@@ -20,6 +20,14 @@ except ImportError as e:
     pass
 
 logger = logging.getLogger(__name__)
+
+
+def _saver_drains_before_unmap() -> bool:
+    """Whether the saver drains the device before unmapping (XPU does since v0.0.10)."""
+    return hasattr(_memory_saver, "_sync_affected_devices") or hasattr(
+        _memory_saver, "_xpu_sync_affected_devices"
+    )
+
 
 _warned_xpu_cuda_graph = False
 
@@ -119,6 +127,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return _memory_saver.disable()
 
     def pause(self, tag: str):
+        if self.enabled and not _saver_drains_before_unmap():
+            # Device-wide: the work may sit on a stream this thread does not own.
+            get_device_module().synchronize()
         return _memory_saver.pause(tag=tag)
 
     def resume(self, tag: str):
