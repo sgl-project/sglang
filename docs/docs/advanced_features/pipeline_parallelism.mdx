@@ -116,4 +116,50 @@ python3 -m sglang.launch_server \
 Note: `--disable-radix-cache` is enabled only for reproducible benchmarking purposes. It is not recommended to use it in production.
 
 ## Best Practice for Pipeline Parallelism with PD Disaggregation
-To be added. Stay tuned for the latest updates on Pipeline Parallelism with PD Disaggregation.
+
+### DeepSeek-V4.1 decoder bounded replay
+
+DeepSeek-V4.1 supports decoder SWA bounded replay on the CUDA PD prefill PP path.
+Use it with pure-text inputs and eager prefill execution. This extends the
+DeepSeek-V4.1 PP adaptation from [#53409](https://github.com/sgl-project/sglang/pull/53409).
+
+On your Prefill server, set `--disaggregation-mode prefill`, `--language-model-only`,
+`--disable-radix-cache`, and `--disable-prefill-cuda-graph`. Add
+`--enable-decoder-swa-bounded-replay` to enable replay explicitly, or
+`--no-enable-decoder-swa-bounded-replay` to retain full prefill computation.
+Replay defaults on when the configuration supports it.
+
+For the tested 40-layer PP2 configuration, use `--tp-size 4`, `--ep-size 4`,
+`--pp-size 2`, and `--pp-async-batch-depth 6` on eight H20 GPUs. Set
+`SGLANG_PP_LAYER_PARTITION=21,19` on each Prefill process to assign layers 0–20
+to the first stage and layers 21–39 to the second stage. The separate Decode
+server uses eight H20 GPUs with TP8/EP8/PP1. See
+[PD Disaggregation](./pd_disaggregation) for the router and transfer setup.
+
+Replay limits later-layer computation to each request's tail token rows. The
+stage owning the last KV source layer still writes shared source KV for the
+full prefill chunk. PP transfers tail activations, sparse indices, and candidate
+state so the receiving stage can continue with its local tail metadata.
+
+<Warning>
+Decoder bounded replay is not numerically equivalent to full prefill. Early tail
+rows have less local SWA context, so generated text can differ. Disable it when
+you need full-prefill behavior, and evaluate accuracy for your workload.
+</Warning>
+
+This PP path does not support encoder bounded replay, prefix caching, prefill
+CUDA graphs, CP/DCP, DP attention, speculative decoding, or multimodal inputs.
+The adaptation described here applies to DeepSeek-V4.1.
+
+Bounded replay and the independent decoder tail CUDA graph are separate
+controls. The PP validation reported here uses eager tail execution with
+`SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS=0`; it does not validate tail CUDA graphs.
+
+With replay enabled and disabled, a 200-example GSM8K sanity check scored
+195/200 (97.5%) in both runs. A separate paired throughput run with 128K input
+tokens, 32 output tokens, 8K prefill chunks, 32 requests, and client concurrency
+8 improved input throughput from 12,528.76 to 14,710.81 tokens/s (+17.42%).
+Mean TTFT decreased from 70.825 to 59.632 seconds (−15.80%). Both sides used
+the same code, workload, and sampling parameters, with profiling and tail CUDA
+graphs disabled. These are single-run results for this configuration; GSM8K
+does not establish long-context accuracy or identical outputs.
