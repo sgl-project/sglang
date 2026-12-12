@@ -112,6 +112,7 @@ def sparse_attention_fwd_kernel_v1(
     block_I=64,
     num_stages=2,
     threads=256,
+    use_topk_lengths=False,
 ):
     assert dim == tilelang.math.next_power_of_2(dim) or dim % 64 == 0, (
         f"dim={dim} must be a power of 2 or a multiple of 64"
@@ -159,13 +160,8 @@ def sparse_attention_fwd_kernel_v1(
 
     H_per_block = padded_H if REPLICATE_H == 1 else 64
 
-    @T.prim_func
-    def main(
-        Q: T.Tensor(q_shape, dtype),  # type: ignore
-        KV: T.Tensor(kv_shape, dtype),  # type: ignore
-        Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
-        Output: T.Tensor(o_shape, dtype),  # type: ignore
-    ):
+    @T.macro
+    def attention(Q, KV, Indices, Output, Lengths=None):
         with T.Kernel(seq_len * REPLICATE_H, batch, kv_group, threads=threads) as (
             bx,
             by,
@@ -203,7 +199,11 @@ def sparse_attention_fwd_kernel_v1(
             if has_tail:
                 T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
 
-            for i_i in T.Pipelined(NI, num_stages=num_stages):
+            if use_topk_lengths:
+                tiles = T.min(T.ceildiv(Lengths[s_i], BI), NI)
+            else:
+                tiles = NI
+            for i_i in T.Pipelined(tiles, num_stages=num_stages):
                 for bi_i in T.Parallel(BI):
                     mask[bi_i] = Indices[b_i, s_i, g_i, i_i * BI + bi_i] >= 0
 
@@ -264,6 +264,29 @@ def sparse_attention_fwd_kernel_v1(
 
             T.copy(acc_o, O_shared)
             T.copy(acc_o, Output[b_i, s_i, H0:H1, :])
+
+    if use_topk_lengths:
+
+        @T.prim_func
+        def bounded(
+            Q: T.Tensor(q_shape, dtype),  # type: ignore
+            KV: T.Tensor(kv_shape, dtype),  # type: ignore
+            Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
+            Lengths: T.Tensor((seq_len,), indices_dtype),  # type: ignore
+            Output: T.Tensor(o_shape, dtype),  # type: ignore
+        ):
+            attention(Q, KV, Indices, Output, Lengths)
+
+        return bounded
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor(q_shape, dtype),  # type: ignore
+        KV: T.Tensor(kv_shape, dtype),  # type: ignore
+        Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
+        Output: T.Tensor(o_shape, dtype),  # type: ignore
+    ):
+        attention(Q, KV, Indices, Output)
 
     return main
 
@@ -676,6 +699,7 @@ def sparse_mla_fwd_decode_partial(
     inner_iter=1,
     num_stages=1,
     threads=256,
+    use_topk_lengths=False,
 ):
     """
     grid: (seq_len * REPLICATE_H, top_k / block_I / inner_iter)
@@ -684,6 +708,8 @@ def sparse_mla_fwd_decode_partial(
 
     assert is_causal == True, "non-causal is not supported"
     assert kv_group == 1
+    if use_topk_lengths:
+        assert (heads, dim, tail_dim, inner_iter) == (8, 512, 0, 1)
     assert topk % block_I == 0
     assert topk % (block_I * inner_iter) == 0, (
         f"topk ({topk}) must be divisible by block_I * inner_iter = "
@@ -721,14 +747,8 @@ def sparse_mla_fwd_decode_partial(
 
     _q_in_shared = inner_iter == 1
 
-    @T.prim_func
-    def main(
-        Q: T.Tensor(q_shape, dtype),
-        KV: T.Tensor(kv_shape, dtype),
-        Indices: T.Tensor(indices_shape, indices_dtype),
-        Partial_O: T.Tensor(partial_o_shape, dtype),
-        Partial_Lse: T.Tensor(partial_lse_shape, accum_dtype),
-    ):
+    @T.macro
+    def split(Q, KV, Indices, Partial_O, Partial_Lse, Lengths=None):
         with T.Kernel(seq_len * REPLICATE_H, N_GROUPS, threads=threads) as (bx, by):
             if _q_in_shared:
                 Q_buf = T.alloc_shared([H_per_block, D], dtype)
@@ -762,6 +782,15 @@ def sparse_mla_fwd_decode_partial(
             group_i = by
             H0 = 0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64
             H1 = H0 + H_per_block
+
+            if use_topk_lengths:
+                if group_i * BI >= Lengths[s_i]:
+                    # The whole CTA skips compute and still provides the empty
+                    # split values read by the fixed-size combine kernel.
+                    T.fill(sumexp, -(2**30))
+                    T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
+                    T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
+                    T.thread_return()
 
             T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
             if has_tail:
@@ -829,14 +858,48 @@ def sparse_mla_fwd_decode_partial(
                 )
             # sumexp==0 (all masked), use large negative so combine ignores this split
             for h_i in T.Parallel(H_per_block):
-                sumexp[h_i] = T.if_then_else(
-                    sumexp[h_i] == 0.0,
-                    -(2**30),
-                    T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale,
-                )
+                if use_topk_lengths:
+                    # Match the fixed Hopper kernel's contracted LSE arithmetic.
+                    # The early exit can change NVCC's contraction decision.
+                    sumexp[h_i] = T.if_then_else(
+                        sumexp[h_i] == 0.0,
+                        -(2**30),
+                        T.ieee_fmaf(m_i[h_i], sm_scale, T.log2(sumexp[h_i])),
+                    )
+                else:
+                    sumexp[h_i] = T.if_then_else(
+                        sumexp[h_i] == 0.0,
+                        -(2**30),
+                        T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale,
+                    )
 
             T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
             T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
+
+    if use_topk_lengths:
+
+        @T.prim_func
+        def bounded_partial(
+            Q: T.Tensor(q_shape, dtype),
+            KV: T.Tensor(kv_shape, dtype),
+            Indices: T.Tensor(indices_shape, indices_dtype),
+            Lengths: T.Tensor((seq_len,), indices_dtype),
+            Partial_O: T.Tensor(partial_o_shape, dtype),
+            Partial_Lse: T.Tensor(partial_lse_shape, accum_dtype),
+        ):
+            split(Q, KV, Indices, Partial_O, Partial_Lse, Lengths)
+
+        return bounded_partial
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor(q_shape, dtype),
+        KV: T.Tensor(kv_shape, dtype),
+        Indices: T.Tensor(indices_shape, indices_dtype),
+        Partial_O: T.Tensor(partial_o_shape, dtype),
+        Partial_Lse: T.Tensor(partial_lse_shape, accum_dtype),
+    ):
+        split(Q, KV, Indices, Partial_O, Partial_Lse)
 
     return main
 
@@ -1223,6 +1286,9 @@ def tilelang_sparse_fwd(
     indices: torch.Tensor,
     sm_scale: float,
     d_v: int = 512,
+    topk_lengths: Optional[torch.Tensor] = None,
+    *,
+    use_split_topk_lengths: bool = False,
 ) -> torch.Tensor:
     assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
     num_heads = q.shape[1]
@@ -1234,6 +1300,15 @@ def tilelang_sparse_fwd(
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     use_cuda_bf16_split = not (_is_hip or is_fp8_kv) and _use_cuda_bf16_split(
         num_tokens=q.shape[0], num_heads=num_heads
+    )
+    # The bounded split matches the fixed kernel's LSE contraction for the
+    # GLM TP8 geometry. The fixed split handles other head/latent layouts.
+    split_lengths = (
+        topk_lengths
+        if use_split_topk_lengths
+        and use_cuda_bf16_split
+        and (num_heads, d_v, tail_dim) == (8, 512, 0)
+        else None
     )
     if _is_hip or is_fp8_kv or use_cuda_bf16_split:
         if is_fp8_kv:
@@ -1289,10 +1364,12 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                use_topk_lengths=split_lengths is not None,
             )
-        partial_o_batched, partial_lse_batched = kernel_partial(
-            q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
-        )
+        partial_inputs = (q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))
+        if split_lengths is not None:
+            partial_inputs += (split_lengths,)
+        partial_o_batched, partial_lse_batched = kernel_partial(*partial_inputs)
         n_groups = ni // inner_iter
         kernel_combine = sparse_mla_fwd_decode_combine(
             num_heads,
@@ -1309,6 +1386,11 @@ def tilelang_sparse_fwd(
             if tail_dim == 0
             else sparse_attention_fwd_kernel_v2
         )
+        kernel_inputs = (q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))
+        if tail_dim == 0 and topk_lengths is not None:
+            # Pass live prefix lengths as a tensor so graph replay can update them.
+            kernel_factory = functools.partial(kernel_factory, use_topk_lengths=True)
+            kernel_inputs += (topk_lengths,)
         # Bound each SM12x block to 18 KiB of Q and 72 KiB of double-buffered
         # KV, leaving room for scratch/barriers within its 99 KiB limit.
         # Additional heads use separate blocks with the same shared layout.
@@ -1324,7 +1406,7 @@ def tilelang_sparse_fwd(
             )
         else:
             kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
-        out = kernel(q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))  # type: ignore
+        out = kernel(*kernel_inputs)  # type: ignore
     return out
 
 
