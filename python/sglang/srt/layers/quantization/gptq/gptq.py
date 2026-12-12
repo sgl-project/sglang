@@ -294,23 +294,31 @@ class _GPTQCheckpointMixin:
                 module = next(iter(shared))
                 proj = next(iter(shared[module]))
                 shared_side = f"'{module}.{proj}.qweight' in the checkpoint"
+                storage = "the checkpoint keeps that shared expert packed"
+                layout_limit = ""
             else:
                 names = " / ".join(f"'{m}'" for m in shared)
                 shared_side = (
-                    "no exclusion in the checkpoint's dynamic config covers the "
-                    f"shared expert at {names}"
+                    "inferred from the checkpoint's dynamic config: no exclusion "
+                    "in the checkpoint's dynamic config covers the shared "
+                    f"expert at {names}"
+                )
+                storage = "a loose shared expert is inferred to be packed"
+                layout_limit = (
+                    " If a dense shared expert is instead already pre-fused under "
+                    "`experts.<n_routed>`, the absence of a tensor manifest makes "
+                    "that indistinguishable from the loose packed case; use a "
+                    "manifest-backed checkpoint for that layout."
                 )
             raise ValueError(
                 f"Fused MoE '{prefix}' fuses {num_fused_shared_experts} shared "
-                f"expert(s) into its expert slots, but the checkpoint keeps that "
-                f"shared expert quantized ({shared_side}) while every routed expert "
-                f"is dense ('{routed_dense[0]}'). A fused layer allocates one "
-                "precision for all of its slots: built dense it never loads the "
-                "shared expert's packed weights, and built quantized it needs packed "
-                "weights for the dense routed experts. Exclude the shared expert in "
-                "the checkpoint's dynamic config as well, or pass "
-                "--disable-shared-experts-fusion so it loads as a standalone "
-                "quantized module."
+                f"expert(s) into its expert slots, but {storage} ({shared_side}) "
+                f"while every routed expert is dense ('{routed_dense[0]}'). A fused "
+                "layer allocates one precision for all of its slots. Use a checkpoint "
+                "with matching shared/routed storage precision, or pass "
+                "--disable-shared-experts-fusion for a loose shared expert at its "
+                "own precision."
+                f"{layout_limit}"
             )
         module = shared_dense_modules[0]
         proj = next(iter(shared[module]))
