@@ -2571,6 +2571,7 @@ class MMReceiverBase(ABC):
             ),
             extra_key=recv_req.extra_key,
             cache_salt=recv_req.cache_salt,
+            skip_radix_cache=recv_req.skip_radix_cache,
             http_worker_ipc=recv_req.http_worker_ipc,
             dllm_config=self.scheduler.dllm_config,
         )

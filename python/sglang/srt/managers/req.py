@@ -318,6 +318,7 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    skip_radix_cache: bool = False
 
     def __init__(
         self,
@@ -370,6 +371,7 @@ class Req(ReqDllmMixin):
         decision_layout: Optional[List[int]] = None,
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        skip_radix_cache: bool = False,
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
@@ -488,6 +490,7 @@ class Req(ReqDllmMixin):
 
         self.extra_key = extra_key
         self._user_cache_salt = cache_salt or None
+        self.skip_radix_cache = skip_radix_cache
         self.mm_cache_proof: Optional[MediaCacheProof] = None
         self.media_prefix_enabled = False
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
@@ -1179,11 +1182,12 @@ class Req(ReqDllmMixin):
         token_ids_to_match = self.full_untruncated_fill_ids
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
-        # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values. A
-        # request whose host load-back keeps being refused recomputes instead.
+        # Disable prefix caching when explicitly requested, when embed overrides
+        # are present (same token IDs with different override vectors must not
+        # share cached KV values), or when host load-back keeps being refused.
         if (
-            self.positional_embed_overrides is not None
+            self.skip_radix_cache
+            or self.positional_embed_overrides is not None
             or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
         ):
             token_ids_to_match = array("q")

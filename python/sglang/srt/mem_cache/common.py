@@ -206,7 +206,13 @@ def prefill_load_tokens(
     return uncached
 
 
+def _skips_radix_cache_match(req: Req) -> bool:
+    return bool(getattr(req, "skip_radix_cache", False))
+
+
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
+    if _skips_radix_cache_match(req):
+        return
     tree_cache.touch_prefix(
         _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
     )
@@ -223,7 +229,11 @@ def match_kv_cache(
     probe_external: bool = True,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
-    if token_ids is None:
+    if _skips_radix_cache_match(req):
+        token_ids = array("q")
+        max_prefix_len = None
+        probe_external = False
+    elif token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
     match_result = tree_cache.match_prefix(

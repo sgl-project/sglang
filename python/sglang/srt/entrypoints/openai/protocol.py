@@ -414,6 +414,8 @@ class CompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Skip radix cache prefix matching for this request
+    skip_radix_cache: StrictBool = False
     # Priority for the request
     priority: Optional[int] = None
 
@@ -1168,6 +1170,8 @@ class ChatCompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Skip radix cache prefix matching for this request
+    skip_radix_cache: StrictBool = False
     # Priority for the request
     priority: Optional[int] = None
 
@@ -2207,6 +2211,10 @@ class ResponsesRequest(PDRoutingFields):
     )
     cache_salt: Optional[str] = Field(
         default=None, description="Cache salt for request caching"
+    )
+    skip_radix_cache: StrictBool = Field(
+        default=False,
+        description="Skip radix cache prefix matching and compute the full prompt",
     )
 
     # SGLang sampling extras. ``None`` defers to ``--preferred-sampling-params``.

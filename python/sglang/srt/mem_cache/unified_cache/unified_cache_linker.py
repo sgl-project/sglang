@@ -773,7 +773,11 @@ class UnifiedCacheLinkerWrapper:
         if self.cache.disable or request in self.prefetches:
             return
         req.init_next_round_input(self.cache, cow_mamba=False)
-        if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
+        if (
+            is_virtual_node(req.last_node)
+            or req.positional_embed_overrides is not None
+            or getattr(req, "skip_radix_cache", False)
+        ):
             return
         page = self.cache.page_size
         key = RadixKey.from_req(

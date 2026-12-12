@@ -50,7 +50,7 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import Discriminator, PlainValidator, StrictInt, Tag
+from pydantic import Discriminator, PlainValidator, StrictBool, StrictInt, Tag
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
@@ -448,6 +448,8 @@ class GenerateReqInput:
 
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[Union[List[str], str]] = None
+    # Skip radix cache prefix matching for this request (compute full prompt).
+    skip_radix_cache: Optional[Union[List[StrictBool], StrictBool]] = False
 
     # Versioned KV-hint envelope, set by a trusted orchestrator after worker
     # selection and never by an application client. Passed through untouched to
@@ -540,6 +542,18 @@ class GenerateReqInput:
             self._normalize_single_inputs()
         else:
             self._normalize_batch_inputs()
+
+        has_skip_radix_cache = (
+            any(self.skip_radix_cache)
+            if isinstance(self.skip_radix_cache, list)
+            else bool(self.skip_radix_cache)
+        )
+        if has_skip_radix_cache and (
+            self.session_id is not None or self.session_params is not None
+        ):
+            raise ValueError(
+                "skip_radix_cache cannot be used with session_id or session_params."
+            )
 
         self._validate_rid_uniqueness()
 
@@ -703,6 +717,12 @@ class GenerateReqInput:
             self.token_ids_logprob = None
         if self.return_sampling_mask is None:
             self.return_sampling_mask = False
+        if self.skip_radix_cache is None:
+            self.skip_radix_cache = False
+        elif not isinstance(self.skip_radix_cache, bool):
+            raise ValueError(
+                "skip_radix_cache should be a boolean for a single request."
+            )
         for field_name in ("extra_key", "cache_salt"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
@@ -753,6 +773,7 @@ class GenerateReqInput:
         self._normalize_bidir_prefix_len(num)
         self._normalize_extra_key(num)
         self._normalize_cache_salt(num)
+        self._normalize_skip_radix_cache(num)
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
@@ -1083,6 +1104,25 @@ class GenerateReqInput:
         else:
             raise ValueError("cache_salt should be a list or a string.")
 
+    def _normalize_skip_radix_cache(self, num):
+        """Normalize skip_radix_cache for batch processing."""
+        if self.skip_radix_cache is None:
+            self.skip_radix_cache = [False] * num
+        elif isinstance(self.skip_radix_cache, bool):
+            self.skip_radix_cache = [self.skip_radix_cache] * num
+        elif isinstance(self.skip_radix_cache, list):
+            if len(self.skip_radix_cache) != self.batch_size:
+                raise ValueError(
+                    "The length of skip_radix_cache should be equal to the batch size."
+                )
+            if any(not isinstance(value, bool) for value in self.skip_radix_cache):
+                raise ValueError("Every skip_radix_cache entry should be a boolean.")
+            self.skip_radix_cache = self.skip_radix_cache * self.parallel_sample_num
+        else:
+            raise ValueError(
+                "skip_radix_cache should be a boolean or a list of booleans."
+            )
+
     def _normalize_kv_hints(self, num):
         """Normalize kv_hints for batch processing."""
         if self.kv_hints is None:
@@ -1250,6 +1290,11 @@ class GenerateReqInput:
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
             cache_salt=(self.cache_salt[i] if self.cache_salt is not None else None),
+            skip_radix_cache=(
+                self.skip_radix_cache[i]
+                if isinstance(self.skip_radix_cache, list)
+                else bool(self.skip_radix_cache)
+            ),
             kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
             no_logs=self.no_logs,
             custom_labels=self.custom_labels,
@@ -1407,6 +1452,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    skip_radix_cache: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
