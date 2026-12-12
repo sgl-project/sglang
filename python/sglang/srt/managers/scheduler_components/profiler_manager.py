@@ -119,6 +119,7 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(
                 success=False,
                 message="Profiling is already in progress. Call /stop_profile first.",
+                conflict=True,
             )
 
         self.profile_by_stage = profile_by_stage
@@ -330,6 +331,7 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(
                 success=False,
                 message="Profiling is not in progress. Call /start_profile first.",
+                conflict=True,
             )
 
         self.torch_profiler_output_dir.mkdir(parents=True, exist_ok=True)
@@ -484,7 +486,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_stages,
                 )
             else:
-                self._init_profile(
+                res = self._init_profile(
                     recv_req.output_dir,
                     recv_req.start_step,
                     recv_req.num_steps,
@@ -497,6 +499,8 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                 )
+                if not res.success:
+                    return res
                 return self._start_profile()
         else:
             return self._stop_profile()
