@@ -104,10 +104,11 @@ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAda
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _InlineThinkSplitter,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
-from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -369,6 +370,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         # with TTL/expiration to prevent memory leaks
         self.response_store: dict[str, ResponsesResponse] = {}
         self.response_store_lock = asyncio.Lock()
+        self._active_stream_owners: dict[str, object] = {}
 
         # Message storage for conversation continuity
         # Note: In production, this should use a proper storage backend (Redis, database)
@@ -819,7 +821,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if self.use_harmony:
                     self.msg_store[request.request_id] = messages[2:]
                 else:
-                    self._store_history(request, [])
+                    async with self.response_store_lock:
+                        if not self._is_response_id_active(request.request_id):
+                            self._store_history(request, [])
 
             if request.background and not request.stream and persist:
                 created_time = int(time.time())
@@ -917,6 +921,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         )
 
+        chat_template_kwargs = request.chat_template_kwargs
+        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
+            # Let Chat resolve the toggle from the original thinking inputs.
+            chat_template_kwargs = dict(chat_template_kwargs or {})
+            chat_template_kwargs.pop("enable_thinking", None)
         chat_tools = self._response_tools_to_chat_tools(request)
         chat_request = ChatCompletionRequest(
             model=request.model,
@@ -934,8 +943,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else True
             ),
             stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
+            reasoning_effort=(
+                request.reasoning.effort
+                if request.reasoning
+                and (
+                    not self.uses_qwen4_thinking_kwargs
+                    or "effort" in request.reasoning.model_fields_set
+                )
+                else None
+            ),
+            chat_template_kwargs=chat_template_kwargs,
             # Only for a frame whose template states the format: other renderers
             # and parsers read response_format, which /v1/responses never set.
             response_format=(
@@ -973,6 +990,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        if self.uses_qwen4_thinking_kwargs:
+            request._enable_thinking_from_effort = False
+            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
@@ -1085,24 +1105,30 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
-            output = self._make_response_output_items(
-                request,
-                self._settle_response_template_stop(
-                    final_res["text"],
-                    (
-                        meta_info.get("finish_reason")
-                        if isinstance(meta_info, dict)
-                        else None
-                    ),
+            try:
+                output = self._make_response_output_items(
                     request,
-                    final_res["text"],
-                ),
-                tokenizer,
-                output_logprobs=output_logprobs,
-                require_reasoning=require_reasoning,
-                output_ids=final_res.get("output_ids"),
-                finish_reason=meta_info.get("finish_reason") if meta_info else None,
-            )
+                    self._settle_response_template_stop(
+                        final_res["text"],
+                        (
+                            meta_info.get("finish_reason")
+                            if isinstance(meta_info, dict)
+                            else None
+                        ),
+                        request,
+                        final_res["text"],
+                    ),
+                    tokenizer,
+                    output_logprobs=output_logprobs,
+                    require_reasoning=require_reasoning,
+                    output_ids=final_res.get("output_ids"),
+                    finish_reason=meta_info.get("finish_reason") if meta_info else None,
+                )
+            except ToolCallParseError as e:
+                logger.warning("Request %s: %s", request.request_id, e)
+                return self.create_error_response(
+                    str(e), err_type=e.error_type, status_code=500
+                )
 
             if meta_info is not None:
                 num_prompt_tokens = meta_info.get("prompt_tokens", 0)
@@ -1364,6 +1390,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    finish_reason=finish_reason,
                 )
             )
         return self._output_items(
@@ -1382,10 +1409,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
         """The reasoning, content and calls, and the indices of calls the
         output cut off."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1404,6 +1433,19 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             reasoning_content = None
             content = final_output
+            if (
+                content
+                and tool_parsing
+                and self.tool_call_parser
+                and request._inline_reasoning_open
+            ):
+                head, sep, tail = content.partition(self._inline_think_tokens()[1])
+                if sep:
+                    inline_reasoning_prefix = head + sep
+                    content = tail
+                else:
+                    inline_reasoning_prefix = content
+                    content = ""
 
         tool_choice = request.effective_tool_choice()
         is_required = tool_choice == "required" or isinstance(tool_choice, dict)
@@ -1430,8 +1472,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content, calls = parser.parse_non_stream(
                         content, preserve_incomplete=True
                     )
+                    parser.raise_for_unparsed_call(finish_reason)
                     incomplete_calls = _incomplete_tool_call_indices(parser)
                     parsed_via_native = bool(calls)
+                except ToolCallParseError:
+                    raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
 
@@ -1443,6 +1488,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
+        if inline_reasoning_prefix:
+            content = inline_reasoning_prefix + (content or "")
         return reasoning_content, content, calls, incomplete_calls
 
     def _output_items(
@@ -2436,11 +2483,29 @@ class OpenAIServingResponses(OpenAIServingChat):
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
             response_id = request.request_id
+            error_payload = self._error_from_json_response(response)
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response_id)
                 assert stored_response is not None
                 if stored_response.status not in ("completed", "cancelled"):
                     stored_response.status = "failed"
+                    stored_response.error = error_payload
+
+    @staticmethod
+    def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
+        try:
+            payload = orjson.loads(response.body)
+        except (orjson.JSONDecodeError, TypeError, ValueError):
+            return {"code": "server_error", "message": ""}
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            payload = payload["error"]
+        if not isinstance(payload, dict):
+            return {"code": "server_error", "message": ""}
+        code = payload.get("type") or payload.get("code")
+        return {
+            "code": code if isinstance(code, str) and code else "server_error",
+            "message": str(payload.get("message") or ""),
+        }
 
     async def retrieve_responses(
         self,
@@ -2743,6 +2808,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         response_dict["tools"] = []
         yield _send_event(f"response.{final_response.status}", response=response_dict)
 
+    def _is_response_id_active(self, response_id: str) -> bool:
+        if response_id in self._active_stream_owners:
+            return True
+        stored = self.response_store.get(response_id)
+        return stored is not None and stored.status in ("queued", "in_progress")
+
     async def responses_stream_generator_non_harmony(
         self,
         request: ResponsesRequest,
@@ -2761,48 +2832,63 @@ class OpenAIServingResponses(OpenAIServingChat):
             bool(self._response_tools_to_chat_tools(request))
             and request.effective_tool_choice() != "none"
         )
-        async for event in self._responses_stream_generator_non_harmony(
-            request,
-            sampling_params,
-            result_generator,
-            model_name,
-            tokenizer,
-            request_metadata,
-            created_time,
-            require_reasoning=require_reasoning,
-            tool_adapter=tool_adapter,
-        ):
-            if not event:
-                continue
-            if not can_call_tools:
-                yield event
-                continue
-            payload = orjson.loads(event.split("data: ", 1)[1])
-            event_type = payload["type"]
-            item_type = payload.get("item", {}).get("type")
-            opens_item = event_type == "response.output_item.added"
-            if pending or (opens_item and item_type == "message"):
-                pending.append(payload)
-                tool_follows = opens_item and item_type in (
-                    "function_call",
-                    "custom_tool_call",
-                    "shell_call",
-                    "tool_search_call",
-                )
-                terminal = event_type in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                )
-                if tool_follows or terminal:
-                    phase = "commentary" if tool_follows else "final_answer"
-                    for buffered in pending:
-                        if buffered.get("item", {}).get("type") == "message":
-                            buffered["item"]["phase"] = phase
-                        yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
-                    pending.clear()
-            else:
-                yield event
+        response_id = request.request_id
+        stream_owner: object | None = None
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                if not self._is_response_id_active(response_id):
+                    stream_owner = object()
+                    self._active_stream_owners[response_id] = stream_owner
+        try:
+            async for event in self._responses_stream_generator_non_harmony(
+                request,
+                sampling_params,
+                result_generator,
+                model_name,
+                tokenizer,
+                request_metadata,
+                created_time,
+                require_reasoning=require_reasoning,
+                tool_adapter=tool_adapter,
+                stream_owner=stream_owner,
+            ):
+                if not event:
+                    continue
+                if not can_call_tools:
+                    yield event
+                    continue
+                payload = orjson.loads(event.split("data: ", 1)[1])
+                event_type = payload["type"]
+                item_type = payload.get("item", {}).get("type")
+                opens_item = event_type == "response.output_item.added"
+                if pending or (opens_item and item_type == "message"):
+                    pending.append(payload)
+                    tool_follows = opens_item and item_type in (
+                        "function_call",
+                        "custom_tool_call",
+                        "shell_call",
+                        "tool_search_call",
+                    )
+                    terminal = event_type in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    )
+                    if tool_follows or terminal:
+                        phase = "commentary" if tool_follows else "final_answer"
+                        for buffered in pending:
+                            if buffered.get("item", {}).get("type") == "message":
+                                buffered["item"]["phase"] = phase
+                            yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
+                        pending.clear()
+                else:
+                    yield event
+        finally:
+            if (
+                stream_owner is not None
+                and self._active_stream_owners.get(response_id) is stream_owner
+            ):
+                del self._active_stream_owners[response_id]
 
     async def _responses_stream_generator_non_harmony(
         self,
@@ -2816,6 +2902,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         *,
         require_reasoning: bool,
         tool_adapter=None,
+        stream_owner: object | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream a /v1/responses response as typed OpenAI SSE events for
         non-harmony models. Each engine chunk is run through the reasoning
@@ -2918,6 +3005,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        inline_think_splitter = (
+            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
+            if (
+                token_stream is None
+                and reasoning_parser_obj is None
+                and tool_parser is not None
+                and request._inline_reasoning_open
+            )
+            else None
+        )
 
         current_output_index = -1
         reasoning_state = {
@@ -2964,7 +3061,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"rs_{random_uuid()}"
             reasoning_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -3054,7 +3154,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"msg_{random_uuid()}"
             message_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -3373,12 +3476,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
 
-                if not delta and not flush and not token_calls:
+                inline_prefix = ""
+                if inline_think_splitter is not None:
+                    inline_prefix, delta = inline_think_splitter.feed(
+                        delta, finishing=finish_reason is not None
+                    )
+                    if not inline_think_splitter.in_reasoning:
+                        inline_think_splitter = None
+
+                if not inline_prefix and not delta and not flush and not token_calls:
                     continue
 
                 # Each segment is (text, calls); segments are in generation
                 # order.
-                if isinstance(tool_parser, JsonArrayParser):
+                if inline_think_splitter is not None:
+                    segments = [(inline_prefix, [])] if inline_prefix else []
+                elif isinstance(tool_parser, JsonArrayParser):
                     results = tool_parser.parse_streaming_segments(delta, chat_tools)
                     if flush:
                         results.append(tool_parser.finish(chat_tools))
@@ -3388,9 +3501,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    segments = tool_parser.parse_stream_segments(delta, finished=flush)
+                    segments = tool_parser.parse_stream_segments(
+                        delta, finished=flush, finish_reason=finish_reason
+                    )
                 else:
                     segments = [(delta, [])]
+                if inline_prefix and inline_think_splitter is None:
+                    segments = [(inline_prefix, []), *segments]
 
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
@@ -3609,7 +3726,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                 status="failed",
                 usage=None,
             )
-            failed.error = {"code": "server_error", "message": str(e)}
+            failed.error = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
+            if stream_owner is not None:
+                async with self.response_store_lock:
+                    stored = self.response_store.get(failed.id)
+                    if self._active_stream_owners.get(failed.id) is stream_owner and (
+                        stored is None
+                        or stored.status not in ("queued", "in_progress", "cancelled")
+                    ):
+                        self.response_store[failed.id] = failed
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )
@@ -3650,10 +3782,15 @@ class OpenAIServingResponses(OpenAIServingChat):
         final_response.error = (
             self._error_from_finish_reason(finish_reason) or final_response.error
         )
-        if self.enable_response_store and request.store:
+        if stream_owner is not None:
             async with self.response_store_lock:
                 stored = self.response_store.get(final_response.id)
-                if stored is None or stored.status != "cancelled":
+                if self._active_stream_owners.get(
+                    final_response.id
+                ) is stream_owner and (
+                    stored is None
+                    or stored.status not in ("queued", "in_progress", "cancelled")
+                ):
                     self.response_store[final_response.id] = final_response
                     self._store_history(request, final_response.output)
 
