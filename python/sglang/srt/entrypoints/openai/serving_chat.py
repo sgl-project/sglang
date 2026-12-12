@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -166,7 +167,61 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+# Content-part types that carry media, including the Responses-API spellings.
+_MEDIA_CARRYING_PART_TYPES = frozenset(
+    {"image_url", "input_image", "video_url", "audio_url"}
+)
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+
+# A literal native multimodal placeholder in message text is tokenized into
+# the same special tokens the chat template inserts for real media, so the
+# multimodal processor counts it as one more image slot and rejects the
+# request ("Prompt has N image placeholders but M image inputs", #57308).
+# Splitting the leading "<" with a zero-width space keeps the text readable
+# while breaking both the special-token match and the processor regex.
+_LITERAL_MM_PLACEHOLDER_RE = re.compile(
+    r"<\|vision_start\|>(?:<\|(?:image|video)_pad\|>)+<\|vision_end\|>"
+)
+_ZWSP = "\u200b"  # zero-width space
+
+
+def _neutralize_literal_mm_placeholder(text: str) -> str:
+    return _LITERAL_MM_PLACEHOLDER_RE.sub(lambda m: "<" + _ZWSP + m.group(0)[1:], text)
+
+
+def _neutralize_literal_mm_placeholders_in_message(msg: dict) -> dict:
+    content = msg.get("content")
+    if isinstance(content, str):
+        msg["content"] = _neutralize_literal_mm_placeholder(content)
+    elif isinstance(content, list):
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") in ("text", "input_text")
+                and isinstance(part.get("text"), str)
+            ):
+                part["text"] = _neutralize_literal_mm_placeholder(part["text"])
+    for key in ("reasoning_content", "reasoning"):
+        if isinstance(msg.get(key), str):
+            msg[key] = _neutralize_literal_mm_placeholder(msg[key])
+    for tool_call in msg.get("tool_calls") or []:
+        function = tool_call.get("function") if isinstance(tool_call, dict) else None
+        if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+            function["arguments"] = _neutralize_literal_mm_placeholder(
+                function["arguments"]
+            )
+    return msg
+
+
+def _request_carries_media(messages: list) -> bool:
+    for message in messages:
+        content = getattr(message, "content", None)
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if getattr(part, "type", None) in _MEDIA_CARRYING_PART_TYPES:
+                return True
+    return False
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -2273,6 +2328,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=sort_text_runs
                 )
+            if is_multimodal and _request_carries_media(request.messages):
+                # Neutralize literal native placeholder spellings in message
+                # text (#57308): with real media in the request they would be
+                # counted as extra image slots by the multimodal processor.
+                messages = [
+                    _neutralize_literal_mm_placeholders_in_message(m) for m in messages
+                ]
             for msg_dict in copy.deepcopy(messages):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""

@@ -5580,5 +5580,118 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
 
+class TestNeutralizeLiteralMmPlaceholder(unittest.TestCase):
+    """#57308: a literal native placeholder in text must not count as media."""
+
+    NATIVE_IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
+    NATIVE_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
+
+    def _neutralized(self, text):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _neutralize_literal_mm_placeholder,
+        )
+
+        return _neutralize_literal_mm_placeholder(text)
+
+    def test_native_image_spelling_is_neutralized(self):
+        text = "the code emits " + self.NATIVE_IMAGE + " in qwen_vl.py"
+        out = self._neutralized(text)
+        self.assertNotEqual(out, text)
+        # The placeholder grammar no longer matches, and the text is otherwise intact.
+        self.assertNotIn(self.NATIVE_IMAGE, out)
+        self.assertIn(
+            "\u200b".join(["<", "|vision_start|><|image_pad|><|vision_end|>"]), out
+        )
+        self.assertTrue(out.startswith("the code emits "))
+        self.assertTrue(out.endswith(" in qwen_vl.py"))
+
+    def test_repeated_image_pad_variant_is_neutralized(self):
+        variant = "<|vision_start|>" + "<|image_pad|>" * 3 + "<|vision_end|>"
+        self.assertNotIn(variant, self._neutralized("x " + variant + " y"))
+
+    def test_native_video_spelling_is_neutralized(self):
+        self.assertNotIn(
+            self.NATIVE_VIDEO,
+            self._neutralized("v " + self.NATIVE_VIDEO + " v"),
+        )
+
+    def test_text_without_placeholder_is_unchanged(self):
+        for text in ("", "plain text", "<|vision_start|> only", "<image>"):
+            self.assertEqual(self._neutralized(text), text)
+
+    def test_message_fields_are_neutralized(self):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _neutralize_literal_mm_placeholders_in_message,
+        )
+
+        msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see " + self.NATIVE_IMAGE},
+                {"type": "image_url", "image_url": {"url": "http://x/img.png"}},
+            ],
+            "reasoning_content": "thought " + self.NATIVE_IMAGE,
+            "tool_calls": None,
+        }
+        out = _neutralize_literal_mm_placeholders_in_message(msg)
+        self.assertNotIn(self.NATIVE_IMAGE, out["content"][0]["text"])
+        self.assertNotIn(self.NATIVE_IMAGE, out["reasoning_content"])
+        # Non-text parts are untouched.
+        self.assertEqual(
+            out["content"][1],
+            {"type": "image_url", "image_url": {"url": "http://x/img.png"}},
+        )
+
+    def test_tool_call_arguments_are_neutralized(self):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _neutralize_literal_mm_placeholders_in_message,
+        )
+
+        msg = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"query": "' + self.NATIVE_IMAGE + '"}',
+                    }
+                }
+            ],
+        }
+        out = _neutralize_literal_mm_placeholders_in_message(msg)
+        self.assertNotIn(
+            self.NATIVE_IMAGE, out["tool_calls"][0]["function"]["arguments"]
+        )
+
+    def test_request_carries_media_detection(self):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.entrypoints.openai.serving_chat import _request_carries_media
+
+        with_media = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hi"},
+                        {"type": "image_url", "image_url": {"url": "http://x/i.png"}},
+                    ],
+                }
+            ],
+        )
+        text_only = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "just text"}],
+                }
+            ],
+        )
+        self.assertTrue(_request_carries_media(with_media.messages))
+        self.assertFalse(_request_carries_media(text_only.messages))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
