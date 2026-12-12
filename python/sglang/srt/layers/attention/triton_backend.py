@@ -102,18 +102,23 @@ def _mla_decode_kv_splits_cap(
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
 
 
-# Measured on SM120: past 16 draft rows the hd256 tiles need more than the 99 KB of
-# shared memory of SM86 / SM89 / SM120.
+# Past 16 draft rows the tile pads to 32 rows. Measured: hd256 then exceeds the 99 KB
+# of shared memory of SM86 / SM89 / SM120, and Triton 3.9's ptxas takes over 4 minutes
+# to compile the hd128 tile (about 10 s at 16 rows).
 _WINDOW_VERIFY_MAX_DRAFT_TOKENS = 16
 
 
 def _should_use_verify_window_shared_kv(spec_algorithm, topk, num_draft_tokens):
-    # The kernel merges draft rows as a causal chain inside the window: only chain
-    # drafters at topk == 1 (NGRAM at breadth 1 still verifies a tree).
+    # The kernel merges the target's draft rows as one causal chain: chain and block
+    # drafters at topk == 1, not NGRAM, which at breadth 1 still verifies a tree.
     return (
         _is_cuda
         and topk == 1
-        and (spec_algorithm.is_eagle() or spec_algorithm.is_standalone())
+        and (
+            spec_algorithm.is_eagle()
+            or spec_algorithm.is_standalone()
+            or spec_algorithm.uses_block_verify()
+        )
         and num_draft_tokens is not None
         and num_draft_tokens <= _WINDOW_VERIFY_MAX_DRAFT_TOKENS
     )

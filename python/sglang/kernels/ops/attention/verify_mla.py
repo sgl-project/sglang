@@ -477,6 +477,8 @@ class VerifyMLA:
         self,
         bs,
         num_splits,
+        att_out,
+        att_lse,
         q_extend,
         k_buffer,
         v_buffer,
@@ -488,7 +490,6 @@ class VerifyMLA:
         v_scale,
         sliding_window_size=-1,
     ):
-        att_out, att_lse = self._scratch(bs, num_splits)
         grid = (bs, self.n_head_blocks, num_splits)
         _verify_mla_prefix_stage1[grid](
             q_extend,
@@ -538,6 +539,8 @@ class VerifyMLA:
         self,
         bs,
         num_splits,
+        att_out,
+        att_lse,
         q_extend,
         k_extend,
         v_extend,
@@ -547,7 +550,6 @@ class VerifyMLA:
         sm_scale,
         is_causal=True,
     ):
-        att_out, att_lse = self._scratch(bs, num_splits)
         grid = (bs, self.h_q)
         _verify_mla_combine_stage2[grid](
             att_out,
@@ -614,9 +616,12 @@ class VerifyMLA:
         bs = qo_indptr.shape[0] - 1
         # One split count for both stages (they must agree on the active count).
         num_splits = self._num_splits(bs)
+        att_out, att_lse = self._scratch(bs, num_splits)
         self._run_prefix_kernel(
             bs,
             num_splits,
+            att_out,
+            att_lse,
             q_extend,
             k_buffer,
             v_buffer,
@@ -631,6 +636,8 @@ class VerifyMLA:
         self._run_combine_kernel(
             bs,
             num_splits,
+            att_out,
+            att_lse,
             q_extend,
             k_extend,
             v_extend,

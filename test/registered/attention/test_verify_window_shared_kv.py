@@ -163,14 +163,17 @@ class TestVerifyWindowSharedKV(CustomTestCase):
 
     @patch("sglang.srt.layers.attention.triton_backend._is_cuda", True)
     def test_only_short_chain_drafts_take_the_window_route(self):
-        """The kernel merges draft rows as one causal chain; NGRAM at breadth 1 and
-        block drafters do not verify a chain, and past 16 draft rows the hd256 tiles
-        overflow the shared memory of SM86 / SM89 / SM120."""
+        """The kernel merges the target's draft rows as one causal chain; block
+        drafters verify one too, NGRAM at breadth 1 still verifies a tree, and past 16
+        draft rows the tiles overflow 99 KB of shared memory or compile for minutes."""
         chain = {
             SpeculativeAlgorithm.EAGLE,
             SpeculativeAlgorithm.EAGLE3,
             SpeculativeAlgorithm.FROZEN_KV_MTP,
             SpeculativeAlgorithm.STANDALONE,
+            SpeculativeAlgorithm.DFLASH,
+            SpeculativeAlgorithm.DSPARK,
+            SpeculativeAlgorithm.DFLY,
         }
         for algorithm in SpeculativeAlgorithm:
             with self.subTest(algorithm=algorithm.name):
