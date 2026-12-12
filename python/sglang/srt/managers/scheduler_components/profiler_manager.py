@@ -108,8 +108,7 @@ class SchedulerProfilerManager:
         profile_stages: Optional[List[str]] = None,
     ) -> ProfileReqOutput:
         if envs.SGLANG_PROFILE_V2.get():
-            self.detailed_annotations = detailed_annotations
-            return self._profile_manager.configure(
+            res = self._profile_manager.configure(
                 output_dir=output_dir,
                 start_step=start_step,
                 num_steps=num_steps,
@@ -123,6 +122,9 @@ class SchedulerProfilerManager:
                 profile_stages=profile_stages,
                 detailed_annotations=detailed_annotations,
             )
+            if res.success:
+                self.detailed_annotations = detailed_annotations
+            return res
 
         if self.profile_in_progress:
             return ProfileReqOutput(
@@ -325,15 +327,7 @@ class SchedulerProfilerManager:
                     )
                 ),
             )
-            try:
-                self.torch_profiler.start()
-            except RuntimeError as e:
-                self.torch_profiler = None
-                self._unwind_native_profiler(first_rank=first_rank)
-                self.profile_in_progress = False
-                self.profiler_start_forward_ct = None
-                self.profiler_target_forward_ct = None
-                return ProfileReqOutput(success=False, message=str(e))
+            self.torch_profiler.start()
             self.profile_in_progress = True
 
         if "MEM" in activities:

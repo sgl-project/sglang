@@ -108,7 +108,6 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
     ):
-        self.detailed_annotations = detailed_annotations
         # not supported yet
         assert start_step is None
         assert profile_by_stage, (
@@ -124,6 +123,7 @@ class ProfileManager:
         if err := validate_native_profiler_activities(activities, self.cpu_group):
             return ProfileReqOutput(success=False, message=err)
 
+        self.detailed_annotations = detailed_annotations
         self.profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
@@ -308,22 +308,8 @@ class _ProfilerList(_ProfilerBase):
         self.inners = inners
 
     def start(self):
-        started: List[_ProfilerBase] = []
-        try:
-            for inner in self.inners:
-                inner.start()
-                started.append(inner)
-        except Exception:
-            for inner in reversed(started):
-                try:
-                    inner.stop()
-                except Exception:
-                    logger.warning(
-                        "Failed to unwind %s after startup error",
-                        type(inner).__name__,
-                        exc_info=True,
-                    )
-            raise
+        for inner in self.inners:
+            inner.start()
 
     def stop(self):
         first_error: Optional[Exception] = None

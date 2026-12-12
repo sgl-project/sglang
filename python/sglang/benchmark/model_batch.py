@@ -177,7 +177,7 @@ def start_profile(
             )
             return "rocprof"
         except Exception as e:
-            rank_print(f"Failed to start ROCPROF: {e}")
+            logging.error(f"Failed to start ROCPROF: {e}")
             return None
 
     if "CUDA_PROFILER" in profile_activities:
@@ -188,7 +188,7 @@ def start_profile(
             rank_print("CUDA Profiler started (nsys/rocprofv3 will begin capturing)")
             return "cuda_profiler"
         except Exception as e:
-            rank_print(f"Failed to start CUDA profiler: {e}")
+            logging.error(f"Failed to start CUDA profiler: {e}")
             return None
     else:
         activities = []
@@ -245,7 +245,7 @@ def stop_profile(
             native_stopped = True
             rank_print("ROCPROF stopped (rocprofv3 --selected-regions paused)")
         except Exception as e:
-            rank_print(f"Failed to stop ROCPROF: {e}")
+            logging.error(f"Failed to stop ROCPROF: {e}")
     elif profiler == "cuda_profiler":
         from sglang.srt.observability.roctx_profiler import stop_native_profiler
 
@@ -254,7 +254,7 @@ def stop_profile(
             native_stopped = True
             rank_print("CUDA Profiler stopped (nsys/rocprofv3 should dump traces)")
         except Exception as e:
-            rank_print(f"Failed to stop CUDA profiler: {e}")
+            logging.error(f"Failed to stop CUDA profiler: {e}")
     elif profiler is not None:
         profiler.stop()
 
