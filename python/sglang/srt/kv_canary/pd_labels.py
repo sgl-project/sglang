@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig
@@ -29,9 +30,13 @@ _BAND_STATE_TYPES = {
 
 
 def label_wire_key(config: CanaryConfig) -> str:
-    """The label format, and the bytes the fingerprint covers."""
-    halves = "kv" if config.fold_v_into_fingerprint else "k"
+    """The label format, and the bytes the fingerprint covers: K, or K and V,
+    of the hash mode; identity-only labels fingerprint none, so V does not
+    split them."""
     mode = config.real_kv_hash_mode.name.lower()
+    if config.real_kv_hash_mode is RealKvHashMode.NONE:
+        return f"{_LABEL_FORMAT}.{mode}"
+    halves = "kv" if config.fold_v_into_fingerprint else "k"
     return f"{_LABEL_FORMAT}.{mode}.{halves}"
 
 

@@ -17,6 +17,7 @@ from sglang.kernels.ops.kv_canary.verify import (
     launch_canary_verify_kernel,
 )
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.utils import check_state_wire
 from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
@@ -179,15 +180,27 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
 
     def test_the_wire_key_names_the_fingerprint_recipe(self):
         """Peers that fingerprint other bytes would report every row they
-        receive; their keys differ, so the handshake refuses the pair."""
-        keys = set()
-        for mode in RealKvHashMode:
-            for fold_v in (False, True):
-                config = dataclasses.replace(
-                    self.config, real_kv_hash_mode=mode, fold_v_into_fingerprint=fold_v
-                )
-                keys.add(label_wire_key(config))
-        self.assertEqual(len(keys), len(RealKvHashMode) * 2)
+        receive; their keys differ, so the handshake refuses the pair.
+        Identity-only labels fingerprint no bytes, so peers that differ only in
+        SGLANG_KV_CANARY_ENABLE_MHA_V pair."""
+
+        def wire(mode, fold_v):
+            config = dataclasses.replace(
+                self.config, real_kv_hash_mode=mode, fold_v_into_fingerprint=fold_v
+            )
+            return [["swa", None], ["kv_canary", label_wire_key(config)]]
+
+        hashed = [mode for mode in RealKvHashMode if mode is not RealKvHashMode.NONE]
+        keys = {wire(mode, v)[1][1] for mode in hashed for v in (False, True)}
+        self.assertEqual(len(keys), len(hashed) * 2)
+        self.assertNotIn(wire(RealKvHashMode.NONE, False)[1][1], keys)
+        check_state_wire(
+            wire(RealKvHashMode.NONE, False), wire(RealKvHashMode.NONE, True)
+        )
+        with self.assertRaisesRegex(RuntimeError, "KV canary labels"):
+            check_state_wire(
+                wire(RealKvHashMode.PARTIAL, False), wire(RealKvHashMode.PARTIAL, True)
+            )
 
 
 def _request_table():
