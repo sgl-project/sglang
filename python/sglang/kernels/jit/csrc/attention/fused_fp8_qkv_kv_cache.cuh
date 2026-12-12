@@ -83,6 +83,8 @@ __global__ void fused_fp8_qkv_kv_cache_kernel(const __grid_constant__ FusedQkvPa
   PDLWaitPrimary<kUsePDL>();
 
   const IdxT slot = static_cast<const IdxT*>(params.cache_loc)[token];
+  const float inv_k = 1.0f / (*params.k_scale);
+  const float inv_v = 1.0f / (*params.v_scale);
 
   if constexpr (kQuantizeQ) {
     quant_row<T, kVecN>(
@@ -96,8 +98,6 @@ __global__ void fused_fp8_qkv_kv_cache_kernel(const __grid_constant__ FusedQkvPa
   // Slot is block-uniform, so this skips the whole K/V store for the block. Q
   // above and the PDL trigger below stay outside: neither depends on the slot.
   if (static_cast<int64_t>(slot) != params.reserved_skip_index) {
-    const float inv_k = 1.0f / (*params.k_scale);
-    const float inv_v = 1.0f / (*params.v_scale);
     // HND: page base + token offset, heads page_size * head_dim apart (page_size 1 = slot rows).
     const int64_t page = static_cast<int64_t>(slot) / params.page_size;
     const int64_t off = static_cast<int64_t>(slot) % params.page_size;
