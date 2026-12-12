@@ -291,10 +291,13 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.storage.unified_suffixes = None
         linker.storage.mla_suffix = "cp0_pp0"
         linker.storage.store = SimpleNamespace(batch_get_into_multi_buffers=read)
+        linker.load_io_executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(linker.load_io_executor.shutdown)
         linker.load_thread = threading.Thread(target=linker.load_thread_func)
         linker.load_thread.start()
 
         def stop():
+            linker.load_queue.join()
             linker.load_queue.put(None)
             linker.load_thread.join(5)
             assert not linker.load_thread.is_alive()
@@ -319,7 +322,7 @@ class TestMooncakePrefetch(CustomTestCase):
             assert ready.wait(5)
 
         def read(keys, pointers, sizes):
-            assert threading.current_thread() is linker.load_thread
+            assert threading.current_thread() is not linker.load_thread
             for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
                 if layer == 1:
                     last_layer.set()
@@ -334,14 +337,14 @@ class TestMooncakePrefetch(CustomTestCase):
         assert waiting.wait(5)
         assert not future.done()
         assert not any(torch.any(buffer) for buffer in buffers)
+        canceled = self._prefetch(linker, indices=(2, 3))
+        later = self._prefetch(linker, indices=(6, 7))
+        assert canceled.cancel() and not future.cancel()
         ready.set()
         assert last_layer.wait(5)
         assert not future.done()
         assert buffers[0][4:6].tolist() == [[1, 1], [1, 1]]
         assert not torch.any(buffers[1])
-        canceled = self._prefetch(linker, indices=(2, 3))
-        later = self._prefetch(linker, indices=(6, 7))
-        assert canceled.cancel() and not future.cancel()
         joining = threading.Event()
         join = linker.load_queue.join
 
