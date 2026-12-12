@@ -2,7 +2,7 @@
 write at the ids, that the pool's own per-layer methods do: a plain pool's, the static
 window composite's (full and window sides) and the hybrid-linear composite's. The
 router's window predicates keep apart the cases backends used to tell apart by pool
-class."""
+class, and a backend learns a stage's row layout from its routed views."""
 
 import unittest
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.layers.attention.wave_backend import _require_flat_kv_rows
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -158,6 +159,35 @@ class TestKVLayerAccess(CustomTestCase):
         self.assertEqual(k_rows.shape, (9, 4, 2, 8))
         # Token 6, head 1 sits where the head-major page keeps it.
         self.assertEqual(k_rows[1, 2, 1].data_ptr(), hnd[1, 1, 2].data_ptr())
+
+    def test_wave_asks_a_stage_views_for_their_layout(self):
+        """Regression: wave probed get_key_buffer(0), a global layer id. On a
+        pipeline stage whose layers start at 8 that indexed the stage's buffers at
+        -8, and a view that gives its rows only by page has no flat getter."""
+        stage = dict(
+            size=28,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=4,
+            start_layer=8,
+            device=_DEV,
+            enable_memory_saver=False,
+        )
+        _require_flat_kv_rows(MHATokenToKVPool(**stage).layer_router)
+        refused = {
+            "hnd": MHATokenToKVPool(kv_cache_layout="hnd", **stage),
+            # Its flat getter raises RuntimeError.
+            "paged_kv_only": PlacedMHATokenToKVPool(pool_layout="layer_major", **stage),
+        }
+        for layout, pool in refused.items():
+            message = rf"\({type(pool).__name__}\) .* in layout '{layout}'"
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(NotImplementedError, message),
+            ):
+                _require_flat_kv_rows(pool.layer_router)
 
     def test_writes_land_where_the_pool_writes(self):
         torch.manual_seed(0)

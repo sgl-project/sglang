@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.mem_cache.kv.router import KVLayerRouter, paged_row_layout
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -43,6 +44,22 @@ class ForwardMetadata:
     mask_indptr: torch.Tensor
 
 
+def _require_flat_kv_rows(kv_layers: KVLayerRouter) -> None:
+    """Refuses a pool that wave's kernels cannot read: they take each layer's K
+    and V as the ``[slots, heads, dim]`` buffers of `KVLayer.key` and
+    `KVLayer.value`. Asks the stage's routed views for their declared layouts,
+    so no layer is read."""
+    for sub_pool in kv_layers.sub_pools():
+        view = kv_layers.view(sub_pool.name)
+        layout = paged_row_layout(view)
+        if layout is not None:
+            raise NotImplementedError(
+                "The wave attention backend reads KV rows as [slots, heads, dim]; "
+                f"sub-pool {sub_pool.name!r} ({type(view).__name__}) keeps them "
+                f"by page, in layout {layout!r}. Choose another --attention-backend."
+            )
+
+
 class WaveAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -64,13 +81,7 @@ class WaveAttnBackend(AttentionBackend):
 
         super().__init__()
 
-        key_rows = model_runner.token_to_kv_pool.get_key_buffer(0)
-        if key_rows.dim() != 3:
-            raise NotImplementedError(
-                "The wave attention backend reads KV rows as [slots, heads, dim]; "
-                f"this pool keeps them as {tuple(key_rows.shape)} (an HND pool, "
-                "SGLANG_USE_HND_KVCACHE). Choose another --attention-backend."
-            )
+        _require_flat_kv_rows(model_runner.token_to_kv_pool.layer_router)
 
         # Set unique cache dir for each process to avoid cache write races
         import wave_lang.kernel.wave.cache as cache
