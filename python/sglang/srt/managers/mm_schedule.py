@@ -765,37 +765,37 @@ def _plan_frame_groups(
         return None
     chunk_start = req_info.extend_prefix_len
     chunk_end = chunk_start + req_info.extend_seq_len
-    eligible = [_can_group_video(item) for item in items]
-    split = [ok and len(item.offsets) > 1 for item, ok in zip(items, eligible)]
-    if not any(split):
-        return None
-
-    clip_runs = {}
-    if (
+    pack_clips = (
         len(items) > 1
         and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
-    ):
-        single_shard = (
-            not get_mm().mm_enable_dp_encoder or get_parallel().attn_tp_size == 1
-        )
-        run_start = 0
-        for i, (item, ok) in enumerate(zip(items, eligible)):
-            if (
-                not ok
-                or item.offsets[0][0] < chunk_start
-                or item.offsets[-1][1] >= chunk_end
-            ):
-                run_start = i + 1
-                continue
-            if i > run_start:
-                # A complete one-patch clip can join its neighbors. Exclude
-                # packed clips from the separate whole-video cache lookup.
-                split[i - 1] = split[i] = True
-                clip_runs[run_start] = i + 1
-            elif split[i] and single_shard:
-                # Return the tower output directly when no sharding is needed.
-                clip_runs[i] = i + 1
+        and (not get_mm().mm_enable_dp_encoder or get_parallel().attn_tp_size == 1)
+    )
+    split = []
+    clip_runs = {}
+    run_start = 0
+    has_split = False
+    for i, item in enumerate(items):
+        eligible = _can_group_video(item)
+        long_clip = eligible and len(item.offsets) > 1
+        split.append(long_clip)
+        has_split |= long_clip
+        if not pack_clips:
+            continue
+        if (
+            not eligible
+            or item.offsets[0][0] < chunk_start
+            or item.offsets[-1][1] >= chunk_end
+        ):
+            run_start = i + 1
+            continue
+        if i > run_start:
+            split[i - 1] = split[i] = True
+            clip_runs[run_start] = i + 1
+        elif long_clip:
+            clip_runs[i] = i + 1
+    if not has_split:
+        return None
     return _FrameGroupRequest(
         req_idx=req_info.req_idx,
         owner_rid=owner_rid,
@@ -992,10 +992,37 @@ def _encode_frame_group_request(
             # These rows are already in prompt order. The request exceeds the
             # cache budget, so keep the pack together and out of the shared LRU.
             run_end = request.clip_runs[i]
-            slices.append(
-                _encode_frame_group_pack(
-                    data_embedding_func, request.items[i:run_end], device
+            clips = request.items[i:run_end]
+            # A one-patch clip can already be in the shared per-item cache.
+            # Keep hits in prompt order and encode only the remaining rows.
+            hits = {}
+            for k, clip in enumerate(clips):
+                if len(clip.offsets) == 1:
+                    cached = embedding_cache.get_single(clip.cache_key)
+                    lo, hi = clip.offsets[0]
+                    if (
+                        cached is not None
+                        and _embedding_token_count(cached.embedding) == hi - lo + 1
+                    ):
+                        hits[k] = cached.embedding.reshape(
+                            -1, cached.embedding.shape[-1]
+                        )
+            if not hits:
+                slices.append(
+                    _encode_frame_group_pack(data_embedding_func, clips, device)
                 )
+                continue
+            misses = [clip for k, clip in enumerate(clips) if k not in hits]
+            encoded = iter(())
+            if misses:
+                rows = _encode_frame_group_pack(data_embedding_func, misses, device)
+                lengths = [
+                    sum(end - start + 1 for start, end in clip.offsets)
+                    for clip in misses
+                ]
+                encoded = iter(rows.split(lengths))
+            slices.extend(
+                hits[k] if k in hits else next(encoded) for k in range(len(clips))
             )
         elif split:
             slices.extend(
