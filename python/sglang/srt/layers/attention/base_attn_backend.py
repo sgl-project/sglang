@@ -401,6 +401,11 @@ class AttentionBackend(ABC):
         """The mask the draft stage fills in place, if this backend has one."""
         return None
 
+    @property
+    def supports_compact_chain_verify(self) -> bool:
+        """Whether verify can use a chain mask without any prefix columns."""
+        return False
+
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
     ):

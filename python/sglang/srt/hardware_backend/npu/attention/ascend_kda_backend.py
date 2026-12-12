@@ -480,9 +480,8 @@ class AscendKDAHybridLinearAttnBackend:
     is transposed (-1, -2) and requires the strided variant
     ``move_intermediate_cache_kda`` to preserve correct (V, K) indexing.
 
-    This class overrides only ``update_mamba_state_after_mtp_verify`` to
-    substitute the KDA-aware mover; the rest of the hybrid behaviour is
-    inherited unchanged.
+    This class substitutes the KDA-aware state mover and declares compact
+    single-chain verify support when paired with pooled DSA.
     """
 
     def __new__(cls, *args, **kwargs):
@@ -490,9 +489,17 @@ class AscendKDAHybridLinearAttnBackend:
         from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
             AscendHybridLinearAttnBackend as _Base,
         )
+        from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+            AscendDSAAttnBackend,
+        )
 
-        # Dynamically create a subclass of _Base with our override.
         class _AscendKDAHybrid(_Base):
+            @property
+            def supports_compact_chain_verify(self) -> bool:
+                # Pooled DSA uses causal selection and positions, and KDA
+                # processes the verify rows as a fixed-width causal sequence.
+                return isinstance(self.full_attn_backend, AscendDSAAttnBackend)
+
             def update_mamba_state_after_mtp_verify(
                 self,
                 last_correct_step_indices,
