@@ -413,19 +413,34 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
     def capture_one_shape(
-        self, size, forward, variant_label=None, attention_variant=None
+        self,
+        size,
+        forward,
+        variant_label=None,
+        attention_variant=None,
+        backend_attention_variant=None,
     ):
-        super().capture_one_shape(size, forward, variant_label, attention_variant)
+        super().capture_one_shape(
+            size, forward, variant_label, attention_variant, backend_attention_variant
+        )
         graph_inputs = self._beam_graph_inputs
         if graph_inputs is None or not graph_inputs.can_capture(size):
             return
         self._set_profile_trace_tag(
-            size, BEAM_GRAPH_VARIANT, attention_variant, get_capture_logits_variant()
+            size,
+            BEAM_GRAPH_VARIANT,
+            attention_variant,
+            get_capture_logits_variant(),
+            backend_attention_variant,
         )
         self._capturing_beam_graph = True
         try:
             super().capture_one_shape(
-                size, forward, BEAM_GRAPH_VARIANT, attention_variant
+                size,
+                forward,
+                BEAM_GRAPH_VARIANT,
+                attention_variant,
+                backend_attention_variant,
             )
         finally:
             self._capturing_beam_graph = False

@@ -24,7 +24,11 @@ from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     update_trtllm_mha_graph_metadata,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+from sglang.srt.layers.attention.trtllm_mha_backend import (
+    TRTLLMHAAttnBackend,
+    TRTLLMMHACudaGraphVariant,
+    TRTLLMMHAMetadata,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -63,6 +67,7 @@ def make_xqa_backend(monkeypatch):
         trtllm_mha_backend, "resolve_window_kv_pool", lambda *args: None
     )
     monkeypatch.setattr(trtllm_mha_backend, "DEFAULT_WORKSPACE_SIZE_MB", 1)
+    monkeypatch.setenv("SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER", "0")
     monkeypatch.setattr(
         trtllm_mha_backend, "get_buffer", lambda name, factory: factory()
     )
@@ -127,8 +132,10 @@ def _run_decode_mode_extend(backend, monkeypatch, *, mode, width, decode):
     bs = 5
     seq_lens = torch.tensor([30, 10, 50, 20, 40], dtype=torch.int32)
     page_table = torch.arange(bs, dtype=torch.int32)[:, None]
-    backend.forward_metadata = SimpleNamespace(
-        is_ragged_verify=False, max_seq_len_q=width, cache_seqlens_int32=seq_lens
+    backend.forward_metadata = trtllm_mha_backend.TRTLLMMHAMetadata(
+        max_seq_len_q=width,
+        cache_seqlens_int32=seq_lens,
+        decode_seq_len_splits=backend._decode_graph_variant.seq_len_splits,
     )
     backend.token_to_kv_pool = _routed(
         SimpleNamespace(get_kv_buffer=lambda _: (None, None))
@@ -180,6 +187,7 @@ def test_xqa_verify_mask_forwarding(
     """XQA needs the draft-block mask whenever q_len > 1, draft extend included."""
     backend = make_xqa_backend(width, is_xqa)
     backend.decode_seq_len_splits = splits
+    backend.set_cuda_graph_variant(TRTLLMMHACudaGraphVariant(seq_len_splits=splits))
     calls = []
 
     def decode(**kwargs):
@@ -511,7 +519,9 @@ def test_native_nvfp4_output_capacity_includes_unchunked_batch(
     )
 
 
-def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
+def _make_backend_for_hook_test(
+    speculative_num_draft_tokens=None, decode_seq_len_splits=1
+):
     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
@@ -527,6 +537,9 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
     backend.speculative_step_id = 0
     backend.speculative_num_draft_tokens = speculative_num_draft_tokens
     backend.expand_encoder_only_verify = False
+    backend.decode_seq_len_splits = decode_seq_len_splits
+    backend.decode_adaptive_scheduler = False
+    backend.set_cuda_graph_variant(None)
     backend.decode_cuda_graph_metadata = {}
     backend.target_verify_metadata = {}
     backend.draft_extend_metadata = {}
@@ -602,6 +615,138 @@ def test_cuda_graph_metadata_launch_runs_in_graph_hook(monkeypatch):
     backend.init_forward_metadata_out_graph(fb)
     assert calls == []
     assert backend.forward_metadata is backend.decode_cuda_graph_metadata[2]
+
+    backend.set_cuda_graph_variant(TRTLLMMHACudaGraphVariant(seq_len_splits=2))
+    backend.init_forward_metadata_out_graph(fb, in_capture=True)
+    assert backend.forward_metadata is backend.decode_cuda_graph_metadata[2]
+    assert backend.forward_metadata.decode_seq_len_splits == 2
+
+
+@pytest.mark.parametrize(
+    "decode_variant",
+    [
+        TRTLLMMHACudaGraphVariant(seq_len_splits=6),
+        TRTLLMMHACudaGraphVariant(reorder_requests=True),
+    ],
+)
+def test_eager_extend_ignores_the_previous_decode_variant(decode_variant):
+    """An extend forward's decode tail keeps the static split instead of the
+    variant a previous decode forward selected for its own lengths."""
+    backend = _make_backend_for_hook_test()
+    backend.decode_adaptive_scheduler = True
+    backend.set_cuda_graph_variant(decode_variant)
+    # The page-table fill is a Triton kernel; this test reads only the variant.
+    backend._fill_page_table_device = lambda *args: None
+    forward_batch = _eager_batch([30, 1], ForwardMode.EXTEND)
+    backend.runner_ids.bind_own_plan(forward_batch)
+
+    backend.init_forward_metadata(forward_batch)
+
+    assert backend.forward_metadata.decode_seq_len_splits == 1
+    assert backend.forward_metadata.decode_reorder_requests is False
+
+
+def test_single_request_skips_decode_split_preparation():
+    backend = _make_backend_for_hook_test(decode_seq_len_splits=2)
+    metadata = SimpleNamespace(
+        decode_seq_len_splits=2,
+        is_ragged_verify=False,
+        cache_seqlens_int32=torch.tensor([7], dtype=torch.int32),
+        page_table=torch.tensor([[1, 2]], dtype=torch.int32),
+        swa_page_table=None,
+        decode_seq_len_order=None,
+        decode_sorted_seq_lens=None,
+        decode_sorted_page_table=None,
+        decode_sorted_swa_page_table=None,
+    )
+
+    backend._prepare_decode_request_order(metadata)
+
+    assert metadata.decode_seq_len_order is None
+    assert metadata.decode_sorted_seq_lens is None
+    assert metadata.decode_sorted_page_table is None
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("q_len", [1, 3])
+@pytest.mark.parametrize(
+    "splits,reorder,window_left,expected_launches",
+    [
+        (2, False, -1, [[2, 3], [7, 11]]),
+        (1, True, -1, [[11, 7, 3, 2]]),
+        (2, False, 7, [[3, 11, 2, 7]]),
+        (1, True, 7, [[11, 7, 3, 2]]),
+    ],
+)
+def test_decode_uses_forward_variant_and_restores_request_order(
+    monkeypatch, prepared, q_len, splits, reorder, window_left, expected_launches
+):
+    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+    # A different backend setting must not override this forward's variant.
+    backend.decode_seq_len_splits = 7
+    backend.q_data_type = torch.float32
+    backend.workspace_buffer = backend._multi_ctas_kv_counter_buffer = None
+    backend.max_kv_len = 32
+    backend._full_attn_kv_splits = 0
+    lengths = torch.tensor([3, 11, 2, 7], dtype=torch.int32)
+    table = torch.tensor([[10], [20], [30], [40]], dtype=torch.int32)
+    metadata = backend.forward_metadata = TRTLLMMHAMetadata(
+        cache_seqlens_int32=lengths,
+        page_table=table,
+        decode_seq_len_splits=splits,
+        decode_reorder_requests=reorder,
+    )
+    if prepared:
+        backend._prepare_decode_request_order(metadata)
+
+        def unexpected_sort(*args, **kwargs):
+            pytest.fail("decode must reuse the prepared request order")
+
+        monkeypatch.setattr(torch, "argsort", unexpected_sort)
+
+    launches = []
+
+    def decode(**kwargs):
+        seq_lens = kwargs["seq_lens"]
+        launches.append(seq_lens.tolist())
+        # Include both read-metadata inputs so a mismatched permutation fails.
+        values = seq_lens + kwargs["block_tables"][:, 0]
+        result = kwargs["query"] + values.repeat_interleave(q_len)[:, None, None]
+        if kwargs["out"] is not None:
+            kwargs["out"].copy_(result)
+            return kwargs["out"]
+        return result
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(
+            decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=decode)
+        ),
+        raising=False,
+    )
+    query = torch.arange(4 * q_len * 8, dtype=torch.float32).view(-1, 2, 4)
+    out = torch.empty_like(query)
+    result = backend._run_fixed_q_len_decode(
+        query,
+        None,
+        table,
+        lengths,
+        bmm1_scale=1.0,
+        bmm2_scale=1.0,
+        window_left=window_left,
+        sinks=None,
+        q_len_per_req=q_len,
+        request_order=metadata.decode_seq_len_order,
+        sorted_block_tables=metadata.decode_sorted_page_table,
+        sorted_seq_lens=metadata.decode_sorted_seq_lens,
+        out=out,
+    )
+    torch.testing.assert_close(
+        result, query + (lengths + table[:, 0]).repeat_interleave(q_len)[:, None, None]
+    )
+    assert result.data_ptr() == out.data_ptr()
+    assert launches == expected_launches
 
 
 def test_draft_extend_in_graph_uses_captured_static_q_stride(monkeypatch):
@@ -1056,7 +1201,7 @@ def test_metadata_update_records_inside_cuda_graph():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
 
-    backend = _make_backend_for_hook_test()
+    backend = _make_backend_for_hook_test(decode_seq_len_splits=2)
     backend.device = torch.device(DEVICE)
     backend.page_size = 2
     backend.max_num_pages = 4
@@ -1084,13 +1229,33 @@ def test_metadata_update_records_inside_cuda_graph():
     with torch.cuda.graph(graph):
         backend.init_forward_metadata_in_graph(fb)
 
-    fb.seq_lens.copy_(torch.tensor([5, 6], dtype=torch.int32, device=DEVICE))
+    fb.seq_lens.copy_(torch.tensor([6, 5], dtype=torch.int32, device=DEVICE))
     graph.replay()
     torch.cuda.synchronize()
 
     torch.testing.assert_close(
         backend.forward_metadata.cache_seqlens_int32,
+        torch.tensor([6, 5], dtype=torch.int32, device=DEVICE),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        backend.forward_metadata.decode_sorted_seq_lens,
         torch.tensor([5, 6], dtype=torch.int32, device=DEVICE),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        backend.forward_metadata.decode_seq_len_order,
+        torch.tensor([1, 0], dtype=torch.int64, device=DEVICE),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        backend.forward_metadata.decode_sorted_page_table,
+        backend.forward_metadata.page_table.index_select(
+            0, backend.forward_metadata.decode_seq_len_order
+        ),
         rtol=0,
         atol=0,
     )

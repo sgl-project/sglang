@@ -15,8 +15,10 @@ Sliding window and attention sink features are supported.
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from functools import lru_cache
+from typing import TYPE_CHECKING, Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
@@ -67,7 +69,10 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+    ragged_verify_compact_enabled,
+)
 from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
@@ -88,6 +93,117 @@ DEFAULT_WORKSPACE_SIZE_MB = 512
 # flashinfer's XQA decode keeps its multi-block semaphores in the first 8 MiB
 # of the workspace and needs them zero at every launch.
 _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
+
+TRTLLM_MHA_DECODE_MAX_SPLITS = 8
+TRTLLM_MHA_DECODE_SHAPE_COST_SLACK = 1.06
+TRTLLM_MHA_DECODE_MAX_SPLIT_COST = 0.85
+TRTLLM_MHA_DECODE_MIN_REORDER_SPEEDUP = 1.02
+
+
+class TRTLLMMHACudaGraphVariant(msgspec.Struct, frozen=True):
+    seq_len_splits: int = 1
+    reorder_requests: bool = False
+
+
+def _cta_cost(ordered_seq_lens: Sequence[int], num_splits: int, num_sms: int) -> float:
+    cost = 0.0
+    group_size, remainder = divmod(len(ordered_seq_lens), num_splits)
+    group_end = 0
+    for split_index in range(num_splits):
+        group_start = group_end
+        group_end += group_size + (split_index < remainder)
+        current_size = group_end - group_start
+        ctas_per_request = max(1, num_sms // current_size)
+        waves = (current_size * ctas_per_request + num_sms - 1) // num_sms
+        cost += ordered_seq_lens[group_end - 1] * waves / ctas_per_request
+    return cost
+
+
+@lru_cache(maxsize=None)
+def get_trtllm_mha_decode_split_candidate(num_requests: int, num_sms: int) -> int:
+    """Choose the smallest split within 6% of the best CTA-shape cost."""
+    if num_requests <= 1 or num_sms <= 0:
+        return 1
+
+    unit_work = (1,) * num_requests
+    candidates = range(1, min(num_requests, TRTLLM_MHA_DECODE_MAX_SPLITS) + 1)
+    costs = [_cta_cost(unit_work, num_splits, num_sms) for num_splits in candidates]
+    cost_limit = min(costs) * TRTLLM_MHA_DECODE_SHAPE_COST_SLACK
+    return next(
+        num_splits for num_splits, cost in zip(candidates, costs) if cost <= cost_limit
+    )
+
+
+def _normalize_seq_lens(
+    seq_lens: Sequence[int], padded_batch_size: Optional[int], padding_seq_len: int
+) -> tuple[list[int], int]:
+    values = [max(0, int(seq_len)) for seq_len in seq_lens]
+    padded_batch_size = padded_batch_size or len(values)
+    if padded_batch_size < len(values):
+        raise ValueError(
+            f"padded_batch_size={padded_batch_size} is smaller than "
+            f"num_requests={len(values)}"
+        )
+    values.extend([max(0, padding_seq_len)] * (padded_batch_size - len(values)))
+    return values, padded_batch_size
+
+
+def select_trtllm_mha_decode_seq_len_splits(
+    seq_lens: Sequence[int],
+    num_sms: int,
+    *,
+    padded_batch_size: Optional[int] = None,
+    padding_seq_len: int = 1,
+) -> int:
+    """Select NoSplit or a CTA-aware split without a device sync."""
+    num_requests = len(seq_lens)
+    values, padded_batch_size = _normalize_seq_lens(
+        seq_lens, padded_batch_size, padding_seq_len
+    )
+    if not values or max(values) == 0 or padded_batch_size > num_sms:
+        return 1
+
+    candidate = get_trtllm_mha_decode_split_candidate(padded_batch_size, num_sms)
+    if candidate == 1 or (
+        padded_batch_size == num_requests and min(values) == max(values)
+    ):
+        return 1
+
+    ordered = sorted(values)
+    unsplit_cost = _cta_cost(ordered, 1, num_sms)
+    split_cost = _cta_cost(ordered, candidate, num_sms)
+    return (
+        candidate
+        if split_cost <= unsplit_cost * TRTLLM_MHA_DECODE_MAX_SPLIT_COST
+        else 1
+    )
+
+
+def should_reorder_trtllm_mha_decode_requests(
+    seq_lens: Sequence[int],
+    num_sms: int,
+    *,
+    padded_batch_size: Optional[int] = None,
+    padding_seq_len: int = 1,
+) -> bool:
+    """Whether descending lengths improve the persistent scheduler proxy."""
+    values, padded_batch_size = _normalize_seq_lens(
+        seq_lens, padded_batch_size, padding_seq_len
+    )
+    if padded_batch_size <= num_sms or num_sms <= 0 or not values:
+        return False
+    if min(values) == max(values):
+        return False
+
+    def cyclic_makespan(ordered: Sequence[int]) -> int:
+        return max(
+            sum(ordered[index::num_sms]) for index in range(min(num_sms, len(ordered)))
+        )
+
+    current_cost = cyclic_makespan(values)
+    reordered_cost = cyclic_makespan(sorted(values, reverse=True))
+    return current_cost >= reordered_cost * TRTLLM_MHA_DECODE_MIN_REORDER_SPEEDUP
+
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -196,6 +312,17 @@ class TRTLLMMHAMetadata:
     encoder_cache_seqlens: torch.Tensor = None
     encoder_page_table: torch.Tensor = None
     encoder_row_map: torch.Tensor = None
+    # Decode/verify request order and read-only metadata shared by every
+    # attention layer in one forward. Preparing these once avoids repeating
+    # the same sort and page-table gathers in each layer.
+    decode_seq_len_order: torch.Tensor = None
+    decode_sorted_seq_lens: torch.Tensor = None
+    decode_sorted_page_table: torch.Tensor = None
+    decode_sorted_swa_page_table: torch.Tensor = None
+    # Host-selected execution variant; this is a Python capture/eager scalar,
+    # not device metadata.
+    decode_seq_len_splits: int = 1
+    decode_reorder_requests: bool = False
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
@@ -217,6 +344,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     needs_cpu_seq_lens: bool = False
 
     supports_ragged_verify_graph: bool = True
+    decode_seq_len_splits: int = 1
+    decode_adaptive_scheduler: bool = False
+    _decode_graph_variant = TRTLLMMHACudaGraphVariant()
     # Set in __init__ when decode length-group plans are reused within a forward.
     decode_split_hoist: bool = False
     _decode_group_plans: Optional[DecodeGroupPlans] = None
@@ -469,6 +599,46 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS must be at least 1, "
                 f"got {self.decode_seq_len_splits}"
             )
+        adaptive_scheduler_enabled = (
+            envs.SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER.get()
+        )
+        if adaptive_scheduler_enabled is None:
+            adaptive_scheduler_enabled = (
+                torch.device(self.device).type == "cuda"
+                and torch.cuda.get_device_capability(model_runner.device) == (10, 3)
+                and self.decode_seq_len_splits == 1
+                and not get_exec().overlap.enable_two_batch_overlap
+                and not get_exec().graph.disable_cuda_graph
+                and not get_exec().graph.disable_decode_cuda_graph
+            )
+        # Draft CUDA-graph runners do not key graphs by this target-attention
+        # variant. Keep their established static path and adapt only the target
+        # decode/verify graphs that own the producer bottleneck.
+        self.decode_adaptive_scheduler = (
+            adaptive_scheduler_enabled and not model_runner.is_draft_worker
+        )
+        if self.decode_adaptive_scheduler and self.decode_seq_len_splits != 1:
+            raise ValueError(
+                "SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER cannot be "
+                "combined with an explicit split count above one"
+            )
+        if (
+            self.decode_adaptive_scheduler
+            and get_exec().overlap.enable_two_batch_overlap
+        ):
+            raise ValueError(
+                "SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER does not yet "
+                "support --enable-two-batch-overlap"
+            )
+        self._decode_graph_variant = TRTLLMMHACudaGraphVariant(
+            seq_len_splits=self.decode_seq_len_splits
+        )
+        self._decode_num_sms = (
+            torch.cuda.get_device_properties(model_runner.device).multi_processor_count
+            if self.decode_adaptive_scheduler
+            else 0
+        )
+
         # TRTLLM-GEN (SM100) only; the XQA decode kernels pick their own split.
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
@@ -577,6 +747,84 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 [page_table, page_table + delta], dim=1
             )
         return (q, (k_cache, v_cache)), expanded
+
+    def get_cuda_graph_variant_manager(
+        self, forward_mode: ForwardMode
+    ) -> Optional[TRTLLMHAAttnBackend]:
+        enabled = self.decode_adaptive_scheduler and (
+            forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        )
+        return self if enabled else None
+
+    def get_cuda_graph_capture_variants(
+        self, batch_size: int, forward_mode: ForwardMode
+    ) -> tuple[TRTLLMMHACudaGraphVariant | None, ...]:
+        if not self.decode_adaptive_scheduler:
+            return (None,)
+        if forward_mode.is_target_verify() and ragged_verify_compact_enabled():
+            return (TRTLLMMHACudaGraphVariant(),)
+        if batch_size > self._decode_num_sms:
+            return (
+                TRTLLMMHACudaGraphVariant(),
+                TRTLLMMHACudaGraphVariant(reorder_requests=True),
+            )
+        candidate = get_trtllm_mha_decode_split_candidate(
+            batch_size, self._decode_num_sms
+        )
+        if candidate == 1:
+            return (TRTLLMMHACudaGraphVariant(),)
+        return (
+            TRTLLMMHACudaGraphVariant(),
+            TRTLLMMHACudaGraphVariant(seq_len_splits=candidate),
+        )
+
+    def select_cuda_graph_variant(
+        self, forward_batch: ForwardBatch, padded_batch_size: int
+    ) -> TRTLLMMHACudaGraphVariant | None:
+        if not self.decode_adaptive_scheduler:
+            return None
+        if padded_batch_size <= 16:
+            return TRTLLMMHACudaGraphVariant()
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is not None
+        ):
+            return TRTLLMMHACudaGraphVariant()
+        if forward_batch.seq_lens_cpu is not None:
+            seq_lens = forward_batch.seq_lens_cpu.tolist()
+        elif forward_batch.kv_committed_lens_cpu is not None:
+            seq_lens = forward_batch.kv_committed_lens_cpu
+        else:
+            return TRTLLMMHACudaGraphVariant()
+        if padded_batch_size > self._decode_num_sms:
+            return TRTLLMMHACudaGraphVariant(
+                reorder_requests=should_reorder_trtllm_mha_decode_requests(
+                    seq_lens,
+                    self._decode_num_sms,
+                    padded_batch_size=padded_batch_size,
+                    padding_seq_len=self.get_cuda_graph_seq_len_fill_value(),
+                )
+            )
+        return TRTLLMMHACudaGraphVariant(
+            seq_len_splits=select_trtllm_mha_decode_seq_len_splits(
+                seq_lens,
+                self._decode_num_sms,
+                padded_batch_size=padded_batch_size,
+                padding_seq_len=self.get_cuda_graph_seq_len_fill_value(),
+            )
+        )
+
+    def set_cuda_graph_variant(self, variant) -> None:
+        if variant is None:
+            variant = TRTLLMMHACudaGraphVariant(
+                seq_len_splits=self.decode_seq_len_splits
+            )
+        if not isinstance(variant, TRTLLMMHACudaGraphVariant):
+            raise TypeError(f"Invalid TRT-LLM MHA CUDA graph variant: {variant!r}")
+        self._decode_graph_variant = variant
+        if self.forward_metadata is not None:
+            self.forward_metadata.decode_seq_len_splits = variant.seq_len_splits
+            self.forward_metadata.decode_reorder_requests = variant.reorder_requests
 
     def _check_decode_kv_access(self) -> None:
         supported_kinds = {
@@ -808,6 +1056,106 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 return swa_pt
         return self.forward_metadata.page_table
 
+    def _get_sorted_layer_page_table(
+        self, layer: RadixAttention
+    ) -> Optional[torch.Tensor]:
+        """Return the pre-sorted page table for the given layer, if prepared."""
+        metadata = self.forward_metadata
+        if metadata.swa_page_table is not None:
+            if self._is_window_layer(layer):
+                return metadata.decode_sorted_swa_page_table
+        return metadata.decode_sorted_page_table
+
+    def _prepare_decode_request_order(self, metadata: TRTLLMMHAMetadata) -> None:
+        """Build request ordering and sorted read metadata once per forward."""
+        if (
+            self.decode_split_hoist
+            or (
+                metadata.decode_seq_len_splits == 1
+                and not metadata.decode_reorder_requests
+            )
+            or metadata.is_ragged_verify
+            or metadata.cache_seqlens_int32 is None
+            or metadata.page_table is None
+        ):
+            return
+        if metadata.cache_seqlens_int32.shape[0] <= 1:
+            return
+        if metadata.decode_seq_len_order is None:
+            sorted_seq_lens, order = torch.sort(
+                metadata.cache_seqlens_int32,
+                descending=metadata.decode_reorder_requests,
+            )
+            metadata.decode_seq_len_order = order
+            metadata.decode_sorted_seq_lens = sorted_seq_lens
+            metadata.decode_sorted_page_table = metadata.page_table.index_select(
+                0, order
+            )
+        else:
+            torch.sort(
+                metadata.cache_seqlens_int32,
+                descending=metadata.decode_reorder_requests,
+                out=(
+                    metadata.decode_sorted_seq_lens,
+                    metadata.decode_seq_len_order,
+                ),
+            )
+            torch.index_select(
+                metadata.page_table,
+                0,
+                metadata.decode_seq_len_order,
+                out=metadata.decode_sorted_page_table,
+            )
+        if metadata.swa_page_table is not None:
+            if metadata.decode_sorted_swa_page_table is None:
+                metadata.decode_sorted_swa_page_table = (
+                    metadata.swa_page_table.index_select(
+                        0, metadata.decode_seq_len_order
+                    )
+                )
+            else:
+                torch.index_select(
+                    metadata.swa_page_table,
+                    0,
+                    metadata.decode_seq_len_order,
+                    out=metadata.decode_sorted_swa_page_table,
+                )
+
+    def _add_decode_variant_graph_buffers(
+        self, source: dict, max_bs: int, max_num_pages: int
+    ) -> None:
+        if self.decode_split_hoist or (
+            self.decode_seq_len_splits == 1 and not self.decode_adaptive_scheduler
+        ):
+            return
+        source["decode_seq_len_order"] = torch.empty(
+            max_bs, dtype=torch.int64, device=self.device
+        )
+        source["decode_sorted_seq_lens"] = torch.empty(
+            max_bs, dtype=torch.int32, device=self.device
+        )
+        source["decode_sorted_page_table"] = torch.empty(
+            max_bs, max_num_pages, dtype=torch.int32, device=self.device
+        )
+        if self.use_sliding_window_kv_pool:
+            source["decode_sorted_swa_page_table"] = torch.empty(
+                max_bs, max_num_pages, dtype=torch.int32, device=self.device
+            )
+
+    @staticmethod
+    def _bind_decode_split_graph_buffers(
+        metadata: TRTLLMMHAMetadata, source: dict, bs: int
+    ) -> None:
+        order = source.get("decode_seq_len_order")
+        if order is None:
+            return
+        metadata.decode_seq_len_order = order[:bs]
+        metadata.decode_sorted_seq_lens = source["decode_sorted_seq_lens"][:bs]
+        metadata.decode_sorted_page_table = source["decode_sorted_page_table"][:bs, :]
+        sorted_swa = source.get("decode_sorted_swa_page_table")
+        if sorted_swa is not None:
+            metadata.decode_sorted_swa_page_table = sorted_swa[:bs, :]
+
     def _maybe_build_cp_zigzag_page_tables(
         self,
         metadata: TRTLLMMHAMetadata,
@@ -890,6 +1238,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ),
             "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
         }
+        self._add_decode_variant_graph_buffers(
+            self.decode_cuda_graph_metadata, max_bs, max_num_pages
+        )
 
         # SWA write-target buffer; bound as a [:num_tokens] view in
         # _build_cuda_graph_metadata and refilled by the fused metadata kernel.
@@ -939,6 +1290,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ),
                 "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
             }
+            self._add_decode_variant_graph_buffers(
+                self.target_verify_metadata, max_bs, max_num_pages
+            )
             if self.expand_encoder_only_verify:
                 max_verify_rows = max_bs * self.speculative_num_draft_tokens
                 self.target_verify_metadata["encoder_cache_seqlens"] = torch.zeros(
@@ -1025,6 +1379,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     "swa_page_table_draft_decode",
                     bs,
                 )
+                self._bind_decode_split_graph_buffers(
+                    metadata, self.decode_cuda_graph_metadata, bs
+                )
                 self.decode_cuda_graph_metadata[bs] = metadata
             else:
                 # Normal Decode
@@ -1047,6 +1404,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     self.decode_cuda_graph_metadata,
                     "swa_page_table",
                     bs,
+                )
+                self._bind_decode_split_graph_buffers(
+                    metadata, self.decode_cuda_graph_metadata, bs
                 )
                 self.decode_cuda_graph_metadata[bs] = metadata
         elif forward_mode.is_target_verify():
@@ -1072,6 +1432,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self.target_verify_metadata,
                 "swa_page_table",
                 bs,
+            )
+            self._bind_decode_split_graph_buffers(
+                metadata, self.target_verify_metadata, bs
             )
             if self._needs_encoder_only_expand(forward_mode, metadata):
                 verify_rows = bs * metadata.max_seq_len_q
@@ -1315,7 +1678,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ):
             self._assert_ragged_verify_supported()
 
-        if in_capture:
+        if forward_mode.is_decode_or_idle():
+            metadata_store = self.decode_cuda_graph_metadata
+        elif forward_mode.is_target_verify():
+            metadata_store = self.target_verify_metadata
+        elif forward_mode.is_draft_extend_v2():
+            metadata_store = self.draft_extend_metadata
+        else:
+            raise ValueError(
+                f"Invalid forward mode: {forward_mode=} for CUDA Graph replay."
+            )
+
+        if in_capture and bs not in metadata_store:
             num_tokens = forward_batch.positions.numel()
             self._build_cuda_graph_metadata(
                 bs,
@@ -1326,10 +1700,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ragged_verify_layout=forward_batch.ragged_verify_layout,
             )
 
-        if forward_mode.is_decode_or_idle():
-            self.forward_metadata = self.decode_cuda_graph_metadata[bs]
-        elif forward_mode.is_target_verify():
-            self.forward_metadata = self.target_verify_metadata[bs]
+        self.forward_metadata = metadata_store[bs]
+        self.forward_metadata.decode_seq_len_splits = (
+            self._decode_graph_variant.seq_len_splits
+        )
+        self.forward_metadata.decode_reorder_requests = (
+            self._decode_graph_variant.reorder_requests
+        )
+        if forward_mode.is_target_verify():
             ragged_layout = forward_batch.ragged_verify_layout
             if ragged_layout is not None:
                 self._write_ragged_verify_graph_metadata(
@@ -1339,12 +1717,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     bs,
                     in_capture=in_capture,
                 )
-        elif forward_mode.is_draft_extend_v2():
-            self.forward_metadata = self.draft_extend_metadata[bs]
-        else:
-            raise ValueError(
-                f"Invalid forward mode: {forward_mode=} for CUDA Graph replay."
-            )
 
         if self.runner_ids.is_translating:
             # Unified pool: refill this mode's own page table (this runs
@@ -1448,6 +1820,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             out_cache_loc=forward_batch.out_cache_loc,
             ragged_verify_layout=forward_batch.ragged_verify_layout,
         )
+        if forward_batch.forward_mode.is_decode_or_idle() or (
+            forward_batch.forward_mode.is_target_verify()
+            and not self.forward_metadata.is_ragged_verify
+        ):
+            self._prepare_decode_request_order(self.forward_metadata)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
@@ -1455,7 +1832,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self.decode_split_hoist:
             self._decode_group_plans.reset()
 
-        metadata = TRTLLMMHAMetadata()
+        if self.get_cuda_graph_variant_manager(forward_batch.forward_mode) is not None:
+            self.set_cuda_graph_variant(
+                self.select_cuda_graph_variant(forward_batch, forward_batch.batch_size)
+            )
+            variant = self._decode_graph_variant
+        else:
+            # Extend and mixed forwards keep the static split, not the last decode's.
+            variant = TRTLLMMHACudaGraphVariant(
+                seq_len_splits=self.decode_seq_len_splits
+            )
+        metadata = TRTLLMMHAMetadata(
+            decode_seq_len_splits=variant.seq_len_splits,
+            decode_reorder_requests=variant.reorder_requests,
+        )
         seqlens_in_batch = self._ring_seq_lens(
             forward_batch.forward_mode,
             forward_batch.req_pool_indices,
@@ -1601,6 +1991,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
         self._maybe_build_cp_zigzag_page_tables(metadata, forward_batch)
 
+        if forward_batch.forward_mode.is_decode_or_idle() or (
+            forward_batch.forward_mode.is_target_verify()
+            and not metadata.is_ragged_verify
+        ):
+            self._prepare_decode_request_order(metadata)
+
         if self._needs_encoder_only_expand(forward_batch.forward_mode, metadata):
             row_map = (
                 torch.arange(batch_size * metadata.max_seq_len_q, device=device)
@@ -1713,6 +2109,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         sinks: Optional[torch.Tensor],
         q_len_per_req: int = 1,
         kv_cache_sf=None,
+        request_order: Optional[torch.Tensor] = None,
+        sorted_block_tables: Optional[torch.Tensor] = None,
+        sorted_seq_lens: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         mask: Optional[torch.Tensor] = None,
@@ -1756,12 +2155,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
+        # Standalone launches use the configured split count; normal forwards
+        # use their own metadata so graph variants remain local to the forward.
+        metadata = self.forward_metadata
+        seq_len_splits = (
+            self.decode_seq_len_splits
+            if metadata is None
+            else metadata.decode_seq_len_splits
+        )
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
-        num_splits = (
-            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
-        )
-        if num_splits == 1:
+        num_splits = 1 if window_left >= 0 else min(seq_len_splits, num_requests)
+        reorder_requests = metadata is not None and metadata.decode_reorder_requests
+        if num_splits == 1 and not reorder_requests:
             return run_group(query, block_tables, seq_lens, out)
 
         if self.decode_split_hoist:
@@ -1778,10 +2184,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 run_group=run_group,
             )
 
-        order = torch.argsort(seq_lens)
+        order = request_order
+        if order is None:
+            order = torch.argsort(seq_lens, descending=reorder_requests)
+            sorted_block_tables = block_tables.index_select(0, order)
+            sorted_seq_lens = seq_lens.index_select(0, order)
+        else:
+            assert sorted_block_tables is not None
+            assert sorted_seq_lens is not None
         query_by_request = query.view(
             num_requests, q_len_per_req, query.shape[-2], query.shape[-1]
         )
+        query_by_request = query_by_request.index_select(0, order)
         output_by_request = (
             out.view_as(query_by_request)
             if out is not None
@@ -1791,19 +2205,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 device=query.device,
             )
         )
-        for indices in torch.tensor_split(order, num_splits):
+        if num_splits == 1:
             group_output = run_group(
-                query_by_request.index_select(0, indices).reshape(
+                query_by_request.reshape(-1, query.shape[-2], query.shape[-1]),
+                sorted_block_tables,
+                sorted_seq_lens,
+            )
+            output_by_request.index_copy_(
+                0,
+                order,
+                group_output.view(-1, q_len_per_req, query.shape[-2], query.shape[-1]),
+            )
+            return output_by_request.view(-1, query.shape[-2], query.shape[-1])
+        base_size, remainder = divmod(num_requests, num_splits)
+        start = 0
+        for split_index in range(num_splits):
+            end = start + base_size + (split_index < remainder)
+            indices = order[start:end]
+            group_output = run_group(
+                query_by_request[start:end].reshape(
                     -1, query.shape[-2], query.shape[-1]
                 ),
-                block_tables.index_select(0, indices),
-                seq_lens.index_select(0, indices),
+                sorted_block_tables[start:end],
+                sorted_seq_lens[start:end],
             )
             output_by_request.index_copy_(
                 0,
                 indices,
                 group_output.view(-1, q_len_per_req, query.shape[-2], query.shape[-1]),
             )
+            start = end
         return output_by_request.view(-1, query.shape[-2], query.shape[-1])
 
     def _get_nvfp4_decode_kv_cache(
@@ -1910,6 +2341,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         attention_sink = kwargs.get("sinks", None)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
+        sorted_page_table = self._get_sorted_layer_page_table(layer)
+
         native_out = (
             self._nvfp4_output_view(q)
             if self.decode_uses_native_fp4 and not self.is_xqa_impl
@@ -1931,6 +2364,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 else self.q_data_type
             ),
             kv_cache_sf=kv_cache_block_scales,
+            request_order=self.forward_metadata.decode_seq_len_order,
+            sorted_block_tables=sorted_page_table,
+            sorted_seq_lens=self.forward_metadata.decode_sorted_seq_lens,
         )
         if self.decode_uses_native_fp4 and not self.is_xqa_impl:
             o = self._finalize_nvfp4_output(o, forward_batch)
@@ -2148,6 +2584,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
             else:
+                sorted_page_table = self._get_sorted_layer_page_table(layer)
                 mask = (
                     self._xqa_spec_dec_mask
                     if self.forward_metadata.max_seq_len_q > 1
@@ -2166,6 +2603,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
                     kv_cache_sf=kv_cache_block_scales,
                     q_len_per_req=self.forward_metadata.max_seq_len_q,
+                    request_order=self.forward_metadata.decode_seq_len_order,
+                    sorted_block_tables=sorted_page_table,
+                    sorted_seq_lens=self.forward_metadata.decode_sorted_seq_lens,
                     mask=mask,
                 )
         elif self.use_fmha_v2 and not cp_active:
