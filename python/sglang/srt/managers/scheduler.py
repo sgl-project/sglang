@@ -1701,8 +1701,13 @@ class Scheduler(
         )
 
     def init_schedule_planner(self):
-        self.schedule_planner = SchedulePlanner(
-            self.schedule_policy,
+        """Build the waiting-queue planner for the configured schedule policy."""
+        self.schedule_planner = self.create_schedule_planner(self.schedule_policy)
+
+    def create_schedule_planner(self, schedule_policy: str) -> SchedulePlanner:
+        # Startup and live updates (set_internal_state) share this builder.
+        planner = SchedulePlanner(
+            schedule_policy,
             self.tree_cache,
             self.enable_hierarchical_cache,
             self.enable_priority_scheduling,
@@ -1716,11 +1721,12 @@ class Scheduler(
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
         )
-        self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
+        planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
-                self.schedule_planner.retire_waiting_members if active else None
+                planner.retire_waiting_members if active else None
             )
         )
+        return planner
 
     def init_prefill_delayer(self):
         self.prefill_delayer: Optional[PrefillDelayer] = None
