@@ -255,7 +255,15 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_MODEL_CONFIG = {
     "decode_args": DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_DECODE_ARGS,
     "prefill_envs": DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_PREFILL_ENVS,
     "decode_envs": DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_DECODE_ENVS,
-    "router_args": [],
+    # The harness defaults to a 1800s request timeout; DeepSWE agents issue
+    # long-context requests that can exceed that, and a failed request is
+    # retried by the agent instead of finishing the step. The circuit breaker
+    # is also disabled so a slow worker is not ejected mid-run.
+    "router_args": [
+        "--request-timeout-secs",
+        7200,
+        "--disable-circuit-breaker",
+    ],
     "router_envs": {},
 }
 
@@ -267,6 +275,8 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_MODEL_CONFIG = {
 # case therefore only owns the deployment config plus the eval parameters.
 DEEPSWE_DATASET_ARGS = {
     "deep_swe": {
+        # Pinned dataset snapshot so scores stay comparable across runs.
+        "dataset_revision": "4d1ec85eb2309655e910ce13318fe69b789ee643",
         "extra_params": {
             "pier_agent_kwargs": {
                 # LiteLLM builds "openai/<model>" and routes it to
@@ -274,7 +284,7 @@ DEEPSWE_DATASET_ARGS = {
                 "model_class": "litellm",
                 "provider": "openai",
             }
-        }
+        },
     }
 }
 
@@ -292,9 +302,9 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDeepSWE(
     # Smoke budget: raise to 113 for the full DeepSWE suite once the baseline
     # is calibrated and the workflow timeout is sized for it.
     limit = 1
-    # dataset-level timeout forwarded to evalscope (task verifier 1800s + agent
-    # 5400s, plus image pulls).
-    timeout = 7200
+    # Dataset-level timeout forwarded to evalscope: agent 5400s + verifier
+    # 1800s plus image pull/build, so leave slack above the sum of the budgets.
+    timeout = 10800
     # A single attempt: retrying the whole agent suite would blow the step
     # budget.
     max_retries = 1
@@ -318,12 +328,6 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPDeepSWE(
                 **common_envs,
                 **DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_DECODE_ENVS,
             },
-            # The router is launched with --no-tokenizer (workers tokenize
-            # themselves), which cache_aware routing rejects, so keep the
-            # default policy. With one prefill and one decode worker the choice
-            # does not affect routing anyway.
-            "router_args": [],
-            "router_envs": {},
         }
         super().setUpClass()
 

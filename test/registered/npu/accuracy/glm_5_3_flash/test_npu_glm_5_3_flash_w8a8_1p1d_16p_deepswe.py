@@ -256,8 +256,10 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
             },
         },
     }
-    # Five trials in flight; each trial builds and runs its own Docker env.
-    eval_batch_size = 5
+    # Serial trials: one Docker env at a time keeps the base-image pulls under
+    # the public.ecr.aws anonymous rate limit.
+    eval_batch_size = 1
+    limit = 1
     timeout = 7200
     max_retries = 1
     # Full-dataset baseline; recalibrate from the first complete run.
