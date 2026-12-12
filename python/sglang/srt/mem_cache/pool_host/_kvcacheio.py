@@ -6,12 +6,11 @@ each op is bound on its own: a missing one becomes a stub naming it, is recorded
 in `missing_ops`, and host pools refuse at construction via
 `require_kvcacheio_ops`. `unavailable_reason` is set when the module itself
 does not import. Off XPU nothing is bound and `missing_ops` stays empty.
-`hisparse_memory_pool.py` still imports `transfer_kv_all_layer_mla` directly,
-so on XPU a wheel without that op or without the module fails at import.
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from types import MappingProxyType
 
@@ -60,6 +59,19 @@ MLA_KVCACHEIO_OPS = MappingProxyType(
     }
 )
 
+# DSA indexer and DeepSeek-V4 pools keep page_first bytes under page_unified.
+MLA_PAGE_UNIFIED_KVCACHEIO_OPS = MappingProxyType(
+    {
+        **MLA_KVCACHEIO_OPS,
+        "kernel": MappingProxyType(
+            {
+                **MLA_KVCACHEIO_OPS["kernel"],
+                "page_unified": MLA_KVCACHEIO_OPS["kernel"]["page_first"],
+            }
+        ),
+    }
+)
+
 
 def require_kvcacheio_ops(
     *, pool: str, layout: str, ops: Mapping[str, Mapping[str, tuple[str, ...]]]
@@ -89,6 +101,15 @@ def require_kvcacheio_ops(
             f"{io_backend} --hicache-mem-layout {layout} here: "
             f"{missing_ops[missing[0]]}. {fix} (--enable-hierarchical-cache)."
         )
+
+
+def xpu_transfer_ops_take_row_stride() -> bool:
+    """Whether this sgl-kernel-xpu build's KV transfer ops take device row strides.
+
+    sgl-kernel-xpu#608 added `src_row_stride` / `dst_row_stride` to every
+    kvcacheio transfer op at once, first released in 0.7.0; one op stands for all.
+    """
+    return "src_row_stride" in inspect.signature(transfer_kv_per_layer).parameters
 
 
 missing_ops: dict[str, str] = {}

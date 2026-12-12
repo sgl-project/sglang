@@ -16,6 +16,9 @@ from sglang.multimodal_gen.runtime.pipelines.ernie_image import ErnieImagePipeli
 from sglang.multimodal_gen.runtime.pipelines.sana_video import (
     SanaVideoTextEncodingStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    DenoisingStage,
+)
 from sglang.multimodal_gen.runtime.utils.mesh3d_utils import (
     ImageProcessorV2,
     MeshRender,
@@ -129,6 +132,54 @@ def test_ernie_absent_pe_component_is_not_detected(monkeypatch, pe_entry, expect
     )
 
 
+def test_diffusers_kwargs_do_not_override_validated_batch_fields():
+    """diffusers_kwargs must not replace validated batch values.
+
+    The HTTP layer rejects these keys, but the pipeline stage is the last
+    line of defense for other ingress paths (e.g. the CLI): validated
+    fields win, genuine pipeline extras still pass through, and a
+    non-dict payload is ignored instead of crashing.
+    """
+    stage = DiffusersExecutionStage.__new__(DiffusersExecutionStage)
+    batch = SimpleNamespace(
+        prompt="a red cube",
+        negative_prompt=None,
+        num_inference_steps=1,
+        guidance_scale=5.0,
+        true_cfg_scale=None,
+        height=256,
+        width=256,
+        num_frames=9,
+        generator=None,
+        seed=42,
+        generator_device="cpu",
+        condition_image=None,
+        pixel_values=None,
+        image_path=None,
+        num_outputs_per_prompt=1,
+        extra={
+            "diffusers_kwargs": {
+                "num_inference_steps": 30,
+                "width": 8192,
+                "height": 8192,
+                "max_sequence_length": 512,
+            }
+        },
+    )
+
+    kwargs = stage._build_pipeline_kwargs(batch)
+
+    assert kwargs["num_inference_steps"] == 1
+    assert kwargs["width"] == 256
+    assert kwargs["height"] == 256
+    assert kwargs["max_sequence_length"] == 512
+
+    batch.extra = {"diffusers_kwargs": "not-a-dict"}
+    kwargs = stage._build_pipeline_kwargs(batch)
+    assert kwargs["num_inference_steps"] == 1
+    assert "max_sequence_length" not in kwargs
+
+
 @pytest.mark.parametrize("legacy_order", [False, True])
 def test_diffusers_pipeline_add_stage_accepts_both_argument_orders(legacy_order):
     pipeline = DiffusersPipeline.__new__(DiffusersPipeline)
@@ -143,3 +194,15 @@ def test_diffusers_pipeline_add_stage_accepts_both_argument_orders(legacy_order)
         pipeline.add_stage(stage, "diffusers_execution")
     assert pipeline._stage_name_mapping == {"diffusers_execution": stage}
     assert pipeline._stages == [stage]
+
+
+def test_unknown_sta_mode_reports_the_configured_name():
+    """An unknown STA mode must surface as the enum lookup error that names the
+    configured mode."""
+    stage = DenoisingStage.__new__(DenoisingStage)
+    server_args = SimpleNamespace(
+        attention_backend_config=SimpleNamespace(STA_mode="STA_BOGUS")
+    )
+
+    with pytest.raises(KeyError, match="STA_BOGUS"):
+        stage.prepare_sta_param(SimpleNamespace(), server_args)

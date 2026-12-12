@@ -36,7 +36,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    extract_types_from_schema,
+    get_schema_properties,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,53 +81,6 @@ def resolve_local_refs(schema: Any, root: Any, seen: tuple = ()) -> Any:
 # A string parameter whose whole value is one of these converts to null.
 NULL_WORDS = ("null", "none", "nil")
 STRING_TYPES = {"string", "str", "text"}
-
-
-def extract_types_from_schema(schema: Any) -> list[str]:
-    if schema is None:
-        return ["string"]
-
-    if not isinstance(schema, dict):
-        return ["string"]
-
-    types: set[str] = set()
-
-    if "type" in schema:
-        type_value = schema["type"]
-        if isinstance(type_value, str):
-            types.add(type_value)
-        elif isinstance(type_value, list):
-            for t in type_value:
-                if isinstance(t, str):
-                    types.add(t)
-
-    if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
-        for value in schema["enum"]:
-            if value is None:
-                types.add("null")
-            elif isinstance(value, bool):
-                types.add("boolean")
-            elif isinstance(value, int):
-                types.add("integer")
-            elif isinstance(value, float):
-                types.add("number")
-            elif isinstance(value, str):
-                types.add("string")
-            elif isinstance(value, list):
-                types.add("array")
-            elif isinstance(value, dict):
-                types.add("object")
-
-    for choice_field in ("anyOf", "oneOf", "allOf"):
-        if choice_field in schema and isinstance(schema[choice_field], list):
-            for choice in schema[choice_field]:
-                extracted = extract_types_from_schema(choice)
-                types.update(extracted)
-
-    if not types:
-        return ["string"]
-
-    return list(types)
 
 
 def convert_param_value_with_types(value: str, param_types: list[str]) -> Any:

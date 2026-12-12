@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -27,8 +28,12 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
+    checkCudaErrors,
 )
 from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     has_replay_hooks,
@@ -42,8 +47,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+try:
+    from cuda.bindings import runtime as cuda_rt
+except ImportError:
+    cuda_rt = None
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -51,6 +61,34 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+logger = logging.getLogger(__name__)
+
+_TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
+_TORCH_CUDA_STREAM = torch.cuda.Stream
+
+
+def _upload_cuda_graph(
+    graph: torch.cuda.CUDAGraph, stream: Optional[torch.cuda.Stream]
+) -> bool:
+    """Pre-upload an instantiated CUDA graph onto the device so the first
+    serving-time replay does not incur a lazy upload stall."""
+    if (
+        cuda_rt is None
+        or not isinstance(stream, _TORCH_CUDA_STREAM)
+        or not isinstance(graph, _TORCH_CUDA_GRAPH)
+    ):
+        return False
+    try:
+        graph_exec = int(graph.raw_cuda_graph_exec())
+        if not graph_exec:
+            return False
+        checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
+    except RuntimeError as exc:
+        logger.warning("Skipping CUDA graph pre-upload: %s", exc)
+        return False
+    return True
 
 
 def _allocate_output_buffer(output: Any) -> Optional[Any]:
@@ -125,8 +163,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
-            enable=enable_memory_saver
-            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
+            enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
 
     @contextmanager
@@ -147,6 +184,21 @@ class FullCudaGraphBackend(BaseGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        foundry = get_foundry_adapter()
+        if foundry.enabled:
+            # CUDA graph persistence: SAVE captures and archives this shape;
+            # LOAD restores it. None: Foundry fell back, capture natively.
+            persisted = foundry.capture_one(
+                shape_key=shape_key,
+                forward_fn=forward_fn,
+                pool=self._pool,
+                stream=self._capture_stream,
+            )
+            if persisted is not None:
+                self._graphs[shape_key], self._outputs[shape_key] = persisted
+                # Restored kernels read the same dummy-batch tensors as captured ones.
+                self._capture_inputs[shape_key] = capture_inputs
+                return
         # When per-bs capture traces are enabled (--enable-profile-cuda-graph +
         # SGLANG_GRAPH_BATCH_CAPTURE), the runner created a scheduled
         # torch profiler (wait=2, active=1) and exposed it as _profiler. We step()
@@ -214,6 +266,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
+
+        _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:
             profiler.step()

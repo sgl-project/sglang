@@ -2,6 +2,7 @@
 title: Llama-3.1
 metatags:
     description: "Deploy Llama 3.1 (8B/70B/405B) with SGLang - 128K context, tool use, multilingual support, and speculative decoding optimization."
+modalities: [text]
 ---
 ## 1. Model Introduction
 

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
+    require_static_dspark_ragged_verify,
     resolved_view,
     resolving_view,
 )
@@ -98,11 +99,20 @@ def validate_hisparse_kv_cache_dtype(server_args: ServerArgs) -> None:
 
 
 def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
+    from sglang.srt.configs.model_config import dsa_shared_kv_providers
 
     cfg = resolving_view(server_args)
     # A mixed batch cannot merge the HiSparse decode batch.
     if cfg.enable_mixed_chunk:
         raise ValueError("--enable-hisparse does not support --enable-mixed-chunk yet.")
+    if cfg.enable_prefill_cp and dsa_shared_kv_providers(
+        model_config_of(server_args).hf_config
+    ):
+        raise ValueError(
+            "--enable-hisparse does not support --enable-prefill-cp with KV-sharing "
+            "layers: the CP KV gather does not translate HiSparse device locations."
+        )
+    require_static_dspark_ragged_verify(cfg, "--enable-hisparse with DSPARK")
     # A HiSparse decode receives KV into its host pool, which the checksum does not read.
     if cfg.disaggregation_mode == "decode" and cfg.disaggregation_enable_kv_checksum:
         raise ValueError(

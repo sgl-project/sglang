@@ -33,7 +33,7 @@ from sglang.srt.managers.io_struct import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:

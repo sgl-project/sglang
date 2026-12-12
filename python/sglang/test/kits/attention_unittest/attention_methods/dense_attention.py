@@ -386,7 +386,7 @@ class MockModelRunner(ModelRunner):
         self.server_args = self._server_args_override.install()
         self.req_to_token_pool = ReqToTokenPool(
             size=pool_batch_size,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
         )
@@ -648,8 +648,6 @@ def make_loc_fn(
         return loc_fn
 
     import random
-
-    rng = random.Random(seed)
 
     # Each layout precomputes a per-request mapping `pos -> slot_offset_within_request`.
     # Final loc = page_size + req_idx * max_context_len + slot_offset.
