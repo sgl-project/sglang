@@ -256,8 +256,6 @@ class WeightUpdater:
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
             loader.load_weights_and_postprocess(model, iter, target_device)
-            if weight_name_filter is None:
-                model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
@@ -276,6 +274,11 @@ class WeightUpdater:
                 gc.collect()
                 iter = get_weight_iter(self.model_config)
                 model = model_load_weights(self.get_model(), iter)
+
+        if weight_name_filter is None:
+            model._weights_invalid_error = _unpaired_weight_halves_error(model)
+            if model._weights_invalid_error:
+                return False, model._weights_invalid_error
 
         self.update_model_fields(
             model,

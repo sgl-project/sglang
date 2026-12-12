@@ -149,8 +149,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         self.assertIsNone(target.loaded)
         self.assertEqual(loader.discard_pending_weight_halves(), [_KV_A_SCALE])
 
-    def test_rollback_after_a_failed_disk_load_drops_its_halves(self):
-        """A failed load's half must not pair with the rollback reload's other half."""
+    def test_disk_retry_cannot_pair_halves_from_different_attempts(self):
+        """A retry missing half a fused weight must fail even if the first read had it."""
         target = _FakeParam()
         loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
         disk_loads = [
@@ -180,12 +180,14 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
             patch.object(DefaultModelLoader.Source, "init_new"),
             patch.object(DefaultModelLoader, "restore_weights_before_loading"),
         ):
-            success, _ = _weight_updater(loader).update_weights_from_disk(
+            success, message = _weight_updater(loader).update_weights_from_disk(
                 "unused", "auto"
             )
 
         self.assertFalse(success)
+        self.assertIn(_KV_A_SCALE, message)
         self.assertIsNone(target.loaded)
+        self.assertEqual(loader.discard_pending_weight_halves(), [])
 
     def test_ipc_update_drops_held_halves_before_and_after_it(self):
         """An IPC update loads in several calls with no session around it."""
