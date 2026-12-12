@@ -2304,6 +2304,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             remaining = self.mamba_host_duplicates
             if not remaining or result.tracker[ct] >= num_tokens:
                 return
+            deferred = False
             for node in self.lru_lists[ct].iter_mru():
                 if not remaining or result.tracker[ct] >= num_tokens:
                     break
@@ -2316,8 +2317,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     cd.host_lock_ref
                     or node.write_back_queued
                     or node.write_through_pending_id is not None
-                    or (spare_imminent_demotes and self._is_device_walk_candidate(node))
                 ):
+                    continue
+                if spare_imminent_demotes and self._is_device_walk_candidate(node):
+                    deferred = True
                     continue
                 self._evict_component_and_detach_lru(
                     node,
@@ -2329,6 +2332,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     cache_actions=result.cache_actions,
                 )
                 self._record_duplicate_reclaim(node, ct)
+            if not deferred:
+                return
 
     def _reclaim_full_host_duplicates(
         self,

@@ -1038,6 +1038,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if tree_core.mamba_host_duplicates == 0 || tracker[&MAMBA] >= num_tokens {
                 break;
             }
+            let mut deferred = false;
             let candidates: Vec<_> = tree_core
                 .device_lru_list(MAMBA)
                 .iter()
@@ -1046,7 +1047,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 .filter(|&id| {
                     !tree_core.arena.node(id).write_back_queued
                         && tree_core.can_reclaim_coexisting_host_value_(id, MAMBA)
-                        && !(spare_imminent_demotes && tree_core.is_device_walk_candidate_(id))
+                })
+                .filter(|&id| {
+                    let spare = spare_imminent_demotes && tree_core.is_device_walk_candidate_(id);
+                    deferred |= spare;
+                    !spare
                 })
                 .take(num_tokens - tracker[&MAMBA])
                 .collect();
@@ -1059,6 +1064,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     host_frees,
                     cache_actions,
                 );
+            }
+            if !deferred {
+                break;
             }
         }
     }
