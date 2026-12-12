@@ -802,6 +802,237 @@ class TestDeferredDestinationPublish(CustomTestCase):
         # Both holds end: the released one unpublished, the live one published.
         self.assertEqual(self.storage.ended, ["deferred", "deferred"])
 
+    def test_batched_deferred_publish_handles_mixed_failed_prefix_hits_and_translation(
+        self,
+    ):
+        """Batched publish_pending_destinations skips failed entries, translates
+        page starts once across the batch, preserves exact int32 page indices
+        (including empty 100%-prefix-hit slices), and handles stale move_epoch."""
+        from sglang.srt.disaggregation.decode import _PendingPublish
+
+        for page_size, stale_epoch in ((1, False), (4, False), (4, True)):
+            with self.subTest(page_size=page_size, stale_epoch=stale_epoch):
+                r_ok1 = _PollingReceiver()
+                r_fail = _PollingReceiver()
+                r_fail.poll = lambda: KVPoll.Failed
+                r_ok2 = _PollingReceiver()
+                r_empty = _PollingReceiver()
+
+                reqs = [_decode_req(r) for r in (r_ok1, r_fail, r_ok2, r_empty)]
+                for idx, dreq in enumerate(reqs):
+                    dreq.req.rid = f"r-{idx}"
+                    dreq.req.kv.req_pool_idx = idx
+                    dreq.metadata_buffer_index = idx
+                    dreq.awaiting_publish = True
+
+                queue = _deferring_queue(reqs)
+                queue.token_to_kv_pool_allocator.page_size = page_size
+                translate_calls = []
+
+                def translate(t):
+                    translate_calls.append(int(t.numel()))
+                    return t + 16
+
+                queue.token_to_kv_pool_allocator.translate_kv_indices_for_transfer = (
+                    translate
+                )
+                queue.req_to_token_pool.req_to_token = torch.arange(
+                    4 * 16, dtype=torch.int32
+                ).reshape(4, 16)
+                self.storage = _HoldingStorage(epochs=(1 if stale_epoch else 0,))
+
+                events = [MagicMock() for _ in reqs]
+                spans = [(0, 8), (0, 8), (4, 12), (8, 8)]
+                queue._pending_publish = [
+                    _PendingPublish(
+                        allocated=ev,
+                        decode_req=dreq,
+                        dst_kv_indices=queue.req_to_token_pool.req_to_token[idx][
+                            start:end
+                        ],
+                        prefix_len=start,
+                        total_prefix_len=start,
+                        fill_len=end,
+                        move_epoch=0,
+                    )
+                    for idx, (ev, dreq, (start, end)) in enumerate(
+                        zip(events, reqs, spans)
+                    )
+                ]
+
+                with patch(
+                    "sglang.srt.disaggregation.decode.all_reduce_flags",
+                    side_effect=_local_reduce,
+                ):
+                    queue.publish_pending_destinations()
+
+                if stale_epoch:
+                    queue._publish_stream.wait_event.assert_not_called()
+                    queue._publish_stream.wait_stream.assert_called_once()
+                else:
+                    self.assertEqual(queue._publish_stream.wait_event.call_count, 3)
+                    queue._publish_stream.wait_stream.assert_not_called()
+
+                # Batched readback translated all page-start entries in one call
+                # and skipped redundant per-request translation.
+                expected_batched_len = 8 // page_size + 8 // page_size
+                self.assertEqual(translate_calls, [expected_batched_len])
+                r_fail.send_metadata.assert_not_called()
+                for idx, r, (start, end) in (
+                    (0, r_ok1, (0, 8)),
+                    (2, r_ok2, (4, 12)),
+                    (3, r_empty, (8, 8)),
+                ):
+                    r.send_metadata.assert_called_once()
+                    pages, meta_idx, _ = r.send_metadata.call_args.args
+                    expected = (
+                        (
+                            (
+                                queue.req_to_token_pool.req_to_token[idx][
+                                    start:end:page_size
+                                ]
+                                + 16
+                            )
+                            // page_size
+                        )
+                        .numpy()
+                        .astype(np.int32)
+                    )
+                    self.assertEqual(pages.dtype, np.int32)
+                    self.assertEqual(pages.tolist(), expected.tolist())
+                    self.assertEqual(meta_idx, idx)
+                self.assertEqual(len(self.storage.ended), 4)
+
+    def test_precomputed_pages_still_sync_reset_state(self):
+        """Passing precomputed_kv_page_indices must still synchronize reset_state
+        even when kv_indices is a non-empty device tensor."""
+        receiver = _PollingReceiver()
+        decode_req = _decode_req(receiver)
+        decode_req.metadata_buffer_index = 0
+        queue = _deferring_queue([decode_req])
+        order = []
+        queue.scheduler.device_module = SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(
+                synchronize=lambda: order.append("sync")
+            )
+        )
+        receiver.send_metadata.side_effect = lambda *args, **kwargs: order.append(
+            "send"
+        )
+        fake_cuda_indices = SimpleNamespace(
+            device=torch.device("cuda"), numel=lambda: 4
+        )
+        queue._send_kv_metadata(
+            decode_req,
+            fake_cuda_indices,
+            page_size=4,
+            metadata_buffer_preassigned=True,
+            reset_state=lambda: order.append("reset"),
+            precomputed_kv_page_indices=np.array([0], dtype=np.int32),
+        )
+        self.assertEqual(order, ["reset", "sync", "send"])
+
+    def test_move_preallocated_scopes_and_restores_admission_stats(self):
+        """move_preallocated activates _HostStagedAdmissionStats and restores it on exit/error."""
+        receiver = _PollingReceiver()
+        decode_req = _decode_req(receiver)
+        queue = _deferring_queue([decode_req])
+        seen = []
+        orig_budgets = queue._allocatable_token_budgets
+
+        def spy_budgets(*args, **kwargs):
+            seen.append(queue._host_staged_admission_stats is not None)
+            return orig_budgets(*args, **kwargs)
+
+        queue._allocatable_token_budgets = spy_budgets
+        queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertTrue(seen and all(seen))
+        self.assertIsNone(queue._host_staged_admission_stats)
+
+        def failing_budgets(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        queue_err = _deferring_queue([_decode_req(_PollingReceiver())])
+        queue_err._allocatable_token_budgets = failing_budgets
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            queue_err.move_preallocated(queue_err.transfer_queue.queue)
+        self.assertIsNone(queue_err._host_staged_admission_stats)
+
+    def test_batched_publish_pinned_alloc_fallback_and_mixed_epoch(self):
+        """A pinned-buffer allocation RuntimeError falls back to a pageable
+        batched host copy, and mixed move_epoch uses wait_stream."""
+        from sglang.srt.disaggregation.decode import _PendingPublish
+
+        reqs = [_decode_req(_PollingReceiver()), _decode_req(_PollingReceiver())]
+        for idx, dreq in enumerate(reqs):
+            dreq.req.rid = f"fb-{idx}"
+            dreq.req.kv.req_pool_idx = idx
+            dreq.metadata_buffer_index = idx
+            dreq.awaiting_publish = True
+        queue = _deferring_queue(reqs)
+
+        class _FakeCudaTensor:
+            def __init__(self, data: torch.Tensor):
+                self._data = data
+                self.device = SimpleNamespace(type="cuda")
+                self.dtype = data.dtype
+
+            def to(self, target):
+                if target == "cpu":
+                    return self._data
+                return _FakeCudaTensor(self._data.to(target))
+
+        raw_table = torch.arange(2 * 8, dtype=torch.int32).reshape(2, 8)
+        queue.req_to_token_pool.req_to_token = raw_table
+        queue.token_to_kv_pool_allocator.translate_kv_indices_for_transfer = (
+            lambda t: _FakeCudaTensor(t)
+        )
+        self.storage = _HoldingStorage(epochs=(1,))
+        queue._pending_publish = [
+            _PendingPublish(
+                allocated=MagicMock(),
+                decode_req=reqs[0],
+                dst_kv_indices=raw_table[0][:4],
+                prefix_len=0,
+                total_prefix_len=0,
+                fill_len=4,
+                move_epoch=1,
+            ),
+            _PendingPublish(
+                allocated=MagicMock(),
+                decode_req=reqs[1],
+                dst_kv_indices=raw_table[1][:4],
+                prefix_len=0,
+                total_prefix_len=0,
+                fill_len=4,
+                move_epoch=0,
+            ),
+        ]
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=_local_reduce,
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.is_pin_memory_available",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.torch.empty",
+                side_effect=RuntimeError("pinned alloc failed"),
+            ),
+        ):
+            queue.publish_pending_destinations()
+
+        queue._publish_stream.wait_stream.assert_called_once()
+        queue._publish_stream.wait_event.assert_not_called()
+        for idx, dreq in enumerate(reqs):
+            self.assertFalse(dreq.awaiting_publish)
+            dreq.kv_receiver.send_metadata.assert_called_once()
+            pages = dreq.kv_receiver.send_metadata.call_args.args[0]
+            self.assertEqual(pages.tolist(), list(range(idx * 8, idx * 8 + 4)))
+        self.assertEqual(len(self.storage.ended), 2)
+
 
 class TestDecodePreallocReclaim(CustomTestCase):
     """Admission credits evictable radix pages; each path must free them
@@ -1063,6 +1294,33 @@ class TestPreallocRequired(CustomTestCase):
                     override.restore()
                 self.assertEqual(full, 12 + 8)
                 self.assertEqual(windows, {"window_16": 12 + window_reserved})
+
+    def test_required_alloc_tokens_matches_get_num_new_pages(self):
+        from sglang.srt.mem_cache.utils import get_num_new_pages
+
+        queue = self._queue()
+        for page_size in (1, 4, 16, 64):
+            queue.token_to_kv_pool_allocator.page_size = page_size
+            for fill_len in (0, 1, 4, 15, 16, 17, 65, 128):
+                for prefix_len in (0, 1, 4, 16, fill_len):
+                    if prefix_len > fill_len:
+                        continue
+                    expected = (
+                        fill_len - prefix_len
+                        if page_size == 1
+                        else get_num_new_pages(
+                            seq_lens=torch.tensor([fill_len], dtype=torch.int64),
+                            prefix_lens=torch.tensor([prefix_len], dtype=torch.int64),
+                            page_size=page_size,
+                        )
+                        * page_size
+                    )
+                    self.assertEqual(
+                        queue._required_alloc_tokens(
+                            fill_len=fill_len, prefix_len=prefix_len
+                        ),
+                        expected,
+                    )
 
 
 if __name__ == "__main__":
