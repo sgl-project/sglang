@@ -36,14 +36,15 @@ if is_xpu():
 
 else:
     from sglang.kernels.ops.kvcache.hisparse import (
+        SPEC_SWAP_MAX_OCCURRENCES,
+        SPEC_SWAP_MAX_STEPS,
         HiSparseSpecState,
+        _spec_copy_workspace_bytes,
         copy_cache_planned_mla,
         load_blocks_to_device_buffer_mha,
         load_cache_to_device_buffer_dsv4_mla,
         load_cache_to_device_buffer_mla,
         load_cache_to_device_buffer_spec_mla,
-        SPEC_SWAP_MAX_OCCURRENCES,
-        SPEC_SWAP_MAX_STEPS,
     )
 
 from sglang.srt.configs.model_config import (
@@ -278,12 +279,21 @@ class HiSparseSpecSwapManager:
             dtype=torch.int32,
             device=coordinator.device,
         )
+        copy_capacity = min(SPEC_SWAP_MAX_OCCURRENCES, self._scratch_state.size(1) // 5)
+        # One buffer for every layer. Sized for the full request pool so a
+        # later, larger batch cannot free a pointer captured in a CUDA graph.
+        self._copy_workspace = torch.empty(
+            _spec_copy_workspace_bytes(max_num_req_slots, copy_capacity),
+            dtype=torch.uint8,
+            device=coordinator.device,
+        )
         self.states = tuple(
             HiSparseSpecState(
                 cache_index=self._cache_index[layer_id],
                 cache_policy=self._cache_policy[layer_id],
                 scratch_locs=self.req_to_scratch[layer_id],
                 scratch_state=self._scratch_state,
+                copy_workspace=self._copy_workspace,
             )
             for layer_id in range(layer_num)
         )
