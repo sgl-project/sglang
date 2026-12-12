@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import msgspec
 import torch
@@ -37,7 +37,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadataBuilder,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 
 _DIT_BLOCK_PREFIX = re.compile(r"^blocks\.(\d+)\.")
 
@@ -264,6 +267,20 @@ class HybridWindowAttentionH3MetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+def _rocm_window_kernel() -> Callable[..., Any]:
+    """AITER fmha v3 varlen for the window passes. They gather K/V
+    (cu_q != cu_k), which AITerImpl's self-attention varlen does not take."""
+    import aiter
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+        AITER_BF16_CVT_MODE,
+    )
+
+    return functools.partial(
+        aiter.flash_attn_varlen_func, how_v3_bf16_cvt=AITER_BF16_CVT_MODE
+    )
+
+
 def _fa_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -275,21 +292,37 @@ def _fa_varlen(
     max_k: int,
     scale: float,
     out: torch.Tensor | None = None,
+    rocm_kernel: Callable[..., Any] | None = None,
 ) -> torch.Tensor:
-    attn_out = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=cu_q,
-        cu_seqlens_k=cu_k,
-        max_seqlen_q=max_q,
-        max_seqlen_k=max_k,
-        softmax_scale=scale,
-        causal=False,
-        ver=_flash_attn_backend.fa_ver,
-        out=out,
-    )
-    attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+    if rocm_kernel is not None:
+        attn_out = rocm_kernel(
+            q=q.contiguous(),
+            k=k.contiguous(),
+            v=v.contiguous(),
+            cu_seqlens_q=cu_q.to(device=q.device, dtype=torch.int32).contiguous(),
+            cu_seqlens_k=cu_k.to(device=k.device, dtype=torch.int32).contiguous(),
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            softmax_scale=scale,
+            causal=False,
+            out=out,
+        )
+        attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+    else:
+        attn_out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            softmax_scale=scale,
+            causal=False,
+            ver=_flash_attn_backend.fa_ver,
+            out=out,
+        )
+        attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     if out is not None and attn_out.data_ptr() != out.data_ptr():
         out.copy_(attn_out)
         return out
@@ -313,15 +346,30 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         self.prefix = prefix
         match = _DIT_BLOCK_PREFIX.match(prefix)
         self.layer_idx = int(match.group(1)) if match else None
-        # non-DiT callers (the token refiner) resolve this backend too: dense FA
-        self._dense_fallback = _flash_attn_backend.FlashAttentionImpl(
+        # non-DiT callers (the token refiner) resolve this backend too
+        self._dense_fallback = self._build_dense_impl(
             num_heads=num_heads,
             head_size=head_size,
             causal=causal,
             softmax_scale=softmax_scale,
             num_kv_heads=num_kv_heads,
             prefix=prefix,
+            extra_impl_args=extra_impl_args,
         )
+        self._rocm_window_kernel = (
+            _rocm_window_kernel() if current_platform.is_rocm() else None
+        )
+
+    @staticmethod
+    def _build_dense_impl(*, extra_impl_args, **kwargs) -> AttentionImpl:
+        if current_platform.is_rocm():
+            from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+                AITerImpl,
+            )
+
+            # carries packed_trailing_padding, so full-cover takes the gfx950 batch path
+            return AITerImpl(**kwargs, **extra_impl_args)
+        return _flash_attn_backend.FlashAttentionImpl(**kwargs)
 
     def forward(
         self,
@@ -330,7 +378,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        """Dense FlashAttention for the non-DiT layers this backend reaches."""
+        """Dense attention for the non-DiT layers this backend reaches."""
         return self._dense_fallback.forward(query, key, value, attn_metadata)
 
     def dense_varlen(
@@ -442,6 +490,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                 max_q=int(plan.dense_q.numel()),
                 max_k=used,
                 scale=self.softmax_scale,
+                rocm_kernel=self._rocm_window_kernel,
             )
         for window in plan.passes:
             # index_select on contiguous copies takes the vectorized gather kernel
@@ -459,6 +508,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_k=window.max_k,
                     scale=self.softmax_scale,
                     out=out[start:stop],
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             else:
                 out[window.query_rows] = _fa_varlen(
@@ -470,6 +520,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_q=window.max_q,
                     max_k=window.max_k,
                     scale=self.softmax_scale,
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             del keys, values
         return out

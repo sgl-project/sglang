@@ -47,11 +47,11 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 
 VDN_MODEL_ID = "OpenVDN/vdn-minimax-h3"
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-# admission resolves hybrid_window_attn_h3, which only the CUDA platform registers
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# admission resolves hybrid_window_attn_h3, registered on CUDA and ROCm
 requires_cuda_backend = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="hybrid_window_attn_h3 admission needs NVIDIA CUDA",
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="hybrid_window_attn_h3 admission needs CUDA or ROCm",
 )
 
 
