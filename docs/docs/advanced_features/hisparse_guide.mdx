@@ -185,6 +185,8 @@ python3 -m sglang.launch_server \
 
 For this checkpoint, the indexer selects up to 2,048 tokens from completed blocks. A partial block adds up to three causal tail tokens. The smallest 64-token-page-aligned device buffer that holds both is 2,112 tokens. The LRU tracks up to 32,768 device slots.
 
+With HiSparse enabled, QSA uses the HiSparse slot mapping and native reader. See [quantized KV cache](/docs/advanced_features/quantized_kv_cache#qwen4-sparse-attention-with-fp4-kv-on-gb300) for the separate device-resident PrimTS option.
+
 ### MiniMax M3
 
 Dense-layer K/V and index K stay on GPU; sparse-layer K/V use host memory plus a GPU working set.
