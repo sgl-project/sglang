@@ -393,6 +393,13 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 validate_minimax_h3_checkpoint_variant(
                     safetensors_list, selected_variant
                 )
+                from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.minimax_h3 import (
+                    use_comfyui_qkv_layout_for_override,
+                )
+
+                use_comfyui_qkv_layout_for_override(
+                    dit_config.arch_config, safetensors_list
+                )
                 adaln_curve_shape, layer_markers = inspect_minimax_h3_safetensors(
                     safetensors_list
                 )
