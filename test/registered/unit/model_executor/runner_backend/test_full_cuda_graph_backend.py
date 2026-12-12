@@ -172,6 +172,75 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         self.assertFalse(backend._reuse_output_buffer)
 
 
+class _FakeFoundry:
+    """Enabled adapter that runs the handed forward once per shape, like SAVE."""
+
+    enabled = True
+
+    def __init__(self):
+        self.shape_keys = []
+
+    def capture_one(self, *, shape_key, forward_fn, pool, stream):
+        self.shape_keys.append(shape_key)
+        return f"G{shape_key.size}", forward_fn()
+
+
+class TestFoundryCaptureOutputBuffer(CustomTestCase):
+    def test_persisted_prefill_shapes_share_one_output_storage(self):
+        """Persisted prefill graphs must write into one shared output buffer,
+        sized by the first (largest) capture, with no warm-up forward."""
+        runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
+        backend = _make_backend(runner)
+        backend._reuse_output_buffer = True
+        foundry = _FakeFoundry()
+
+        small_out = torch.full((2, 2), 2.0)
+        forward = mock.Mock(side_effect=[torch.ones((4, 2)), small_out])
+        with mock.patch.object(
+            full_backend_module, "get_foundry_adapter", return_value=foundry
+        ):
+            backend.capture_one(ShapeKey(size=4), forward)
+            backend.capture_one(ShapeKey(size=2), forward)
+
+        self.assertEqual(forward.call_count, 2)
+        self.assertEqual(foundry.shape_keys, [ShapeKey(size=4), ShapeKey(size=2)])
+        self.assertEqual(backend._graphs[ShapeKey(size=2)], "G2")
+        large = backend._outputs[ShapeKey(size=4)]
+        small = backend._outputs[ShapeKey(size=2)]
+        self.assertEqual(large.shape, (4, 2))
+        self.assertEqual(small.shape, (2, 2))
+        self.assertEqual(backend._output_buffer.shape, (4, 2))
+        self.assertEqual(large.data_ptr(), small.data_ptr())
+        self.assertEqual(large.data_ptr(), backend._output_buffer.data_ptr())
+        self.assertTrue(torch.equal(small, small_out))
+
+    def test_adapter_fallback_captures_natively(self):
+        runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
+        backend = _make_backend(runner)
+        backend._reuse_output_buffer = True
+        foundry = SimpleNamespace(
+            enabled=True, capture_one=mock.Mock(return_value=None)
+        )
+
+        forward = mock.Mock(side_effect=lambda: torch.ones((4, 2)))
+        with (
+            mock.patch.object(
+                full_backend_module, "get_foundry_adapter", return_value=foundry
+            ),
+            mock.patch("torch.cuda.CUDAGraph", return_value="NATIVE"),
+        ):
+            backend.capture_one(ShapeKey(size=4), forward)
+
+        foundry.capture_one.assert_called_once()
+        # Two warm-ups plus the native capture.
+        self.assertEqual(forward.call_count, 3)
+        self.assertEqual(backend._graphs[ShapeKey(size=4)], "NATIVE")
+        self.assertEqual(
+            backend._outputs[ShapeKey(size=4)].data_ptr(),
+            backend._output_buffer.data_ptr(),
+        )
+
+
 class TestMemorySaverEnv(CustomTestCase):
     def test_every_declared_true_spelling_enables_the_adapter(self):
         """``SGLANG_MEMORY_SAVER_CUDA_GRAPH=yes`` puts the communicators on the
