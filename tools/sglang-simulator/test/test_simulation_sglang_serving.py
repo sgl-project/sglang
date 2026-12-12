@@ -124,6 +124,7 @@ class SGLangServingRunner:
         workload: str = "sharegpt",
         request_rate=None,
         seed=42,
+        base_url=None,
     ) -> dict:
         client = (
             ["-m", serving_benchmark_module_name()]
@@ -134,7 +135,7 @@ class SGLangServingRunner:
             sys.executable,
             *client,
             "--backend=sglang",
-            f"--base-url={self.base_url}",
+            f"--base-url={base_url or self.base_url}",
             f"--model={ASSETS / 'qwen3-8b'}",
             f"--tokenizer={EXAMPLES / 'assets' / 'tokenizer'}",
             "--num-prompts=3",

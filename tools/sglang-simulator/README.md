@@ -123,7 +123,8 @@ The maintained tests define the supported first-version scope:
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
-  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
+  BLOCKING serving through `sgl-router`, plus OFFLINE 1P1D, 2P1D, 1P2D,
+  2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
@@ -473,6 +474,54 @@ and `sglang-simulator-train`, including a small collected training example.
 
 ## Prefill-decode disaggregation
 
+### BLOCKING serving with sgl-router
+
+From `tools/sglang-simulator`, launch separate Prefill and Decode HTTP workers.
+Set `MODEL` to a local model directory. Use the same tokenizer and model ID on
+both workers.
+
+```bash
+export SGLANG_USE_CPU_ENGINE=1 CUDA_VISIBLE_DEVICES=""
+export SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING
+export SGLANG_SIMULATOR_CONFIG_PATH="$PWD/examples/sim_configs/replay.json"
+
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30001 --disaggregation-mode prefill \
+  --disaggregation-bootstrap-port 8998 &
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30002 --disaggregation-mode decode &
+```
+
+Install the Router with `pip install sgl-router`. Start it in front of the workers
+and point a normal serving client at its HTTP port.
+
+```bash
+sgl-router --model-id "$MODEL" --tokenizer-path "$MODEL/tokenizer.json" \
+  --host 127.0.0.1 --port 30000 \
+  --worker-urls http://127.0.0.1:30001 http://127.0.0.1:30002
+```
+
+The Router discovers roles and bootstrap ports from each worker's `/server_info`.
+List all worker URLs for multiple instances. Give each Prefill on a host its own
+bootstrap port, reachable from both workers. A single-node Decode coordinates
+its ranks over local IPC. A multi-node Decode uses its own
+`--disaggregation-bootstrap-port` on the host in `--dist-init-addr`.
+For each routed request the
+workers use its bootstrap room to signal Decode allocation and Prefill completion.
+Only control messages cross the network. The client receives tokens from Decode
+after Prefill and the simulated KV sends complete.
+
+With `kv_transfer_config`, each native KV send incurs the configured latency
+and bandwidth cost for its page count plus any sampled excursion. Sends within
+a request run serially and can overlap later prefill chunks. While moving data,
+concurrent requests share their Prefill's outgoing bandwidth and their Decode's
+incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
+as transfers start or finish. The fixed per-send latency consumes no bandwidth.
+Transfers with disjoint endpoints proceed independently. With an empty transfer
+config, BLOCKING still waits for Prefill to finish.
+
+### OFFLINE two-pass benchmark
+
 [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
 one workload on one or more prefill instances and one or more decode instances
 in the same process. All instances go through SGLang's disaggregation queues,
@@ -595,7 +644,7 @@ original exception, so they cannot continue into a later benchmark.
 
 Requirements:
 
-- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+- The two-pass benchmark requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
   The paired runner replays workload timestamps and modelled KV deadlines.
   To benchmark a standalone Decode server with a live client, use
   `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`, `--disaggregation-mode decode`
@@ -603,7 +652,7 @@ Requirements:
   `bootstrap_host="2.2.2.2"` and a unique `bootstrap_room`. SGLang's fake
   receiver completes the handoff locally, including with Attention DP.
 - Prefill `ServerArgs` keep a valid production transfer backend so upstream
-  argument checks still apply. The simulator entry point swaps in no-network
+  argument checks still apply. The simulator entry point swaps in simulated
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
