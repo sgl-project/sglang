@@ -776,6 +776,40 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
 
 
 class TestRustServerExtension(CustomTestCase):
+    def test_launch_uses_the_resolved_mm_spec_for_the_fingerprint(self):
+        """Digest inputs must match the selected Rust pipeline, including
+        the absence of a Rust spec when Python preprocessing is selected."""
+        extension = SimpleNamespace(Server=Mock())
+
+        class ModelServer(RustServer):
+            @classmethod
+            def _load_extension(cls):
+                return extension
+
+        scheduler = SimpleNamespace(
+            processor=sentinel.processor,
+            model_config=SimpleNamespace(
+                is_multimodal=True,
+                is_generation=True,
+                hf_config=sentinel.config,
+                model_path="test/model",
+            ),
+            server_args=sentinel.server_args,
+        )
+        spec = Mock()
+        spec.rust_json.return_value = "{}"
+        for resolved in (None, spec):
+            with (
+                self.subTest(rust_pipeline=resolved is not None),
+                launch_context(ModelServer) as build_args,
+                patch.object(ModelServer, "_resolve_multimodal", return_value=resolved),
+                patch.object(ModelServer, "_start_multimodal") as start_mm,
+            ):
+                instance = ModelServer.launch(scheduler)
+                self.assertIs(build_args.call_args.kwargs["mm_spec"], resolved)
+                self.assertIs(instance.mm_spec, resolved)
+                start_mm.assert_called_once_with(scheduler)
+
     def test_gather_server_endpoints_lists_every_listener_by_dp_rank(self):
         """Every rank joins the collective; only listener ranks contribute an
         entry, with a peer token drawn afresh at each launch, an unspecified

@@ -122,6 +122,13 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
             spec["video_sampling"] = self.video.sampling
         return msgspec.json.encode(spec).decode()
 
+    def render_config_json(self) -> str:
+        """The effective worker and drain settings for the render fingerprint.
+        Feature transport only changes how the same tensor reaches the scheduler."""
+        fields = msgspec.structs.asdict(self)
+        del fields["feature_shm"]
+        return msgspec.json.encode(fields).decode()
+
 
 class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
     max_frames: int
@@ -129,6 +136,12 @@ class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
     audio_token_id: int
     audio_start_id: int
     audio_end_id: int
+
+    def render_config_json(self) -> str:
+        """Include the resolved audio pipeline and its decode limits."""
+        return msgspec.json.encode(
+            {"family": "qwen3_asr", **msgspec.structs.asdict(self)}
+        ).decode()
 
     def rust_json(self) -> str:
         return msgspec.json.encode(
