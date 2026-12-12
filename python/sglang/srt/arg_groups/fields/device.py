@@ -55,12 +55,14 @@ class Device(msgspec.Struct):
             "requests keep exact argmax behavior. Also enables on the MLX "
             "path: grammar vocab masks and custom logit processors (these "
             "break decode chaining per step; custom processors run on "
-            "pure-decode steps only), logit_bias, output logprobs (sampled "
-            "token / top-k / token_ids; prompt input logprobs are not "
-            "computed), NaN sanitization (SGLANG_SANITIZE_NAN_LOGITS), and "
-            "per-request sampling_seed under "
-            "--enable-deterministic-inference (deterministic within MLX "
-            "only). Penalties are not applied."
+            "pure-decode steps only), logit_bias, NaN sanitization "
+            "(SGLANG_SANITIZE_NAN_LOGITS), and per-request sampling_seed "
+            "under --enable-deterministic-inference (deterministic within "
+            "MLX only). Penalties are not applied. Output logprobs (chosen "
+            "token / top-k / token_ids) are returned with or without this "
+            "flag; without it they are the log-softmax of the raw logits, "
+            "since temperature, grammar masks and logit_bias are not "
+            "applied. Prompt input logprobs are not computed."
         ),
     ] = False
     watchdog_timeout: A[
