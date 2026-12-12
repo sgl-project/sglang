@@ -22,6 +22,7 @@ def rope_tail_fake_quant_fp4_row(
     AMAX_FLOOR: tl.constexpr,
     INVERSE: tl.constexpr,
     COMPRESSED_KV: tl.constexpr,
+    RETURN_BLOCK_CODES: tl.constexpr = False,
 ):
     """One row of rope_tail_fake_quant_fp4 as an fp32 [D] vector: x_row_ptr points
     at the row, f_row_ptr at the token's [RD // 2, 2] real view of the complex freqs."""
@@ -70,7 +71,10 @@ def rope_tail_fake_quant_fp4_row(
     # torch.round is round-half-to-even; torch.sign(0) is 0
     sgn = tl.where(s > 0, 1.0, tl.where(s < 0, -1.0, 0.0))
     q = libdevice.rint(mag / step) * step * sgn
-    return tl.reshape(q * scale[:, None], (D,))
+    if RETURN_BLOCK_CODES:
+        return tl.reshape(q, (D,)), scale
+    else:
+        return tl.reshape(q * scale[:, None], (D,))
 
 
 @triton.jit
