@@ -85,6 +85,29 @@ def _rotate_batch(batch: int, uneven_batch: Optional[torch.Tensor]) -> bool:
 _GROUPED_BLOCK_H = 16
 
 
+def _head_tiles_first(batch: int, head_tiles: int, core_count: int) -> bool:
+    """Whether MLA stage 1 may put the head tiles on the fastest grid axis.
+
+    The head tiles of one request read the same latent KV. With batch fastest they
+    launch ``batch`` blocks apart, so once the batch nears the SM count each tile
+    refetches that KV from DRAM; with the tiles adjacent they share it through L2.
+    The kernel still falls back to the batch-first order when the KV read between
+    two tiles of a request fits in L2 (see _head_tiles_first_flag).
+    """
+    # Measured on L40S (142 SMs), A100 (108) and A40 (84) at batch 32-256: with 4 and 8
+    # head tiles every shape gains from 2/3 of the SM count up (L40S up to 2.5x, A100 up
+    # to 1.17x, A40 up to 1.37x), two tiles from 3/4; below these L40S loses up to 12%.
+    # H200 gains nothing, so SM8x only, which also keeps HIP out: ROTATE_BATCH needs
+    # batch on axis 0.
+    if head_tiles < 2:
+        return False
+    if head_tiles == 2:
+        large_batch = batch * 4 >= core_count * 3
+    else:
+        large_batch = batch * 3 >= core_count * 2
+    return large_batch and current_arch().is_sm(major=8)
+
+
 # gfx950 wants 32 where the HIP path otherwise takes 16. That is the model it was picked
 # against, not something a sweep isolated: at 16 the first dot is a single 16x16 MFMA
 # tile, so the warps only have K=576 to split along and pay a cross-warp reduction every
@@ -557,6 +580,40 @@ def _decode_att_m_fwd(
 
 
 @triton.jit
+def _head_tiles_first_flag(
+    kv_indptr,
+    num_kv_splits,
+    flag,
+    batch,
+    forced_kv_splits,
+    USE_FORCED: tl.constexpr,
+    BATCH_POW2: tl.constexpr,
+    MIN_BLOCK_KV: tl.constexpr,
+    L2_KV_TOKENS: tl.constexpr,
+):
+    """Whether MLA stage 1 keeps the head tiles of a request together (flag = 1).
+
+    In the batch-first order the tiles of a request run `batch` blocks apart. If the
+    KV those blocks read in one split fits in L2, the next tile still finds its KV
+    there and the head-tile-first order only costs time. Short requests make every
+    split short, so this depends on the lengths, not just the batch. One program, so
+    stage 1 reads a single int instead of every block redoing this sum.
+    """
+    offs_b = tl.arange(0, BATCH_POW2)
+    mask_b = offs_b < batch
+    lens = tl.load(kv_indptr + offs_b + 1, mask=mask_b, other=0) - tl.load(
+        kv_indptr + offs_b, mask=mask_b, other=0
+    )
+    if USE_FORCED:
+        splits = forced_kv_splits
+    else:
+        splits = tl.maximum(tl.load(num_kv_splits + offs_b, mask=mask_b, other=1), 1)
+    split_len = tl.cdiv(tl.cdiv(lens, splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
+    reuse_tokens = tl.sum(tl.minimum(lens, split_len))
+    tl.store(flag, (reuse_tokens >= L2_KV_TOKENS).to(tl.int32))
+
+
+@triton.jit
 def _fwd_grouped_kernel_stage1(
     Q,
     K_Buffer,
@@ -609,9 +666,23 @@ def _fwd_grouped_kernel_stage1(
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
     V_TOKENS_LAST: tl.constexpr = False,
+    HEAD_TILES_FIRST: tl.constexpr = False,
+    head_tiles_first_flag=None,
 ):
-    cur_batch = tl.program_id(0)
-    cur_head_id = tl.program_id(1)
+    if HEAD_TILES_FIRST:
+        # Launched on a (head_tiles, batch, splits) grid; _head_tiles_first_flag
+        # decided whether the tiles of a request really go first.
+        if tl.load(head_tiles_first_flag) != 0:
+            cur_head_id = tl.program_id(0)
+            cur_batch = tl.program_id(1)
+        else:
+            # the same block order as a (batch, head_tiles, splits) launch
+            launch_id = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+            cur_batch = launch_id % tl.num_programs(1)
+            cur_head_id = launch_id // tl.num_programs(1)
+    else:
+        cur_batch = tl.program_id(0)
+        cur_head_id = tl.program_id(1)
     split_kv_id = tl.program_id(2)
     if ROTATE_BATCH:
         # Only the split rotates: the head tiles of one (request, split) read the same
@@ -954,7 +1025,28 @@ def _decode_grouped_att_m_fwd(
         split_stride = _split_programs(
             batch, head_tiles, MAX_KV_SPLITS, _device_core_count(q.device.index or 0)
         )
-    grid = (batch, head_tiles, forced_kv_splits or split_stride or MAX_KV_SPLITS)
+    split_programs = forced_kv_splits or split_stride or MAX_KV_SPLITS
+    head_tiles_first = has_mla and _head_tiles_first(
+        batch, head_tiles, _device_core_count(q.device.index or 0)
+    )
+    if head_tiles_first:
+        grid = (head_tiles, batch, split_programs)
+        flag = torch.empty((1,), dtype=torch.int32, device=q.device)
+        _head_tiles_first_flag[(1,)](
+            kv_indptr,
+            num_kv_splits,
+            flag,
+            batch,
+            forced_kv_splits,
+            USE_FORCED=forced_kv_splits > 0,
+            BATCH_POW2=triton.next_power_of_2(batch),
+            MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            L2_KV_TOKENS=current_arch().l2_cache_bytes
+            // (Lk * k_buffer.element_size()),
+        )
+        extra_kargs["head_tiles_first_flag"] = flag
+    else:
+        grid = (batch, head_tiles, split_programs)
 
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
@@ -1022,6 +1114,7 @@ def _decode_grouped_att_m_fwd(
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
+        HEAD_TILES_FIRST=head_tiles_first,
         **extra_kargs,
     )
 
