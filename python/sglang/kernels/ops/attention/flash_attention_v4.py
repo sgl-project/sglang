@@ -133,6 +133,189 @@ def _maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
 
+def _routes_to_gqa_512(
+    *,
+    q,
+    k,
+    v,
+    qv,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    seqused_k,
+    page_table,
+    window_size,
+    softcap,
+    unsupported,
+) -> bool:
+    # On SM100/SM110 the FA4 MHA kernels stop at head_dim 256 (TMEM columns), so a
+    # paged (512, 512) layer (Gemma-4 global attention) runs the MLA kernel's GQA
+    # entry with separate K and V, as flash_attn_gqa_512 does for dLLM.
+    return (
+        qv is None
+        and q.shape[-1] == 512
+        and k.shape[-1] == 512
+        and v.shape[-1] == 512
+        and q.dtype == torch.bfloat16
+        and page_table is not None
+        and seqused_k is not None
+        and cu_seqlens_q is not None
+        and cu_seqlens_k is None
+        and window_size == (None, None)
+        and not softcap
+        and not any(t is not None for t in unsupported)
+        and _uses_dedicated_hd256_kernel()
+    )
+
+
+def _paged_gqa_512_fwd(
+    q,
+    k,
+    v,
+    *,
+    cu_seqlens_q,
+    seqused_k,
+    page_table,
+    softmax_scale,
+    causal,
+    return_softmax_lse,
+    out,
+):
+    if out is None:
+        out = torch.empty_like(q)
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    # The MLA kernel writes LSE as (total_q, num_heads); FA4 MHA returns (num_heads, total_q).
+    lse = (
+        torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
+        if return_softmax_lse
+        else None
+    )
+    flash_attn_gqa_512(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_k=seqused_k,
+        page_table=page_table,
+        softmax_scale=softmax_scale,
+        lse=lse,
+        causal=causal,
+    )
+    return (out, lse.t().contiguous()) if return_softmax_lse else out
+
+
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _routes_to_upstream_hd256(
+    *,
+    q,
+    k,
+    v,
+    qv,
+    seqused_q,
+    seqused_k,
+    page_table,
+    window_size,
+    softcap,
+    mask_mod,
+    descales,
+    out,
+    unsupported,
+) -> bool:
+    # The vendored dedicated hd256 kernel rejects per-request lengths (paged KV),
+    # sliding windows, softcap and mask_mod; the upstream snapshot under
+    # flash_attn/cute/upstream serves those. Calls it already runs stay on it.
+    # An FP8 KV cache gives FP8 Q/K/V (one dtype) with optional per-(sequence,
+    # kv head) descales; the snapshot takes those as TensorwiseScales and writes
+    # a bf16 output. Mixed Q and KV dtypes keep the old path and its error.
+    is_fp8 = q.dtype in _FP8_DTYPES
+    if (
+        qv is not None
+        or q.shape[-1] != 256
+        or k.shape[-1] != 256
+        or v.shape[-1] != 256
+        or q.dtype not in (torch.bfloat16, torch.float16, *_FP8_DTYPES)
+        or not (k.dtype == v.dtype == q.dtype)
+        or (is_fp8 and out is not None and out.dtype != torch.bfloat16)
+        or (not is_fp8 and any(t is not None for t in descales))
+        or any(t is not None for t in unsupported)
+        or not _uses_dedicated_hd256_kernel()
+    ):
+        return False
+    return (
+        seqused_q is not None
+        or seqused_k is not None
+        or page_table is not None
+        or window_size != (None, None)
+        or bool(softcap)
+        or mask_mod is not None
+    )
+
+
+def _upstream_hd256_fwd(
+    q,
+    k,
+    v,
+    *,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    seqused_q,
+    seqused_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    page_table,
+    softmax_scale,
+    causal,
+    softcap,
+    window_size,
+    num_splits,
+    pack_gqa,
+    mask_mod,
+    aux_tensors,
+    descales,
+    return_softmax_lse,
+    out,
+):
+    from sglang.kernels.ops.attention.flash_attn.cute.upstream.interface import (
+        TensorwiseScales,
+        _flash_attn_fwd,
+    )
+
+    out, lse, *_ = _flash_attn_fwd(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        page_table=page_table,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        softcap=softcap or None,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
+        num_splits=num_splits,
+        pack_gqa=pack_gqa,
+        mask_mod=mask_mod,
+        aux_tensors=aux_tensors,
+        # SGLang's q/k/v_descale are fp32 (batch, num_kv_heads), the layout of
+        # upstream's TensorwiseScales; a missing member means 1.
+        scales=(
+            TensorwiseScales(*descales)
+            if any(t is not None for t in descales)
+            else None
+        ),
+        return_lse=return_softmax_lse,
+        out=out,
+    )
+    return (out, lse) if return_softmax_lse else out
+
+
 def _pad_mla_q_heads(q, qv, v, pack_gqa):
     if qv is None or pack_gqa is False:
         return q, qv, None
@@ -239,6 +422,93 @@ def flash_attn_varlen_func(
         ) from _flash_attn_import_error
 
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
+    if window_size == (-1, -1):
+        window_size = (None, None)
+    if _routes_to_gqa_512(
+        q=q,
+        k=k,
+        v=v,
+        qv=qv,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_k=seqused_k,
+        page_table=page_table,
+        window_size=window_size,
+        softcap=softcap,
+        unsupported=(
+            seqused_q,
+            learnable_sink,
+            sinks,
+            score_mod,
+            mask_mod,
+            aux_tensors,
+            q_descale,
+            k_descale,
+            v_descale,
+            sfq,
+            sfk,
+            sfv,
+            rel_bias,
+        ),
+    ):
+        return _paged_gqa_512_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            return_softmax_lse=return_softmax_lse,
+            out=out,
+        )
+    if _routes_to_upstream_hd256(
+        q=q,
+        k=k,
+        v=v,
+        qv=qv,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        page_table=page_table,
+        window_size=window_size,
+        softcap=softcap,
+        mask_mod=mask_mod,
+        descales=(q_descale, k_descale, v_descale),
+        out=out,
+        unsupported=(
+            learnable_sink,
+            sinks,
+            score_mod,
+            sfq,
+            sfk,
+            sfv,
+            rel_bias,
+        ),
+    ):
+        return _upstream_hd256_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            mask_mod=mask_mod,
+            aux_tensors=aux_tensors,
+            descales=(q_descale, k_descale, v_descale),
+            return_softmax_lse=return_softmax_lse,
+            out=out,
+        )
     if (
         qv is None
         and q.shape[-1] == 256
@@ -264,9 +534,6 @@ def flash_attn_varlen_func(
 
     if learnable_sink is None and sinks is not None:
         learnable_sink = sinks
-
-    if window_size == (-1, -1):
-        window_size = (None, None)
 
     # sf* = MXFP8 UE8M0 block scale factors (per-32-element), for the
     # block-scaled QK^T / V-dequant path. *_descale = the legacy per-tensor
