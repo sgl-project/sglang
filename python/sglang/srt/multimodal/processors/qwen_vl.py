@@ -654,13 +654,39 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             grid = input_data[0].get(key)
         return grid, grid is not None
 
+    @staticmethod
+    def _normalize_second_per_grid_values(value) -> list[torch.Tensor]:
+        if isinstance(value, torch.Tensor):
+            dtype = (
+                torch.float64
+                if value.dtype in (torch.float64, torch.int64)
+                else torch.float32
+            )
+            return list(
+                value.detach().to(device="cpu", dtype=dtype).reshape(-1).unbind(0)
+            )
+        if hasattr(value, "dtype"):
+            raw = torch.as_tensor(value)
+            dtype = (
+                torch.float64
+                if raw.dtype in (torch.float64, torch.int64)
+                else torch.float32
+            )
+            return list(raw.to(device="cpu", dtype=dtype).reshape(-1).unbind(0))
+        if isinstance(value, (list, tuple)):
+            out: list[torch.Tensor] = []
+            for elem in value:
+                out.extend(QwenVLImageProcessor._normalize_second_per_grid_values(elem))
+            return out
+        return [torch.tensor(value, dtype=torch.float64, device="cpu")]
+
     @classmethod
     def _concat_mm_item_second_per_grid(cls, mm_items: list[MultimodalDataItem]):
         video_items = [item for item in mm_items if item.is_video()]
         if not video_items:
             return None
         has_any = False
-        parts = []
+        values: list[torch.Tensor] = []
         for item in video_items:
             grid = cls._as_grid_batch(item.model_specific_data.get("video_grid_thw"))
             count = int(grid.shape[0]) if grid is not None and grid.ndim >= 1 else 1
@@ -668,20 +694,22 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if value is None:
                 value = item.model_specific_data.get("video_second_per_grid")
             if value is None:
-                parts.append(torch.ones(count, dtype=torch.float32))
+                values.extend(
+                    torch.tensor(1.0, dtype=torch.float32) for _ in range(count)
+                )
                 continue
             has_any = True
-            tensor = torch.as_tensor(value, dtype=torch.float32).reshape(-1)
-            if tensor.numel() == 1 and count > 1:
-                tensor = tensor.expand(count)
-            elif tensor.numel() != count:
+            item_values = cls._normalize_second_per_grid_values(value)
+            if len(item_values) == 1 and count > 1:
+                item_values = item_values * count
+            elif len(item_values) != count:
                 raise ValueError(
-                    f"Expected {count} video timing value(s), got {tensor.numel()}"
+                    f"Expected {count} video timing value(s), got {len(item_values)}"
                 )
-            parts.append(tensor)
+            values.extend(item_values)
         if not has_any:
             return None
-        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        return values
 
     def get_mm_data(self, prompt, embeddings, **kwargs):
         img_grid_thw = kwargs.get("img_grid_thw", None)

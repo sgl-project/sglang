@@ -1632,24 +1632,22 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         for item in items:
             if item.feature is None and item.precomputed_embeddings is None:
                 targets = payload_by_modality.get(item.modality)
-                if targets:
-                    if len(targets) == 1:
-                        for attr_name, value in item.model_specific_data.items():
-                            target_mod = (
-                                self._CROSS_MODALITY_RECONCILABLE_ATTRS.get(attr_name)
-                                or item.modality
-                            )
-                            mod_targets = payload_by_modality.get(target_mod)
-                            if mod_targets and len(mod_targets) == 1:
-                                _merge_if_absent(mod_targets[0], attr_name, value)
-                    continue
-                if (
+                reconcilable_only = bool(
                     payload_by_modality
                     and item.model_specific_data
                     and set(item.model_specific_data).issubset(
                         self._CROSS_MODALITY_RECONCILABLE_ATTRS
                     )
-                ):
+                )
+                if targets or reconcilable_only:
+                    for attr_name, value in item.model_specific_data.items():
+                        target_mod = (
+                            self._CROSS_MODALITY_RECONCILABLE_ATTRS.get(attr_name)
+                            or item.modality
+                        )
+                        mod_targets = payload_by_modality.get(target_mod)
+                        if mod_targets and len(mod_targets) == 1:
+                            _merge_if_absent(mod_targets[0], attr_name, value)
                     continue
             kept.append(item)
         items[:] = kept

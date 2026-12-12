@@ -66,7 +66,7 @@ from transformers import (
 
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import get_rope_index
@@ -1717,6 +1717,141 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         self.assertFalse(out_stray.has_independent_positions)
         self.assertTrue(out_stray.has_causal_image_positions)
+
+    def test_image_labeled_timing_only_stub_routes_to_video_and_preserves_float64(self):
+        hf_processor = _make_hf_processor(
+            Qwen2_5_VLProcessor, 14, model_type="qwen2_5_vl"
+        )._processor
+        config = SimpleNamespace(
+            architectures=["Qwen2_5_VLForConditionalGeneration"],
+            model_type="qwen2_5_vl",
+            image_token_id=IMAGE,
+            video_token_id=VIDEO,
+            vision_start_token_id=START,
+            vision_end_token_id=END,
+            vision_config=SimpleNamespace(
+                spatial_merge_size=2, temporal_patch_size=2, tokens_per_second=25
+            ),
+            to_dict=lambda: {"model_type": "qwen2_5_vl"},
+        )
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        legacy = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy.shutdown)
+
+        input_ids = [10, START] + [VIDEO] * 8 + [END]
+        video_data = [
+            {
+                "format": "processor_output",
+                "pixel_values_videos": torch.ones((32, 16), dtype=torch.float32),
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+            }
+        ]
+        # Image-labeled timing-only record with no image payload must route timing
+        # to the sole video before dropping the stub.
+        stub_image_data = [
+            {
+                "format": "processor_output",
+                "modality": "image",
+                "video_second_per_grid": 0.5,
+            }
+        ]
+        out_stub = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=stub_image_data,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=input_ids,
+                    image_data=stub_image_data,
+                    video_data=video_data,
+                ),
+            )
+        )
+        self.assertEqual(len(out_stub.mm_items), 1)
+        self.assertTrue(out_stub.mm_items[0].is_video())
+        self.assertEqual(
+            out_stub.mm_items[0].model_specific_data["video_second_per_grid"], 0.5
+        )
+        # First temporal cell is at t=2; second cell at 0.5 * 25 = 12 -> t=14 (not 27).
+        self.assertEqual(int(out_stub.mrope_positions[0, 6]), 14)
+
+        # Supplied float64 timing 0.99999999 must not round to 1.0 (24 vs 25 at 25 tok/s).
+        f64_stub = [
+            {
+                "format": "processor_output",
+                "modality": "image",
+                "video_second_per_grid": torch.tensor(
+                    [0.99999999], dtype=torch.float64
+                ),
+            }
+        ]
+        out_f64 = asyncio.run(
+            legacy.process_mm_data_async(
+                image_data=f64_stub,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(
+                    input_ids=input_ids,
+                    image_data=f64_stub,
+                    video_data=video_data,
+                ),
+            )
+        )
+        self.assertEqual(int(out_f64.mrope_positions[0, 6]), 26)
+
+        # Per-video timing precision must stay isolated across multiple videos and
+        # low-precision inputs (bf16/fp16) must promote to at least float32.
+        v1_f32 = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            feature=torch.ones((32, 16), dtype=torch.float32),
+            model_specific_data={
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+                "video_second_per_grid": np.float32(0.04),
+            },
+        )
+        v2_py = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            feature=torch.ones((32, 16), dtype=torch.float32),
+            model_specific_data={
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+                "video_second_per_grid": 0.5,
+            },
+        )
+        solo_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([v1_f32])
+        pair_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([v1_f32, v2_py])
+        bundled = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            feature=torch.ones((64, 16), dtype=torch.float32),
+            model_specific_data={
+                "video_grid_thw": torch.tensor([[2, 4, 4], [2, 4, 4]]),
+                "video_second_per_grid": [np.float32(0.04), 0.5],
+            },
+        )
+        bundled_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([bundled])
+        self.assertEqual(solo_ts[0].dtype, torch.float32)
+        self.assertEqual(pair_ts[0].dtype, torch.float32)
+        self.assertEqual(pair_ts[1].dtype, torch.float64)
+        self.assertEqual([t.dtype for t in bundled_ts], [torch.float32, torch.float64])
+        self.assertEqual(int((1 * pair_ts[0] * 25).long()), 1)
+        self.assertEqual(int((1 * bundled_ts[0] * 25).long()), 1)
+
+        v_bf16 = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            feature=torch.ones((32, 16), dtype=torch.float32),
+            model_specific_data={
+                "video_grid_thw": torch.tensor([[12, 4, 4]]),
+                "video_second_per_grid": torch.tensor([1.0], dtype=torch.bfloat16),
+            },
+        )
+        bf16_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([v_bf16])
+        self.assertEqual(bf16_ts[0].dtype, torch.float32)
+        self.assertEqual(int((11 * bf16_ts[0] * 25).long()), 275)
 
 
 if __name__ == "__main__":

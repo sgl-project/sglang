@@ -54,7 +54,7 @@ def get_rope_index(
     input_ids: Optional[torch.LongTensor] = None,
     image_grid_thw: Optional[torch.LongTensor] = None,
     video_grid_thw: Optional[torch.LongTensor] = None,
-    second_per_grid_ts: Optional[torch.Tensor] = None,
+    second_per_grid_ts: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None,
     **kwargs,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if model_type == "qwen3_omni_moe":
@@ -232,7 +232,7 @@ def get_rope_index_qwen3_omni(
     input_ids: Optional[torch.LongTensor] = None,
     image_grid_thw: Optional[torch.LongTensor] = None,
     video_grid_thw: Optional[torch.LongTensor] = None,
-    second_per_grid_ts: Optional[torch.Tensor] = None,
+    second_per_grid_ts: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None,
     **kwargs,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     audio_token_id = kwargs["audio_token_id"]
