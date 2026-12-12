@@ -34,7 +34,7 @@ def _fused_qk_complex_rope_kernel(
     freq_stride_complex: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    pair_offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    pair_offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = pair_offsets < n_pairs
     pairs_per_row = head_dim // 2
     row = pair_offsets // pairs_per_row
