@@ -55,6 +55,64 @@ def _logits_output(num_rows: int) -> SimpleNamespace:
 
 
 class TestMlpSyncPadUnpad(CustomTestCase):
+    def test_equal_size_padding_borrows_input(self):
+        """An already-sized input keeps its storage, including strided views."""
+        inputs = (
+            torch.empty(0, 3, dtype=torch.int64),
+            torch.arange(6, dtype=torch.int32),
+            torch.arange(30, dtype=torch.float32).reshape(5, 6)[1:, ::2],
+        )
+        for tensor in inputs:
+            for value in (0, 7):
+                with self.subTest(
+                    shape=tensor.shape, stride=tensor.stride(), value=value
+                ):
+                    result = ForwardBatch._pad_tensor_to_size(
+                        None, tensor, tensor.shape[0], value=value
+                    )
+                    self.assertIs(result, tensor)
+
+    def test_real_padding_allocates_and_preserves_input(self):
+        """Borrowing the no-op path must not alias a genuinely padded output."""
+        tensor = torch.arange(30, dtype=torch.float32).reshape(5, 6)[1:, ::2]
+        original = tensor.clone()
+        for value in (0, 7):
+            with self.subTest(value=value):
+                result = ForwardBatch._pad_tensor_to_size(None, tensor, 7, value=value)
+                torch.testing.assert_close(result[:4], original)
+                torch.testing.assert_close(result[4:], tensor.new_full((3, 3), value))
+                self.assertEqual(result.dtype, tensor.dtype)
+                self.assertEqual(result.device, tensor.device)
+                result[0, 0] = -1
+                torch.testing.assert_close(tensor, original)
+
+    def test_equal_size_pad_unpad_does_not_mutate_borrowed_inputs(self):
+        """The forward round-trip leaves scheduler-owned tensor values intact."""
+        inputs = {
+            "input_ids": torch.tensor([11, 12, 13]),
+            "req_pool_indices": torch.tensor([5, 6, 7]),
+            "seq_lens": torch.tensor([7, 8, 9]),
+            "out_cache_loc": torch.tensor([0, 1, 2]),
+            "positions": torch.tensor([6, 7, 8]),
+            "seq_lens_cpu": torch.tensor([7, 8, 9]),
+        }
+        originals = {name: tensor.clone() for name, tensor in inputs.items()}
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=3,
+            seq_lens_sum=24,
+            lora_ids=[None, None, None],
+            **inputs,
+        )
+        fb._original_batch_size = fb.batch_size
+        fb._pad_inputs_to_size(_mock_model_runner(), num_tokens=3, bs=3)
+        for name, tensor in inputs.items():
+            self.assertIs(getattr(fb, name), tensor)
+        fb.post_forward_mlp_sync_batch(_logits_output(3))
+        for name, tensor in inputs.items():
+            torch.testing.assert_close(tensor, originals[name])
+            torch.testing.assert_close(getattr(fb, name), originals[name])
+
     def test_idle_rank_does_not_index_dummy_last_token(self):
         # MLP-sync turns an idle rank into a dummy zero-token EXTEND batch.
         empty = torch.empty(0, dtype=torch.int64)
