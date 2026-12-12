@@ -615,6 +615,7 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    is_ngram: bool = False,
 ) -> TreeAccept:
     """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     local_keys = None
@@ -624,6 +625,7 @@ def accept_draft_tree(
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
         and not sampling_info.facts.custom_logit_processor
+        and not (is_ngram and _is_npu)
     ):
         local_keys = speculative_runtime_hooks.local_keys
         # Without its forced length on the device, eagle_sample would leave the fused
@@ -644,6 +646,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        is_ngram=is_ngram,
     )
     return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
