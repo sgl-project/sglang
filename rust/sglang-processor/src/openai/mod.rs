@@ -6,7 +6,7 @@
 //! behavior is not reproduced here come back as [`Unsupported`], and the host
 //! sends them to the engine's own OpenAI route.
 
-mod beam_tag;
+pub(crate) mod beam_tag;
 mod chat;
 mod completions;
 mod kimi_k3_tag;
