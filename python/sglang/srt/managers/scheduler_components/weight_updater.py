@@ -32,6 +32,9 @@ from sglang.srt.distributed.communication_op import (
     control_request_barrier,
 )
 from sglang.srt.managers.io_struct import (
+    AbortReq,
+    BatchTokenizedEmbeddingReqInput,
+    BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
     ChecksumInfo,
@@ -51,6 +54,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqOutput,
     ResumeMemoryOccupationReqInput,
     ResumeMemoryOccupationReqOutput,
+    TokenizedEmbeddingReqInput,
+    TokenizedGenerateReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
     UpdateWeightsFromDistributedReqInput,
@@ -69,15 +74,18 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
+from sglang.srt.model_loader.weight_utils import get_online_weight_load_group
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    get_parallel,
+    is_control_broadcast_local,
+)
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
-
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
 RPC_METHODS = ("save_remote_model", "save_sharded_model")
 
@@ -143,9 +151,70 @@ class SchedulerWeightUpdaterManager:
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
+    _pending_rejected_receive: Optional[UpdateWeightsFromDistributedReqInput] = None
+    _held_control_requests: List[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def has_pending_rejected_receive(self) -> bool:
+        return self._pending_rejected_receive is not None
+
+    def take_held_control_requests(
+        self, received: Optional[List[Any]] = None
+    ) -> List[Any]:
+        # The ordinary poll passes its list through without copying it. Only
+        # requests held behind an earlier operation need prepending.
+        requests = [] if received is None else received
+        if self._held_control_requests and not self.has_pending_rejected_receive():
+            held, self._held_control_requests = self._held_control_requests, []
+            held.extend(requests)
+            requests = held
+        return requests
+
+    def defer_control_request(self, recv_req) -> bool:
+        if self.has_pending_rejected_receive():
+            # Keep later pause/destroy/session controls behind the receive.
+            # Work and aborts must still reach batch sync while it is pending.
+            if isinstance(
+                recv_req,
+                (
+                    AbortReq,
+                    TokenizedGenerateReqInput,
+                    TokenizedEmbeddingReqInput,
+                    BatchTokenizedGenerateReqInput,
+                    BatchTokenizedEmbeddingReqInput,
+                ),
+            ):
+                return False
+            self._held_control_requests.append(recv_req)
+            return True
+        if not (
+            isinstance(recv_req, UpdateWeightsFromDistributedReqInput)
+            and recv_req.receive_only_error
+            and is_control_broadcast_local()
+            and get_parallel().pp_size == 1
+            and self.scheduler.require_mlp_sync
+            and not self.scheduler.pause_state.paused
+        ):
+            return False
+        from sglang.srt.managers.scheduler_components.dp_attn import (
+            should_skip_scheduler_all_gather,
+        )
+
+        if should_skip_scheduler_all_gather(get_parallel().num_dp_ranks):
+            return False
+        self._pending_rejected_receive = recv_req
+        return True
+
+    def drain_pending_rejected_receive(self) -> None:
+        # Called only after the batch-sync metadata says every active DP shard
+        # has this round. No shard can be waiting in that sync while we receive.
+        request = self._pending_rejected_receive
+        assert request is not None
+        result = self.update_weights_from_distributed(request)
+        self._pending_rejected_receive = None
+        self.scheduler.send_control_output(result, request)
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -244,7 +313,7 @@ class SchedulerWeightUpdaterManager:
         release_weights: Optional[Callable[[], None]] = None,
         after_load: Optional[Callable[[Any], None]] = None,
         load_started: Optional[Callable[[], bool]] = None,
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[bool, str, bool]:
         if recv_req.flush_cache:
             ready, message = self._agree_native_update(
                 self.is_fully_idle(ignore_waiting=self.scheduler.pause_state.paused),
@@ -254,7 +323,7 @@ class SchedulerWeightUpdaterManager:
             if not ready:
                 if release_weights is not None:
                     release_weights()
-                return False, message
+                return False, message, False
         success, message = True, "Success"
         # A PP stage with no selected draft must still invalidate its prefix
         # cache: another stage may have loaded that draft. TP-only disk loads
@@ -272,13 +341,15 @@ class SchedulerWeightUpdaterManager:
             if not success:
                 break
             if after_load is not None:
-                # Graph warmup may use TP collectives; load agreement comes first.
+                # Graph warmup can contain TP collectives. Every peer must
+                # agree that this runner loaded before any enters recapture.
                 after_load(runner)
 
         if release_weights is not None:
             release_weights()
 
-        if success:
+        weights_loaded = success
+        if weights_loaded:
             self.record_weight_version_after_update(recv_req.weight_version)
         if may_have_written and recv_req.flush_cache:
             # A failed loader may already have written weights. All ranks must
@@ -289,16 +360,38 @@ class SchedulerWeightUpdaterManager:
             if not flushed:
                 message = flush_message if success else f"{message} | {flush_message}"
                 success = False
-        return success, message
+        return success, message, weights_loaded
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        if (
+            recv_req.recapture_cuda_graph
+            and is_control_broadcast_local()
+            and get_parallel().num_dp_ranks > 1
+        ):
+            return UpdateWeightFromDiskReqOutput(
+                success=False,
+                message="Graph recapture requires global control broadcast across attention-DP shards.",
+            )
+        if get_parallel().pp_size > 1:
+            if recv_req.weight_version is not None:
+                return UpdateWeightFromDiskReqOutput(
+                    success=False,
+                    message="Versioned weight updates are not supported with pipeline parallelism.",
+                )
+            idle, message = self._agree_native_update(
+                self.is_fully_idle(ignore_waiting=self.scheduler.pause_state.paused),
+                "Pipeline disk reload requires an idle engine.",
+            )
+            if not idle:
+                return UpdateWeightFromDiskReqOutput(success=False, message=message)
         if error := self._weight_update_error("update_weights_from_disk"):
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
+            load_group = get_online_weight_load_group()
             started = False
 
             def on_load_start():
@@ -313,9 +406,10 @@ class SchedulerWeightUpdaterManager:
                     recv_req.load_format,
                     recapture_cuda_graph=False,
                     on_load_start=on_load_start,
+                    load_group=load_group,
                 )
 
-            success, message = self._update_native_runners(
+            success, message, weights_loaded = self._update_native_runners(
                 recv_req,
                 selector="all",
                 update=load,
@@ -331,7 +425,10 @@ class SchedulerWeightUpdaterManager:
             if not success:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
-                success=success, message=message, num_paused_requests=0
+                success=success,
+                message=message,
+                weights_loaded=weights_loaded,
+                num_paused_requests=0,
             )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
@@ -374,7 +471,8 @@ class SchedulerWeightUpdaterManager:
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter, fanning out to the selected runners."""
-        if self._session is None:
+        receive_only_error = getattr(recv_req, "receive_only_error", None) or None
+        if self._session is None and receive_only_error is None:
             return UpdateWeightsFromDistributedReqOutput(
                 success=False,
                 message="update_weights_from_distributed must run between "
@@ -401,7 +499,12 @@ class SchedulerWeightUpdaterManager:
                 # scheduler termination instead of waiting in a different collective.
                 logger.exception("Failed to receive weights on this TP rank")
                 raise
-            success, message = self._update_native_runners(
+            if receive_only_error is not None:
+                # Drain the trainer's wire operation without installing rejected weights.
+                return UpdateWeightsFromDistributedReqOutput(
+                    success=False, message=receive_only_error, weights_loaded=False
+                )
+            success, message, weights_loaded = self._update_native_runners(
                 recv_req,
                 selector=recv_req.selector,
                 update=lambda runner: (
@@ -410,7 +513,7 @@ class SchedulerWeightUpdaterManager:
                 session_load=True,
             )
             return UpdateWeightsFromDistributedReqOutput(
-                success=success, message=message
+                success=success, message=message, weights_loaded=weights_loaded
             )
 
     def _load_into_selected_runners(
@@ -426,9 +529,35 @@ class SchedulerWeightUpdaterManager:
                 break
         return success, message
 
+    def _deserialize_tensor_payload(self, recv_req: UpdateWeightsFromTensorReqInput):
+        # Every rank must consume its own producer reference, even when it
+        # hosts no selected runner or a preceding stage refused the update.
+        try:
+            tensors = self.tp_worker.deserialize_own_rank(
+                recv_req.serialized_named_tensors
+            )
+            if recv_req.load_format != "flattened_bucket":
+                tensors = unwrap_local_serialized_tensors(
+                    tensors, device=self.tp_worker.model_runner.device
+                )
+            return tensors
+        except Exception:
+            logger.exception("Failed to deserialize weights on this TP rank")
+            raise
+
+    def discard_tensor_payload(self, recv_req: UpdateWeightsFromTensorReqInput) -> None:
+        self._deserialize_tensor_payload(recv_req)
+
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
+        if error := getattr(recv_req, "receive_only_error", None):
+            self.discard_tensor_payload(recv_req)
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
+        if error := self._pipeline_idle_error(recv_req):
+            self.discard_tensor_payload(recv_req)
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         if self._session is None:
+            self.discard_tensor_payload(recv_req)
             return UpdateWeightsFromTensorReqOutput(
                 success=False,
                 message="update_weights_from_tensor must run between "
@@ -440,19 +569,7 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
-            try:
-                named_tensors = self.tp_worker.deserialize_own_rank(
-                    recv_req.serialized_named_tensors
-                )
-                runners = self._select_runners(recv_req.selector)
-                # A PP stage hosting none of the selected runners must not open the handles.
-                if runners and recv_req.load_format != "flattened_bucket":
-                    named_tensors = unwrap_local_serialized_tensors(
-                        named_tensors, device=self.tp_worker.model_runner.device
-                    )
-            except Exception:
-                logger.exception("Failed to deserialize weights on this TP rank")
-                raise
+            named_tensors = self._deserialize_tensor_payload(recv_req)
 
             def release_weights():
                 nonlocal named_tensors
@@ -462,7 +579,7 @@ class SchedulerWeightUpdaterManager:
 
             # Deserialization either succeeds or raises; there is no recoverable
             # outcome to agree on before the per-runner load agreement below.
-            success, message = self._update_native_runners(
+            success, message, weights_loaded = self._update_native_runners(
                 recv_req,
                 selector=recv_req.selector,
                 update=lambda runner: runner.weight_updater.update_weights_from_tensor(
@@ -475,7 +592,11 @@ class SchedulerWeightUpdaterManager:
             if not success:
                 logger.error(message)
             control_request_barrier()
-            return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+            return UpdateWeightsFromTensorReqOutput(
+                success=success,
+                message=message,
+                weights_loaded=weights_loaded,
+            )
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
@@ -483,7 +604,7 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
-            success, message = self._update_native_runners(
+            success, message, weights_loaded = self._update_native_runners(
                 recv_req,
                 selector="all",
                 update=lambda runner: runner.weight_updater.update_weights_from_ipc(
@@ -493,14 +614,34 @@ class SchedulerWeightUpdaterManager:
             if not success:
                 logger.error(message)
             control_request_barrier()
-            return UpdateWeightsFromIPCReqOutput(success=success, message=message)
+            return UpdateWeightsFromIPCReqOutput(
+                success=success, message=message, weights_loaded=weights_loaded
+            )
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
         parameter = self.tp_worker.get_weights_by_name(recv_req)
         return GetWeightsByNameReqOutput(parameter=parameter)
 
+    def _pipeline_idle_error(self, recv_req) -> Optional[str]:
+        if get_parallel().pp_size == 1:
+            return None
+        if getattr(recv_req, "weight_version", None) is not None:
+            return (
+                "Versioned weight updates are not supported with pipeline parallelism."
+            )
+        idle, message = self._agree_native_update(
+            self.is_fully_idle(ignore_waiting=self.scheduler.pause_state.paused),
+            "Pipeline weight updates require an idle engine.",
+        )
+        return None if idle else message
+
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
+        if get_parallel().pp_size > 1 and recv_req.weight_version is not None:
+            return BeginWeightUpdateReqOutput(
+                success=False,
+                message="Versioned weight updates are not supported with pipeline parallelism.",
+            )
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
                 success=False,
