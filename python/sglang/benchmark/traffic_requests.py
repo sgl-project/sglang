@@ -862,13 +862,6 @@ async def async_request_openai_embeddings(
     return output
 
 
-async def async_request_gserver(
-    request_func_input: RequestFuncInput,
-    pbar: Optional[tqdm] = None,
-) -> RequestFuncOutput:
-    raise NotImplementedError()
-
-
 async def async_request_profile(
     api_url: str, args: Optional["TrafficArgs"] = None
 ) -> RequestFuncOutput:
@@ -984,12 +977,10 @@ ASYNC_REQUEST_FUNCS = {
     "lmdeploy": async_request_openai_completions,
     "lmdeploy-chat": async_request_openai_chat_completions,
     "trt": async_request_trt_llm,
-    "gserver": async_request_gserver,
     "truss": async_request_truss,
 }
 
-# API path appended to the base URL per backend. gserver is special (bare
-# host:port, no path) and is handled separately, so it is not listed here.
+# API path appended to the base URL per backend.
 BACKEND_API_PATHS = {
     "sglang": "/generate",
     "sglang-native": "/generate",

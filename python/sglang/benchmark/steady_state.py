@@ -2,30 +2,17 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
-from typing import Any, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
-class RequestOutput(Protocol):
-    """The subset of a serving request result needed by this module."""
-
-    success: bool
-    start_time: float
-    latency: float
-    ttft: float
-    itl: List[float]
-    output_len: int
-    generated_text: str
-
-
-class InputRequest(Protocol):
-    prompt_len: int
-
-
-class Tokenizer(Protocol):
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[Any]: ...
+    from sglang.benchmark.datasets.common import DatasetRow
+    from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 
 @dataclass(frozen=True)
@@ -57,7 +44,7 @@ class SteadyStateMetrics:
 
 
 def find_steady_state_window(
-    outputs: Sequence[RequestOutput], concurrency_ratio: float
+    outputs: Sequence[RequestFuncOutput], concurrency_ratio: float
 ) -> ConcurrencyWindow:
     """Select the longest continuous interval above the concurrency threshold."""
     if not 0 < concurrency_ratio <= 1:
@@ -113,7 +100,7 @@ def find_steady_state_window(
     )
 
 
-def _token_timestamps(output: RequestOutput) -> List[float]:
+def _token_timestamps(output: RequestFuncOutput) -> List[float]:
     timestamps = [output.start_time + output.ttft]
     for inter_token_latency in output.itl:
         timestamps.append(timestamps[-1] + inter_token_latency)
@@ -121,7 +108,7 @@ def _token_timestamps(output: RequestOutput) -> List[float]:
 
 
 def _output_tokens_in_window(
-    outputs: Sequence[RequestOutput],
+    outputs: Sequence[RequestFuncOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
     window: ConcurrencyWindow,
@@ -155,10 +142,10 @@ def _output_tokens_in_window(
 
 
 def calculate_steady_state_metrics(
-    outputs: Sequence[RequestOutput],
-    tokenizer: Tokenizer,
+    outputs: Sequence[RequestFuncOutput],
+    tokenizer: PreTrainedTokenizerBase,
     concurrency_ratio: float,
-    input_requests: Optional[Sequence[InputRequest]] = None,
+    input_requests: Optional[Sequence[DatasetRow]] = None,
 ) -> SteadyStateMetrics:
     """Calculate token throughput metrics for the steady-state window.
 
@@ -245,12 +232,17 @@ def calculate_steady_state_metrics(
 
 
 def steady_state_output_throughput(
-    outputs: Sequence[RequestOutput],
+    outputs: Sequence[RequestFuncOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
     concurrency_ratio: float,
 ) -> Tuple[float, float, float, int]:
-    """Compatibility helper for callers interested only in output throughput."""
+    warnings.warn(
+        "steady_state_output_throughput is deprecated and will be removed in the "
+        "next release; use calculate_steady_state_metrics.",
+        FutureWarning,
+        stacklevel=2,
+    )
     window = find_steady_state_window(outputs, concurrency_ratio)
     output_tokens, retokenized_tokens, _ = _output_tokens_in_window(
         outputs, output_lens, retokenized_output_lens, window

@@ -26,8 +26,7 @@ import warnings
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from functools import lru_cache
-from types import SimpleNamespace
-from typing import Callable, ClassVar, List, Optional, Tuple
+from typing import ClassVar, List, Optional, Tuple
 
 import numpy as np
 import requests
@@ -35,8 +34,14 @@ from pydantic import BaseModel
 from tabulate import tabulate
 from transformers import AutoProcessor, PreTrainedTokenizer
 
-from sglang.benchmark.datasets import get_dataset
-from sglang.benchmark.endpoint import acquire_endpoint
+from sglang.benchmark.datasets import DATASET_MAPPING, DatasetRow
+from sglang.benchmark.datasets.generated_shared_prefix import (
+    GeneratedSharedPrefixDataset,
+)
+from sglang.benchmark.datasets.longbench_v2 import LongBenchV2Dataset
+from sglang.benchmark.datasets.mmmu import MMMUDataset
+from sglang.benchmark.datasets.random import RandomDataset
+from sglang.benchmark.endpoint import DEFAULT_TIMEOUT, acquire_endpoint
 from sglang.benchmark.options import (
     BatchRunArgs,
     DatasetArgs,
@@ -53,14 +58,11 @@ from sglang.benchmark.utils import dp_listener_urls, get_processor, get_tokenize
 from sglang.profiler import run_profile
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_blackwell
 from sglang.srt.utils.auth import admin_auth_headers
 from sglang.test.nightly_bench_utils import save_results_as_pydantic_models
 from sglang.test.test_utils import is_in_ci, write_github_step_summary
-
-DEFAULT_TIMEOUT = 600
 
 # Replay recorded text prompts (encoded client-side); recorded completion
 # lens are ignored -- --output-len caps every request.
@@ -72,12 +74,6 @@ def get_cache_tokens_from_metrics(url: str) -> Optional[tuple]:
     Get cached_tokens_total and prompt_tokens_total from Prometheus /metrics endpoint.
     Returns (cached_tokens_total, prompt_tokens_total) or None if metrics are not available.
     """
-    return _read_cache_tokens(url)
-
-
-def _read_cache_tokens(url: str) -> Optional[tuple]:
-    """`get_cache_tokens_from_metrics`, for reads that are not the before/after
-    snapshots of a batch (a caller may wrap that function to see just those)."""
     try:
         response = requests.get(url + "/metrics", timeout=5)
         try:
@@ -142,7 +138,7 @@ def _get_cache_tokens_once_counted(
     if prompt_tokens is not None:
         deadline = time.perf_counter() + timeout_s
     while prompt_tokens is not None:
-        metrics = _read_cache_tokens(url)
+        metrics = get_cache_tokens_from_metrics(url)
         if metrics is None or metrics[1] >= prompt_tokens:
             break
         if time.perf_counter() >= deadline:
@@ -173,7 +169,6 @@ class ServerBatchArgs(
     backend: Optional[str] = None
 
     client_stream_interval: int = 1
-    input_len_step_percentage: float = 0.0
     input_len_list: str = ""
     local_tokenizer_path: str = ""
     skip_warmup: bool = False
@@ -216,11 +211,6 @@ class ServerBatchArgs(
             "--client-stream-interval",
             type=int,
             default=cls.client_stream_interval,
-        )
-        parser.add_argument(
-            "--input-len-step-percentage",
-            type=float,
-            default=cls.input_len_step_percentage,
         )
         parser.add_argument(
             "--input-len-list",
@@ -312,7 +302,7 @@ class ServerBatchArgs(
 BenchArgs = ServerBatchArgs
 
 
-class BenchOneCaseResult(BaseModel):
+class ServerBatchResult(BaseModel):
     run_name: str
     batch_size: int
     input_len: int
@@ -364,6 +354,10 @@ class BenchOneCaseResult(BaseModel):
                 ),
             }
             fout.write(json.dumps(res) + "\n")
+
+
+# The old name, kept for callers outside the repo for one release.
+BenchOneCaseResult = ServerBatchResult
 
 
 def _http_session(trust_env: bool) -> requests.Session:
@@ -471,7 +465,7 @@ def _sub_batch_payload(payload: dict, indices: List[int]) -> dict:
 
 def _stream_sub_batch(
     gen_url: str,
-    payload: dict,
+    body: bytes,
     indices: List[int],
     recorder: BatchStreamRecorder,
     ignore_eos: bool,
@@ -485,11 +479,8 @@ def _stream_sub_batch(
         _http_session(trust_env) as session,
         session.post(
             gen_url,
-            **(
-                {"data": payload, "headers": {"Content-Type": "application/json"}}
-                if isinstance(payload, bytes)
-                else {"json": payload}
-            ),
+            data=body,
+            headers={"Content-Type": "application/json"},
             stream=True,
             timeout=DEFAULT_TIMEOUT,
         ) as response,
@@ -523,26 +514,22 @@ def _stream_sub_batch(
 
 
 def _stream_batch(
-    gen_urls: List[str],
-    payload: dict,
+    sub_batches: List[Tuple[str, bytes, List[int]]],
     recorder: BatchStreamRecorder,
     ignore_eos: bool,
     trust_env: bool,
-    bodies=None,
 ) -> None:
-    """Stream a batched /generate into `recorder`, split over `gen_urls`.
+    """Stream a batched /generate into `recorder`, as `sub_batches` of
+    (/generate URL, encoded body, batch indices of its prompts).
 
-    With several URLs (one per DP rank listener), prompt i goes to URL
-    i % len(gen_urls); the sub-batches stream concurrently into the one
-    recorder under their batch indices, so its timings and token counts cover
-    the whole batch. A failed sub-batch fails the call and stops the rest.
+    With several sub-batches (one per DP rank listener), they stream
+    concurrently into the one recorder under their batch indices, so its
+    timings and token counts cover the whole batch. A failed sub-batch fails
+    the call and stops the rest.
     """
-    parts = _round_robin_parts(len(payload["input_ids"]), len(gen_urls))
-    if len(parts) == 1:
+    if len(sub_batches) == 1:
         _stream_sub_batch(
-            gen_urls[0],
-            bodies[0] if bodies else payload,
-            parts[0],
+            *sub_batches[0],
             recorder,
             ignore_eos,
             trust_env,
@@ -554,12 +541,12 @@ def _stream_batch(
     lock = threading.Lock()
     stop = threading.Event()
     failed = None
-    with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+    with ThreadPoolExecutor(max_workers=len(sub_batches)) as pool:
         futures = [
             pool.submit(
                 _stream_sub_batch,
                 gen_url,
-                bodies[i] if bodies else _sub_batch_payload(payload, indices),
+                body,
                 indices,
                 recorder,
                 ignore_eos,
@@ -567,7 +554,7 @@ def _stream_batch(
                 lock,
                 stop,
             )
-            for i, (gen_url, indices) in enumerate(zip(gen_urls, parts))
+            for gen_url, body, indices in sub_batches
         ]
         done, _ = wait(futures, return_when=FIRST_EXCEPTION)
         failed = next((f for f in done if f.exception() is not None), None)
@@ -595,9 +582,6 @@ def _load_hf_config(name_or_path: str):
 
     from transformers import AutoConfig
 
-    from sglang.srt.utils.hf_transformers_patches import apply_all_hf_patches
-
-    apply_all_hf_patches()
     try:
         return AutoConfig.from_pretrained(name_or_path, trust_remote_code=True)
     except Exception as e:
@@ -632,69 +616,62 @@ def _encode_fixed_prompt(
     )
 
 
-def run_one_case(
-    url: str,
+def _load_dataset_rows(
+    bench_args: ServerBatchArgs,
     batch_size: int,
     input_len: int,
     output_len: int,
-    temperature: float,
-    ignore_eos: bool,
-    return_logprob: bool,
-    stream_interval: int,
-    input_len_step_percentage: float,
-    run_name: str,
-    result_filename: str,
     tokenizer: PreTrainedTokenizer | AutoProcessor,
-    profile: bool = False,
-    profile_activities: Tuple[str, ...] = ServerBatchArgs.profile_activities,
-    profile_start_step: Optional[int] = None,
-    profile_steps: int = ServerBatchArgs.profile_steps,
-    profile_by_stage: bool = False,
-    profile_prefix: Optional[str] = ServerBatchArgs.profile_prefix,
-    profile_output_dir: Optional[str] = ServerBatchArgs.profile_output_dir,
-    admin_api_key: Optional[str] = None,
-    dataset_name: str = ServerBatchArgs.dataset_name,
-    dataset_path: str = ServerBatchArgs.dataset_path,
-    parallel_batch: bool = False,
-    cache_hit_rate: float = ServerBatchArgs.cache_hit_rate,
-    gsp_num_groups: int = ServerBatchArgs.gsp_num_groups,
-    gsp_system_prompt_len: int = ServerBatchArgs.gsp_system_prompt_len,
-    gsp_question_len: int = ServerBatchArgs.gsp_question_len,
-    gsp_output_len: int = ServerBatchArgs.gsp_output_len,
-    fake_prefill: bool = False,
-    lora_name: Optional[List[str]] = None,
-    lora_request_distribution: str = ServerBatchArgs.lora_request_distribution,
-    lora_zipf_alpha: float = ServerBatchArgs.lora_zipf_alpha,
-    fixed_prompt_file: str = "",
-    apply_chat_template: bool = False,
-    seed: int = ServerBatchArgs.seed,
-    flush_hicache_storage: bool = False,
-    input_len_list: str = "",
-    listener_urls: Optional[List[str]] = None,
-):
-    """Run one batch against `url`. With `listener_urls` (every DP rank's
-    listener, see `dp_listener_urls`), the batch's /generate and its cache
-    warmup are spread over them; control and metrics requests still go to
-    `url`, whose server fans them out to every rank."""
-    # Where the batch's prompts go; item i goes to gen_bases[i % len(gen_bases)].
-    gen_bases = listener_urls or [url]
-    _flush_cache_with_retry(url, "/flush_cache", admin_api_key=admin_api_key)
-    # /flush_cache resets the radix tree and the host tier; a storage tier
-    # persists across it and would serve the same prompts on the next case.
-    if flush_hicache_storage:
-        _flush_cache_with_retry(
-            url, "/hicache/storage-backend/clear", admin_api_key=admin_api_key
+    model_id: Optional[str],
+) -> List[DatasetRow]:
+    """One batch of --dataset-name rows."""
+    dataset_name = bench_args.dataset_name
+    if dataset_name in ("random", "random-ids"):
+        dataset = RandomDataset(
+            input_len=input_len,
+            output_len=output_len,
+            num_requests=batch_size,
+            range_ratio=1.0,
+            dataset_path=bench_args.dataset_path,
+            return_text=False,
+            random_sample=dataset_name == "random",
         )
-
-    if fixed_prompt_file:
-        tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
-        with open(fixed_prompt_file) as f:
-            prompt_ids = _encode_fixed_prompt(tok_inner, f.read(), apply_chat_template)
-        input_ids = [list(prompt_ids) for _ in range(batch_size)]
-        input_len = len(prompt_ids)
-        image_data = None
+    elif dataset_name == "mmmu":
+        dataset = MMMUDataset(
+            num_requests=batch_size, backend="sglang", fixed_output_len=output_len
+        )
+    elif dataset_name == "generated-shared-prefix":
+        num_groups = min(bench_args.gsp_num_groups, batch_size)
+        dataset = GeneratedSharedPrefixDataset(
+            num_groups=num_groups,
+            prompts_per_group=(batch_size + num_groups - 1) // num_groups,
+            system_prompt_len=bench_args.gsp_system_prompt_len,
+            question_len=bench_args.gsp_question_len,
+            output_len=bench_args.gsp_output_len,
+            range_ratio=1.0,
+            seed=bench_args.seed,
+            fast_prepare=False,
+            send_routing_key=False,
+            num_turns=1,
+            ordered=False,
+        )
+    elif dataset_name == "longbench_v2":
+        dataset = LongBenchV2Dataset(
+            dataset_path=bench_args.dataset_path,
+            num_requests=batch_size,
+            fixed_output_len=None,
+            context_len=None,
+        )
+    elif dataset_name in REPLAY_TEXT_DATASETS:
+        dataset = DATASET_MAPPING[dataset_name](
+            dataset_path=bench_args.dataset_path,
+            num_requests=batch_size,
+            fixed_output_len=None,
+            context_len=None,
+            prompt_suffix="",
+            apply_chat_template=bench_args.apply_chat_template,
+        )
     else:
-        # Load input token ids via benchmark.datasets.get_dataset
         supported_datasets = (
             "random",
             "random-ids",
@@ -702,53 +679,69 @@ def run_one_case(
             "generated-shared-prefix",
             "longbench_v2",
         ) + REPLAY_TEXT_DATASETS
-        if dataset_name not in supported_datasets:
-            raise ValueError(
-                f"Unsupported dataset for batch benchmark: {dataset_name}. "
-                f"Supported: {supported_datasets}"
+        raise ValueError(
+            f"Unsupported dataset for batch benchmark: {dataset_name}. "
+            f"Supported: {supported_datasets}"
+        )
+    return dataset.load(tokenizer=tokenizer, model_id=model_id)
+
+
+def run_one_case(
+    url: str,
+    bench_args: ServerBatchArgs,
+    batch_size: int,
+    input_len: int,
+    output_len: int,
+    tokenizer: PreTrainedTokenizer | AutoProcessor,
+    admin_api_key: Optional[str] = None,
+    listener_urls: Optional[List[str]] = None,
+    trace_prefix: Optional[str] = None,
+):
+    """Run one batch of `bench_args` against `url`, under the profiler with
+    this trace prefix when `trace_prefix` is given. With `listener_urls`
+    (every DP rank's listener, see `dp_listener_urls`), the batch's /generate
+    and its cache warmup are spread over them; control and metrics requests
+    still go to `url`, whose server fans them out to every rank."""
+    ignore_eos = not bench_args.disable_ignore_eos
+    # Where the batch's prompts go; item i goes to gen_bases[i % len(gen_bases)].
+    gen_bases = listener_urls or [url]
+    _flush_cache_with_retry(url, "/flush_cache", admin_api_key=admin_api_key)
+    # /flush_cache resets the radix tree and the host tier; a storage tier
+    # persists across it and would serve the same prompts on the next case.
+    if bench_args.flush_hicache_storage:
+        _flush_cache_with_retry(
+            url, "/hicache/storage-backend/clear", admin_api_key=admin_api_key
+        )
+
+    tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
+    if bench_args.fixed_prompt_file:
+        with open(bench_args.fixed_prompt_file) as f:
+            prompt_ids = _encode_fixed_prompt(
+                tok_inner, f.read(), bench_args.apply_chat_template
             )
-
-        actual_gsp_groups = min(gsp_num_groups, batch_size)
-        dataset_args = SimpleNamespace(
-            dataset_name=dataset_name,
-            num_prompts=batch_size,
-            random_input_len=input_len,
-            random_output_len=output_len,
-            random_range_ratio=1.0,
-            dataset_path=dataset_path,
-            tokenize_prompt=dataset_name in ("random", "random-ids"),
-            backend="sglang",
-            sharegpt_output_len=None,
-            sharegpt_context_len=None,
-            prompt_suffix="",
-            apply_chat_template=apply_chat_template,
-            seed=seed,
-            gsp_num_groups=actual_gsp_groups,
-            gsp_prompts_per_group=(batch_size + actual_gsp_groups - 1)
-            // actual_gsp_groups,
-            gsp_system_prompt_len=gsp_system_prompt_len,
-            gsp_question_len=gsp_question_len,
-            gsp_output_len=gsp_output_len,
-            # The generated-shared-prefix dataset's from_args requires these; the
-            # batch-bench path only ever uses the uniform group distribution.
-            gsp_group_distribution="uniform",
-            gsp_zipf_alpha=None,
-        )
-        tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
-        input_requests = get_dataset(
-            dataset_args, tokenizer, model_id=getattr(tok_inner, "name_or_path", None)
+        input_ids = [list(prompt_ids) for _ in range(batch_size)]
+        input_len = len(prompt_ids)
+        image_data = None
+    else:
+        input_requests = _load_dataset_rows(
+            bench_args,
+            batch_size,
+            input_len,
+            output_len,
+            tokenizer,
+            model_id=getattr(tok_inner, "name_or_path", None),
         )
 
-        if dataset_name == "generated-shared-prefix":
+        if bench_args.dataset_name == "generated-shared-prefix":
             input_requests = input_requests[:batch_size]
             input_ids = [tokenizer.encode(req.prompt) for req in input_requests]
             input_len = sum(len(ids) for ids in input_ids) // len(input_ids)
-            output_len = gsp_output_len
+            output_len = bench_args.gsp_output_len
             image_data = None
-        elif dataset_name == "mmmu":
+        elif bench_args.dataset_name == "mmmu":
             input_ids = [tok_inner.encode(req.prompt) for req in input_requests]
             image_data = [req.image_data for req in input_requests]
-        elif dataset_name == "longbench_v2":
+        elif bench_args.dataset_name == "longbench_v2":
             # Real long documents, so the requested ISL is a TRUNCATION rather
             # than one short message tiled up to length. Truncate to exactly
             # input_len (instead of averaging, as the replay datasets do) so the
@@ -763,12 +756,12 @@ def run_one_case(
                 )
             input_ids = input_ids[:batch_size]
             image_data = None
-        elif dataset_name in REPLAY_TEXT_DATASETS:
+        elif bench_args.dataset_name in REPLAY_TEXT_DATASETS:
             if len(input_requests) < batch_size:
                 raise ValueError(
-                    f"{dataset_name} produced only {len(input_requests)} usable "
-                    f"prompts for batch size {batch_size}; use a smaller batch "
-                    f"size or a larger dataset."
+                    f"{bench_args.dataset_name} produced only "
+                    f"{len(input_requests)} usable prompts for batch size "
+                    f"{batch_size}; use a smaller batch size or a larger dataset."
                 )
             input_ids = [tok_inner.encode(req.prompt) for req in input_requests]
             input_len = sum(len(ids) for ids in input_ids) // len(input_ids)
@@ -776,8 +769,8 @@ def run_one_case(
         else:
             input_ids = [req.prompt for req in input_requests]
             image_data = None
-            if input_len_list:
-                lens = _batch_input_lens(input_len_list, batch_size)
+            if bench_args.input_len_list:
+                lens = _batch_input_lens(bench_args.input_len_list, batch_size)
                 input_ids = [
                     (ids * (n // len(ids) + 1))[:n] for ids, n in zip(input_ids, lens)
                 ]
@@ -785,42 +778,34 @@ def run_one_case(
 
     payload = {
         "sampling_params": {
-            "temperature": temperature,
+            "temperature": bench_args.temperature,
             "max_new_tokens": output_len,
             "ignore_eos": ignore_eos,
-            "stream_interval": stream_interval,
+            "stream_interval": bench_args.client_stream_interval,
         },
-        "return_logprob": return_logprob,
+        "return_logprob": bench_args.return_logprob,
         "stream": True,
-        **({"parallel_batch": parallel_batch} if parallel_batch else {}),
+        **(
+            {"parallel_batch": bench_args.parallel_batch}
+            if bench_args.parallel_batch
+            else {}
+        ),
     }
     payload["input_ids"] = input_ids
     if image_data is not None:
         payload["image_data"] = image_data
-    if fake_prefill:
+    if bench_args.fake_prefill:
         payload["bootstrap_host"] = FAKE_BOOTSTRAP_HOST
         payload["bootstrap_room"] = 0
-    if lora_name:
+    if bench_args.lora_name:
         # SGLang /generate accepts lora_path as either a string (applied
         # to every prompt) or a list matching the batch size (per-prompt
         # adapter). See io_struct.GenerateReqInput._normalize_lora_path.
-        if len(lora_name) == 1:
-            payload["lora_path"] = lora_name[0]
-        elif lora_request_distribution == "uniform":
-            payload["lora_path"] = [random.choice(lora_name) for _ in range(batch_size)]
-        elif lora_request_distribution == "distinct":
-            payload["lora_path"] = [
-                lora_name[i % len(lora_name)] for i in range(batch_size)
-            ]
-        elif lora_request_distribution == "skewed":
-            weights = np.array([lora_zipf_alpha**-i for i in range(len(lora_name))])
-            probs = weights / np.sum(weights)
-            payload["lora_path"] = list(
-                np.random.choice(lora_name, size=batch_size, p=probs)
-            )
+        if len(bench_args.lora_name) == 1:
+            payload["lora_path"] = bench_args.lora_name[0]
         else:
-            raise ValueError(
-                f"Unexpected lora_request_distribution: {lora_request_distribution!r}"
+            payload["lora_path"] = list(
+                itertools.islice(bench_args.sample_lora_names(), batch_size)
             )
 
     # Over several listeners, /metrics catches up with the requests sent through
@@ -828,15 +813,15 @@ def run_one_case(
     # and read /metrics once it has counted them (when the server serves it).
     prompt_tokens_sent = None
     if len(gen_bases) > 1:
-        baseline = _read_cache_tokens(url)
+        baseline = get_cache_tokens_from_metrics(url)
         if baseline is not None:
             prompt_tokens_sent = baseline[1]
 
     # Warm up cache if cache_hit_rate > 0.0, each prefix on the listener (DP
     # rank) that serves its prompt below.
-    if cache_hit_rate > 0.0:
+    if bench_args.cache_hit_rate > 0.0:
         if prompt_tokens_sent is not None:
-            cached_token_len = int(input_len * cache_hit_rate)
+            cached_token_len = int(input_len * bench_args.cache_hit_rate)
             prompt_tokens_sent += sum(len(ids[:cached_token_len]) for ids in input_ids)
         for gen_base, indices in zip(
             gen_bases, _round_robin_parts(len(input_ids), len(gen_bases))
@@ -845,8 +830,8 @@ def run_one_case(
                 url=gen_base,
                 input_ids=[input_ids[i] for i in indices],
                 input_len=input_len,
-                cache_hit_rate=cache_hit_rate,
-                dataset_name=dataset_name,
+                cache_hit_rate=bench_args.cache_hit_rate,
+                dataset_name=bench_args.dataset_name,
                 image_data=(
                     [image_data[i] for i in indices] if image_data is not None else None
                 ),
@@ -855,15 +840,15 @@ def run_one_case(
 
     # Turn on profiler
     profile_link = None
-    if profile:
+    if trace_prefix is not None:
         profile_link: str = run_profile(
             url=url,
-            num_steps=profile_steps,
-            activities=profile_activities,
-            output_dir=profile_output_dir,
-            profile_by_stage=profile_by_stage,
-            profile_prefix=profile_prefix,
-            start_step=profile_start_step,
+            num_steps=bench_args.profile_steps,
+            activities=bench_args.profile_activities,
+            output_dir=bench_args.profile_output_dir,
+            profile_by_stage=bench_args.profile_by_stage,
+            profile_prefix=trace_prefix,
+            start_step=bench_args.profile_start_step,
             admin_api_key=admin_api_key,
         )
 
@@ -871,27 +856,20 @@ def run_one_case(
     metrics_before = _get_cache_tokens_once_counted(url, prompt_tokens_sent)
 
     # Run the request
-    bodies = None
-    if type(_http_session(True)) is requests.Session:
-        urls = [gen_base + "/generate" for gen_base in gen_bases]
-        parts = _round_robin_parts(len(payload["input_ids"]), len(urls))
-        bodies = [
-            json.dumps(
-                payload if len(parts) == 1 else _sub_batch_payload(payload, i)
-            ).encode()
-            for i in parts
-        ]
+    sub_batches = [
+        (
+            gen_base + "/generate",
+            json.dumps(_sub_batch_payload(payload, indices)).encode(),
+            indices,
+        )
+        for gen_base, indices in zip(
+            gen_bases, _round_robin_parts(len(input_ids), len(gen_bases))
+        )
+    ]
     tic = time.perf_counter()
     # mmmu can silently return fewer prompts than requested.
     recorder = BatchStreamRecorder(batch_size=len(input_ids))
-    _stream_batch(
-        [gen_base + "/generate" for gen_base in gen_bases],
-        payload,
-        recorder,
-        ignore_eos,
-        trust_env=not listener_urls,
-        bodies=bodies,
-    )
+    _stream_batch(sub_batches, recorder, ignore_eos, trust_env=not listener_urls)
     missing = recorder.missing_indices()
     if missing:
         raise RuntimeError(f"No stream chunk received for request indices {missing}.")
@@ -902,7 +880,7 @@ def run_one_case(
     total_output_tokens = recorder.total_output_tokens
     num_early_stopped = recorder.num_early_stopped
     steady_state_window = recorder.steady_state_window()
-    if ignore_eos and dataset_name not in REPLAY_TEXT_DATASETS:
+    if ignore_eos and bench_args.dataset_name not in REPLAY_TEXT_DATASETS:
         # Historical numerator; CI throughput floors are calibrated to it.
         decode_window_tokens = float(total_output_tokens)
     else:
@@ -920,7 +898,7 @@ def run_one_case(
             f"served fewer prompts, so throughput uses the actual count."
         )
 
-    if dataset_name in REPLAY_TEXT_DATASETS:
+    if bench_args.dataset_name in REPLAY_TEXT_DATASETS:
         total_input_tokens = sum(len(ids) for ids in input_ids)
     else:
         total_input_tokens = batch_size * input_len
@@ -982,8 +960,8 @@ def run_one_case(
             )
 
     # Dump results
-    result = BenchOneCaseResult(
-        run_name=run_name,
+    result = ServerBatchResult(
+        run_name=bench_args.run_name,
         batch_size=batch_size,
         input_len=input_len,
         output_len=output_len,
@@ -1005,8 +983,8 @@ def run_one_case(
     )
 
     # Save and return the results
-    if result_filename:
-        result.dump_to_jsonl(result_filename)
+    if bench_args.result_filename:
+        result.dump_to_jsonl(bench_args.result_filename)
 
     return result
 
@@ -1076,7 +1054,7 @@ def should_skip_due_to_max_running_requests(
 
 
 def get_report_summary(
-    results: List[BenchOneCaseResult],
+    results: List[ServerBatchResult],
     bench_args: ServerBatchArgs,
     server_args: ServerArgs,
 ):
@@ -1169,11 +1147,7 @@ def get_report_summary(
     return summary
 
 
-def run_benchmark_internal(
-    server_args: ServerArgs,
-    bench_args: ServerBatchArgs,
-    launch_server_func: Callable = launch_server,
-):
+def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs):
     # Validate flags that depend only on bench_args before launching a server.
     if bench_args.backend is not None:
         warnings.warn(
@@ -1244,7 +1218,7 @@ def run_benchmark_internal(
     np.random.seed(bench_args.seed)
 
     # Resolve the benchmark target: launch a server, or connect to --base-url.
-    endpoint = acquire_endpoint(server_args, bench_args.base_url, launch_server_func)
+    endpoint = acquire_endpoint(server_args, bench_args.base_url)
     base_url = endpoint.base_url
 
     # Get tokenizer and server info
@@ -1342,16 +1316,7 @@ def run_benchmark_internal(
                     f"to actually exercise multi-batch."
                 )
 
-    # LoRA distribution args: mirror server_traffic.py semantics so multi-LoRA
-    # benchmarks behave consistently across harnesses.
-    if bench_args.lora_request_distribution in ("distinct", "skewed"):
-        assert bench_args.lora_name is not None and len(bench_args.lora_name) > 1, (
-            "--lora-request-distribution=distinct/skewed requires more than "
-            "one adapter via --lora-name."
-        )
-    assert bench_args.lora_zipf_alpha > 1, (
-        f"--lora-zipf-alpha must be > 1, got {bench_args.lora_zipf_alpha}"
-    )
+    bench_args.validate_lora()
 
     if bench_args.apply_chat_template and not (
         bench_args.fixed_prompt_file or bench_args.dataset_name in REPLAY_TEXT_DATASETS
@@ -1363,46 +1328,29 @@ def run_benchmark_internal(
             "chat template."
         )
 
-    gsp_kwargs = dict(
-        gsp_num_groups=bench_args.gsp_num_groups,
-        gsp_system_prompt_len=bench_args.gsp_system_prompt_len,
-        gsp_question_len=bench_args.gsp_question_len,
-        gsp_output_len=bench_args.gsp_output_len,
-    )
-
     # Warmup
     if not bench_args.skip_warmup:
+        warmup_args = dataclasses.replace(
+            bench_args,
+            disable_ignore_eos=False,
+            run_name="",
+            result_filename="",
+            cache_hit_rate=0.0,
+            input_len_list="",
+        )
         batch_size_unique = list(set(bench_args.batch_size))
         print("=" * 8 + " Warmup Begin " + "=" * 8)
         print(f"Warmup with batch_size={batch_size_unique}")
         for bs in batch_size_unique:
             run_one_case(
                 base_url,
+                warmup_args,
                 batch_size=bs,
                 input_len=1024,
                 output_len=16,
-                temperature=bench_args.temperature,
-                ignore_eos=True,
-                return_logprob=bench_args.return_logprob,
-                stream_interval=bench_args.client_stream_interval,
-                input_len_step_percentage=bench_args.input_len_step_percentage,
-                run_name="",
-                result_filename="",
                 tokenizer=tokenizer,
                 admin_api_key=server_args.admin_api_key,
-                dataset_name=bench_args.dataset_name,
-                dataset_path=bench_args.dataset_path,
-                parallel_batch=bench_args.parallel_batch,
-                fake_prefill=bench_args.fake_prefill,
-                flush_hicache_storage=bench_args.flush_hicache_storage,
-                lora_name=bench_args.lora_name,
-                lora_request_distribution=bench_args.lora_request_distribution,
-                lora_zipf_alpha=bench_args.lora_zipf_alpha,
-                fixed_prompt_file=bench_args.fixed_prompt_file,
-                apply_chat_template=bench_args.apply_chat_template,
-                seed=bench_args.seed,
                 listener_urls=listener_urls,
-                **gsp_kwargs,
             )
         print("=" * 8 + " Warmup End   " + "=" * 8 + "\n")
 
@@ -1410,6 +1358,7 @@ def run_benchmark_internal(
     profile_results = []
     try:
         # Benchmark all cases
+        cases = []
         for bs, il, ol in itertools.product(
             bench_args.batch_size, bench_args.input_len, bench_args.output_len
         ):
@@ -1427,101 +1376,36 @@ def run_benchmark_internal(
                 num_dp_ranks,
             ):
                 continue
+            cases.append((bs, il, ol))
             results.append(
                 run_one_case(
                     base_url,
+                    bench_args,
                     bs,
                     il,
                     ol,
-                    temperature=bench_args.temperature,
-                    ignore_eos=not bench_args.disable_ignore_eos,
-                    return_logprob=bench_args.return_logprob,
-                    stream_interval=bench_args.client_stream_interval,
-                    input_len_step_percentage=bench_args.input_len_step_percentage,
-                    run_name=bench_args.run_name,
-                    result_filename=bench_args.result_filename,
-                    tokenizer=tokenizer,
+                    tokenizer,
                     admin_api_key=server_args.admin_api_key,
-                    dataset_name=bench_args.dataset_name,
-                    dataset_path=bench_args.dataset_path,
-                    parallel_batch=bench_args.parallel_batch,
-                    cache_hit_rate=bench_args.cache_hit_rate,
-                    fake_prefill=bench_args.fake_prefill,
-                    flush_hicache_storage=bench_args.flush_hicache_storage,
-                    lora_name=bench_args.lora_name,
-                    lora_request_distribution=bench_args.lora_request_distribution,
-                    lora_zipf_alpha=bench_args.lora_zipf_alpha,
-                    fixed_prompt_file=bench_args.fixed_prompt_file,
-                    apply_chat_template=bench_args.apply_chat_template,
-                    seed=bench_args.seed,
-                    input_len_list=bench_args.input_len_list,
                     listener_urls=listener_urls,
-                    **gsp_kwargs,
                 )
             )
 
         # Profile all cases
         if bench_args.profile:
             try:
-                for bs, il, ol in itertools.product(
-                    bench_args.batch_size, bench_args.input_len, bench_args.output_len
-                ):
-                    kv_footprint_bs = (
-                        bs
-                        if effective_running_cap is None
-                        else min(bs, effective_running_cap)
-                    )
-                    if should_skip_due_to_max_running_requests(
-                        bs, skip_max_running_requests_threshold
-                    ) or should_skip_due_to_token_capacity(
-                        kv_footprint_bs,
-                        il,
-                        ol,
-                        skip_token_capacity_threshold,
-                        bench_args.input_len_list,
-                        num_dp_ranks,
-                    ):
-                        continue
-                    profile_prefix = (
-                        bench_args.profile_prefix or ""
-                    ) + f"bs-{bs}-il-{il}"
+                for bs, il, ol in cases:
                     profile_results.append(
                         run_one_case(
                             base_url,
+                            bench_args,
                             bs,
                             il,
                             ol,
-                            temperature=bench_args.temperature,
-                            ignore_eos=not bench_args.disable_ignore_eos,
-                            return_logprob=bench_args.return_logprob,
-                            stream_interval=bench_args.client_stream_interval,
-                            input_len_step_percentage=bench_args.input_len_step_percentage,
-                            run_name=bench_args.run_name,
-                            result_filename=bench_args.result_filename,
-                            tokenizer=tokenizer,
-                            dataset_name=bench_args.dataset_name,
-                            dataset_path=bench_args.dataset_path,
-                            parallel_batch=bench_args.parallel_batch,
-                            cache_hit_rate=bench_args.cache_hit_rate,
-                            profile=bench_args.profile,
-                            profile_activities=bench_args.profile_activities,
-                            profile_start_step=bench_args.profile_start_step,
-                            profile_steps=bench_args.profile_steps,
-                            profile_by_stage=bench_args.profile_by_stage,
-                            profile_prefix=profile_prefix,
-                            profile_output_dir=bench_args.profile_output_dir,
+                            tokenizer,
                             admin_api_key=server_args.admin_api_key,
-                            fake_prefill=bench_args.fake_prefill,
-                            flush_hicache_storage=bench_args.flush_hicache_storage,
-                            lora_name=bench_args.lora_name,
-                            lora_request_distribution=bench_args.lora_request_distribution,
-                            lora_zipf_alpha=bench_args.lora_zipf_alpha,
-                            fixed_prompt_file=bench_args.fixed_prompt_file,
-                            apply_chat_template=bench_args.apply_chat_template,
-                            seed=bench_args.seed,
-                            input_len_list=bench_args.input_len_list,
                             listener_urls=listener_urls,
-                            **gsp_kwargs,
+                            trace_prefix=(bench_args.profile_prefix or "")
+                            + f"bs-{bs}-il-{il}",
                         )
                     )
             except Exception as e:
