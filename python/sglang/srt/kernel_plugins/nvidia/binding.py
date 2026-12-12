@@ -21,7 +21,15 @@ import time
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -42,6 +50,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     SupportsDecodeTensorEntry,
     SupportsPrefillBody,
     SupportsStateSlotReset,
+    WeightRelayout,
     find_spec,
     registered_architectures,
     spec_registered,
@@ -378,14 +387,120 @@ class DsaView:
         (layer_id, forward_batch)."""
         return self._backend.get_indexer_metadata
 
+    @property
+    def kv_store_layout(self) -> KvStoreLayoutView:
+        """The byte layout of one token's KV row in the pool."""
+        backend = self._backend
+        return kv_store_layout(
+            nope=backend.kv_lora_rank,
+            rope=backend.qk_rope_head_dim,
+            row_elements=backend.kv_cache_dim,
+            dtype=backend.kv_cache_dtype,
+            scaled=backend.dsa_kv_cache_store_fp8,
+            scale_ue8m0=backend.kv_scale_ue8m0,
+        )
+
+
+class KvStoreLayoutView(msgspec.Struct, frozen=True):
+    """One token's MLA KV row, in bytes: [nope | per-group scales | rope]."""
+
+    row_bytes: int
+    nope_width: int
+    nope_dtype: torch.dtype
+    rope_width: int
+    rope_dtype: torch.dtype
+    rope_offset: int  # bytes
+    scale_count: int  # 0 without per-group scales (raw FP8 or BF16 rows)
+    scale_group: int  # nope values per scale, 0 without scales
+    scale_dtype: Optional[torch.dtype]
+    scale_offset: int  # bytes
+    scale_ue8m0: bool  # scales rounded to powers of two
+    raw_fp8: bool  # FP8 rows without scales
+
+
+def kv_store_layout(
+    *,
+    nope: int,
+    rope: int,
+    row_elements: int,
+    dtype: torch.dtype,
+    scaled: bool,
+    scale_ue8m0: bool,
+) -> KvStoreLayoutView:
+    """The layout of a pool row of row_elements elements of dtype. Scaled rows are
+    fp8_ds_mla: FP8 nope, one FP32 scale per group of nope values, BF16 rope; the
+    group follows from the row width."""
+    if scaled:
+        scale_count, rest = divmod(row_elements - nope - 2 * rope, 4)
+        if rest or scale_count <= 0 or nope % scale_count:
+            raise ValueError(
+                f"a {row_elements}-byte fp8_ds_mla row does not hold {nope} nope "
+                f"values with per-group FP32 scales and {rope} BF16 rope values"
+            )
+        return KvStoreLayoutView(
+            row_bytes=row_elements,
+            nope_width=nope,
+            nope_dtype=torch.float8_e4m3fn,
+            rope_width=rope,
+            rope_dtype=torch.bfloat16,
+            rope_offset=nope + 4 * scale_count,
+            scale_count=scale_count,
+            scale_group=nope // scale_count,
+            scale_dtype=torch.float32,
+            scale_offset=nope,
+            scale_ue8m0=scale_ue8m0,
+            raw_fp8=False,
+        )
+    if row_elements != nope + rope:
+        raise ValueError(
+            f"a {row_elements}-element KV row is not {nope} nope + {rope} rope values"
+        )
+    return KvStoreLayoutView(
+        row_bytes=row_elements * dtype.itemsize,
+        nope_width=nope,
+        nope_dtype=dtype,
+        rope_width=rope,
+        rope_dtype=dtype,
+        rope_offset=nope * dtype.itemsize,
+        scale_count=0,
+        scale_group=0,
+        scale_dtype=None,
+        scale_offset=0,
+        scale_ue8m0=False,
+        raw_fp8=dtype == torch.float8_e4m3fn,
+    )
+
+
+class WriteView(msgspec.Struct, frozen=True):
+    """Where the running forward writes its KV rows: one pool slot a token. Index-K
+    rows go to the same slots, paged by KvPoolView.index_page_size."""
+
+    out_cache_loc: Optional[torch.Tensor]
+    physical: bool  # slots address the physical pool rather than virtual pages
+
 
 class ForwardView:
     """The running forward's attention data, read from its attention backend; built
-    at capture for a graph step, so its tensors are the ones the graph replays."""
+    at capture for a graph step, so its tensors are the ones the graph replays.
+    Without a forward batch (an eager prefill, a draft entry) write is None."""
 
-    def __init__(self, backend: Any, seal_cache: Optional[Callable] = None):
+    def __init__(
+        self,
+        backend: Any,
+        seal_cache: Optional[Callable] = None,
+        *,
+        forward_batch: Any = None,
+    ):
         self._backend = backend
         self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
+        self.write: Optional[WriteView] = (
+            None
+            if forward_batch is None
+            else WriteView(
+                out_cache_loc=forward_batch.out_cache_loc,
+                physical=bool(forward_batch.out_cache_loc_is_physical),
+            )
+        )
 
     @property
     def metadata(self) -> Any:
@@ -431,8 +546,9 @@ class MegakernelBinding:
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
 
-    def __init__(self, *, model: torch.nn.Module):
+    def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self.model = model
+        self.role = role  # "target" or "draft"
         self._sealed: dict[str, tuple] = {}
         self._cache_sources: dict[int, tuple] = {}
         # (pool, req_pool) and their tensor identities
@@ -494,7 +610,7 @@ class MegakernelBinding:
                     aux_hidden_states=aux,
                 )
             )
-        view = ForwardView(backend, self._seal_cache)
+        view = ForwardView(backend, self._seal_cache, forward_batch=forward_batch)
         dsa = view.dsa
         if dsa is not None:
             self._seal_dsa_buffers(backend, dsa)
@@ -503,6 +619,43 @@ class MegakernelBinding:
     def prefill_view(self) -> ForwardView:
         """The view for an eager prefill step, without graph-static decode metadata."""
         return self.forward_view(forward_batch=None)
+
+    def relayout_weights(self, specs: Sequence[WeightRelayout]) -> list[torch.Tensor]:
+        """Per spec, a new [sum of rows, cols + row_pad] storage holding its parameters'
+        rows in order, the pad zero, and each parameter rebound to its rows' first cols
+        columns, so the model's own forward reads the same values. Only during the
+        build, which precedes KV sizing and graph capture; once installed, online weight
+        updates are refused, so the views stay the parameters. Refused under
+        remote-instance weight transfer, which registers the parameters' addresses
+        first. Moves one spec at a time, so the extra memory is one spec's storage;
+        raises naming a parameter that cannot move."""
+        if _installed(self.model) is not None:
+            raise RuntimeError(
+                "relayout_weights runs only while the megakernel builds, before it is "
+                "installed"
+            )
+        if _weight_addresses_published(self.role):
+            raise RuntimeError(
+                "relayout_weights: remote-instance weight transfer registers parameter "
+                "addresses before the build, and moved weights would leave them stale"
+            )
+        params = _relayout_params(self.model, specs)
+        storages = []
+        for spec in specs:
+            moved = [params[name] for name in spec.params]
+            cols = moved[0].shape[1]
+            storage = moved[0].new_empty(
+                (sum(param.shape[0] for param in moved), cols + spec.row_pad)
+            )
+            storage[:, cols:].zero_()
+            row = 0
+            for param in moved:
+                rows = param.shape[0]
+                storage[row : row + rows, :cols].copy_(param.data)
+                param.data = storage[row : row + rows, :cols]
+                row += rows
+            storages.append(storage)
+        return storages
 
     def preparation_view(self, model_runner: ModelRunner) -> PreparationView:
         view = self.pool_view(
@@ -803,6 +956,69 @@ class MegakernelBinding:
         # only models with Engram layers have a hasher
         hasher = getattr(self.model, "engram_hasher", None)
         return None if hasher is None else hasher.history
+
+
+def _weight_addresses_published(role: str) -> bool:
+    """Whether remote-instance weight transfer may have registered this model's
+    parameter addresses before the build: a transfer-engine seed, or a model loaded by
+    remote_instance (ModelExpress registers the weights it loads in its own loader)."""
+    cfg = get_model()
+    load_format = get_spec().speculative_draft_load_format if role == "draft" else None
+    return bool(cfg.remote_instance_weight_loader_start_seed_via_transfer_engine) or (
+        (load_format or cfg.load_format) == "remote_instance"
+    )
+
+
+def _relayout_params(
+    model: torch.nn.Module, specs: Sequence[WeightRelayout]
+) -> dict[str, torch.nn.Parameter]:
+    """The model's parameters by name, once every spec names movable ones: each named
+    once, contiguous dense 2-D and non-empty, alone on its storage (not tied or a view
+    of another), and alike in dtype, device and columns within its spec."""
+    params: dict[str, torch.nn.Parameter] = {}
+    on_storage: dict[int, set[str]] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        params[name] = param
+        on_storage.setdefault(param.untyped_storage().data_ptr(), set()).add(name)
+    seen: set[str] = set()
+    for spec in specs:
+        if not spec.params or spec.row_pad < 0:
+            raise ValueError(f"weight relayout {spec}: no parameters or row_pad < 0")
+        head = None
+        for name in spec.params:
+            param = params.get(name)
+            if param is None:
+                raise ValueError(f"weight relayout: {name} is not a parameter")
+            if name in seen:
+                raise ValueError(f"weight relayout: {name} is named more than once")
+            seen.add(name)
+            if (
+                param.layout != torch.strided
+                or param.dim() != 2
+                or param.numel() == 0
+                or not param.is_contiguous()
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} is not a contiguous dense non-empty 2-D "
+                    f"tensor (shape {tuple(param.shape)}, strides {param.stride()})"
+                )
+            sharing = on_storage[param.untyped_storage().data_ptr()] - {name}
+            if sharing:
+                raise ValueError(
+                    f"weight relayout: {name} shares its storage with {sorted(sharing)}"
+                )
+            head = param if head is None else head
+            if (param.dtype, param.device, param.shape[1]) != (
+                head.dtype,
+                head.device,
+                head.shape[1],
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} ({param.dtype}, {param.device}, "
+                    f"{param.shape[1]} columns) differs from {spec.params[0]} "
+                    f"({head.dtype}, {head.device}, {head.shape[1]} columns)"
+                )
+    return params
 
 
 def _dsa_view(backend: Any) -> Optional[DsaView]:
@@ -1137,7 +1353,9 @@ def install_megakernel(
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
 
-    binding = _binding_class(hf_config.architectures, kind=spec.binding)(model=model)
+    binding = _binding_class(hf_config.architectures, kind=spec.binding)(
+        model=model, role="draft" if is_draft else "target"
+    )
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft

@@ -40,7 +40,7 @@ register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 class OtherBinding:
-    def __init__(self, *, model):
+    def __init__(self, *, model, role="target"):
         self.model = model
 
 
@@ -381,9 +381,10 @@ class TestDFlashBinding(CustomTestCase):
         ):
             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
 
-    def test_a_corrector_draft_binds_only_a_runtime_that_serves_one(self):
-        """The runtime's own round proposes without the corrector, so a runtime
-        that does not name the guard runs stock for such a draft."""
+    def test_a_corrector_draft_binds_only_a_runtime_that_binds_its_state(self):
+        """A runtime that does not bind the corrector's state never fills its window,
+        so it runs stock for a corrector draft; one that binds it serves corrector and
+        plain drafts alike, with no guard of its own."""
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
         with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
             self.assertIsNone(self._bind(names, corrector=object()))
@@ -391,12 +392,9 @@ class TestDFlashBinding(CustomTestCase):
         serves = type(
             "Runtime",
             (FakeDFlashRuntime,),
-            {
-                "guards": {**FakeDFlashRuntime.guards, "corrector": True},
-                "bindings": frozenset({"corrector", "corrector_context"}),
-            },
+            {"bindings": kimi_k31_dflash_binding.CORRECTOR_BINDINGS},
         )
-        self.assertIsNone(self._bind(names, runtime=serves))
+        self.assertIsInstance(self._bind(names, runtime=serves), serves)
         corrector = kimi_k31_dflash_binding.TransformerCorrector(
             4,
             {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},

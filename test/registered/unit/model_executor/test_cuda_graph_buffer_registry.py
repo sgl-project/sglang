@@ -16,6 +16,7 @@ context.
 
 import dataclasses
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 from typing import Optional
 
@@ -310,6 +311,42 @@ class TestFillFromAndExtract(unittest.TestCase):
         # Template itself NOT mutated (replace returns a new instance).
         self.assertEqual(fb.batch_size, 2)
         self.assertIsNot(fb_view, fb)
+
+    def test_fill_skips_a_source_that_is_the_slots_own_view(self):
+        # A source written in place (e.g. by the previous graph into this graph's
+        # buffer) is not copied onto itself; the other slots still are.
+        r = self._build_registry()
+        ids = r.get_slot("input_ids").buffer
+        ids[:4] = torch.tensor([7, 8, 9, 10])
+        fb = _MiniForwardBatch(
+            batch_size=2,
+            input_ids=ids[:4],
+            req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
+            seq_lens=torch.tensor([10, 11], dtype=torch.int32),
+            out_cache_loc=torch.arange(4, dtype=torch.int64) + 100,
+            positions=torch.arange(4, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([10, 11], dtype=torch.int32),
+        )
+        copied = []
+        real_copy = torch.Tensor.copy_
+
+        def copy_(dst, src, *args, **kwargs):
+            copied.append(dst.data_ptr())
+            return real_copy(dst, src, *args, **kwargs)
+
+        with unittest.mock.patch.object(torch.Tensor, "copy_", copy_):
+            r.fill_from(
+                fb, raw_bs=2, padded_bs=2, raw_num_tokens=4, padded_num_tokens=4
+            )
+        self.assertNotIn(ids.data_ptr(), copied)
+        self.assertIn(r.get_slot("positions").buffer.data_ptr(), copied)
+        self.assertTrue(torch.equal(ids[:4], torch.tensor([7, 8, 9, 10])))
+        self.assertTrue(
+            torch.equal(
+                r.get_slot("out_cache_loc").buffer[:4],
+                torch.arange(4, dtype=torch.int64) + 100,
+            )
+        )
 
 
 class TestMissingAndOptionalSlots(unittest.TestCase):

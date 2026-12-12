@@ -1,11 +1,9 @@
-"""Unit tests for bench_serving streaming with reasoning chunks.
+"""Unit tests for server_traffic streaming with reasoning chunks.
 
-Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream their
-chain-of-thought via fields such as OpenAI's `delta.reasoning_content` and
-vLLM Kimi's `delta.reasoning`. Without explicit support, bench_serving only
-inspects `delta.content` and silently reports zero TTFT / ITL and an empty
-`generated_text`, which then retokenizes to 0 tokens even though the backend
-completed real work.
+Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream
+chain-of-thought in fields such as OpenAI's `delta.reasoning_content` and vLLM
+Kimi's `delta.reasoning`. Reading only `delta.content` would report zero
+TTFT / ITL and an empty `generated_text` (0 output tokens).
 """
 
 import asyncio
@@ -17,7 +15,7 @@ import unittest
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import (
     RequestFuncInput,
     async_request_openai_chat_completions,
     calculate_metrics,
@@ -111,7 +109,7 @@ class _StrictStringTokenizer:
         return text.split()
 
 
-class TestBenchServingReasoningStream(CustomTestCase):
+class TestServerTrafficReasoningStream(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         set_global_args(
@@ -210,7 +208,7 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertEqual(out.output_len, 1)
 
 
-class TestBenchServingReasoningNonStream(CustomTestCase):
+class TestServerTrafficReasoningNonStream(CustomTestCase):
     def _run(self, response_body):
         set_global_args(
             Namespace(

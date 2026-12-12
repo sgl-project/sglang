@@ -1,4 +1,4 @@
-# Adapted from benchmark/hicache/bench_serving.py and python/sglang/benchmark/serving.py
+# Adapted from benchmark/hicache/bench_serving.py and python/sglang/benchmark/server_traffic.py
 
 """
 Benchmark warm-cache serving with exact shared-prefix control.
