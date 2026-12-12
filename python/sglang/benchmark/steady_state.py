@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
+from math import ceil
 from typing import Any, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
@@ -83,7 +85,7 @@ def find_steady_state_window(
             intervals.append((event_time, next_time, concurrency))
 
     peak_concurrency = max((item[2] for item in intervals), default=0)
-    threshold = max(1, int(np.ceil(peak_concurrency * concurrency_ratio)))
+    threshold = max(1, ceil(peak_concurrency * Fraction(str(concurrency_ratio))))
 
     spans: List[Tuple[float, float]] = []
     span_start: Optional[float] = None
