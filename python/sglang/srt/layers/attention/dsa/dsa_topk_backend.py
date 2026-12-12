@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -7,6 +8,9 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
+
+if envs.SGLANG_DSA_DECODE_GVR_TOPK.get() and envs.SGLANG_TOPK_V2_MODE.get() == 2:
+    logging.getLogger(__name__).info("GVR top-k disabled: deterministic mode 2")
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -378,6 +382,37 @@ def _topk_transform_v2_paged(
     )
 
     page_size = attn_metadata.page_size
+    if (
+        envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+        and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        and logits.device.type == "cuda"
+        and topk == 2048
+        and page_size == 64
+        and 0 < num_rows <= 256
+        # Full-graph tables include 79 speculative headroom slots at fixed-eight/page64,
+        # rounded up to 128 extra score columns beyond live KV length.
+        and logits.shape[1] <= 1048576 + 128
+        and attn_metadata.cache_seqlens_int32.dim() == 1
+        and num_rows == 8 * attn_metadata.cache_seqlens_int32.shape[0]
+    ):
+        from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+            gvr_decode_topk,
+        )
+
+        return gvr_decode_topk(
+            logits,
+            lengths,
+            page_table,
+            attn_metadata.cache_seqlens_int32,
+        )
+    if envs.SGLANG_DSA_FI_GVR2_TOPK.get():
+        from sglang.srt.layers.attention.dsa.fi_gvr2_decode_topk import (
+            try_fi_gvr2_topk_paged,
+        )
+
+        gvr2_out = try_fi_gvr2_topk_paged(logits, lengths, page_table, topk, page_size)
+        if gvr2_out is not None:
+            return gvr2_out
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
     return out

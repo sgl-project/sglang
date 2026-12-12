@@ -680,6 +680,13 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
+def _verify_top_p_renorm_prob(
+    probs: torch.Tensor, top_ps: torch.Tensor
+) -> torch.Tensor:
+    # Target verify opts in to the flag-gated parallel AIR kernel; other callers keep flashinfer.
+    return top_p_renorm_prob(probs, top_ps, parallel=True)
+
+
 def _apply_joint_top_k_top_p(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -1081,7 +1088,7 @@ def _tree_accept(
             sampling_info,
             verify_input.draft_token_num,
             top_k_renorm_prob,
-            top_p_renorm_prob,
+            _verify_top_p_renorm_prob if top_p_renorm_prob is not None else None,
         )
         if sampling_info.facts.need_min_p:
             target_probs = min_p_renorm_prob(

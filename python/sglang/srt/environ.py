@@ -2964,6 +2964,51 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # ===================================================================
+    # SM103 DSA sparse MLA decode & speculative sampling optimizations
+    # ===================================================================
+    # Enable SM103a rolled-loop CuTe DSL FP8 sparse MLA decode kernel.
+    SGLANG_DSA_SM103_FP8_KMLA = EnvBool(False)
+    # Comma-separated head counts handled by SM103 FP8 KMLA (subset of {16, 32, 64}).
+    SGLANG_DSA_SM103_FP8_KMLA_HEADS = EnvStr("16,64")
+    # Optional forced KV split count ("1", "2", or "4"; empty = automatic).
+    SGLANG_DSA_SM103_FP8_KMLA_SPLITS = EnvStr("")
+    # Enable Programmatic Dependent Launch (PDL) inside SM103 FP8 KMLA.
+    SGLANG_DSA_SM103_FP8_KMLA_PDL = EnvBool(False)
+    # Optional comma-separated SM103 FP8 KMLA kernel flags (empty = default set).
+    SGLANG_DSA_SM103_FP8_KMLA_FLAGS = EnvStr("")
+    # Optional comma-separated forward modes ("decode,verify,draft_extend").
+    SGLANG_DSA_SM103_FP8_KMLA_MODES = EnvStr("")
+    # Optional explicit max workspace row count for SM103 FP8 KMLA (0 = automatic).
+    SGLANG_DSA_SM103_FP8_KMLA_MAX_ROWS = EnvInt(0)
+    # Enable bit-exact A1 schedule override for FlashInfer Prims-TS 16-head small-grid
+    # swap fallback (19 <= rows <= 31, native FP8 KV).
+    SGLANG_DSA_PRIMS_TS_A1 = EnvBool(False)
+    # Cache per-forward-pass clamped Prims-TS KV lengths across layers (refreshed at layer 0).
+    SGLANG_DSA_SINGLE_CLAMP = EnvBool(False)
+    # Experimental decode-shaped eight-query paged selector (CuTe DSL GVR
+    # self-sampling top-k + Triton selected-only page map; SM100/SM103/SM107).
+    SGLANG_DSA_DECODE_GVR_TOPK = EnvBool(False)
+    # Opt-in FlashInfer gvr2_topk_host.run_varlen + Triton page_map for paged decode top-k.
+    SGLANG_DSA_FI_GVR2_TOPK = EnvBool(False)
+    # Minimum row count threshold for FlashInfer gvr2 decode top-k.
+    SGLANG_DSA_FI_GVR2_MIN_ROWS = EnvInt(48)
+    # Maximum row count threshold for FlashInfer gvr2 decode top-k.
+    SGLANG_DSA_FI_GVR2_MAX_ROWS = EnvInt(152)
+    # Experimental fixed-eight FP8 indexer score via CuTe DSL paged MQA logits;
+    # other routes retain DeepGEMM (SM100/SM103/SM107).
+    SGLANG_DSA_DECODE_CAP8_LOGITS = EnvBool(False)
+    # TARGET_VERIFY under CUDA graph capture: run absorbed bmm + FP8 RoPE/quant +
+    # KV store on a side stream concurrent with the DSA indexer, joined before attention.
+    SGLANG_DSA_VERIFY_QPREP_SIDE_STREAM = EnvBool(False)
+    # Deterministic top-p renorm through the multi-CTA JIT kernel
+    # (kernels/ops/sampling/air_top_p_parallel.py), bitwise equal to flashinfer's
+    # deterministic AIR kernel; off until opted in.
+    SGLANG_OPT_AIR_TOP_P_PARALLEL = EnvBool(False)
+    # If set (e.g. "10.3a" or "10.0f"), the JIT build of the parallel AIR top-p kernel
+    # must target exactly this architecture.
+    SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
+
 
 envs = Envs()
 EnvField._allow_set_name = False
