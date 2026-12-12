@@ -18,6 +18,7 @@
 """NemotronH model configuration"""
 
 import copy
+import inspect
 from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
@@ -542,6 +543,13 @@ class NemotronHConfig(PretrainedConfig):
         return self.n_routed_experts
 
 
+# The count a checkpoint gets when it declares none, read from the base class
+# so the two cannot drift apart.
+_N_ROUTED_EXPERTS_DEFAULT = (
+    inspect.signature(NemotronHConfig.__init__).parameters["n_routed_experts"].default
+)
+
+
 class NemotronHPuzzleConfig(NemotronHConfig):
     model_type = "nemotron_h_puzzle"
     has_no_defaults_at_init = True
@@ -554,13 +562,46 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.n_routed_experts = kwargs.get("n_routed_experts")
         self.block_configs = block_configs
         self.mtp_block_configs = mtp_block_configs
 
+    @property
+    def n_routed_experts(self) -> int:
+        """The count the checkpoint declares, else the base class default.
+
+        Readers of the public attribute (LoRA, elastic expert backup) keep
+        seeing what they see on a config that has no Puzzle layout, and an
+        undeclared count stays distinguishable from a declared 8 because no
+        count at either level is an error.
+        """
+        count = self._declared_n_routed_experts
+        return _N_ROUTED_EXPERTS_DEFAULT if count is None else count
+
+    @n_routed_experts.setter
+    def n_routed_experts(self, count: int | None) -> None:
+        self._declared_n_routed_experts = count
+
+    def to_dict(self) -> dict[str, Any]:
+        config = super().to_dict()
+        # An undeclared count is left out: the transformers parser that the Bolt
+        # wrapper goes through rejects a null.
+        count = config.pop("_declared_n_routed_experts")
+        if count is not None:
+            config["n_routed_experts"] = count
+        return config
+
     def get_nemotron_h_config_for_layer(self, layer_idx: int) -> NemotronHConfig:
         layer_config = copy.copy(self)
-        for key, value in self.block_configs[layer_idx].items():
+        block = self.block_configs[layer_idx]
+        for key, value in block.items():
             setattr(layer_config, key, value)
+        if block.get("block_type") == "moe":
+            # Model construction reads the count from here, so a MoE block
+            # resolves it exactly like the launch-time checks do.
+            layer_config.n_routed_experts = self.n_routed_experts_for_block(
+                block, layer_idx
+            )
         return layer_config
 
     def get_mtp_config(self) -> NemotronHConfig:
@@ -569,11 +610,28 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         mtp_config.block_configs = self.mtp_block_configs
         return mtp_config
 
+    def n_routed_experts_for_block(self, block: dict[str, Any], layer_idx: int) -> int:
+        """A block key overrides the top-level count; null or missing falls back to it."""
+        count = block.get("n_routed_experts")
+        if count is None:
+            count = self._declared_n_routed_experts
+        if count is None:
+            block_list = (
+                "mtp_block_configs"
+                if self.block_configs is self.mtp_block_configs
+                else "block_configs"
+            )
+            raise ValueError(
+                f"MoE block {layer_idx} of {block_list} sets no n_routed_experts and "
+                "the config sets no top-level n_routed_experts"
+            )
+        return count
+
     @property
     def max_n_routed_experts(self) -> int:
         block_n_routed_experts = [
-            block["n_routed_experts"]
-            for block in self.block_configs
+            self.n_routed_experts_for_block(block, layer_idx)
+            for layer_idx, block in enumerate(self.block_configs)
             if block["block_type"] == "moe"
         ]
         max_experts = max(block_n_routed_experts)

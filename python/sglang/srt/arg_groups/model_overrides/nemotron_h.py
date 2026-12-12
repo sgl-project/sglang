@@ -59,13 +59,15 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
             quantization = model_config.quantization
         overrides["quantization"] = quantization
 
+    puzzle_layout = _puzzle_layout(model_config, hf_config, model_arch)
     uses_expert_remap = (
         cfg.enable_eplb
         or cfg.ep_num_redundant_experts > 0
         or cfg.init_expert_location != "trivial"
     )
     if uses_expert_remap:
-        _validate_expert_remap(cfg, hf_config, model_arch)
+        _validate_expert_remap(cfg, hf_config, model_arch, puzzle_layout)
+    _validate_puzzle_modes(cfg, puzzle_layout)
 
     has_w4a16_moe_layers = False
     if is_modelopt and quantization == "modelopt_mixed":
@@ -183,7 +185,29 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
-def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
+def _puzzle_layout(model_config: Any, hf_config: Any, model_arch: str) -> Any:
+    """The Puzzle layout a launch builds, direct or inside an omni wrapper.
+
+    The omni wrapper stores its language config under ``llm_config``; the
+    established ``model_config.hf_text_config`` resolution returns that inner
+    object. Only the actual Puzzle config class is accepted: a wrapper whose
+    language config is a plain NemotronHConfig has no block layout and is not
+    gated here.
+    """
+    if model_arch == "NemotronHPuzzleForCausalLM":
+        return hf_config
+    if model_arch in _OMNI_ARCHS:
+        from sglang.srt.configs.nemotron_h import NemotronHPuzzleConfig
+
+        text_config = model_config.hf_text_config
+        if isinstance(text_config, NemotronHPuzzleConfig):
+            return text_config
+    return None
+
+
+def _validate_expert_remap(
+    cfg: Any, hf_config: Any, model_arch: str, puzzle_layout: Any = None
+) -> None:
     if cfg.moe_runner_backend == "flashinfer_trtllm":
         raise ValueError(
             "flashinfer_trtllm routes inside the kernel and does not support EPLB or "
@@ -200,10 +224,12 @@ def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
             "scales on EPLB rebalance; use --moe-runner-backend "
             "flashinfer_trtllm_routed or set --moe-a2a-backend."
         )
-    if model_arch == "NemotronHPuzzleForCausalLM":
+    if puzzle_layout is None and model_arch == "NemotronHPuzzleForCausalLM":
+        puzzle_layout = hf_config
+    if puzzle_layout is not None:
         num_routed_experts = {
-            block["n_routed_experts"]
-            for block in hf_config.block_configs
+            puzzle_layout.n_routed_experts_for_block(block, layer_idx)
+            for layer_idx, block in enumerate(puzzle_layout.block_configs)
             if block["block_type"] == "moe"
         }
         if len(num_routed_experts) > 1:
@@ -212,3 +238,105 @@ def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
                 "every MoE layer, got "
                 f"{sorted(num_routed_experts)}."
             )
+        moe_intermediate_sizes = {
+            puzzle_layout.get_nemotron_h_config_for_layer(
+                layer_idx
+            ).moe_intermediate_size
+            for layer_idx, block in enumerate(puzzle_layout.block_configs)
+            if block["block_type"] == "moe"
+        }
+        if len(moe_intermediate_sizes) > 1:
+            raise ValueError(
+                "EPLB and redundant experts migrate expert weights through one "
+                "scratch buffer sized from the first layer of each rebalance "
+                "chunk, so every MoE layer must have the same "
+                "moe_intermediate_size; this Puzzle layout has "
+                f"{sorted(moe_intermediate_sizes)}. Disable --enable-eplb, "
+                "--ep-num-redundant-experts and --init-expert-location for this "
+                "checkpoint, or use a checkpoint whose MoE layers share one width."
+            )
+
+
+# The per-token expert-distribution recorder
+# (eplb/expert_distribution._DetailSinglePassGatherer) stores this many top-k
+# columns per token.
+_PER_TOKEN_RECORDER_TOP_K_COLUMNS = 8
+
+# LoRA targets that allocate the routed-expert buffers; "all" covers them.
+_ROUTED_EXPERT_LORA_TARGETS = frozenset({"gate_up_proj", "down_proj", "all"})
+
+
+def _puzzle_moe_layer_configs(hf_config: Any) -> list:
+    """The layer config each MoE block builds, in block order."""
+    return [
+        hf_config.get_nemotron_h_config_for_layer(layer_idx)
+        for layer_idx, block in enumerate(hf_config.block_configs)
+        if block["block_type"] == "moe"
+    ]
+
+
+def _lora_may_allocate_routed_experts(cfg: Any) -> bool:
+    """Whether this launch's LoRA pool can allocate per-routed-expert buffers."""
+    if cfg.enable_lora is False:
+        # check_lora_server_args ignores lora_paths when LoRA is explicitly off.
+        return False
+    if not (cfg.enable_lora or cfg.lora_paths):
+        return False
+    targets = cfg.lora_target_modules
+    if not targets:
+        # The adapters' target modules are read after this point; assume the
+        # routed experts are reachable rather than let the pool mis-size them.
+        return True
+    if isinstance(targets, str):
+        targets = {targets}
+    from sglang.srt.lora.lora_config import get_normalized_target_modules
+
+    return bool(get_normalized_target_modules(targets) & _ROUTED_EXPERT_LORA_TARGETS)
+
+
+def _validate_puzzle_modes(cfg: Any, puzzle_layout: Any) -> None:
+    """Reject launch modes the Puzzle layout's per-layer expert shapes cannot serve."""
+    if puzzle_layout is None:
+        return
+    lora = _lora_may_allocate_routed_experts(cfg)
+    return_routed = cfg.enable_return_routed_experts
+    per_token = cfg.expert_distribution_recorder_mode == "per_token"
+    if not (lora or return_routed or per_token):
+        return
+    moe_layers = _puzzle_moe_layer_configs(puzzle_layout)
+    if not moe_layers:
+        return
+
+    if lora:
+        pool_width = puzzle_layout.moe_intermediate_size
+        widths = {layer.moe_intermediate_size for layer in moe_layers}
+        if widths != {pool_width}:
+            raise ValueError(
+                "LoRA cannot size the routed-expert buffers for this Puzzle layout: "
+                "the pool sizes every layer's down-projection A from the top-level "
+                f"moe_intermediate_size ({pool_width}), but the MoE layers resolve "
+                f"{sorted(widths)}. Disable --enable-lora/--lora-paths, restrict "
+                "--lora-target-modules to attention projections (for example "
+                "qkv_proj and o_proj), or use a checkpoint whose MoE layers share "
+                "the top-level width."
+            )
+
+    top_ks = {layer.num_experts_per_tok for layer in moe_layers}
+    if return_routed and top_ks != {puzzle_layout.num_experts_per_tok}:
+        raise ValueError(
+            "--enable-return-routed-experts captures one top-k width for every layer "
+            "from the top-level num_experts_per_tok "
+            f"({puzzle_layout.num_experts_per_tok}), but this Puzzle layout's MoE layers "
+            f"select {sorted(top_ks)} experts. Disable "
+            "--enable-return-routed-experts, or set num_experts_per_tok at the top "
+            "level to the value every MoE block selects."
+        )
+
+    if per_token and max(top_ks) > _PER_TOKEN_RECORDER_TOP_K_COLUMNS:
+        raise ValueError(
+            "--expert-distribution-recorder-mode per_token stores "
+            f"{_PER_TOKEN_RECORDER_TOP_K_COLUMNS} top-k columns per token, but this "
+            f"Puzzle layout's MoE layers select up to {max(top_ks)} experts. Use "
+            "--expert-distribution-recorder-mode stat or stat_approx, or disable the "
+            "per-token recorder."
+        )
