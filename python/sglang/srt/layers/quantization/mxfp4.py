@@ -33,6 +33,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
+    dim_is_supported,
+    dtype_is_supported,
+    is_dim_conv_weight,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
@@ -302,6 +305,25 @@ def _moe_runner_config(layer: torch.nn.Module, method=None):
 def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> int:
     config = _moe_runner_config(layer, method)
     return (2 if getattr(config, "is_gated", True) else 1) * intermediate_size
+
+
+def _amx_packs_weight(weight: torch.Tensor) -> bool:
+    """The per-weight gate ``_amx_process_weight_after_loading`` applies."""
+    return is_dim_conv_weight(weight) or (
+        dim_is_supported(weight) and dtype_is_supported(weight)
+    )
+
+
+def _dequantize_moe_weights_to_bf16(layer: torch.nn.Module) -> None:
+    """Run the whole MXFP4 expert block on the native bf16 path."""
+    w13_weight = _dequant_mxfp4_to_bf16(layer.w13_weight, layer.w13_weight_scale)
+    w2_weight = _dequant_mxfp4_to_bf16(layer.w2_weight, layer.w2_weight_scale)
+    del layer.w13_weight
+    del layer.w2_weight
+    del layer.w13_weight_scale
+    del layer.w2_weight_scale
+    layer.w13_weight = Parameter(w13_weight.data, requires_grad=False)
+    layer.w2_weight = Parameter(w2_weight.data, requires_grad=False)
 
 
 class Mxfp4Config(QuantizationConfig):
@@ -660,6 +682,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         elif not _is_cpu:
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, dequant_padding_alignment
+            )
+        else:
+            # A CPU rank's slice is whole mxfp4 blocks too: gpt_oss.py cuts it that
+            # way, and FusedMoE's loader takes its CPU windows from this buffer.
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, mxfp4_block
             )
 
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
@@ -1245,28 +1273,38 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if _is_cpu and _is_cpu_amx_available:
-            _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
-            if use_intel_amx_backend(layer):
-                packed_w13_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w13_weight_scale
-                )
-                packed_w2_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w2_weight_scale
-                )
-                layer.w13_weight_scale = Parameter(
-                    packed_w13_weight_scale, requires_grad=False
-                )
-                layer.w2_weight_scale = Parameter(
-                    packed_w2_weight_scale, requires_grad=False
-                )
-                if hasattr(layer, "w13_weight_bias"):
-                    layer.w13_weight_bias = Parameter(
-                        layer.w13_weight_bias.float(), requires_grad=False
+            # The packer takes the weights in order and returns on the first one
+            # its tile rejects, so a w2 it cannot tile would leave w13 packed.
+            # Check both first and keep the whole block on one path.
+            if _amx_packs_weight(layer.w13_weight) and _amx_packs_weight(
+                layer.w2_weight
+            ):
+                _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+                if use_intel_amx_backend(layer):
+                    packed_w13_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
+                        layer.w13_weight_scale
                     )
-                if hasattr(layer, "w2_weight_bias"):
-                    layer.w2_weight_bias = Parameter(
-                        layer.w2_weight_bias.float(), requires_grad=False
+                    packed_w2_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
+                        layer.w2_weight_scale
                     )
+                    layer.w13_weight_scale = Parameter(
+                        packed_w13_weight_scale, requires_grad=False
+                    )
+                    layer.w2_weight_scale = Parameter(
+                        packed_w2_weight_scale, requires_grad=False
+                    )
+                    if hasattr(layer, "w13_weight_bias"):
+                        layer.w13_weight_bias = Parameter(
+                            layer.w13_weight_bias.float(), requires_grad=False
+                        )
+                    if hasattr(layer, "w2_weight_bias"):
+                        layer.w2_weight_bias = Parameter(
+                            layer.w2_weight_bias.float(), requires_grad=False
+                        )
+                    return
+            # F.linear needs bf16, not packed uint8: dequantize both projections.
+            layer.use_intel_amx_backend = False
+            _dequantize_moe_weights_to_bf16(layer)
             return
         elif _is_xpu:
             # sgl-kernel-xpu's W4A16 grouped GEMM consumes the checkpoint MXFP4
@@ -1334,16 +1372,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
             layer._mxfp4_backend = "deep_gemm"
         else:
-            w13_weight = _dequant_mxfp4_to_bf16(
-                layer.w13_weight, layer.w13_weight_scale
-            )
-            w2_weight = _dequant_mxfp4_to_bf16(layer.w2_weight, layer.w2_weight_scale)
-            del layer.w13_weight
-            del layer.w2_weight
-            del layer.w13_weight_scale
-            del layer.w2_weight_scale
-            layer.w13_weight = Parameter(w13_weight.data, requires_grad=False)
-            layer.w2_weight = Parameter(w2_weight.data, requires_grad=False)
+            _dequantize_moe_weights_to_bf16(layer)
         torch.cuda.empty_cache()
 
     def _process_weights_for_sm90_cutlass(self, layer):
