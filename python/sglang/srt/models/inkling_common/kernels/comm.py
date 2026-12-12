@@ -609,7 +609,7 @@ def _symm_mem_comm(group: GroupCoordinator, input: torch.Tensor, full_numel: int
     comm = group.torch_symm_mem_comm
     if comm is None or comm.disabled:
         return None
-    if not input.is_cuda or input.dtype != comm.dtype:
+    if not is_cuda() or not input.is_cuda or input.dtype != comm.dtype:
         return None
     if group.world_size not in _INKLING_AR_WORLD_SIZES:
         return None

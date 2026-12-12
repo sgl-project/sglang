@@ -21,6 +21,14 @@ from sglang.srt.models.inkling_common.util import (
 )
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.runtime_context import get_exec, get_lora, get_model
+from sglang.srt.utils import is_npu
+
+
+def _compile_if_supported(fn):
+    if is_npu():
+        return fn
+    return torch.compile(fullgraph=True)(fn)
+
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +37,8 @@ class _InklingUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """Run the sink's linearization after generic post-load processing."""
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        super().process_weights_after_loading(layer)
+        if not is_npu():
+            super().process_weights_after_loading(layer)
         layer.process_weights_after_loading()
 
 
@@ -52,7 +61,7 @@ class SharedExpertFp4Strategy(Enum):
         return self is SharedExpertFp4Strategy.FP4
 
 
-@torch.compile(fullgraph=True)
+@_compile_if_supported
 def swiglu(z_btn: torch.Tensor) -> torch.Tensor:
     # Compute SwiGLU in FP32; torch.compile fuses the casts.
     dtype = z_btn.dtype
@@ -62,7 +71,7 @@ def swiglu(z_btn: torch.Tensor) -> torch.Tensor:
     return y_btn.to(dtype)
 
 
-@torch.compile(fullgraph=True)
+@_compile_if_supported
 def swiglu_contiguous(z_btn: torch.Tensor) -> torch.Tensor:
     # Compute SwiGLU in FP32; torch.compile fuses the casts.
     dtype = z_btn.dtype
@@ -145,7 +154,7 @@ class InklingDenseMLP(LlamaMLP):
 
 
 # Compile to improve memory bandwidth for shared-expert shapes.
-@torch.compile(fullgraph=True)
+@_compile_if_supported
 def _sum_dim0(x: torch.Tensor) -> torch.Tensor:
     return x.float().sum(dim=0).to(x.dtype)
 

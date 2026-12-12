@@ -429,6 +429,8 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
         "InklingForConditionalGenerationMTP",
         *INKLING2_ARCHS,
     ):
+        if cfg.device == "npu":
+            return
         declare_resolution(
             server_args,
             "_apply_inkling_prefill_cuda_graph_default",

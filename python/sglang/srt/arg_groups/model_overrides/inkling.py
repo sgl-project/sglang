@@ -147,7 +147,18 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # supported default when the user left every attention-backend flag unset
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
-    if is_attention_backend_not_set(cfg):
+    if cfg.device == "npu":
+        # set_default_server_args() pins all three attention backends to
+        # "ascend" for generic NPU models; Inkling requires "triton" on NPU
+        # for learned relative positional bias and SWA via score_mod.
+        overrides["attention_backend"] = "triton"
+        overrides["prefill_attention_backend"] = "triton"
+        overrides["decode_attention_backend"] = "triton"
+        logger.info(
+            "Use triton as the attention backend for Inkling on NPU "
+            "(overriding generic NPU ascend default)."
+        )
+    elif is_attention_backend_not_set(cfg):
         # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
         if (
             get_platform().is_sm90

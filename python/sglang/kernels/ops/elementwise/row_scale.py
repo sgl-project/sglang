@@ -16,6 +16,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -86,7 +87,8 @@ def apply_log_scaling_tau(x: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
         return (x.float() * tau).to(x.dtype)
 
     if (
-        x.is_cuda
+        is_cuda()
+        and x.is_cuda
         and x.dtype == torch.bfloat16
         and inner % 8 == 0
         and x.data_ptr() % 16 == 0
