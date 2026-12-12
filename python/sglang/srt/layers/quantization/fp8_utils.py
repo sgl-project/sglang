@@ -1632,11 +1632,10 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
     num_tokens = input_2d.shape[0]
-    pad_rows = None
-    if backend == "cutlass" and num_tokens % 4 != 0:
-        # The CUTLASS groupwise kernel rejects some M % 4 != 0 (e.g. M = 1025).
-        pad_rows = (0, 0, 0, -num_tokens % 4)
-        input_2d = torch.nn.functional.pad(input_2d, pad_rows)
+    # The CUTLASS groupwise kernel rejects some M % 4 != 0 (e.g. M = 1025).
+    row_pad = -num_tokens % 4 if backend == "cutlass" else 0
+    if row_pad:
+        input_2d = torch.nn.functional.pad(input_2d, (0, 0, 0, row_pad))
 
     # TRTLLM uses the existing SGLang column-major scale layout.
     # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
@@ -1654,18 +1653,22 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
             f"pre-quantized input scales must be {expected}, "
             f"got {tuple(input_scale.shape)}"
         )
-        if pad_rows is not None:
-            input_scale = torch.nn.functional.pad(input_scale, pad_rows, value=1.0)
-        x_scale = (
-            input_scale.t().contiguous().t() if backend == "trtllm" else input_scale
-        )
+        if backend == "trtllm":
+            x_scale = input_scale.t().contiguous().t()
+        else:
+            # One copy, straight into the (k // block_k, m) layout CUTLASS reads.
+            x_scale = input_scale.t()
+            if row_pad:
+                x_scale = torch.nn.functional.pad(x_scale, (0, row_pad), value=1.0)
+            else:
+                x_scale = x_scale.contiguous()
     if backend == "cutlass":
         block_n, block_k = block_size
         m, k = input_2d.shape
         n = weight.shape[0]
         expected_x_scale_shape = (k // block_k, m)
         expected_weight_scale_shape = (k // block_k, n // block_n)
-        if x_scale.shape == (m, k // block_k):
+        if input_scale is None and x_scale.shape == (m, k // block_k):
             x_scale = x_scale.transpose(-1, -2).contiguous()
         if weight_scale.shape == (n // block_n, k // block_k):
             weight_scale = weight_scale.transpose(-1, -2).contiguous()

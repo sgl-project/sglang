@@ -46,6 +46,7 @@ FP8_BLOCK_SHAPES = [
     (5, 384, 896),  # K % 256 != 0: flashinfer_trtllm runs CUTLASS
     (128, 1024, 1024),
     (1025, 1024, 1024),  # m * n > 2^20 and M % 4 != 0: padded CUTLASS
+    (6, 256, 1024),  # CUTLASS pads M to 8 = K // 128: square scale tensor
 ]
 
 # (M, N, K); K must be a multiple of 256 (flashinfer trtllm mxfp8 requirement).
