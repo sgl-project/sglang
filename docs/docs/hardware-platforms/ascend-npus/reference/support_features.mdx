@@ -1664,8 +1664,14 @@ replay the active ranks' verify graph instead of forcing an eager fallback.
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-a2a-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`none`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`,<br/> `deepep`,<br/> `ascend_fuseep`(It is incompatible with eplb)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`,<br/> `deepep`,<br/> `ascend_fuseep` (incompatible with EPLB),<br/> `ascend_ops` (optional `--moe-ascend-ops-config`; incompatible with `--enable-waterfill`)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-ascend-ops-config`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Type: JSON str<br/>Keys: `prefill` (`allgather`, `alltoallv`, `fused_op`; default `alltoallv`),<br/> `decode` (`low_latency`, `fused_op`; default `low_latency`),<br/> `ll_dispatch_alg` (low-latency dispatch `comm_alg`; default `fullmesh_v1`),<br/> `ll_combine_alg` (low-latency combine `comm_alg`; default empty).<br/>Example: `'{"prefill":"fused_op","decode":"fused_op"}'`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>A2, A3, 950PR/DT Series<br/>Requires `--moe-a2a-backend ascend_ops` or `--speculative-moe-a2a-backend ascend_ops`; `fused_op` requires EP &gt;= 2, evenly partitioned experts, no fused shared experts, and a gated expert FFN.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-runner-backend`</td>
@@ -1777,6 +1783,8 @@ replay the active ranks' verify graph instead of forcing an eager fallback.
     </tr>
 </tbody>
 </table>
+
+The experimental `ascend_ops` backend is available only on Ascend NPUs. `--moe-ascend-ops-config` is optional: if you omit it, `prefill` uses `alltoallv`, `decode` uses `low_latency`, `ll_dispatch_alg` uses `fullmesh_v1`, and `ll_combine_alg` is empty. `prefill=allgather` requires TP=EP with contiguous expert placement. `fused_op` uses MegaMoE and requires EP >= 2, evenly partitioned experts, no fused shared experts, and a gated expert FFN. On arch22, `fused_op` prefill is capped at 4096 tokens per rank, and `fused_op` decode requires a positive `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` value of at most 4096.
 
 ## Mamba cache
 
