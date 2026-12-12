@@ -12,23 +12,29 @@ from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization.gptq.gptq import (
     GPTQConfig,
     GPTQLinearMethod,
     GPTQMarlinConfig,
     GPTQMarlinLinearMethod,
+    GPTQMarlinMoEMethod,
 )
 from sglang.srt.layers.quantization.marlin_utils import (
     check_marlin_supports_layer,
     verify_marlin_supports_layer,
 )
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config, MoeWNA16Method
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.quantization.utils import (
     get_dynamic_override,
     validate_quant_param_compatibility,
@@ -38,6 +44,10 @@ from sglang.srt.model_loader.weight_utils import (
     get_quant_config,
     inspect_safetensors_tensor_names,
 )
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    DeepseekV2WeightLoaderMixin,
+)
+from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
@@ -45,8 +55,16 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5MoeForCausalLM,
     Qwen3_5MoeForConditionalGeneration,
 )
-from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
-from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM, Qwen3NextModel
+from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -102,6 +120,37 @@ def _make_dummy_loader_module(
             self.pooler = None
 
     return _DummyModel()
+
+
+def _make_dummy_deepseek_moe_module(moe, num_routed_experts=2):
+    """A DeepSeek-shaped module tree whose only MoE block is ``moe``.
+
+    ``DeepseekV2WeightLoaderMixin.do_load_weights`` reads ``config``,
+    ``pp_group`` and ``num_fused_shared_experts`` off the model and walks
+    ``model.layers`` for its post-load pass.
+    """
+
+    class _DummyDeepseekModel(torch.nn.Module, DeepseekV2WeightLoaderMixin):
+        def __init__(self):
+            super().__init__()
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = moe
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([layer])
+            self.model.start_layer = 0
+            self.model.end_layer = 1
+            self.config = SimpleNamespace(
+                n_routed_experts=num_routed_experts,
+                num_hidden_layers=1,
+                tie_word_embeddings=False,
+                encoder_only=False,
+            )
+            self.pp_group = SimpleNamespace(is_last_rank=False)
+            self.quant_config = moe.quant_config
+            self.num_fused_shared_experts = moe.num_fused_shared_experts
+
+    return _DummyDeepseekModel()
 
 
 class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
@@ -838,7 +887,12 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
                 "lm_head": False,
             }
         )
-        mock_moe = SimpleNamespace(__class__=FusedMoE)
+        mock_moe = SimpleNamespace(
+            __class__=FusedMoE,
+            num_experts=1,
+            num_fused_shared_experts=0,
+            num_global_routed_experts=1,
+        )
         with patch(
             "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE", SimpleNamespace
         ):
@@ -892,6 +946,731 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
                 }
             )
         self.assertFalse(awq_cfg.uses_checkpoint_tensor_manifest)
+
+
+class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
+    """A fused MoE the checkpoint excludes via ``dynamic`` is built dense and loadable."""
+
+    def setUp(self):
+        override = get_context().override_server_args(device="cpu")
+        override.install()
+        self.addCleanup(override.restore)
+        self.enterContext(
+            get_parallel().override(
+                tp_group=None,
+                attn_tp_group=None,
+                attn_tp_rank=0,
+                tp_rank=0,
+                moe_ep_rank=0,
+                moe_tp_rank=0,
+            )
+        )
+
+    @staticmethod
+    def _moe(quant_config, prefix):
+        return FusedMoE(
+            num_experts=2,
+            hidden_size=256,
+            intermediate_size=256,
+            layer_id=0,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    @staticmethod
+    def _moe_with_fused_shared(quant_config, prefix, num_routed=2):
+        # DeepSeek-style block: 2 routed experts plus the fused shared slot.
+        return FusedMoE(
+            num_experts=num_routed + 1,
+            num_fused_shared_experts=1,
+            hidden_size=256,
+            intermediate_size=256,
+            layer_id=0,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    @staticmethod
+    def _deepseek_fused_moe_tensors(routed_kind, shared_kind, num_routed=2):
+        """DeepSeek checkpoint names for ``model.layers.0.mlp``.
+
+        The fused layer is ``mlp.experts``; the checkpoint keeps the shared
+        expert it folds into it as ``mlp.shared_experts``, and the loader remaps
+        those tensors onto expert id ``num_routed``.
+        """
+        tensors = [
+            f"model.layers.0.mlp.experts.{expert}.{proj}.{routed_kind}"
+            for expert in range(num_routed)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        ]
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            tensors.append(f"model.layers.0.mlp.shared_experts.{proj}.{shared_kind}")
+            if shared_kind == "qweight":
+                tensors.extend(
+                    f"model.layers.0.mlp.shared_experts.{proj}.{aux}"
+                    for aux in ("qzeros", "scales", "g_idx")
+                )
+        return tensors
+
+    @staticmethod
+    def _moe_wna16_gptq(dynamic):
+        return MoeWNA16Config.from_config(
+            {
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "desc_act": False,
+                "dynamic": dynamic,
+            }
+        )
+
+    def test_excluded_moe_is_built_unquantized(self):
+        dynamic = {"-:.*mtp.*": {}}
+        for name, cfg, quantized_cls in (
+            ("marlin", _make_gptq_marlin_config(dynamic=dynamic), GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq(dynamic), MoeWNA16Method),
+        ):
+            with self.subTest(config=name):
+                excluded = self._moe(cfg, "mtp.layers.0.mlp.experts")
+                self.assertIsInstance(excluded.quant_method, UnquantizedFusedMoEMethod)
+                names = {n for n, _ in excluded.named_parameters()}
+                self.assertIn("w13_weight", names)
+                self.assertNotIn("w13_qweight", names)
+                kept = self._moe(cfg, "model.layers.3.mlp.experts")
+                self.assertIsInstance(kept.quant_method, quantized_cls)
+                self.assertIn("w13_qweight", {n for n, _ in kept.named_parameters()})
+
+    def test_exclusion_is_not_mtp_specific(self):
+        cfg = _make_gptq_marlin_config(dynamic={r"-:.*\.layers\.0\..*": {}})
+        self.assertIsInstance(
+            self._moe(cfg, "model.layers.0.mlp.experts").quant_method,
+            UnquantizedFusedMoEMethod,
+        )
+        self.assertIsInstance(
+            self._moe(cfg, "model.layers.1.mlp.experts").quant_method,
+            GPTQMarlinMoEMethod,
+        )
+
+    def test_mtp_draft_loads_excluded_moe_experts(self):
+        dynamic = {"-:.*mtp.*": {}}
+        for name, cfg in (
+            ("marlin", _make_gptq_marlin_config(dynamic=dynamic)),
+            ("moe_wna16", self._moe_wna16_gptq(dynamic)),
+        ):
+            with self.subTest(config=name):
+                moe = self._moe(cfg, "mtp.layers.0.mlp.experts")
+                module = _make_dummy_loader_module(
+                    moe, prefix="model.layers.0.mlp.experts"
+                )
+                module.config.num_experts = 2
+                weights = [
+                    (
+                        f"mtp.layers.0.mlp.experts.{expert}.{proj}.weight",
+                        torch.full((256, 256), value),
+                    )
+                    for expert in range(2)
+                    for proj, value in (
+                        ("gate_proj", 1.0),
+                        ("up_proj", 2.0),
+                        ("down_proj", 3.0),
+                    )
+                ]
+                Qwen3_5ForCausalLMMTP.load_weights(module, weights)
+                params = dict(moe.named_parameters())
+                self.assertIn("w13_weight", params)
+                torch.testing.assert_close(
+                    params["w13_weight"][0, :256], torch.full((256, 256), 1.0)
+                )
+                torch.testing.assert_close(
+                    params["w13_weight"][0, 256:], torch.full((256, 256), 2.0)
+                )
+                torch.testing.assert_close(
+                    params["w2_weight"][0], torch.full((256, 256), 3.0)
+                )
+
+    @staticmethod
+    def _gate_qweight_shard():
+        # GPTQ checkpoint layout: (hidden // 8 packed int4 per int32, intermediate)
+        return torch.full((32, 256), 7, dtype=torch.int32)
+
+    def _assert_qwen3_loader_fills_qweight(self, moe, load_weights, name):
+        params = dict(moe.named_parameters())
+        self.assertIn("w13_qweight", params)
+        self.assertNotIn("w13_weight", params)
+        qweight = params["w13_qweight"]
+        qweight.zero_()
+        module = _make_dummy_loader_module(moe, prefix="model.layers.0.mlp.experts")
+        module.config.num_experts = 2
+        with get_parallel().override(tp_group=SimpleNamespace(device=qweight.device)):
+            load_weights(module, [(name, self._gate_qweight_shard())])
+        self.assertTrue(bool((qweight != 0).any()))
+
+    def test_dynamic_rule_matching_only_the_bare_experts_prefix_keeps_them_quantized(
+        self,
+    ):
+        dynamic = {r"-:^(?!.*\.experts\.).*": {}}
+        for name, cfg, quantized_cls in (
+            ("marlin", _make_gptq_marlin_config(dynamic=dynamic), GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq(dynamic), MoeWNA16Method),
+        ):
+            with self.subTest(config=name):
+                moe = self._moe(cfg, "model.layers.0.mlp.experts")
+                self.assertIsInstance(moe.quant_method, quantized_cls)
+                self._assert_qwen3_loader_fills_qweight(
+                    moe,
+                    Qwen3NextForCausalLM.load_weights,
+                    "model.layers.0.mlp.experts.0.gate_proj.qweight",
+                )
+
+    def test_dynamic_rule_excluding_expert_projections_builds_dense_experts(self):
+        dynamic = {r"-:.*\.experts\..*": {}}
+        for name, cfg in (
+            ("marlin", _make_gptq_marlin_config(dynamic=dynamic)),
+            ("moe_wna16", self._moe_wna16_gptq(dynamic)),
+        ):
+            with self.subTest(config=name):
+                moe = self._moe(cfg, "model.layers.0.mlp.experts")
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+
+    @staticmethod
+    def _qwen3_next_config():
+        config = Qwen3NextConfig(
+            vocab_size=256,
+            hidden_size=256,
+            intermediate_size=256,
+            moe_intermediate_size=256,
+            shared_expert_intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            num_experts=2,
+            num_experts_per_tok=1,
+        )
+        config.full_attention_interval = 1
+        return config
+
+    def test_qwen3_next_draft_follows_the_mtp_checkpoint_prefix(self):
+        self.enterContext(
+            get_parallel().override(pp_group=SimpleNamespace(is_last_rank=False))
+        )
+        self.enterContext(
+            patch(
+                "sglang.srt.models.qwen3_next.get_rope",
+                return_value=torch.nn.Identity(),
+            )
+        )
+        dynamic = {r"-:model\.layers\.0\..*": {}}
+        self.enterContext(
+            patch(
+                "sglang.srt.layers.quantization.marlin_utils.get_device_capability",
+                return_value=(8, 0),
+            )
+        )
+        self.enterContext(
+            patch("sglang.srt.layers.quantization.marlin_utils._is_cuda", True)
+        )
+        for name, cfg in (("marlin", _make_gptq_marlin_config(dynamic=dynamic)),):
+            with self.subTest(config=name):
+                target = Qwen3NextModel(self._qwen3_next_config(), cfg, prefix="model")
+                self.assertIsInstance(
+                    target.layers[0].mlp.experts.quant_method,
+                    UnquantizedFusedMoEMethod,
+                )
+                draft = Qwen3NextForCausalLMMTP(self._qwen3_next_config(), cfg)
+                names = {n for n, _ in draft.named_parameters()}
+                self.assertTrue(any("experts.w13_qweight" in n for n in names))
+                self.assertTrue(any("qkv_proj.qweight" in n for n in names))
+                self.assertTrue(
+                    any("shared_expert.gate_up_proj.qweight" in n for n in names)
+                )
+                qweight = dict(draft.named_parameters())[
+                    next(n for n in names if "experts.w13_qweight" in n)
+                ]
+                qweight.zero_()
+                with get_parallel().override(
+                    tp_group=SimpleNamespace(device=qweight.device)
+                ):
+                    Qwen3NextForCausalLMMTP.load_weights(
+                        draft,
+                        [
+                            (
+                                "mtp.layers.0.mlp.experts.0.gate_proj.qweight",
+                                self._gate_qweight_shard(),
+                            )
+                        ],
+                    )
+                self.assertTrue(bool((qweight != 0).any()))
+
+    def test_experts_with_mixed_precision_in_the_checkpoint_are_rejected(self):
+        prefix = "model.layers.0.mlp.experts"
+        tensors = [
+            f"{prefix}.{e}.{p}.{kind}"
+            for e, kind in ((0, "qweight"), (1, "weight"))
+            for p in ("gate_proj", "up_proj", "down_proj")
+        ]
+        for name, cfg in (
+            ("marlin", _make_gptq_marlin_config()),
+            ("moe_wna16", self._moe_wna16_gptq({})),
+        ):
+            with self.subTest(config=name):
+                cfg.set_checkpoint_tensor_names(tensors)
+                with self.assertRaisesRegex(ValueError, "mixed dense and quantized"):
+                    self._moe(cfg, prefix)
+
+    def test_exclusion_cannot_make_a_tensor_the_checkpoint_lacks_dense(self):
+        prefix = "model.layers.0.mlp.experts"
+        per_expert = [
+            f"{prefix}.{e}.{p}.qweight"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        ]
+        stacked = [f"{prefix}.gate_up_proj.qweight", f"{prefix}.down_proj.qweight"]
+        for layout, tensors, rule in (
+            ("per_expert", per_expert, r"-:.*experts\.(gate_up|down)_proj.*"),
+            ("stacked", stacked, r"-:.*experts\.\d+\..*"),
+        ):
+            for name, make_cfg in (
+                ("marlin", _make_gptq_marlin_config),
+                ("moe_wna16", self._moe_wna16_gptq),
+            ):
+                with self.subTest(config=name, layout=layout):
+                    cfg = make_cfg({rule: {}})
+                    cfg.set_checkpoint_tensor_names(tensors)
+                    self.assertIsInstance(
+                        self._moe(cfg, prefix).quant_method,
+                        (GPTQMarlinMoEMethod, MoeWNA16Method),
+                    )
+
+    def test_stacked_expert_tensors_decide_the_layout(self):
+        prefix = "model.layers.0.mlp.experts"
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", lambda: self._moe_wna16_gptq({})),
+        ):
+            for kind, expected in (
+                ("weight", UnquantizedFusedMoEMethod),
+                ("qweight", (GPTQMarlinMoEMethod, MoeWNA16Method)),
+            ):
+                with self.subTest(config=name, stacked=kind):
+                    cfg = make_cfg()
+                    cfg.set_checkpoint_tensor_names(
+                        [f"{prefix}.gate_up_proj.{kind}", f"{prefix}.down_proj.{kind}"]
+                    )
+                    self.assertIsInstance(self._moe(cfg, prefix).quant_method, expected)
+
+    def test_qwen3_5_mtp_loads_suffixless_stacked_experts_as_dense(self):
+        """Suffixless stacked MTP expert tensors load into dense parameters."""
+        prefix = "mtp.layers.0.mlp.experts"
+        tensors = [f"{prefix}.gate_up_proj", f"{prefix}.down_proj"]
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({"-:.*mtp.*": {}})
+                cfg.set_checkpoint_tensor_names(tensors)
+                moe = self._moe(cfg, prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                module = _make_dummy_loader_module(
+                    moe, prefix="model.layers.0.mlp.experts"
+                )
+                module.config.num_experts = 2
+                Qwen3_5ForCausalLMMTP.load_weights(
+                    module,
+                    [
+                        (f"{prefix}.gate_up_proj", torch.full((2, 512, 256), 1.0)),
+                        (f"{prefix}.down_proj", torch.full((2, 256, 256), 3.0)),
+                    ],
+                )
+                params = dict(moe.named_parameters())
+                torch.testing.assert_close(
+                    params["w13_weight"], torch.full((2, 512, 256), 1.0)
+                )
+                torch.testing.assert_close(
+                    params["w2_weight"], torch.full((2, 256, 256), 3.0)
+                )
+
+    def test_manifest_layout_wins_over_an_exclusion_matching_only_the_runtime_alias(
+        self,
+    ):
+        """A rule matching only the runtime alias keeps manifest-quantized experts quantized."""
+        tensors = [
+            f"model.layers.0.mlp.experts.{e}.{p}.qweight"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        ]
+        for name, make_cfg, quantized_cls in (
+            ("marlin", _make_gptq_marlin_config, GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq, MoeWNA16Method),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({r"-:.*language_model.*": {}})
+                cfg.set_checkpoint_tensor_names(tensors)
+                moe = self._moe(cfg, "model.language_model.layers.0.mlp.experts")
+                self.assertIsInstance(moe.quant_method, quantized_cls)
+                self._assert_qwen3_loader_fills_qweight(
+                    moe,
+                    Qwen3NextForCausalLM.load_weights,
+                    "model.layers.0.mlp.experts.0.gate_proj.qweight",
+                )
+
+    def test_moe_wna16_awq_moe_does_not_run_the_gptq_probe(self):
+        """An AWQ config has no GPTQ config, so the GPTQ MoE probe is never reached.
+
+        AWQ exclusions go through ``is_layer_skipped_quant``; a GPTQ probe here
+        would decide an AWQ MoE's layout from GPTQ dynamic rules and manifest
+        that an AWQ checkpoint never declares.
+        """
+        with patch(
+            "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
+            return_value=(8, 0),
+        ):
+            cfg = MoeWNA16Config.from_config(
+                {
+                    "quant_method": "awq",
+                    "bits": 4,
+                    "group_size": 128,
+                    "zero_point": True,
+                    "modules_to_not_convert": ["visual"],
+                }
+            )
+        with patch(
+            "sglang.srt.layers.quantization.gptq.gptq._GPTQCheckpointMixin.is_fused_moe_unquantized",
+            side_effect=AssertionError,
+        ):
+            moe = self._moe(cfg, "model.layers.3.mlp.experts")
+        self.assertIsInstance(moe.quant_method, MoeWNA16Method)
+
+    def test_fused_shared_expert_packed_with_dense_routed_experts_is_rejected(self):
+        """A packed shared expert has no slot in a dense fused layer.
+
+        The routed ids are dense, so the layer would allocate ``w13_weight`` and
+        the loader would find no ``w13_qweight`` for the shared expert's packed
+        weights and skip them. Refuse before ``create_weights`` instead.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        tensors = self._deepseek_fused_moe_tensors("weight", "qweight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensors)
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(cfg, prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "mlp.shared_experts.gate_proj.qweight' in the checkpoint", message
+                )
+                self.assertIn("every routed expert is dense", message)
+                self.assertIn("mlp.experts.0.gate_proj", message)
+
+    def test_bin_checkpoint_shared_expert_kept_packed_is_rejected(self):
+        """Without a manifest the dynamic config is the checkpoint's evidence.
+
+        A ``.bin`` GPTQ checkpoint publishes no tensor names, so a rule that
+        excludes every routed expert projection and no shared-expert one leaves
+        the shared expert packed.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        dynamic = {r"-:.*\.experts\.\d+\.": {}}
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(make_cfg(dynamic), prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "no exclusion in the checkpoint's dynamic config covers the "
+                    "shared expert at 'model.layers.0.mlp.shared_experts' / "
+                    "'model.layers.0.mlp.shared_expert'",
+                    message,
+                )
+                self.assertIn("every routed expert is dense", message)
+
+    def test_fused_shared_expert_dense_with_packed_routed_experts_is_rejected(self):
+        """The reverse mixture: a dense shared expert in a quantized fused layer."""
+        prefix = "model.layers.0.mlp.experts"
+        tensors = self._deepseek_fused_moe_tensors("qweight", "weight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensors)
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(cfg, prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "mlp.shared_experts.gate_proj.weight' in the checkpoint", message
+                )
+                self.assertIn("routed experts are quantized", message)
+
+    def test_fused_shared_expert_dense_with_dense_routed_experts_loads(self):
+        """The control: an all-dense fused layer still loads its shared expert.
+
+        ``mlp.shared_experts.*`` is remapped onto expert id ``num_routed``, so
+        the shared expert must land in that slot's dense parameters.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        dense_tensors = self._deepseek_fused_moe_tensors("weight", "weight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="manifest"):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(dense_tensors)
+                moe = self._moe_with_fused_shared(cfg, prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                self._assert_dense_shared_expert_loads(moe)
+        # No manifest: the checkpoint's dynamic config excludes both sides.
+        dynamic = {r"-:.*\.experts\.\d+\.": {}, r"-:.*\.shared_experts\.": {}}
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="dynamic"):
+                moe = self._moe_with_fused_shared(make_cfg(dynamic), prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                self._assert_dense_shared_expert_loads(moe)
+
+    def _assert_dense_shared_expert_loads(
+        self, moe, shared="model.layers.0.mlp.shared_experts"
+    ):
+        params = dict(moe.named_parameters())
+        self.assertIn("w13_weight", params)
+        self.assertNotIn("w13_qweight", params)
+        self.assertEqual(params["w13_weight"].shape[0], 3)
+        params["w13_weight"].zero_()
+        params["w2_weight"].zero_()
+        module = _make_dummy_deepseek_moe_module(moe, num_routed_experts=2)
+        DeepseekV2ForCausalLM.load_weights(
+            module,
+            [
+                (f"{shared}.gate_proj.weight", torch.full((256, 256), 1.0)),
+                (f"{shared}.up_proj.weight", torch.full((256, 256), 2.0)),
+                (f"{shared}.down_proj.weight", torch.full((256, 256), 3.0)),
+            ],
+        )
+        # Expert id 2 is the fused shared slot of this block.
+        torch.testing.assert_close(
+            params["w13_weight"][2, :256], torch.full((256, 256), 1.0)
+        )
+        torch.testing.assert_close(
+            params["w13_weight"][2, 256:], torch.full((256, 256), 2.0)
+        )
+        torch.testing.assert_close(params["w2_weight"][2], torch.full((256, 256), 3.0))
+
+    def test_fused_shared_expert_precision_matrix(self):
+        """All four shared x routed precision combinations, by constructor outcome.
+
+        A fused layer allocates one precision for every slot, so only the two
+        uniform combinations may build: dense/dense as ``UnquantizedFusedMoEMethod``
+        and packed/packed as the quantized method. Each mixed combination must be
+        refused before ``create_weights``, naming the tensor that has no slot.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        shared = "model.layers.0.mlp.shared_experts"
+        dense_routed_rule = r"-:.*\.experts\.\d+\."
+        dense_shared_rule = r"-:.*\.shared_experts\."
+        # The packed shared fixture must carry a real packed body, not just a name.
+        packed_shared_tensors = self._deepseek_fused_moe_tensors("weight", "qweight")
+        for suffix in ("gate_proj.qweight", "up_proj.qweight", "gate_proj.scales"):
+            self.assertIn(f"{shared}.{suffix}", packed_shared_tensors)
+        cases = (
+            # routed_kind, shared_kind, expected outcome
+            ("weight", "weight", "dense"),
+            ("qweight", "qweight", "quantized"),
+            ("weight", "qweight", "packed_shared"),
+            ("qweight", "weight", "dense_shared"),
+        )
+        for name, make_cfg, quantized_cls in (
+            ("marlin", _make_gptq_marlin_config, GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq, MoeWNA16Method),
+        ):
+            for routed_kind, shared_kind, expected in cases:
+                # The same kinds drive both evidence modes: tensor names in a
+                # manifest, exclusion rules in the checkpoint's dynamic config.
+                rules = []
+                if routed_kind == "weight":
+                    rules.append(dense_routed_rule)
+                if shared_kind == "weight":
+                    rules.append(dense_shared_rule)
+                for evidence in ("manifest", "dynamic"):
+                    with self.subTest(
+                        config=name,
+                        routed=routed_kind,
+                        shared=shared_kind,
+                        evidence=evidence,
+                    ):
+                        cfg = make_cfg({rule: {} for rule in rules})
+                        if evidence == "manifest":
+                            cfg.set_checkpoint_tensor_names(
+                                self._deepseek_fused_moe_tensors(
+                                    routed_kind, shared_kind
+                                )
+                            )
+                        if expected in ("dense", "quantized"):
+                            moe = self._moe_with_fused_shared(cfg, prefix)
+                            params = {n for n, _ in moe.named_parameters()}
+                            if expected == "dense":
+                                self.assertIsInstance(
+                                    moe.quant_method, UnquantizedFusedMoEMethod
+                                )
+                                self.assertIn("w13_weight", params)
+                                self.assertNotIn("w13_qweight", params)
+                            else:
+                                self.assertIsInstance(moe.quant_method, quantized_cls)
+                                self.assertIn("w13_qweight", params)
+                                self.assertNotIn("w13_weight", params)
+                            continue
+                        with self.assertRaises(ValueError) as caught:
+                            self._moe_with_fused_shared(cfg, prefix)
+                        message = str(caught.exception)
+                        self.assertIn(f"MoE '{prefix}' fuses 1 shared expert", message)
+                        if expected == "packed_shared":
+                            self.assertIn("every routed expert is dense", message)
+                            self.assertIn(f"{prefix}.0.gate_proj", message)
+                            if evidence == "manifest":
+                                self.assertIn(
+                                    f"'{shared}.gate_proj.qweight' in the checkpoint",
+                                    message,
+                                )
+                            self.assertIn("--disable-shared-experts-fusion", message)
+                            self.assertNotIn(
+                                "Exclude the shared expert in the checkpoint's "
+                                "dynamic config",
+                                message,
+                            )
+                            if evidence == "dynamic":
+                                self.assertIn("inferred", message)
+                                self.assertIn("pre-fused", message)
+                                self.assertIn("loose shared", message)
+                                self.assertIn("manifest-backed checkpoint", message)
+                        else:
+                            self.assertIn("routed experts are quantized", message)
+                            self.assertIn(f"{prefix}.0.gate_proj", message)
+                            if evidence == "manifest":
+                                self.assertIn(
+                                    f"'{shared}.gate_proj.weight' in the checkpoint",
+                                    message,
+                                )
+                            else:
+                                self.assertIn(
+                                    f"'{shared}.gate_proj' is excluded in the "
+                                    "checkpoint's dynamic config",
+                                    message,
+                                )
+
+    def test_shared_expert_projections_must_agree_on_precision(self):
+        """A partially dense/packed shared expert is refused before allocation."""
+        prefix = "model.layers.0.mlp.experts"
+        shared = "model.layers.0.mlp.shared_experts"
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            for routed_kind in ("weight", "qweight"):
+                with self.subTest(config=name, routed=routed_kind):
+                    tensors = self._deepseek_fused_moe_tensors(routed_kind, "qweight")
+                    tensors.remove(f"{shared}.up_proj.qweight")
+                    tensors.append(f"{shared}.up_proj.weight")
+                    cfg = make_cfg({})
+                    cfg.set_checkpoint_tensor_names(tensors)
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "mixed dense and quantized tensors for the shared expert",
+                    ):
+                        self._moe_with_fused_shared(cfg, prefix)
+
+    def test_prefused_dense_slot_needs_manifest_to_distinguish_layout(self):
+        """Without a manifest, dynamic inference cannot prove a pre-fused slot is dense."""
+        prefix = "model.layers.0.mlp.experts"
+        pre_fused = f"{prefix}.2"
+        tensor_names = [
+            name.replace(".shared_experts.", ".experts.2.")
+            for name in self._deepseek_fused_moe_tensors("weight", "weight")
+        ]
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="manifest"):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensor_names)
+                moe = self._moe_with_fused_shared(cfg, prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                self._assert_dense_shared_expert_loads(moe, shared=pre_fused)
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="dynamic_no_manifest"):
+                cfg = make_cfg({r"-:.*\.experts\.\d+\.": {}})
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(cfg, prefix)
+                message = str(caught.exception)
+                self.assertIn("inferred", message)
+                self.assertIn("pre-fused", message)
+                self.assertIn("manifest-backed checkpoint", message)
+                self.assertIn("--disable-shared-experts-fusion", message)
+                self.assertIn("loose shared", message)
+
+    def test_per_rank_shared_slots_are_not_probed_as_routed_experts(self):
+        """Probe only the checkpoint's routed experts when ranks own shared slots.
+
+        A DeepEP-family backend gives every rank its own fused shared-expert
+        slot, so ``num_experts`` is ``n_routed + num_fused_shared_experts * ep``
+        while the checkpoint holds only ``n_routed`` routed experts. Probing the
+        slot ids reports them quantized (no tensor or rule names them), which
+        turns a fully excluded MoE into a mixed-precision ValueError at startup.
+        """
+        parallel = dict(
+            tp_size=2,
+            attn_tp_size=2,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            moe_ep_size=2,
+            moe_dp_size=1,
+            moe_tp_size=1,
+        )
+        dynamic = {r"-:.*\.experts\.[01]\.": {}, r"-:.*\.shared_experts\.": {}}
+        # The DeepEP dispatcher itself needs a GPU, so pin only the layout
+        # predicate that decides whether a rank owns its shared slot.
+        with (
+            get_parallel().override(**parallel),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.has_per_rank_fused_shared_slots",
+                return_value=True,
+            ),
+        ):
+            for name, cfg in (
+                ("marlin", _make_gptq_marlin_config(dynamic=dynamic)),
+                ("moe_wna16", self._moe_wna16_gptq(dynamic)),
+            ):
+                with self.subTest(config=name):
+                    moe = FusedMoE(
+                        # Two routed experts plus one shared slot on each of two ranks.
+                        num_experts=4,
+                        num_fused_shared_experts=1,
+                        top_k=2,
+                        hidden_size=256,
+                        intermediate_size=256,
+                        layer_id=0,
+                        quant_config=cfg,
+                        prefix="model.layers.0.mlp.experts",
+                    )
+                    self.assertEqual(moe.num_global_routed_experts, 2)
+                    self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
 
 
 if __name__ == "__main__":

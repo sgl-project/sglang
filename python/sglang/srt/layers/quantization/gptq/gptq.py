@@ -53,6 +53,14 @@ def check_marlin_format(hf_quant_cfg: Dict[str, Any]) -> bool:
     )
 
 
+# A fused MoE's own prefix is ``<block>.experts``; the checkpoint keeps the
+# shared expert it folds into that layer under the same block, as
+# ``shared_experts`` (DeepSeek-family, GLM, MiniCPM, Bailing, Inkling) or
+# ``shared_expert`` (Qwen MoE), and the model's loader remaps either onto the
+# layer's extra slot. Probing only the routed ids therefore never sees it.
+_FUSED_SHARED_EXPERT_MODULES = ("shared_experts", "shared_expert")
+
+
 def _canonicalize_gptq_module_prefix(name: str) -> str:
     """Normalize checkpoint and runtime wrapper prefixes without conflating MTP."""
     name = name.lstrip(".").replace(".self_attn.", ".")
@@ -99,6 +107,9 @@ class _CheckpointTensorManifest:
                 weight_modules.add(name.removesuffix(".weight"))
             elif name.endswith(".qweight"):
                 qweight_modules.add(name.removesuffix(".qweight"))
+            elif name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+                # Qwen3.5 stores stacked experts as bare parameters, no ``.weight``.
+                weight_modules.add(name)
         return cls(weight_modules, qweight_modules)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _CheckpointTensorManifest:
@@ -202,6 +213,169 @@ class _GPTQCheckpointMixin:
         return get_dynamic_override(
             self, layer_name=prefix
         ) is False or self.is_checkpoint_module_unquantized(prefix)
+
+    def _expert_module_state(self, name: str, *, stacked: bool) -> Optional[str]:
+        # With a manifest the checkpoint decides; None means it lacks this name.
+        manifest = getattr(self, "_checkpoint_tensor_manifest", None)
+        if manifest is not None:
+            return manifest.classify_module(name)
+        if get_dynamic_override(self, layer_name=name) is False:
+            return "dense"
+        return None if stacked else "quantized"
+
+    def _fused_shared_expert_states(self, prefix: str) -> Dict[str, Dict[str, str]]:
+        """Checkpoint storage of the shared expert a fused MoE ``prefix`` folds in.
+
+        ``prefix`` is the layer's own name (``<block>.experts``); the checkpoint
+        keeps its shared expert as ``<block>.shared_experts`` or
+        ``<block>.shared_expert``, one module per checkpoint. Returns
+        ``{module: {projection: state}}`` for the names the evidence covers: a
+        manifest lists the tensors the checkpoint carries, and without one a
+        projection no exclusion names stays quantized, the same rule the routed
+        ids follow.
+        """
+        block = prefix.rsplit(".", 1)[0] if "." in prefix else ""
+        modules: Dict[str, Dict[str, str]] = {}
+        for module in _FUSED_SHARED_EXPERT_MODULES:
+            name = f"{block}.{module}" if block else module
+            per_proj: Dict[str, str] = {}
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                state = self._expert_module_state(f"{name}.{proj}", stacked=False)
+                if state is not None:
+                    per_proj[proj] = state
+            if per_proj:
+                modules[name] = per_proj
+        return modules
+
+    def _check_fused_shared_expert_layout(
+        self, prefix: str, num_fused_shared_experts: int, routed_states: Dict[str, str]
+    ) -> None:
+        """Refuse a fused layer whose shared expert the checkpoint stores apart.
+
+        The fused layer allocates ``w13_qweight``/``w2_qweight`` or the dense
+        ``w13_weight``/``w2_weight`` for every slot, so a shared expert kept at
+        the other precision has no parameter to land in and the loader skips it.
+        """
+        if not routed_states:
+            return
+        shared = self._fused_shared_expert_states(prefix)
+        if not shared:
+            return
+        for module, per_proj in shared.items():
+            dense_projs = [p for p, s in per_proj.items() if s == "dense"]
+            if dense_projs and len(dense_projs) != len(per_proj):
+                packed = next(p for p, s in per_proj.items() if s != "dense")
+                raise ValueError(
+                    f"Detected mixed dense and quantized tensors for the shared "
+                    f"expert fused into MoE '{prefix}' (dense: "
+                    f"'{module}.{dense_projs[0]}', quantized: "
+                    f"'{module}.{packed}'). All projections of a shared expert "
+                    "must share the same precision."
+                )
+        # One checkpoint names the shared expert once; a module every projection
+        # of which is excluded is the one it carries.
+        shared_dense_modules = [
+            m
+            for m, per_proj in shared.items()
+            if all(s == "dense" for s in per_proj.values())
+        ]
+        routed_dense = [n for n, s in routed_states.items() if s == "dense"]
+        routed_packed = [n for n, s in routed_states.items() if s != "dense"]
+        # The four combinations, spelled out: a fused layer holds one precision
+        # for every slot, so only the two uniform ones may build.
+        if shared_dense_modules and not routed_packed:
+            return  # every slot dense
+        if not shared_dense_modules and routed_packed:
+            return  # every slot packed
+        manifest = getattr(self, "_checkpoint_tensor_manifest", None)
+        if not routed_packed:
+            # Shared expert packed, routed experts dense.
+            if manifest is not None:
+                module = next(iter(shared))
+                proj = next(iter(shared[module]))
+                shared_side = f"'{module}.{proj}.qweight' in the checkpoint"
+                storage = "the checkpoint keeps that shared expert packed"
+                layout_limit = ""
+            else:
+                names = " / ".join(f"'{m}'" for m in shared)
+                shared_side = (
+                    "inferred from the checkpoint's dynamic config: no exclusion "
+                    "in the checkpoint's dynamic config covers the shared "
+                    f"expert at {names}"
+                )
+                storage = "a loose shared expert is inferred to be packed"
+                layout_limit = (
+                    " If a dense shared expert is instead already pre-fused under "
+                    "`experts.<n_routed>`, the absence of a tensor manifest makes "
+                    "that indistinguishable from the loose packed case; use a "
+                    "manifest-backed checkpoint for that layout."
+                )
+            raise ValueError(
+                f"Fused MoE '{prefix}' fuses {num_fused_shared_experts} shared "
+                f"expert(s) into its expert slots, but {storage} ({shared_side}) "
+                f"while every routed expert is dense ('{routed_dense[0]}'). A fused "
+                "layer allocates one precision for all of its slots. Use a checkpoint "
+                "with matching shared/routed storage precision, or pass "
+                "--disable-shared-experts-fusion for a loose shared expert at its "
+                "own precision."
+                f"{layout_limit}"
+            )
+        module = shared_dense_modules[0]
+        proj = next(iter(shared[module]))
+        shared_side = (
+            f"'{module}.{proj}.weight' in the checkpoint"
+            if manifest is not None
+            else f"'{module}.{proj}' is excluded in the checkpoint's dynamic config"
+        )
+        raise ValueError(
+            f"Fused MoE '{prefix}' fuses {num_fused_shared_experts} shared expert(s) "
+            f"into its expert slots, but the checkpoint keeps that shared expert "
+            f"dense ({shared_side}) while its routed experts are quantized "
+            f"('{routed_packed[0]}'). A fused layer allocates one precision for "
+            "all of its slots: built quantized it never loads the shared expert's "
+            "dense weights, and built dense it needs dense weights for the packed "
+            "routed experts. Quantize the shared expert in the checkpoint as well, "
+            "or pass --disable-shared-experts-fusion so it loads as a standalone "
+            "dense module."
+        )
+
+    def is_fused_moe_unquantized(
+        self,
+        prefix: str,
+        num_experts: int = 1,
+        num_fused_shared_experts: int = 0,
+    ) -> bool:
+        # Exclusion rules and manifests name each expert's projections
+        # (``<prefix>.<id>.gate_proj``) or the stacked tensors
+        # (``<prefix>.gate_up_proj``), never the bare fused prefix: a rule such as
+        # ``-:^(?!.*\.experts\.).*`` matches the prefix while keeping those quantized.
+        states = {}
+        for expert_id in range(num_experts):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                name = f"{prefix}.{expert_id}.{proj}"
+                state = self._expert_module_state(name, stacked=False)
+                if state is not None:
+                    states[name] = state
+        for proj in ("gate_up_proj", "down_proj"):
+            name = f"{prefix}.{proj}"
+            state = self._expert_module_state(name, stacked=True)
+            if state is not None:
+                states[name] = state
+        dense = [name for name, state in states.items() if state == "dense"]
+        if dense and len(dense) != len(states):
+            quantized = next(n for n, state in states.items() if state != "dense")
+            raise ValueError(
+                f"Detected mixed dense and quantized tensors for fused MoE "
+                f"'{prefix}' (dense: '{dense[0]}', quantized: '{quantized}'). "
+                "All experts of a fused MoE must share the same precision."
+            )
+        if num_fused_shared_experts:
+            # Runs before ``create_weights``: the layout decides the parameter
+            # names, and the loader only skips a slot whose name it cannot find.
+            self._check_fused_shared_expert_layout(
+                prefix, num_fused_shared_experts, states
+            )
+        return bool(dense)
 
     def _resolve_unquantized_linear_method(
         self, layer: torch.nn.Module, prefix: str
@@ -665,6 +839,20 @@ class GPTQMarlinConfig(_GPTQCheckpointMixin, QuantizationConfig):
         )
 
         if isinstance(layer, FusedMoE):
+            # The layer's own global routed count: with per-rank fused shared
+            # slots, num_experts also holds one shared slot per rank.
+            if self.is_fused_moe_unquantized(
+                prefix,
+                layer.num_global_routed_experts,
+                layer.num_fused_shared_experts,
+            ):
+                from sglang.srt.layers.quantization.unquant import (
+                    UnquantizedFusedMoEMethod,
+                )
+
+                return UnquantizedFusedMoEMethod(
+                    layer.use_flashinfer_trtllm_moe, layer.use_deep_gemm
+                )
             return GPTQMarlinMoEMethod(self)
         handled, unquant_method = self._resolve_unquantized_linear_method(layer, prefix)
         if handled:
