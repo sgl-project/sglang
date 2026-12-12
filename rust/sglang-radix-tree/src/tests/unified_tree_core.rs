@@ -1532,6 +1532,32 @@ fn unevict_panics_on_a_node_that_still_has_its_value() {
     );
 }
 
+#[test]
+fn lookups_read_a_key_borrowed_from_a_larger_buffer() {
+    let mut tc = core();
+    matched_chain(&mut tc);
+    // A lookup key need not be an owned Vec: this one is a window of a buffer
+    // that the caller keeps.
+    let buffer = [7i64, 1, 2, 3, 9];
+    let borrowed = <Vec<i64> as ChildKeyType>::query_key(&buffer[1..4], &[]);
+    let owned = vec![1i64, 2, 3];
+    let namespace = KeyNamespaceRef::new(None, None);
+
+    assert_eq!(
+        tc.match_full_device_prefix(&borrowed, namespace),
+        tc.match_full_device_prefix(&owned, namespace)
+    );
+    let from_borrowed = tc
+        .match_prefix(&MatchPrefixParams {
+            key: &borrowed,
+            namespace,
+        })
+        .last_visited_node_id;
+    let from_owned = tc.match_prefix(&match_params(&owned)).last_visited_node_id;
+    assert!(from_borrowed.is_some());
+    assert_eq!(from_borrowed, from_owned);
+}
+
 fn match_params(key: &Vec<i64>) -> MatchPrefixParams<'_, Vec<i64>> {
     MatchPrefixParams {
         key,

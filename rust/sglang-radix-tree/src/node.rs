@@ -964,6 +964,10 @@ pub trait ChildKeyType:
     /// through, so the unigram key never copies.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self>;
 
+    /// The key's atoms over borrowed raw token ids, for lookups that only read
+    /// the key: the unigram view borrows, bigram atoms materialize.
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [Self::Atom]>;
+
     fn key_with_media<'a>(
         token_ids: Cow<'a, Vec<i64>>,
         boundaries: &[(usize, [u8; 32])],
@@ -980,15 +984,20 @@ pub trait ChildKeyType:
         Self::key_with_media(Cow::Owned(tokens.to_vec()), boundaries).into_owned()
     }
 
-    /// a lookup view; ordinary keys retain their existing conversion path
+    /// a lookup view over borrowed raw token ids; ordinary keys read their atoms
+    /// in place (the unigram view borrows, bigram atoms materialize)
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
         Self: 'a,
     {
-        Self::key_with_media(Cow::Borrowed(token_ids), boundaries)
+        assert!(
+            boundaries.is_empty(),
+            "this tree does not accept media identities"
+        );
+        AtomsQuery(Self::atoms_from(token_ids))
     }
 
     /// raw tokens and full identities in one radix atom, including both bigram endpoints
@@ -1025,28 +1034,12 @@ pub trait ChildKeyType:
 
     /// The single page starting at `start`, zero-copy.
     fn page_at(&self, start: usize, page_size: usize) -> &[Self::Atom] {
-        let end = start + page_size;
-        let atom_len = self.atom_len();
-        assert!(
-            end <= atom_len,
-            "page_at: page [{start}, {end}) reaches beyond the key length {atom_len}"
-        );
-        &self.as_ref()[start..end]
+        atoms_page_at(self.as_ref(), start, page_size)
     }
 
     /// Page-quantized common-prefix length of the tail from `start` with `other`.
     fn match_len(&self, start: usize, other: &Self, page_size: usize) -> usize {
-        let atom_len = self.atom_len();
-        assert!(
-            start <= atom_len,
-            "match_len: start {start} beyond the key length {atom_len}"
-        );
-        let common = self.as_ref()[start..]
-            .iter()
-            .zip(other.as_ref())
-            .take_while(|(a, b)| a == b)
-            .count();
-        common / page_size * page_size
+        atoms_match_len(self.as_ref(), start, other.as_ref(), page_size)
     }
 
     /// The owned suffix from `start`; empty when `start` equals the length.
@@ -1076,6 +1069,37 @@ pub trait ChildKeyType:
         let (head, tail) = self.as_ref().split_at(split_idx);
         (head.to_vec().into(), tail.to_vec().into())
     }
+}
+
+/// The single page of `atoms` starting at `start`, zero-copy.
+pub(crate) fn atoms_page_at<A>(atoms: &[A], start: usize, page_size: usize) -> &[A] {
+    let end = start + page_size;
+    let atom_len = atoms.len();
+    assert!(
+        end <= atom_len,
+        "page_at: page [{start}, {end}) reaches beyond the key length {atom_len}"
+    );
+    &atoms[start..end]
+}
+
+/// Page-quantized common-prefix length of the tail of `atoms` from `start` with `other`.
+pub(crate) fn atoms_match_len<A: Eq>(
+    atoms: &[A],
+    start: usize,
+    other: &[A],
+    page_size: usize,
+) -> usize {
+    let atom_len = atoms.len();
+    assert!(
+        start <= atom_len,
+        "match_len: start {start} beyond the key length {atom_len}"
+    );
+    let common = atoms[start..]
+        .iter()
+        .zip(other)
+        .take_while(|(a, b)| a == b)
+        .count();
+    common / page_size * page_size
 }
 
 /// a read-only query that can borrow raw inputs without expanding every media token
@@ -1120,6 +1144,27 @@ impl<K: ChildKeyType> KeyQuery<K> for Cow<'_, K> {
 
     fn owned_prefix(&self, length: usize) -> K {
         self.as_ref().owned_prefix(length)
+    }
+}
+
+/// A lookup over atoms that may borrow the caller's raw token buffer.
+pub(crate) struct AtomsQuery<'a, A: Clone>(pub(crate) Cow<'a, [A]>);
+
+impl<K: ChildKeyType> KeyQuery<K> for AtomsQuery<'_, K::Atom> {
+    fn query_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [K::Atom]> {
+        Cow::Borrowed(atoms_page_at(&self.0, start, page_size))
+    }
+
+    fn common_prefix_len(&self, start: usize, other: &K, page_size: usize) -> usize {
+        atoms_match_len(&self.0, start, other.as_ref(), page_size)
+    }
+
+    fn owned_prefix(&self, length: usize) -> K {
+        K::from(self.0[..length].to_vec())
     }
 }
 
@@ -1197,6 +1242,10 @@ impl ChildKeyType for Vec<i64> {
         token_ids
     }
 
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [i64]> {
+        Cow::Borrowed(token_ids)
+    }
+
     fn atom_tokens(atom: &i64) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
         std::iter::once((*atom, None))
     }
@@ -1216,6 +1265,10 @@ impl ChildKeyType for Vec<(i64, i64)> {
 
     /// N+1 raw token ids become N overlapping (t_i, t_{i+1}) bigram atoms.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
+        Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
+    }
+
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [(i64, i64)]> {
         Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
     }
 
@@ -1315,7 +1368,7 @@ impl ChildKeyType for Vec<MediaToken> {
     const IS_BIGRAM: bool = false;
 
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
@@ -1333,6 +1386,10 @@ impl ChildKeyType for Vec<MediaToken> {
 
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
         Cow::Owned(media_tokens(&token_ids, &[]))
+    }
+
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [MediaToken]> {
+        Cow::Owned(media_tokens(token_ids, &[]))
     }
 
     fn key_with_media<'a>(
@@ -1364,7 +1421,7 @@ impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
     const IS_BIGRAM: bool = true;
 
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
@@ -1388,6 +1445,10 @@ impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
 
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
         Self::key_with_media(token_ids, &[])
+    }
+
+    fn atoms_from(token_ids: &[i64]) -> Cow<'_, [(MediaToken, MediaToken)]> {
+        Cow::Owned(Self::owned_key_with_media(token_ids, &[]))
     }
 
     fn key_with_media<'a>(

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
@@ -225,6 +225,23 @@ fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i
         ));
     }
     buffer.to_vec(py)
+}
+
+/// Export a Python int64 buffer to read a lookup key in place; `None` for an
+/// empty key.
+fn py_array_export_i64(key: &Bound<'_, PyAny>) -> PyResult<Option<PyBuffer<i64>>> {
+    // An empty pyarray may report an unaligned address; see py_array_to_vec_i64.
+    if key.len().map(|n| n == 0).unwrap_or(false) {
+        return Ok(None);
+    }
+    let buffer = key.extract::<PyBuffer<i64>>()?;
+    if !buffer.is_c_contiguous() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "Unexpected key received, expected a C-contiguous int64 buffer \
+             (e.g. array.array('q'))",
+        ));
+    }
+    Ok(Some(buffer))
 }
 
 mod cache_action;
@@ -554,34 +571,77 @@ fn validate_media_boundaries(boundaries: &[(usize, [u8; 32])], raw_len: usize) -
 }
 
 /// Python-visible match params; converts into MatchPrefixParams.
-#[pyclass(get_all, set_all, from_py_object)]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct MatchParamsBinding {
-    pub key: Vec<i64>,
+    /// The owned key; empty when `borrowed` holds it.
+    key: Vec<i64>,
+    /// An export of the caller's buffer, read in place (`borrow_key=True`). It
+    /// stays alive as long as these params, which also stops `array.array`
+    /// from resizing under the lookup.
+    borrowed: Option<Arc<PyBuffer<i64>>>,
+    #[pyo3(get, set)]
     pub extra_key: Option<String>,
+    #[pyo3(get, set)]
     pub cache_salt: Option<String>,
+    #[pyo3(get, set)]
     pub media_boundaries: Vec<(usize, [u8; 32])>,
+}
+
+impl MatchParamsBinding {
+    /// The key's raw token ids, owned or read from the caller's buffer.
+    fn key_slice(&self) -> &[i64] {
+        match &self.borrowed {
+            // SAFETY: extracting `PyBuffer<i64>` checked the item size, format and
+            // alignment, the constructor checked that the buffer is C-contiguous,
+            // and the export keeps its `item_count` items alive and at a fixed
+            // address for as long as `self`. The caller must not write to the
+            // buffer while a lookup that uses these params runs.
+            Some(buffer) => unsafe {
+                std::slice::from_raw_parts(buffer.buf_ptr() as *const i64, buffer.item_count())
+            },
+            None => &self.key,
+        }
+    }
 }
 
 #[pymethods]
 impl MatchParamsBinding {
     #[new]
-    #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new()))]
+    #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new(), borrow_key = false))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
         extra_key: Option<String>,
         cache_salt: Option<String>,
         media_boundaries: Vec<(usize, [u8; 32])>,
+        borrow_key: bool,
     ) -> PyResult<Self> {
-        let key = py_array_to_vec_i64(py, key)?;
-        validate_media_boundaries(&media_boundaries, key.len())?;
-        Ok(MatchParamsBinding {
+        let (key, borrowed) = if borrow_key {
+            (Vec::new(), py_array_export_i64(key)?.map(Arc::new))
+        } else {
+            (py_array_to_vec_i64(py, key)?, None)
+        };
+        let params = MatchParamsBinding {
             key,
+            borrowed,
             extra_key,
             cache_salt,
             media_boundaries,
-        })
+        };
+        validate_media_boundaries(&params.media_boundaries, params.key_slice().len())?;
+        Ok(params)
+    }
+
+    #[getter]
+    fn key(&self) -> Vec<i64> {
+        self.key_slice().to_vec()
+    }
+
+    #[setter]
+    fn set_key(&mut self, key: Vec<i64>) {
+        self.borrowed = None;
+        self.key = key;
     }
 }
 
@@ -1133,7 +1193,7 @@ macro_rules! tree_core_methods {
             ) -> PyResult<MatchResultBinding> {
                 // borrow media inputs and prepare only visited pages, without holding the GIL
                 let result = py.detach(|| {
-                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let key = K::query_key(params.key_slice(), &params.media_boundaries);
                     let params = MatchPrefixParams {
                         key: &key,
                         namespace: KeyNamespaceRef::new(
@@ -1153,7 +1213,7 @@ macro_rules! tree_core_methods {
                 params: &MatchParamsBinding,
             ) -> (usize, NodeId, usize) {
                 py.detach(|| {
-                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let key = K::query_key(params.key_slice(), &params.media_boundaries);
                     let namespace =
                         KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                     self.core().match_full_device_prefix(&key, namespace)
@@ -1167,12 +1227,12 @@ macro_rules! tree_core_methods {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
+                let key = K::query_key(params.key_slice(), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 py.detach(|| {
                     self.core()
-                        .swa_tombstone_ranges(key.as_ref(), namespace, start, end)
+                        .swa_tombstone_ranges(&key, namespace, start, end)
                 })
                 .map_err(PyAssertionError::new_err)
             }
@@ -1185,7 +1245,7 @@ macro_rules! tree_core_methods {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
+                let key = K::query_key(params.key_slice(), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 let swa_values = swa_values.0;
@@ -1193,7 +1253,7 @@ macro_rules! tree_core_methods {
                 let actions = py
                     .detach(move || {
                         self.core().attach_swa_window(
-                            key.as_ref(),
+                            &key,
                             namespace,
                             window_start,
                             window_end,
@@ -2892,7 +2952,7 @@ macro_rules! tree_core_binding {
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
                 // setters can change the constructor-validated snapshot before lookup
-                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                validate_media_boundaries(&params.media_boundaries, params.key_slice().len())?;
                 catch_native_panic(|| self.inner.match_prefix(py, params))
             }
 
@@ -2902,7 +2962,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<(usize, NodeId, usize)> {
-                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                validate_media_boundaries(&params.media_boundaries, params.key_slice().len())?;
                 catch_native_panic(|| Ok(self.inner.match_full_device_prefix(py, params)))
             }
 
@@ -2913,7 +2973,7 @@ macro_rules! tree_core_binding {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                validate_media_boundaries(&params.media_boundaries, params.key_slice().len())?;
                 catch_native_panic(|| self.inner.swa_tombstone_ranges(py, params, start, end))
             }
 
@@ -2925,7 +2985,7 @@ macro_rules! tree_core_binding {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                validate_media_boundaries(&params.media_boundaries, params.key_slice().len())?;
                 catch_native_panic(|| {
                     self.inner
                         .attach_swa_window(py, params, window_start, window_end, swa_values)

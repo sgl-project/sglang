@@ -5341,18 +5341,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Snapshot matched nodes and their spans without splitting or refreshing them.
     fn collect_matched_spans_(
         &self,
-        key: &K,
+        key: &dyn KeyQuery<K>,
         namespace: KeyNamespaceRef<'_>,
         end: usize,
     ) -> Vec<(NodeIdx_, usize, usize)> {
         let mut spans = Vec::new();
         let mut node_id = self.arena.root();
         let mut pos = 0;
-        while pos < end && key.atom_len() - pos >= self.page_size {
+        while pos < end && key.query_len() - pos >= self.page_size {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
                 namespace,
-                key.page_at(pos, self.page_size),
+                key.query_page(pos, self.page_size).as_ref(),
             ) else {
                 break;
             };
@@ -5360,7 +5360,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if !child.has_device_value(FULL) && !child.has_host_value(FULL) {
                 break;
             }
-            let prefix_len = key.match_len(pos, &child.key, self.page_size);
+            let prefix_len = key.common_prefix_len(pos, &child.key, self.page_size);
             if prefix_len == 0 {
                 break;
             }
@@ -5374,14 +5374,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         spans
     }
 
-    fn validate_swa_span_(&self, key: &K, start: usize, end: usize) -> Result<(), String> {
+    fn validate_swa_span_(
+        &self,
+        key: &dyn KeyQuery<K>,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
         if self.slot_of_family(Family::Window).is_none() {
             return Err("SWA component is not enabled".into());
         }
-        if start > end || end > key.atom_len() {
+        if start > end || end > key.query_len() {
             return Err(format!(
                 "invalid SWA span [{start}, {end}) for key length {}",
-                key.atom_len()
+                key.query_len()
             ));
         }
         Ok(())
@@ -5391,7 +5396,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Host-backed FULL nodes remain traversable; an absent FULL copy stops the walk.
     pub fn swa_tombstone_ranges(
         &self,
-        key: &K,
+        key: &dyn KeyQuery<K>,
         namespace: KeyNamespaceRef<'_>,
         start: usize,
         end: usize,
@@ -5428,7 +5433,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// The caller must supply values on the tree's device; Python bindings check this.
     pub fn attach_swa_window(
         &mut self,
-        key: &K,
+        key: &dyn KeyQuery<K>,
         namespace: KeyNamespaceRef<'_>,
         window_start: usize,
         window_end: usize,
