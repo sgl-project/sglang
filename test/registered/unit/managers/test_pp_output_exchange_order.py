@@ -105,6 +105,37 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     streams[0].popleft()
                     streams[1].popleft()
 
+    def test_proxy_recv_waits_for_previous_forward_without_output_send(self):
+        """An overlapping recv can occupy an SM before the prior forward finishes."""
+        ops = []
+        scheduler = SchedulerPPMixin()
+        scheduler.pp_comm_stream = SimpleNamespace(wait_event=ops.append)
+        scheduler.pp_comm_stream_ctx = nullcontext()
+        scheduler.device_module = SimpleNamespace(
+            current_stream=lambda: scheduler.pp_comm_stream
+        )
+        scheduler.attn_tp_group = None
+        scheduler._pp_tensor_dict_inbox = {}
+        scheduler._pp_record_comm_event = lambda: "proxy-ready"
+        scheduler.pp_send_done_event = scheduler.schedule_stream = None
+        scheduler.forward_stream = SimpleNamespace(
+            wait_stream=lambda stream: None, wait_event=ops.append
+        )
+
+        def recv(**kwargs):
+            ops.append("recv")
+            return {"__msg_type__": "proxy"}
+
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False, recv_tensor_dict=recv)
+        for enabled, previous in ((True, "forward"), (False, "forward"), (True, None)):
+            ops.clear()
+            scheduler.launch_event = previous
+            with envs.SGLANG_ENABLE_PP_PROXY_RECV_AFTER_FORWARD.override(enabled):
+                scheduler._pp_recv_proxy_tensors()
+                scheduler._pp_wait_forward_dependencies()
+            waits = ["forward"] if enabled and previous else []
+            self.assertEqual(ops, [*waits, "recv", "proxy-ready"])
+
     def test_only_first_rank_fences_output_recv_on_its_forward(self):
         """With the fence on, rank 0 must not post its output recv before its own
         forward finishes: an early recv holds an SM through the forward and hangs
