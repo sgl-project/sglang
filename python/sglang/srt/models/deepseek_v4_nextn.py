@@ -40,6 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     lm_head_vp_group,
 )
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
@@ -142,6 +143,53 @@ class DeepseekV4ModelNextN(nn.Module):
         y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
         return y.to(dtype)
 
+    def _remap_mm_sentinels(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Remap MM_PAD_SHIFT_VALUE+hash sentinels to the image token id.
+
+        Scheduler-produced multimodal positions hold hash sentinels far above
+        vocab_size. They must never reach embed_tokens or the decoder's
+        ID-keyed buffers. Pure-text and decode/verify forwards return the
+        tensor untouched.
+        """
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        if forward_mode is not None and (
+            forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        ):
+            return input_ids
+        mm_inputs = getattr(forward_batch, "mm_inputs", None)
+        if getattr(forward_batch, "mm_input_embeds", None) is None and (
+            mm_inputs is None or not any(x is not None for x in mm_inputs)
+        ):
+            return input_ids
+        image_token_id = getattr(self.config, "image_token_id", None)
+        if image_token_id is None or image_token_id < 0:
+            image_token_id = 0
+        return input_ids.masked_fill(input_ids >= MM_PAD_SHIFT_VALUE, image_token_id)
+
+    def embed_input_ids(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        # MM positions in input_ids hold MM_PAD_SHIFT_VALUE+hash sentinels (far
+        # above vocab_size). Use target-produced mm_input_embeds for these
+        # positions and only call embed_tokens on the appended next-token to
+        # avoid embed OOB. Mirrors DeepseekV3ModelNextN.embed_input_ids.
+        input_embeds = forward_batch.mm_input_embeds
+        if (
+            forward_batch.forward_mode.is_extend()
+            and forward_batch.contains_mm_inputs()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            assert input_embeds is not None
+            last_indices = (
+                forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
+            ).long()
+            input_embeds[last_indices] = self.embed_tokens(input_ids[last_indices])
+        if input_embeds is None:
+            input_embeds = self.embed_tokens(input_ids)
+        return input_embeds
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -149,8 +197,9 @@ class DeepseekV4ModelNextN(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor = None,
     ) -> torch.Tensor:
+        input_ids = self._remap_mm_sentinels(input_ids, forward_batch)
         if input_embeds is None:
-            hidden_states = self.embed_tokens(input_ids)
+            hidden_states = self.embed_input_ids(input_ids, forward_batch)
         else:
             hidden_states = input_embeds
 
@@ -183,6 +232,10 @@ class DeepseekV4ModelNextN(nn.Module):
             input_ids_global = input_ids_global.squeeze(-1)
         else:
             input_ids_global = getattr(forward_batch, "input_ids_global", input_ids)
+            if input_ids_global is not input_ids:
+                input_ids_global = self._remap_mm_sentinels(
+                    input_ids_global, forward_batch
+                )
 
         use_prefill_cp = dsa_use_prefill_cp(forward_batch)
         if use_prefill_cp and is_cp_active(forward_batch):
