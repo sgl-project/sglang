@@ -396,6 +396,7 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.publisher._topic_bytes = b"kv@prefill@model"
         self.publisher._buffer = deque(maxlen=1024)
         self.publisher._pending_replays = OrderedDict()
+        self.publisher._waiting_replays = OrderedDict()
         socket_factory = zmq.Context.socket
 
         def low_hwm_socket(context, socket_type):
@@ -431,6 +432,15 @@ class TestZmqReplayBackpressure(CustomTestCase):
             self.publisher._service_replay()
             client.poll(1, zmq.POLLIN)
         self.fail("Replay did not deliver its terminal marker")
+
+    def _close_and_wait_for_release(self, client):
+        """Close ``client`` and serve the replay socket for up to a second,
+        until no replay is pending."""
+        client.close(linger=0)
+        deadline = time.monotonic() + 1
+        while self.publisher._pending_replays and time.monotonic() < deadline:
+            self.publisher._service_replay()
+            time.sleep(0.001)
 
     def test_full_queue_retries_tail_and_pins_requested_history(self):
         batches = [(seq, f"batch-{seq}".encode()) for seq in range(1024)]
@@ -528,6 +538,8 @@ class TestZmqReplayBackpressure(CustomTestCase):
         healthy = self._client(b"healthy")
         self._request(healthy)
         self.assertEqual(list(self.publisher._pending_replays), [b"stalled"])
+        # The socket is read at the limit: the request waits in the publisher.
+        self.assertEqual(list(self.publisher._waiting_replays), [b"healthy"])
         state = self.publisher._pending_replays[b"stalled"]
         with patch(
             "sglang.srt.disaggregation.kv_events.time.monotonic",
@@ -539,15 +551,78 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.assertNotIn(b"stalled", self.publisher._pending_replays)
         self.assertEqual(len(self._collect(healthy)), 17)
 
+    def test_closed_reader_releases_its_slot_at_the_pending_limit(self):
+        # libzmq frees a closed peer's pipe only when the socket is read; the
+        # next send then fails and the slot frees before the idle timeout.
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        client = self._client()
+        self._request(client)
+        self.assertIn(b"reader", self.publisher._pending_replays)
+        self._close_and_wait_for_release(client)
+        self.assertFalse(self.publisher._pending_replays)
+
+    def test_repeated_request_from_one_reader_is_ignored(self):
+        self.publisher._buffer.extend([(0, b"first"), (1, b"second")])
+        client = self._client()
+        self._request(client)
+        self._request(client)
+        self.assertEqual(len(self._collect(client)), 3)
+        for _ in range(3):
+            self.publisher._service_replay()
+        self.assertFalse(client.poll(100, zmq.POLLIN))
+
+    def test_repeated_request_while_waiting_is_ignored(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(client=waiting, start=0)
+        self._request(client=waiting, start=8)
+        # The first request keeps its place and its start.
+        self.assertEqual(list(self.publisher._waiting_replays), [b"waiting"])
+        self.assertEqual(self.publisher._waiting_replays[b"waiting"][0], 0)
+
+    def test_request_that_waited_too_long_is_dropped(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(waiting)
+        _start, since = self.publisher._waiting_replays[b"waiting"]
+        later = since + self.publisher.REPLAY_IDLE_TIMEOUT + 1
+        with patch(
+            "sglang.srt.disaggregation.kv_events.time.monotonic", return_value=later
+        ):
+            with self.assertLogs(
+                "sglang.srt.disaggregation.kv_events", "WARNING"
+            ) as logs:
+                self.publisher._service_replay()
+                self.publisher._service_replay()
+        self.assertFalse(self.publisher._pending_replays)
+        self.assertFalse(self.publisher._waiting_replays)
+        self.assertIn("expired waiting", logs.output[-1])
+
+    def test_full_waiting_queue_drops_the_request(self):
+        self.publisher.MAX_PENDING_REPLAYS = 1
+        self.publisher.MAX_WAITING_REPLAYS = 1
+        self.publisher._buffer.extend((seq, b"data") for seq in range(16))
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        waiting = self._client(b"waiting")
+        self._request(waiting)
+        dropped = self._client(b"dropped")
+        with self.assertLogs("sglang.srt.disaggregation.kv_events", "WARNING"):
+            self._request(dropped)
+        self.assertEqual(list(self.publisher._waiting_replays), [b"waiting"])
+
     def test_disconnected_reader_does_not_retain_replay(self):
         self.publisher._buffer.extend((seq, b"data") for seq in range(16))
         client = self._client()
         self._request(client)
-        client.close(linger=0)
-        deadline = time.monotonic() + 1
-        while self.publisher._pending_replays and time.monotonic() < deadline:
-            self.publisher._service_replay()
-            time.sleep(0.001)
+        self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
 
 

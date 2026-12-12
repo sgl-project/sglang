@@ -516,6 +516,18 @@ class TestLoadPublishEndpointValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "overlaps"):
             check_load_publish_args(args)
 
+    def test_rejects_endpoint_overlapping_the_snapshot_port(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_events_config=(
+                '{"publisher": "zmq", "endpoint": "tcp://*:5557",'
+                ' "snapshot_endpoint": "tcp://*:6000"}'
+            ),
+            load_publish_endpoint="tcp://*:6000",
+        )
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            check_load_publish_args(args)
+
 
 if __name__ == "__main__":
     unittest.main()

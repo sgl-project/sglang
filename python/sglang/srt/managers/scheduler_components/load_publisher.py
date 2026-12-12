@@ -164,6 +164,7 @@ class SchedulerLoadPublisher:
         resolved, reason = resolve_load_pub_range(
             kv_endpoint=cfg.endpoint,
             replay_endpoint=cfg.replay_endpoint,
+            snapshot_endpoint=cfg.snapshot_endpoint,
             dp_size=get_parallel().num_dp_ranks,
             load_publish_endpoint=load_publish_endpoint,
         )
