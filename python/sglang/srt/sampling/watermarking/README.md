@@ -111,6 +111,8 @@ The Gumbel Triton selector and state kernels live in `sglang/kernels/ops/samplin
 | `context_window` | `4` | Default context window and per-request maximum, from 1 to 64. |
 | `mixing_probability` | `0.5` | Probability of selecting key A for an eligible context; a non-default value requires `key_b`. |
 | `max_probability` | `1.0` | Uses ordinary sampling when the largest truncated probability exceeds this value. |
+| `deduplicate_contexts` | `"single_turn"` | `"all"` also uses ordinary sampling for contexts that appear in the prompt, so a re-sent history does not repeat the same keyed noise. |
+| `deduplicate_contexts_max_history` | `8192` | With `"all"`, the number of trailing prompt tokens searched, from 1 to 65,536. |
 | `default_enabled` | `false` | Uses the server key when a request omits `watermark`; explicit opt-out remains allowed. |
 | `enforce_all` | `false` | Uses the server key by default and rejects explicit opt-out. |
 

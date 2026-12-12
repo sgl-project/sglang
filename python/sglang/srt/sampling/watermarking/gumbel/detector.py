@@ -7,6 +7,9 @@ from typing import Iterable, Optional, Protocol, Sequence
 import msgspec
 
 from ..config import (
+    DEDUPLICATE_CONTEXTS_VALUES,
+    DEFAULT_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
+    MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
     MAX_WATERMARK_CONTEXT_WINDOW,
     MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
     parse_watermark_key,
@@ -102,6 +105,8 @@ class WatermarkDetection(msgspec.Struct, frozen=True, kw_only=True):
     tokens_examined: int
     repeated_contexts: int
     skipped_initial_tokens: int
+    # Contexts left unscored because they also precede a token of the prompt.
+    prompt_repeated_contexts: int = 0
 
 
 class Tokenizer(Protocol):
@@ -140,6 +145,8 @@ class WatermarkDetector:
         mixing_probability: float = 0.5,
         context_window: int = 4,
         max_contexts: int = MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
+        deduplicate_contexts: str = "single_turn",
+        deduplicate_contexts_max_history: int = DEFAULT_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
     ) -> None:
         if (
             isinstance(mixing_probability, bool)
@@ -158,6 +165,29 @@ class WatermarkDetector:
         self.max_contexts = _validate_int_range(
             "max_contexts", max_contexts, MAX_WATERMARKED_CONTEXTS_PER_REQUEST
         )
+        # Match the server's deduplicate_contexts; "single_turn" does not skip
+        # contexts that occur in the prompt.
+        if deduplicate_contexts not in DEDUPLICATE_CONTEXTS_VALUES:
+            raise ValueError(
+                "deduplicate_contexts must be one of "
+                f"{', '.join(DEDUPLICATE_CONTEXTS_VALUES)}"
+            )
+        self.deduplicate_contexts = deduplicate_contexts
+        self.deduplicate_contexts_max_history = _validate_int_range(
+            "deduplicate_contexts_max_history",
+            deduplicate_contexts_max_history,
+            MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
+        )
+
+    def _prompt_contexts(self, prompt: list[int]) -> frozenset[tuple[int, ...]]:
+        """The contexts that precede the last `deduplicate_contexts_max_history`
+        prompt tokens. The prompt's final context precedes the first completion
+        token, so it only counts when it also precedes an earlier prompt token."""
+        window = self.context_window
+        tail = prompt[-(self.deduplicate_contexts_max_history + window) :]
+        return frozenset(
+            tuple(tail[index : index + window]) for index in range(len(tail) - window)
+        )
 
     def detect_tokens(
         self,
@@ -173,14 +203,20 @@ class WatermarkDetector:
         first = start if prompt else min(self.context_window, len(completion))
 
         seen = set()
+        prompt_contexts = (
+            self._prompt_contexts(prompt) if self.deduplicate_contexts == "all" else ()
+        )
         scores_a, scores_b, partition_a, partition_b = [], [], [], []
-        repeated = 0
+        repeated = prompt_repeated = 0
         examined = first - start
         for position in range(first, len(tokens)):
             examined = position - start + 1
             context = tuple(tokens[max(0, position - self.context_window) : position])
             if context in seen:
                 repeated += 1
+                continue
+            if context in prompt_contexts:
+                prompt_repeated += 1
                 continue
             seen.add(context)
             context_hash = hash_context(context)
@@ -209,6 +245,7 @@ class WatermarkDetector:
             tokens_examined=examined,
             repeated_contexts=repeated,
             skipped_initial_tokens=first - start,
+            prompt_repeated_contexts=prompt_repeated,
         )
 
     def detect_text(
@@ -237,11 +274,15 @@ def detect(
     prompt_token_ids: Iterable[int] = (),
     mixing_probability: float = 0.5,
     context_window: int = 4,
+    deduplicate_contexts: str = "single_turn",
+    deduplicate_contexts_max_history: int = DEFAULT_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
 ) -> WatermarkDetection:
     detector = WatermarkDetector(
         key,
         key_b=key_b,
         mixing_probability=mixing_probability,
         context_window=context_window,
+        deduplicate_contexts=deduplicate_contexts,
+        deduplicate_contexts_max_history=deduplicate_contexts_max_history,
     )
     return detector.detect_tokens(token_ids, prompt_token_ids=prompt_token_ids)
