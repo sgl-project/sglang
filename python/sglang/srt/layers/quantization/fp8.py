@@ -35,6 +35,7 @@ from sglang.srt.layers.amx_utils import (
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.host_backed_experts import allocate_host_backed_weight
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
@@ -1831,9 +1832,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.block_quant = (
             self.use_mxfp8 or self.quant_config.weight_block_size is not None
         )
-        per_config = self.quant_config.convert_mxfp8_to_block_fp8
-        self.convert_mxfp8_to_block = self.use_mxfp8 and (
-            _mxfp8_to_block_fp8_required if per_config is None else per_config
+        self.convert_mxfp8_to_block = self.will_convert_mxfp8_to_block(
+            self.quant_config
         )
         self.weight_block_size = self.quant_config.weight_block_size
         # w2's scale block when create_weights refines it apart from
@@ -1865,6 +1865,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 or get_platform().is_sm90
                 or get_platform().is_sm120
             ), "cutlass_fp8 MoE requires SM90, SM100, or SM120 GPUs"
+
+    @staticmethod
+    def will_convert_mxfp8_to_block(quant_config: Fp8Config) -> bool:
+        if not getattr(quant_config, "use_mxfp8", False):
+            return False
+        per_config = quant_config.convert_mxfp8_to_block_fp8
+        return bool(_mxfp8_to_block_fp8_required if per_config is None else per_config)
 
     @staticmethod
     def is_deepgemm_moe_runner_backend_enabled(
@@ -2041,24 +2048,34 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 requires_grad=False,
             )
         else:
-            w13_weight = torch.nn.Parameter(
-                torch.empty(
+            if getattr(layer, "_has_host_backed_weights", False):
+                w13_data = allocate_host_backed_weight(
+                    layer,
+                    "w13_weight",
+                    (num_experts, w13_up_dim, hidden_size),
+                    dtype=params_dtype,
+                )
+                w2_data = allocate_host_backed_weight(
+                    layer,
+                    "w2_weight",
+                    (num_experts, hidden_size, w2_up_dim),
+                    dtype=params_dtype,
+                )
+            else:
+                w13_data = torch.empty(
                     num_experts,
                     w13_up_dim,
                     hidden_size,
                     dtype=params_dtype,
-                ),
-                requires_grad=False,
-            )
-            w2_weight = torch.nn.Parameter(
-                torch.empty(
+                )
+                w2_data = torch.empty(
                     num_experts,
                     hidden_size,
                     w2_up_dim,
                     dtype=params_dtype,
-                ),
-                requires_grad=False,
-            )
+                )
+            w13_weight = torch.nn.Parameter(w13_data, requires_grad=False)
+            w2_weight = torch.nn.Parameter(w2_data, requires_grad=False)
 
         extra_weight_attrs.update(
             {"weight_padded": weight_padded},
@@ -3084,8 +3101,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         # Keep parameter objects to preserve weight_loader attrs for hot reload.
         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
+        has_host_backed_weights = getattr(layer, "_has_host_backed_weights", False)
+
         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
             if param.data is new_value:
+                return
+            # A host-backed device view cannot be the destination of a D2D copy.
+            if (
+                has_host_backed_weights
+                and param.data.data_ptr() == new_value.data_ptr()
+                and param.data.shape == new_value.shape
+                and param.data.dtype == new_value.dtype
+                and param.data.stride() == new_value.stride()
+                and param.data.device == new_value.device
+            ):
                 return
             if (
                 param.data.shape == new_value.shape
@@ -3107,6 +3136,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w2_weight_scale_inv.format_ue8m0 = True
         layer.w13_input_scale = None
         layer.w2_input_scale = None
+
+        if has_host_backed_weights:
+            torch.cuda.empty_cache()
 
         if (
             get_moe_runner_backend().is_flashinfer_trtllm()

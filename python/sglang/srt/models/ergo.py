@@ -14,6 +14,7 @@ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_n
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -23,10 +24,14 @@ from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
+from sglang.srt.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    Mxfp4MoEMethod,
+    Mxfp4OnlineMoEMethod,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -37,6 +42,11 @@ class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
         self.config, self.compute_dtype = c, torch.get_default_dtype()
+        if c.num_experts:
+            for layer_id in range(c.num_dense_blocks, c.num_hidden_layers):
+                if _keeps_experts_in_host_memory(c, layer_id):
+                    _validate_host_backed_experts(qcfg, layer_id=layer_id)
+                    break
         dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
         kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
         self.tok_embeddings = _vpe.VocabParallelEmbedding(
@@ -232,6 +242,9 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        keep_experts_in_host = _keeps_experts_in_host_memory(c, lid)
+        if keep_experts_in_host:
+            _validate_host_backed_experts(qcfg, layer_id=lid)
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -251,7 +264,18 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
-        self.experts = FusedMoE(**ex, no_combine=True)
+        self.experts = FusedMoE(
+            **ex, no_combine=True, host_backed_weights=keep_experts_in_host
+        )
+        host_weights = getattr(self.experts, "_host_backed_weights", {})
+        self.host_expert_weights: dict[str, torch.Tensor] = (
+            {
+                "up_proj": host_weights["w13_weight"],
+                "down_proj": host_weights["w2_weight"],
+            }
+            if host_weights
+            else {}
+        )
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         si = c.shared_intermediate_size
@@ -357,6 +381,59 @@ class ErgoResidual(nn.Module):
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
 
 
+def _keeps_experts_in_host_memory(config: ErgoConfig, layer_id: int) -> bool:
+    num_gpu_layers = envs.SGLANG_ERGO_GPU_EXPERT_LAYERS.get()
+    if num_gpu_layers is None:
+        return False
+    if num_gpu_layers < 0:
+        raise ValueError(
+            f"Host-backed Ergo experts (rank={get_parallel().moe_ep_rank}, "
+            f"layer={layer_id}): SGLANG_ERGO_GPU_EXPERT_LAYERS must be "
+            f"nonnegative; got {num_gpu_layers}."
+        )
+    return layer_id - config.num_dense_blocks >= num_gpu_layers
+
+
+def _validate_host_backed_experts(quant_config, *, layer_id: int) -> None:
+    context = (
+        f"Host-backed Ergo experts "
+        f"(rank={get_parallel().moe_ep_rank}, layer={layer_id})"
+    )
+    backend = get_moe_runner_backend()
+    if not backend.is_deep_gemm():
+        raise ValueError(
+            f"{context} require --moe-runner-backend deep_gemm so post-load "
+            f"hooks preserve host weight pointers; got {backend.value!r}."
+        )
+    a2a_backend = get_moe_a2a_backend()
+    if a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe():
+        raise ValueError(
+            f"{context} do not support --moe-a2a-backend {a2a_backend.value!r}."
+        )
+    if quant_config is None:
+        return
+    if isinstance(quant_config, Fp8Config) and quant_config.use_mxfp8:
+        if Fp8MoEMethod.will_convert_mxfp8_to_block(quant_config):
+            raise ValueError(
+                f"{context} do not support MXFP8-to-block-FP8 conversion "
+                "(SGLANG_FORCE_MXFP8_BLOCK_CONVERT), which replaces "
+                "host-backed weight parameters with GPU tensors after loading."
+            )
+        return
+    if isinstance(quant_config, Mxfp4Config):
+        if quant_config.is_checkpoint_mxfp4_serialized:
+            return
+        raise ValueError(
+            f"{context} do not support online MXFP4 quantization, which repacks "
+            "weights onto GPU after loading; use a static pre-quantized MXFP4 "
+            "checkpoint with DeepGEMM instead."
+        )
+    raise ValueError(
+        f"{context} only support BF16, MXFP8, and static MXFP4 checkpoints "
+        f"under DeepGEMM; got {type(quant_config).__name__}."
+    )
+
+
 def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
     if br.shape[0] == 0:
         res = blend(bn(br), res)
@@ -432,6 +509,7 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
 def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
     ex = mod.experts
     qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]
+    stack = getattr(mod, "host_expert_weights", {}).get(leaf_name, param.data)
     is_mxfp4_online = isinstance(qm, Mxfp4OnlineMoEMethod)
     bad_f = not (experts.is_floating_point() and param.dtype == torch.uint8)
     if is_mxfp4_online and bad_f:
@@ -453,12 +531,12 @@ def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
     if is_mxfp4_online:
         qm.load_online_slab(ex, "w13_weight" if up else "w2_weight", loc_sl, loc)
     elif not mod.quantize_experts_on_load:
-        param.data[loc_sl].copy_(loc)
+        stack[loc_sl].copy_(loc)
     else:
         scale = ex.w13_weight_scale_inv if up else ex.w2_weight_scale_inv
         loc = loc.to(param.device, ex.params_dtype).contiguous()
         qw, su8 = mxfp8_group_quantize(loc.view(-1, loc.shape[-1]))
-        param.data[loc_sl].copy_(qw.view(loc.shape))
+        stack[loc_sl].copy_(qw.view(loc.shape))
         scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
     return range(lo, hi)
 
