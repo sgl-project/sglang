@@ -397,6 +397,26 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         is_batch_invariant_mode_enabled,
     )
 
+    if (
+        envs.SGLANG_OPT_VIBECUDA_HC_STATS_SINKHORN.get()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and get_platform().device_sm in (100, 103)
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and hc.fn.dtype == torch.float32
+        and not is_batch_invariant_mode_enabled()
+    ):
+        from sglang.kernels.ops.layernorm.mhc_stats_sinkhorn import (
+            hc_stats_sinkhorn,
+        )
+
+        x_3d = x_flat.view(x.shape[0], cfg.mult, x_flat.shape[1] // cfg.mult)
+        pre, post, comb = hc_stats_sinkhorn(
+            x_3d, hc.fn, hc.scale, hc.base, cfg.rms_eps, cfg.eps, cfg.sinkhorn_iters
+        )
+        return pre, post, comb
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
     if (
