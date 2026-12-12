@@ -1,7 +1,8 @@
-"""Qwen3-Next MTP with PD disaggregation: a decode server on the unified memory
-pool keeps the GSM8K accuracy and acceptance length of one on the static
-pools, behind the same prefill server. The decode side receives the
-transferred state and verifies into request entries on the unified pool."""
+"""Qwen3-Next MTP with PD disaggregation: prefill and decode servers on the
+unified memory pool keep the GSM8K accuracy and acceptance length of the pair on
+the static pools. Both peers must use the same state layout to transfer
+recurrent state, so each phase configures them alike. The decode side receives
+the transferred state and verifies into request entries on the unified pool."""
 
 import unittest
 
@@ -37,11 +38,12 @@ class TestQwen3NextPDDecodeUnifiedParity(
     prefill_tp_size = 4
     decode_tp_size = 4
     decode_base_gpu_id = 4
-    extra_prefill_args = MTP_ARGS
 
     def launch(self, unified):
         cls = type(self)
-        cls.extra_decode_args = MTP_ARGS + (UNIFIED_ARGS if unified else [])
+        args = MTP_ARGS + (UNIFIED_ARGS if unified else [])
+        cls.extra_prefill_args = list(args)
+        cls.extra_decode_args = list(args)
         cls.start_prefill()
         cls.start_decode()
         cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
