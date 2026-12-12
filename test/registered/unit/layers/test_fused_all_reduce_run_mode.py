@@ -372,11 +372,15 @@ class TestFusedAllReduceRunMode(CustomTestCase):
             self.assertEqual(again.fused.call_count, 1)
 
     def test_first_use_registers_once_when_allowed(self):
-        """The first allowed call registers the communicator; later calls reuse it."""
+        """A refused first use does not poison the plane: the allowed call registers
+        once and later calls reuse it."""
         with run_config():
             with self._first_use_plane(
                 lease=self._plane_lease(push_slot_bytes=4 << 20)
             ) as plane:
+                with run_config(disable_custom_all_reduce=True):
+                    self.assertFalse(fused_ar.can_fuse_all_reduce(341, 6144))
+                self.assertFalse(plane.registered())
                 self.assertTrue(fused_ar.can_fuse_all_reduce(341, 6144))
                 self.assertTrue(plane.registered())
                 self.assertTrue(fused_ar.can_fuse_all_reduce(341, 6144))
