@@ -43,6 +43,7 @@ _GRAPH_PIN_FIELDS = (
     "cuda_graph_backend_prefill",
     "enable_profile_cuda_graph",
     "disable_flashinfer_autotune",
+    "flashinfer_autotune_mode",
 )
 
 # Version of foundry.integration.sglang.api this adapter calls: same major,

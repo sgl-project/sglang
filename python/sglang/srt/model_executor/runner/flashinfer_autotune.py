@@ -79,6 +79,11 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     return False
 
 
+def is_flashinfer_autotune_replay_only() -> bool:
+    """Whether startup skips the FlashInfer tuning pass and only replays stored tactics."""
+    return get_exec().kernel.flashinfer_autotune_mode == "replay"
+
+
 def should_run_flashinfer_autotune(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
@@ -91,7 +96,10 @@ def should_run_flashinfer_autotune(
         # Sharded P pools only implement logical-page extend; warm them through
         # real extend batches until the dummy owns a rotation-aware allocation.
         return False
-    if get_exec().kernel.disable_flashinfer_autotune:
+    if (
+        get_exec().kernel.disable_flashinfer_autotune
+        or get_exec().kernel.flashinfer_autotune_mode == "off"
+    ):
         return False
     if get_exec().deterministic.enable_deterministic_inference:
         # Tuned configs are per problem shape, so the reduction order would follow
@@ -358,20 +366,122 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     # First, so a target decides for the process even when it attaches nothing:
     # its draft then follows it, and never a target of an earlier engine.
     root = _process_managed_cache_root(mr)
+    wants_tactics = should_run_flashinfer_autotune(
+        mr
+    ) or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+    replay_only = is_flashinfer_autotune_replay_only()
     if root is None:
+        if replay_only and wants_tactics:
+            raise RuntimeError(
+                "--flashinfer-autotune-mode replay requires FlashInfer's managed "
+                "autotune store, which is unavailable for this layout or GPU. "
+                "Use --flashinfer-autotune-mode tune or off."
+            )
         return
     # Else the store would serve tuned tactics to a process that declines them.
-    if not (
-        should_run_flashinfer_autotune(mr)
-        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
-    ):
+    if not wants_tactics:
         return
+    if replay_only and get_parallel().max_world_size > 1:
+        log_info_on_rank0(
+            logger,
+            "FlashInfer autotune replay mode skips cross-rank cache agreement "
+            "checks; every rank's store must be warm from a 'tune' run with "
+            "the same model and parallel layout.",
+        )
     from flashinfer import autotune_v2
 
     # Replay mode tunes nothing; the process scope leaves the store attached,
     # and attaching the root a process already has is a no-op.
     with autotune_v2(mode="replay", cache_root=root):
         pass
+    if replay_only:
+        logger.info(
+            "FlashInfer autotune replay mode attached managed store: %s",
+            root,
+        )
+
+
+def log_flashinfer_replay_no_lookups(model_runner: ModelRunner) -> None:
+    """Warn when replay mode observed zero lookups across target startup capture."""
+    mr = model_runner
+    # Speculative draft runners capture their own graphs later in the spec worker,
+    # outside capture_cuda_graphs(), so skipping them avoids a false warning.
+    if (
+        not is_flashinfer_autotune_replay_only()
+        or mr.device != "cuda"
+        or mr.is_draft_worker
+    ):
+        return
+    root = _process_managed_cache_root(mr)
+    if root is None or not should_run_flashinfer_autotune(mr):
+        return
+    logger.warning(
+        "FlashInfer autotune replay mode: no lookups were observed during "
+        "startup CUDA graph capture (e.g. CUDA graphs disabled); replay cache "
+        "coverage is unknown (store=%s).",
+        root,
+    )
+
+
+@contextlib.contextmanager
+def flashinfer_replay_coverage_context(model_runner: ModelRunner, *, phase: str):
+    """Wrap startup CUDA graph capture in a ReplayCoverage region under replay mode,
+    logging cache hits/misses and warning when coverage is incomplete."""
+    mr = model_runner
+    if not is_flashinfer_autotune_replay_only() or mr.device != "cuda":
+        yield None
+        return
+    root = _process_managed_cache_root(mr)
+    if root is None or not (
+        should_run_flashinfer_autotune(mr)
+        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+    ):
+        yield None
+        return
+    from flashinfer import ReplayCoverage, autotune_v2
+
+    report = ReplayCoverage()
+    with autotune_v2(
+        mode="replay",
+        cache_root=root,
+        replay_report=report,
+        skip_ops=get_flashinfer_autotune_skip_ops(),
+    ):
+        yield report
+    total = report.hits + report.misses
+    if total == 0:
+        return
+    hit_pct = 100.0 * report.hits / total
+    if report.misses > 0:
+        missed_ops = sorted(
+            {
+                str(rec.get("op", "unknown"))
+                for rec in report.records
+                if rec.get("status") != "hit" and rec.get("status") != "skipped"
+            }
+        )[:5]
+        logger.warning(
+            "FlashInfer autotune replay coverage (%s): hits=%d, misses=%d, "
+            "skipped=%d (%.1f%% hit rate, store=%s, missed_ops=%s). "
+            "Missed shapes fall back to default heuristics; re-run with "
+            "--flashinfer-autotune-mode tune if the store is stale or incomplete.",
+            phase,
+            report.hits,
+            report.misses,
+            report.skipped,
+            hit_pct,
+            root,
+            missed_ops,
+        )
+    else:
+        logger.info(
+            "FlashInfer autotune replay coverage (%s): hits=%d, misses=0, "
+            "skipped=%d (100.0%% hit rate, store=%s).",
+            phase,
+            report.hits,
+            report.skipped,
+            root,
+        )
 
 
 def uses_flashinfer_capture_replay(runner: DecodeCudaGraphRunner) -> bool:
@@ -386,8 +496,11 @@ def uses_flashinfer_capture_replay(runner: DecodeCudaGraphRunner) -> bool:
     # FlashInfer's strict replay is single-rank only: on a miss one rank would tune
     # while the others capture. Checked here, not inherited from the store's scope.
     # Foundry captures or restores each shape itself; a restored graph looks nothing up.
+    # Replay-only mode disables fallback tuning and wraps capture in
+    # flashinfer_replay_coverage_context instead (autotune_v2 cannot nest).
     return (
-        not mr.is_draft_worker
+        not is_flashinfer_autotune_replay_only()
+        and not mr.is_draft_worker
         and get_parallel().max_world_size == 1
         and uses_flashinfer_managed_autotune_cache()
         and not get_foundry_adapter().enabled
@@ -718,7 +831,8 @@ def maybe_flashinfer_autotune_speculative_draft(
     if phase_key in tuned_phases:
         return
     if (
-        not mr.spec_algorithm.is_speculative()
+        is_flashinfer_autotune_replay_only()
+        or not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
         or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
     ):
