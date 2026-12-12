@@ -19,6 +19,10 @@ from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     use_hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv_side,
 )
+from sglang.kernels.ops.gemm.sm120_fp8_block128_gemv import (
+    sm120_fp8_block128_gemv,
+    use_sm120_fp8_block128_gemv,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     dequant_group_fp8_to_bf16,
     fp8_dtype,
@@ -32,6 +36,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_quant_fp8,
     static_quant_fp8,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
@@ -67,6 +72,7 @@ from sglang.srt.utils.aiter import (
 )
 from sglang.srt.utils.common import torch_release
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sm120
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
@@ -1769,6 +1775,48 @@ def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
     return output.view(*output_shape)
 
 
+def _fp8_gemm_backend_is_auto() -> bool:
+    if get_context().is_config_namespace_published("exec"):
+        return get_exec().kernel.fp8_gemm_runner_backend == "auto"
+    return get_fp8_gemm_runner_backend().is_auto()
+
+
+def _use_sm120_fp8_block128_gemv(
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and is_sm120()
+        and envs.SGLANG_ENABLE_SM120_FP8_BLOCK128_GEMV.get()
+        and _fp8_gemm_backend_is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and input_2d.ndim == 2
+        and weight.ndim == 2
+        and weight_scale.ndim == 2
+        and input_2d.is_cuda
+        and input_2d.dtype == torch.bfloat16
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float32
+        and weight.device == input_2d.device == weight_scale.device
+        and input_2d.is_contiguous()
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+        and input_2d.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and weight_scale.data_ptr() % 4 == 0
+        and input_2d.shape[1] == weight.shape[1]
+        and weight_scale.shape
+        == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
+        and use_sm120_fp8_block128_gemv(
+            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+        )
+    )
+
+
 def cutlass_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1807,6 +1855,12 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
 
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
+
+    if _use_sm120_fp8_block128_gemv(input_2d, weight, weight_scale, block_size):
+        output = sm120_fp8_block128_gemv(input_2d, weight, weight_scale)
+        if bias is not None:
+            output += bias
+        return output.view(*output_shape)
 
     # Quantize into row-padded buffers so the sgl-kernel wrapper's per-call
     # pad_tensor() on mat_a / scales_a short-circuits (saves 2x fill + 2x cat
