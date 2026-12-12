@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
+    ActionInputError,
     action_metadata,
     infer_action,
     pack_msgpack,
@@ -24,6 +25,7 @@ async def run_action_msgpack_ws(
     *,
     prepare_payload: Callable[[dict[str, Any]], None],
     build_response: Callable[[dict[str, Any]], dict[str, Any]],
+    recover_input_errors: bool = False,
 ) -> None:
     await websocket.accept()
     await websocket.send_bytes(pack_msgpack(action_metadata(server_args)))
@@ -35,7 +37,15 @@ async def run_action_msgpack_ws(
             payload = unpack_msgpack(await websocket.receive_bytes())
             prepare_payload(payload)
             infer_start = time.monotonic()
-            output = await infer_action(payload, server_args)
+            try:
+                output = await infer_action(payload, server_args)
+            except ActionInputError as exc:
+                if not recover_input_errors:
+                    raise
+                await websocket.send_bytes(
+                    pack_msgpack({"error": str(exc), "status_code": 400})
+                )
+                continue
             response = build_response(output)
             response.setdefault("server_timing", {})["infer_ms"] = (
                 time.monotonic() - infer_start
