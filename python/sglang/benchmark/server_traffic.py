@@ -1700,8 +1700,9 @@ async def benchmark(
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
+    metric_requests = None if is_multi_turn else benchmark_requests
     metrics, output_lens = calculate_metrics(
-        input_requests=None if is_multi_turn else benchmark_requests,
+        input_requests=metric_requests,
         outputs=outputs,
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
@@ -1718,12 +1719,16 @@ async def benchmark(
     # Callers of benchmark() build their own namespaces, without this flag.
     steady_state_ratio = getattr(args, "steady_state_concurrency_ratio", None)
     if steady_state_ratio is not None:
-        steady_state = calculate_steady_state_metrics(
-            outputs=outputs,
-            tokenizer=tokenizer,
-            concurrency_ratio=steady_state_ratio,
-            input_requests=None if is_multi_turn else benchmark_requests,
-        )
+        try:
+            steady_state = calculate_steady_state_metrics(
+                outputs=outputs,
+                tokenizer=tokenizer,
+                concurrency_ratio=steady_state_ratio,
+                input_requests=metric_requests,
+            )
+        except ValueError as e:
+            # No successful request or no window: still report the full run.
+            print(f"Steady-state report skipped: {e}")
 
     print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Backend:", backend))
@@ -2274,7 +2279,7 @@ def run_benchmark(args_: argparse.Namespace):
     )
 
 
-def _fraction_of_peak(value) -> float:
+def _unit_interval_float(value) -> float:
     try:
         ratio = float(value)
     except (TypeError, ValueError) as exc:
@@ -2601,7 +2606,7 @@ def cli_main():
     )
     parser.add_argument(
         "--steady-state-concurrency-ratio",
-        type=_fraction_of_peak,
+        type=_unit_interval_float,
         default=None,
         help=(
             "Also report metrics over the steady state: the longest continuous "

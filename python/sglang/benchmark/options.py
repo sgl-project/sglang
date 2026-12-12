@@ -3,7 +3,8 @@
 Each group is a dataclass whose fields are the defaults. An entry inherits the
 groups it uses, so its options stay flat attributes, and overrides a field or a
 ClassVar to change a default or a choice list. ``add_cli_args`` is cooperative:
-each group adds its flags, then calls ``super()``.
+each group adds its flags, then calls ``super()``; server_traffic calls each
+group's ``add_cli_args`` on its own parser instead of inheriting.
 """
 
 import argparse
@@ -119,7 +120,7 @@ class ServerProfileArgs(OptionGroup):
             "--profile-steps",
             type=int,
             default=cls.profile_steps,
-            help="Forward steps to profile; unset profiles until the run ends.",
+            help="Number of forward steps to profile.",
         )
         parser.add_argument(
             "--profile-by-stage", action="store_true", default=cls.profile_by_stage
@@ -199,8 +200,7 @@ class RequestArgs(OptionGroup):
             action="store_true",
             default=cls.disable_ignore_eos,
             help="Let requests stop at EOS or stop tokens instead of sending "
-            "ignore_eos=true, for real prompts such as sharegpt or custom. Early "
-            "stops shrink the batch, so read the steady-state metrics.",
+            "ignore_eos=true, for real prompts such as sharegpt or custom.",
         )
         parser.add_argument(
             "--temperature",

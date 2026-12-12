@@ -9,7 +9,7 @@ A batch's steady-state window runs from the last first token to the first finish
 
 from array import array
 from bisect import bisect_right
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence
 
 import msgspec
 
@@ -90,24 +90,10 @@ def total_tokens_at(curves: Sequence[TokenCurve], time: float) -> float:
     return sum(curve.tokens_at(time) for curve in curves)
 
 
-def full_batch_span(curves: Sequence[TokenCurve]) -> Optional[Tuple[float, float]]:
-    """(last first token, first finish); None unless every request started
-    before any finished."""
-    starts = [curve.first_token_time for curve in curves]
-    ends = [curve.finish_time for curve in curves if curve.finish_time is not None]
-    if not ends or any(start is None for start in starts):
-        return None
-    start, end = max(starts), min(ends)
-    if end <= start:
-        return None
-    return start, end
-
-
 class BatchStreamRecorder:
     """Tracks per-request progress of one batched streaming /generate call."""
 
     def __init__(self, batch_size: int):
-        self.batch_size = batch_size
         self.curves = [TokenCurve() for _ in range(batch_size)]
 
     def record_chunk(
@@ -153,10 +139,11 @@ class BatchStreamRecorder:
 
     def steady_state_window(self) -> Optional[SteadyStateWindow]:
         """None when the batch never decoded at full size for a nonzero span."""
-        span = full_batch_span(self.curves)
-        if span is None:
+        start = self.all_started_time
+        ends = [c.finish_time for c in self.curves if c.finish_time is not None]
+        if start is None or not ends or min(ends) <= start:
             return None
-        start, end = span
+        end = min(ends)
         output_tokens = total_tokens_at(self.curves, end) - total_tokens_at(
             self.curves, start
         )
