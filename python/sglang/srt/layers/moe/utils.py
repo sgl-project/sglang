@@ -484,7 +484,21 @@ def get_deepep_output_dtype(self) -> DispatcherOutputDtype:
         # 4. Parse quant config to determine the output dtype of dispatcher
         dispatcher_output_dtype = self.quant_config.get("dispatcher_output_dtype", None)
         if dispatcher_output_dtype is not None:
-            return DispatcherOutputDtype(dispatcher_output_dtype)
+            dtype = DispatcherOutputDtype(dispatcher_output_dtype)
+            if (
+                _is_npu
+                and dispatch_mode == DeepEPMode.NORMAL
+                and getattr(self, "deepep_mode", None) == DeepEPMode.AUTO
+                and dtype in (DispatcherOutputDtype.INT8, DispatcherOutputDtype.FP8)
+                and not envs.DEEP_NORMAL_MODE_USE_INT8_QUANT.get()
+            ):
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+                # On A2/A3 both selectors use INT8 on the wire. In mixed
+                # mode keep Normal activations in BF16 until the first GMM.
+                if is_npu_arch22():
+                    return DispatcherOutputDtype.BF16
+            return dtype
 
     backend = self.runner_backend
     if backend is not None and (
