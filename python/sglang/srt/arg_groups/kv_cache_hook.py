@@ -381,6 +381,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "hierarchical KV cache or LMCache because their host pools do "
                 "not preserve the physical block-scale layout."
             )
+        # Native NVFP4 prefill raises on a CP batch (trtllm_mha forward_extend);
+        # stop here instead of on the first prompt long enough to shard.
+        if (
+            uses_sm100_trtllm_nvfp4
+            and prefill_backend == "trtllm_mha"
+            and cfg.enable_prefill_cp
+            and cfg.attn_cp_size > 1
+        ):
+            raise ValueError(
+                "SM100 native NVFP4 prefill with trtllm_mha does not yet support "
+                "prefill context parallelism (--enable-prefill-cp with "
+                f"--attn-cp-size {cfg.attn_cp_size})."
+            )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
             # NVFP4 with FP8 prefill is a supported mixed-storage recipe.

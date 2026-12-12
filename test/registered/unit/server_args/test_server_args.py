@@ -1939,6 +1939,26 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_sm100_native_nvfp4_rejects_prefill_cp(self):
+        """Native NVFP4 trtllm_mha prefill has no CP path, so reject it at
+        startup rather than on the first prompt that CP shards."""
+        args = self._make_nvfp4_args(
+            tp_size=2, attn_cp_size=2, enable_prefill_cp=True, cp_strategy="zigzag"
+        )
+        with self.assertRaisesRegex(ValueError, "prefill context parallelism"):
+            handle_kv4_compatibility(args)
+        # The mixed recipe prefills through FlashInfer's FP8 workspace instead.
+        args = self._make_nvfp4_args(
+            tp_size=2,
+            attn_cp_size=2,
+            enable_prefill_cp=True,
+            cp_strategy="zigzag",
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="trtllm_mha",
+        )
+        handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):
         args = self._make_nvfp4_args(enable_unified_memory=True)
         with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
@@ -5728,6 +5748,12 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 args.enable_unified_memory = True
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
+            self.assertTrue(post_capture_kv_sizing_planned(args))
+            # FP4 KV pools allocate before capture, so they keep the reserve.
+            for dtype in ("nvfp4", "fp4_mx_block16"):
+                args.kv_cache_dtype = dtype
+                self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.kv_cache_dtype = "fp8_e4m3"
             self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
