@@ -605,12 +605,14 @@ pub fn lower_chat_with_prompt(
     };
     let beam_lowered = beam::lower(
         beam::BeamLowerContext {
+            settings,
             reasoning_parser,
             tool_call_parser,
             has_tools,
             tool_choice: &beam_tool_choice,
             tool_definitions: tool_definitions.as_deref(),
             parallel_tool_calls,
+            thinking,
             continuation_message,
             rendered_prompt,
         },
@@ -661,6 +663,9 @@ pub fn lower_chat_with_prompt(
             stops.push(stop.to_owned());
         }
         sampling.stop = Some(OneOrList::List(stops).into());
+    }
+    if beam_lowered.clear_require_reasoning {
+        lowered.require_reasoning = Some(false);
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);

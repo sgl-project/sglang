@@ -177,6 +177,10 @@ def _build_server_args(
         ),
         tool_call_parser=get_serving().tool_call_parser,
         reasoning_parser=get_serving().reasoning_parser,
+        grammar_backend=get_exec().kernel.grammar_backend,
+        enable_response_template_turn_grammar=(
+            envs.SGLANG_ENABLE_RESPONSE_TEMPLATE_TURN_GRAMMAR.get()
+        ),
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,
         enable_cache_report=get_serving().enable_cache_report,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
