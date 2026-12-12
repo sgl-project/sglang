@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -72,8 +71,6 @@ def sample_verify(
     deterministic = True
     if use_rejection_sampling:
         sampling_fn = chain_speculative_sampling_triton
-        if get_spec().speculative_use_block_verification:
-            sampling_fn = partial(sampling_fn, block_verification=True)
     elif verify_input.tree_topk == 1:
         sampling_fn = chain_speculative_sampling_target_only
         deterministic = sampling_info.facts.seeded
@@ -159,16 +156,20 @@ def filter_verify_probs(
 ) -> torch.Tensor:
     """Apply the requested top-k, top-p and min-p cutoffs to MLU verify rows."""
     facts = sampling_info.facts
-    if not (
-        facts.need_top_k or facts.need_top_p or (facts.seeded and facts.need_min_p)
-    ):
-        if facts.need_min_p:
-            from sglang.srt.layers.sampling_renorm import min_p_renorm_prob
-
-            probs = min_p_renorm_prob(
-                probs, sampling_info.min_ps.repeat_interleave(draft_token_num, dim=0)
-            )
+    if not facts.truncates:
         return probs
+
+    min_ps = (
+        sampling_info.min_ps.repeat_interleave(draft_token_num, dim=0)
+        if facts.need_min_p
+        else None
+    )
+    top_ks = sampling_info.top_ks if facts.need_top_k else None
+    top_ps = sampling_info.top_ps if facts.need_top_p else None
+    if min_ps is not None and top_ks is None and top_ps is None and not facts.seeded:
+        from sglang.srt.layers.sampling_renorm import min_p_renorm_prob
+
+        return min_p_renorm_prob(probs, min_ps)
 
     from sglang.kernels.ops.sampling import argmax as sampling_argmax
     from sglang.srt.hardware_backend.mlu.sampling.renorm import (
@@ -177,24 +178,13 @@ def filter_verify_probs(
     )
     from sglang.srt.utils.async_probe import maybe_detect_nan
 
-    min_ps = (
-        sampling_info.min_ps.repeat_interleave(draft_token_num, dim=0)
-        if facts.need_min_p
-        else None
-    )
-    top_ks = (
-        sampling_info.top_ks.repeat_interleave(draft_token_num, dim=0)
-        if facts.need_top_k
-        else None
-    )
-    top_ps = (
-        sampling_info.top_ps.repeat_interleave(draft_token_num, dim=0)
-        if facts.need_top_p
-        else None
-    )
     if facts.any_greedy:
-        greedy_token_ids = sampling_argmax(logits)
-        probs = greedy_row_probs(probs, top_ks, greedy_token_ids)
+        probs = greedy_row_probs(
+            probs,
+            top_ks,
+            sampling_argmax(logits),
+            rows_per_request=draft_token_num,
+        )
 
     # Compare all cutoffs on the original probabilities. Renormalizing
     # between filters can move a token across an FP32 boundary.
@@ -205,6 +195,7 @@ def filter_verify_probs(
         max_top_k=facts.max_top_k,
         min_p=min_ps,
         deterministic=facts.seeded,
+        rows_per_request=draft_token_num,
     )
     maybe_detect_nan(probs, "verify: target_probs after joint renorm")
     return probs

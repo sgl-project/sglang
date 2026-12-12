@@ -21,7 +21,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.mlu.kernels.attention import check_mlu_attention_graph_replay
+from sglang.test.mlu.kernels.attention import (
+    check_mlu_attention_graph_replay,
+    check_mlu_draft_dp_padding,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
@@ -44,6 +47,7 @@ class TestMLUMHABackend(CustomTestCase):
         context_len=128,
         *,
         num_q_heads=8,
+        is_draft_worker=False,
     ):
         pool = MLUMHATokenToKVPool(
             size=256,
@@ -71,7 +75,7 @@ class TestMLUMHABackend(CustomTestCase):
         backend = MLUMHABackend(
             NS(
                 device="mlu",
-                is_draft_worker=False,
+                is_draft_worker=is_draft_worker,
                 model=layer,
                 page_size=16,
                 model_config=NS(context_len=context_len),
@@ -275,9 +279,24 @@ class TestMLUMHABackend(CustomTestCase):
             with self.subTest(mode=mode, query_lens=query_lens, count=count):
                 self._check_attention(mode, query_lens, count)
 
-    def test_mixed_sliding_window(self):
-        """Prefill and decode must include the same left window boundary."""
-        self._check_attention(ForwardMode.MIXED, [2, 1], 1, window=8)
+    def test_sliding_window(self):
+        """Each query must include its own left window boundary."""
+        for mode, query_lens, count in (
+            (ForwardMode.MIXED, [2, 1], 1),
+            (ForwardMode.TARGET_VERIFY, [4, 4], None),
+        ):
+            with self.subTest(mode=mode):
+                self._check_attention(mode, query_lens, count, window=8)
+
+    def test_draft_dp_padding(self):
+        for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.DRAFT_EXTEND_V2, 4)):
+            with self.subTest(mode=mode):
+                fixture = self._create_fixture(
+                    mode, [width, width], is_draft_worker=True
+                )
+                check_mlu_draft_dp_padding(
+                    fixture, fixture.current_k, fixture.current_v
+                )
 
     def test_speculative_graph_replay(self):
         """Graph replay must match eager attention with updated lengths and queries."""

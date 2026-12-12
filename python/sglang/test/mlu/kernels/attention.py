@@ -1,4 +1,30 @@
+from copy import copy
+
 import torch
+
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+
+
+def check_mlu_draft_dp_padding(fixture, k, v=None):
+    """Pad one request after draft metadata planning, as on a shorter DP rank."""
+    backend, batch, q = fixture.backend, fixture.forward_batch, fixture.q
+    width = batch.spec_info.num_tokens_per_req
+
+    def pad(tensor):
+        return torch.cat([tensor, torch.zeros_like(tensor[:width])])
+
+    padded = copy(batch)
+    padded.batch_size += 1
+    padded.out_cache_loc = pad(batch.out_cache_loc)
+    padded.positions = torch.arange(padded.out_cache_loc.numel(), device=q.device)
+    padded._attn_output = None
+    padded.mha_return_lse = False
+    with forward_context(ForwardContext(attn_backend=backend)):
+        actual = backend.forward(
+            pad(q), pad(k), pad(v) if v is not None else None, fixture.layer, padded
+        )
+        expected = backend.forward(q, k, v, fixture.layer, batch)
+    torch.testing.assert_close(actual, pad(expected), rtol=0, atol=0)
 
 
 def check_mlu_attention_graph_replay(fixture, k, v=None):

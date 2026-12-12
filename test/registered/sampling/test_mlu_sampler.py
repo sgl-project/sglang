@@ -244,7 +244,10 @@ class TestMLUSampler(CustomTestCase):
         tied = torch.tensor([[0.25] * 4, [0.25, 0.375, 0.125, 0.25]], device="mlu")
         kept_ties = [[0.25] * 4, [2 / 7, 3 / 7, 0, 2 / 7]]
         row = [0.6, 0.3, 0.1]
-        repeated = torch.tensor([row, row], device="mlu")
+        # FP32 softmax can put the first two tokens just above unit mass.
+        # With top-p disabled, the last token must still be selectable.
+        rounded = [0.6, 0.40000007, 1e-8]
+        mixed = torch.tensor([row, rounded], device="mlu")
         for fn, scalar, per_row, filtered in (
             (sampling_renorm.top_k_renorm_prob, 2, [1, TOP_K_ALL], [1.0, 0.0, 0.0]),
             (sampling_renorm.top_p_renorm_prob, 0.5, [0.8, 1.0], [2 / 3, 1 / 3, 0.0]),
@@ -254,14 +257,32 @@ class TestMLUSampler(CustomTestCase):
                 ("0d", tied, torch.tensor(scalar, device="mlu"), kept_ties),
                 (
                     "per_row",
-                    repeated,
+                    mixed,
                     torch.tensor(per_row, device="mlu"),
-                    [filtered, row],
+                    [filtered, rounded],
                 ),
             ):
                 with self.subTest(op=fn.__name__, case=case):
                     got = fn(probs, value, deterministic=False)
-                    torch.testing.assert_close(got, probs.new_tensor(expected))
+                    torch.testing.assert_close(
+                        got, probs.new_tensor(expected), rtol=1e-6, atol=0
+                    )
+
+    def test_top_p_cutoff_with_large_tied_groups(self):
+        """Rounding at the top-p cutoff must not admit the next group of ties."""
+        p = torch.tensor(0.9, dtype=torch.float32).item()
+        # The first two groups exceed p by 2**-20, spread over 65536 tied tokens.
+        excess = 2**-20
+        head = (p - 0.125) / 1024
+        cutoff = (0.125 + excess) / 65536
+        tail = (1 - p - excess) / 65536
+        probs = torch.tensor(
+            [[head] * 1024 + [cutoff] * 65536 + [tail] * 65536], dtype=torch.float32
+        )
+        filtered = sampling_renorm.top_p_renorm_prob(
+            probs.to("mlu"), p, deterministic=False
+        )
+        torch.testing.assert_close(filtered.cpu() > 0, probs >= cutoff)
 
     def test_deterministic_top_k_renorm_is_batch_invariant(self):
         """Deterministic renorm must preserve probabilities across batch sizes."""
@@ -311,26 +332,61 @@ class TestMLUSampler(CustomTestCase):
                     expected = fn(probs, scalar, deterministic=deterministic)
                     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
+    def test_top_k_per_request(self):
+        probs = torch.tensor(
+            [[0.5, 0.375, 0.125], [0.25, 0.625, 0.125]], device="mlu"
+        ).repeat(2, 1)
+        ks = torch.tensor([2, 3], dtype=torch.int32, device="mlu")
+        actual = top_k_top_p_renorm_prob(probs, ks, rows_per_request=2)
+        expected = probs.clone()
+        expected[:2] = probs.new_tensor([[4 / 7, 3 / 7, 0], [2 / 7, 5 / 7, 0]])
+        torch.testing.assert_close(actual, expected)
+
+    def test_renorm_preserves_input_without_filters(self):
+        probs = torch.tensor([[2.0, 2.0], [0.0, 0.0]], device="mlu")
+        original = probs.clone()
+        normalized = top_k_top_p_renorm_prob(probs)
+        torch.testing.assert_close(normalized, probs.new_tensor([[0.5, 0.5], [0, 0]]))
+        torch.testing.assert_close(probs, original, rtol=0, atol=0)
+
+    def test_pivot_cache_reuse_across_top_k(self):
+        from sglang.srt.hardware_backend.mlu.sampling.renorm import _cached_pivot_kernel
+
+        probs = torch.arange(64, 0, -1, dtype=torch.float32, device="mlu")[None, :]
+        probs /= probs.sum()
+        with patch.object(_cached_pivot_kernel, "kernel_cache", {}) as cache:
+            for k in (10, 16):
+                top_k_top_p_renorm_prob(probs, k, 0.9)
+            warmed_size = len(cache)
+            self.assertGreater(warmed_size, 0)
+            for k in (20, 32):
+                # The first 32 tokens carry less than 0.9 of the probability mass.
+                actual = top_k_top_p_renorm_prob(probs, k, 0.9)
+                expected = sampling_renorm.top_k_renorm_prob(
+                    probs, k, deterministic=False
+                )
+                torch.testing.assert_close(actual, expected)
+            self.assertEqual(len(cache), warmed_size)
+
     def test_bounded_top_k_at_top_p_boundary(self):
         """Bounded descending top-k/top-p must match full sort at exact CDF boundaries."""
         g = torch.Generator().manual_seed(42)
-        probs = torch.randn(32, 97, generator=g).softmax(1).to("mlu")
-        desc = probs.sort(1, descending=True).values
-        ranks = torch.arange(32, device="mlu").reshape(-1, 1)
-        boundary = desc.cumsum(1).gather(1, ranks).flatten().cpu()
-        ks = torch.full((32,), 40, dtype=torch.int32, device="mlu")
-        for ps in (
-            boundary,
-            torch.nextafter(boundary, torch.zeros_like(boundary)),
-            torch.nextafter(boundary, torch.ones_like(boundary)),
-        ):
-            ps = ps.to("mlu")
-            full = top_k_top_p_renorm_prob(probs, ks, ps)
-            bounded = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=40)
-            torch.testing.assert_close(bounded, full, atol=0, rtol=0)
-        from sglang.srt.hardware_backend.mlu.sampling.renorm import top_k_top_p_weights
-
-        self.assertIs(top_k_top_p_weights(probs, None, None, min_p=None), probs)
+        probs = torch.randn(32, 4097, generator=g).softmax(1).to("mlu")
+        cdf = probs.sort(1, descending=True).values.cumsum(1)
+        for top_k, rank_start in ((40, 0), (1500, 1010)):
+            with self.subTest(top_k=top_k):
+                ranks = torch.arange(rank_start, rank_start + 32, device="mlu")
+                boundary = cdf.gather(1, ranks[:, None]).flatten().cpu()
+                ks = torch.full((32,), top_k, dtype=torch.int32, device="mlu")
+                for ps in (
+                    boundary,
+                    torch.nextafter(boundary, torch.zeros_like(boundary)),
+                    torch.nextafter(boundary, torch.ones_like(boundary)),
+                ):
+                    ps = ps.to("mlu")
+                    full = top_k_top_p_renorm_prob(probs, ks, ps)
+                    bounded = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=top_k)
+                    torch.testing.assert_close(bounded, full, atol=0, rtol=0)
 
     def test_bounded_top_k_top_p_graph_replay(self):
         row = (

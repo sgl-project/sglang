@@ -12,6 +12,7 @@ from sglang.srt.hardware_backend.mlu.attention.metadata import (
     get_graph_page_table_builder,
 )
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.graph_utils import _attention_on_real_rows
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.runtime_context import get_spec
@@ -30,6 +31,7 @@ class MLUAttentionBackend(AttentionBackend):
     def __init__(self, model_runner: "ModelRunner") -> None:
         super().__init__()
         self.device = model_runner.device
+        self.is_draft_worker = model_runner.is_draft_worker
         self.page_size = model_runner.page_size
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.token_to_kv_pool = model_runner.token_to_kv_pool
@@ -40,7 +42,7 @@ class MLUAttentionBackend(AttentionBackend):
         # caches and <= 128 for other KV cache dtypes. All layers share one
         # verify layout, so its query width must satisfy every layer's limit.
         limit = 256 if self.kv_cache_dtype == torch.bfloat16 else 128
-        layers = () if model_runner.is_draft_worker else model_runner.model.modules()
+        layers = () if self.is_draft_worker else model_runner.model.modules()
         self.max_grouped_verify_width = min(
             (
                 limit * layer.tp_k_head_num // layer.tp_q_head_num
@@ -67,6 +69,26 @@ class MLUAttentionBackend(AttentionBackend):
             grouped_verify=self._use_grouped_verify(forward_batch),
             metadata_cls=self.metadata_cls,
         )
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: "ForwardBatch",
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        mode = forward_batch.forward_mode
+        if self.is_draft_worker and (mode.is_decode() or mode.is_draft_extend_v2()):
+            # Draft metadata has one row per query token before DP padding.
+            num_tokens = self.forward_metadata.block_tables.shape[0]
+            if 0 < num_tokens < q.shape[0]:
+                return _attention_on_real_rows(
+                    layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs
+                )
+        return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
     @cached_property
     def verify_mask(self) -> VerifyMask | None:

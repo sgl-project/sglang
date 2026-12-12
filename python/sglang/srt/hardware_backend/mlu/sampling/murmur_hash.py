@@ -55,6 +55,24 @@ def normalize_seed(seed: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def murmur_hash32_row(seed_ptr, positions_ptr, row_idx, col) -> tl.uint32:
+    """Hash a row's 64-bit seed, position, and column indices on MLU."""
+    seed_dtype: tl.constexpr = seed_ptr.dtype.element_ty
+    tl.static_assert(
+        (seed_dtype == tl.int64) or (seed_dtype == tl.uint64),
+        "MLU murmur_hash32_row requires int64 or uint64 seed pointers.",
+    )
+    # Load the two uint32 words directly to preserve all 64 seed bits on MLU.
+    words = (seed_ptr + row_idx).to(tl.pointer_type(tl.uint32))
+    h = tl.full((), 0, tl.uint32)
+    h = murmur3_mix(h, tl.load(words))
+    h = murmur3_mix(h, tl.load(words + 1))
+    h = murmur3_mix(h, tl.load(positions_ptr + row_idx).to(tl.uint32))
+    h = murmur3_mix(h, col.to(tl.uint32))
+    return fmix32(h ^ 16)
+
+
+@triton.jit
 def murmur_hash32_kernel(
     seed_ptr,
     positions_ptr,
@@ -69,27 +87,8 @@ def murmur_hash32_kernel(
     col_offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < num_cols
 
-    seed_dtype: tl.constexpr = seed_ptr.dtype.element_ty
-    tl.static_assert(
-        (seed_dtype == tl.int64) or (seed_dtype == tl.uint64),
-        "MLU murmur_hash32_kernel requires int64 or uint64 seed pointers.",
-    )
-    # Load the two uint32 words directly to preserve all 64 seed bits on MLU.
-    words = (seed_ptr + row_idx).to(tl.pointer_type(tl.uint32))
-    seed_low = tl.load(words)
-    seed_high = tl.load(words + 1)
-    pos = tl.load(positions_ptr + row_idx).to(tl.uint32)
-    col = tl.load(col_indices_ptr + col_offsets, mask=mask, other=0).to(tl.uint32)
-
-    h: tl.uint32 = 0
-    h = murmur3_mix(h, seed_low)
-    h = murmur3_mix(h, seed_high)
-    h = murmur3_mix(h, pos)
-    h = murmur3_mix(h, col)
-
-    h ^= 16
-    h = fmix32(h)
-
+    col = tl.load(col_indices_ptr + col_offsets, mask=mask, other=0)
+    h = murmur_hash32_row(seed_ptr, positions_ptr, row_idx, col)
     tl.store(output_ptr + row_idx * num_cols + col_offsets, h, mask=mask)
 
 

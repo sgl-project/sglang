@@ -17,13 +17,12 @@ from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
 from sglang.srt.hardware_backend.mlu.sampling.gumbel import multinomial_with_seed
 from sglang.srt.hardware_backend.mlu.sampling.renorm import (
     greedy_row_probs,
-    top_k_cutoff_from_sorted_probs,
-    top_k_top_p_pivot,
+    sorted_probs_cutoff,
     top_k_top_p_weights,
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
 def prepare_sampling(
@@ -83,41 +82,6 @@ def sampling_softmax(
     return batch_invariant_softmax(logits, out=out)
 
 
-def _filter_sorted_probs(
-    probs_sort: torch.Tensor,
-    top_ks: torch.Tensor | None,
-    top_ps: torch.Tensor,
-    min_ps: torch.Tensor,
-    need_min_p_sampling: bool,
-    *,
-    max_top_k: int | None = None,
-    need_top_p_sampling: bool = True,
-    deterministic: bool = False,
-) -> None:
-    """Filter descending-sorted rows in place, keeping ties at the cutoff."""
-    if need_top_p_sampling:
-        pivot = top_k_top_p_pivot(
-            sorted_desc=probs_sort,
-            top_k=top_ks,
-            top_p=top_ps,
-            max_top_k=max_top_k,
-            deterministic=deterministic,
-        )
-    elif top_ks is not None:
-        pivot = top_k_cutoff_from_sorted_probs(probs_sort, top_ks)
-    else:
-        pivot = None
-    if need_min_p_sampling:
-        min_p_thresholds = probs_sort[:, :1] * min_ps.view(-1, 1)
-        pivot = (
-            min_p_thresholds
-            if pivot is None
-            else torch.maximum(pivot, min_p_thresholds)
-        )
-    if pivot is not None:
-        probs_sort.masked_fill_(probs_sort < pivot, 0)
-
-
 def sample_filtered_batch(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -136,58 +100,19 @@ def sample_filtered_batch(
     maps sorted columns back to vocabulary token IDs.
     """
     facts = sampling_info.facts
-    return sample_filtered_probs(
-        probs=probs,
-        top_ks=sampling_info.top_ks,
-        top_ps=sampling_info.top_ps,
-        min_ps=sampling_info.min_ps,
-        need_min_p_sampling=facts.need_min_p,
-        sampling_seeds=sampling_info.sampling_seeds,
-        positions=positions,
-        return_filtered_probs=return_filtered_probs,
-        max_top_k=facts.max_top_k,
-        facts=facts,
-        greedy_token_ids=greedy_token_ids,
-    )
-
-
-def sample_filtered_probs(
-    probs: torch.Tensor,
-    top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
-    min_ps: torch.Tensor,
-    need_min_p_sampling: bool,
-    sampling_seeds: torch.Tensor | None,
-    positions: torch.Tensor,
-    *,
-    return_filtered_probs: bool,
-    max_top_k: int | None,
-    facts: SamplingFacts | None = None,
-    greedy_token_ids: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample MLU rows after top-k, top-p and min-p filtering.
-
-    Return sampled token IDs as an int32 tensor of shape [batch_size]. With
-    return_filtered_probs=True, return a tuple of (token_ids, sorted_weights,
-    sorted_token_ids, selected_weight). The sorted tensors have shape
-    [batch_size, vocab_size], and selected_weight has shape [batch_size].
-    Filtered weights are unnormalized; sorted_token_ids maps their columns
-    back to vocabulary token IDs.
-    """
-    # Probability-only callers supply thresholds without host-side batch facts.
-    need_top_k_sampling = facts is None or facts.need_top_k
-    need_top_p_sampling = facts is None or facts.need_top_p
-    if facts is None or facts.any_greedy:
+    top_ks = sampling_info.top_ks if facts.need_top_k else None
+    top_ps = sampling_info.top_ps if facts.need_top_p else None
+    min_ps = sampling_info.min_ps if facts.need_min_p else None
+    sampling_seeds = sampling_info.sampling_seeds
+    if facts.any_greedy:
         if greedy_token_ids is None:
             greedy_token_ids = sampler_argmax(probs)
-        probs = greedy_row_probs(probs, top_ks, greedy_token_ids)
+        probs = greedy_row_probs(probs, sampling_info.top_ks, greedy_token_ids)
 
     # Keep ties beyond max_top_k. Seeded draws must use token ID order
     # independently of which other requests in the batch need filtering.
-    bounded_top_k = max_top_k is not None and max_top_k < probs.shape[-1]
-    min_p_only = (
-        need_min_p_sampling and not need_top_k_sampling and not need_top_p_sampling
-    )
+    bounded_top_k = facts.max_top_k is not None and facts.max_top_k < probs.shape[-1]
+    min_p_only = facts.need_min_p and not facts.need_top_k and not facts.need_top_p
     if not return_filtered_probs and (
         sampling_seeds is not None or bounded_top_k or min_p_only
     ):
@@ -195,27 +120,19 @@ def sample_filtered_probs(
 
         weights = top_k_top_p_weights(
             probs=probs,
-            top_k=top_ks if need_top_k_sampling else None,
-            top_p=top_ps if need_top_p_sampling else None,
-            max_top_k=max_top_k,
-            min_p=min_ps if need_min_p_sampling else None,
-            deterministic=sampling_seeds is not None,
+            top_k=top_ks,
+            top_p=top_ps,
+            max_top_k=facts.max_top_k,
+            min_p=min_ps,
         )
         return sampling_from_probs_torch(
             probs=weights, sampling_seeds=sampling_seeds, positions=positions
         )
 
     probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
-    _filter_sorted_probs(
-        probs_sort=probs_sort,
-        top_ks=top_ks if need_top_k_sampling else None,
-        top_ps=top_ps,
-        min_ps=min_ps,
-        need_min_p_sampling=need_min_p_sampling,
-        max_top_k=max_top_k,
-        need_top_p_sampling=need_top_p_sampling,
-        deterministic=sampling_seeds is not None,
-    )
+    pivot = sorted_probs_cutoff(probs_sort, top_ks, top_ps, min_ps)
+    if pivot is not None:
+        probs_sort.masked_fill_(probs_sort < pivot, 0)
     if sampling_seeds is not None:
         # Mask capture needs sorted weights; draw in token ID order as above.
         weights = torch.empty_like(probs).scatter_(1, probs_idx, probs_sort)

@@ -7,9 +7,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.mlu.libdevice as libdevice
 
-from sglang.kernels.ops.sampling.murmur_hash import fmix32
 from sglang.srt.hardware_backend.mlu.sampling.murmur_hash import (
-    murmur3_mix,
+    murmur_hash32_row,
     normalize_seed,
 )
 
@@ -25,19 +24,9 @@ def _prepare_gumbel_kernel(
 ):
     row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    seed_dtype: tl.constexpr = seed_ptr.dtype.element_ty
-    tl.static_assert(
-        (seed_dtype == tl.int64) or (seed_dtype == tl.uint64),
-        "MLU _prepare_gumbel_kernel requires int64 or uint64 seed pointers.",
-    )
-    # Load both words directly: MLU's 64-bit shift can lose the upper seed bits.
-    words = (seed_ptr + row_idx).to(tl.pointer_type(tl.uint32))
-    h = tl.full((), 0, tl.uint32)
-    h = murmur3_mix(h, tl.load(words))
-    h = murmur3_mix(h, tl.load(words + 1))
-    h = murmur3_mix(h, tl.load(positions_ptr + row_idx).to(tl.uint32))
-    h = murmur3_mix(h, col_offsets.to(tl.uint32))
-    signed_hashes = fmix32(h ^ 16).to(tl.int32, bitcast=True)
+    signed_hashes = murmur_hash32_row(
+        seed_ptr, positions_ptr, row_idx, col_offsets
+    ).to(tl.int32, bitcast=True)
     # Form U - 1 before the FP32 conversion to preserve the upper-end hash bins.
     u_minus_one = (tl.minimum(signed_hashes, -1) + 1).to(tl.float32) * (
         1.0 / (2**32 - 1)

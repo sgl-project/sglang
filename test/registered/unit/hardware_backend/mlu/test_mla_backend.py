@@ -16,7 +16,10 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.mlu.kernels.attention import check_mlu_attention_graph_replay
+from sglang.test.mlu.kernels.attention import (
+    check_mlu_attention_graph_replay,
+    check_mlu_draft_dp_padding,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=45, suite="extra-test-1-mlu")
@@ -42,6 +45,7 @@ class TestMLUMLABackend(CustomTestCase):
         mixed_prefill_reqs=None,
         *,
         num_q_heads=8,
+        is_draft_worker=False,
     ):
         pool = MLUMLATokenToKVPool(
             size=256,
@@ -69,7 +73,7 @@ class TestMLUMLABackend(CustomTestCase):
         backend = MLUMLABackend(
             NS(
                 device="mlu",
-                is_draft_worker=False,
+                is_draft_worker=is_draft_worker,
                 model=layer,
                 page_size=16,
                 model_config=NS(
@@ -129,9 +133,15 @@ class TestMLUMLABackend(CustomTestCase):
         mixed_prefill_reqs=None,
         *,
         num_q_heads=8,
+        is_draft_worker=False,
     ):
         fixture = self._create_fixture(
-            query_lens, kv_lens, mode, mixed_prefill_reqs, num_q_heads=num_q_heads
+            query_lens,
+            kv_lens,
+            mode,
+            mixed_prefill_reqs,
+            num_q_heads=num_q_heads,
+            is_draft_worker=is_draft_worker,
         )
         fixture.cache = (
             torch.randn(sum(kv_lens), 1, 576, device="mlu", dtype=torch.bfloat16) * 0.2
@@ -246,6 +256,14 @@ class TestMLUMLABackend(CustomTestCase):
                         call.kwargs["block_tables"].shape[1] * 16, 35
                     )
                     self.assertGreaterEqual(call.kwargs["max_context_len"], 35)
+
+    def test_draft_dp_padding(self):
+        for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.DRAFT_EXTEND_V2, 4)):
+            with self.subTest(mode=mode):
+                fixture = self._create_latent_fixture(
+                    [width, width], [21, 35], mode, is_draft_worker=True
+                )
+                check_mlu_draft_dp_padding(fixture, fixture.current)
 
     def test_speculative_graph_replay(self):
         for mode, width, heads in (

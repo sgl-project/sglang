@@ -301,6 +301,11 @@ class TestMLUVerify(CustomTestCase):
                 ([2, 2], [0.5, 0.9375], close, [27 / 32, 1 / 16, 0, 0]),
             )
         ]
+        # Greedy breaks the tie, while top-p keeps both maxima and drops the tail.
+        row = [0.375, 0.375, 0.125, 0.125]
+        cases.append(
+            ([1, 3], [1.0, 0.6], [0, 0], [row, row], [[1, 0, 0, 0], row[:2] + [0, 0]])
+        )
         # Token 1 equals max_prob * 0.1 in FP32; renormalizing first can drop it.
         row = [0.522361875, 0.052236188, 0.410138220, 0.015263817]
         cases.extend(
