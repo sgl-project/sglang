@@ -104,15 +104,39 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.assertFalse(state.ready or state.failed)
         self.assertEqual(self.table.complete(1, new_owner), ([self.endpoint], False))
 
+    def test_conflicting_next_registration_is_rejected_before_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.conclude(1)
+        peers = [("decode", port) for port in (1, 2, 3)]
+        self.assertIsNone(self.table.register(1, peers[0], fan_in=2))
+        self.assertEqual(self.table.register(1, peers[1]), ([peers[1]], True))
+        self.assertIsNone(self.table.register(1, peers[1], fan_in=2))
+        self.assertEqual(self.table.register(1, peers[2], fan_in=2), ([peers[2]], True))
+        self.assertFalse(self.table.cancel(1, peers[2]))
+        self.table.close(1, self.owner, success=True)
+        owner = object()
+        self.table.open(1, owner)
+        self.assertEqual(self.table.complete(1, owner), (peers[:2], False))
+
     def test_next_request_cancelled_before_release_stays_cancelled(self):
         self.table.open(1, self.owner)
         self.table.register(1, self.endpoint)
         self.table.complete(1, self.owner)
         self.table.conclude(1)
         self.assertIsNone(self.table.register(1, self.endpoint))
-        self.table.cancel(1)
+        self.table.cancel(1, self.endpoint)
         self.table.close(1, self.owner, success=True)
         self.assertTrue(self.table.open(1, object()).failed)
+
+    def test_late_rank_gets_failure_while_cancelled_next_request_awaits_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.conclude(1)
+        first, late = ("decode", 1), ("decode", 2)
+        self.assertIsNone(self.table.register(1, first, fan_in=2))
+        self.assertTrue(self.table.cancel(1, first))
+        self.assertEqual(self.table.register(1, late, fan_in=2), ([late], True))
 
     def test_success_cannot_reset_cancelled_room(self):
         self.table.open(1, self.owner)
@@ -120,13 +144,81 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.close(1, self.owner, success=True)
         self.assertEqual(self.table.register(1, self.endpoint), ([self.endpoint], True))
 
+    def test_rejected_receiver_abort_does_not_cancel_registered_receiver(self):
+        other = ("10.0.0.2", 8000)
+        self.table.open(1, self.owner)
+        self.assertIsNone(self.table.register(1, self.endpoint))
+        self.assertEqual(self.table.register(1, other), ([other], True))
+        self.assertFalse(self.table.cancel(1, other))
+        self.assertFalse(self.table.rooms[1].failed)
+        self.assertEqual(self.table.complete(1, self.owner), ([self.endpoint], False))
+
+    def test_rejected_abort_cannot_claim_a_reused_room(self):
+        rejected = ("other", 9999)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.assertEqual(self.table.register(1, rejected), ([rejected], True))
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.table.close(1, self.owner, success=True)
+
+        self.assertFalse(self.table.cancel(1, rejected))
+        self.assertNotIn(1, self.table.rooms)
+        owner = object()
+        self.table.open(1, owner)
+        self.assertFalse(self.table.cancel(1, rejected))
+        self.table.register(1, self.endpoint)
+        self.assertEqual(self.table.complete(1, owner), ([self.endpoint], False))
+
+    def test_registered_receiver_can_cancel_before_sender_opens(self):
+        self.table.register(1, self.endpoint)
+        self.assertTrue(self.table.cancel(1, self.endpoint))
+        self.assertTrue(self.table.open(1, self.owner).failed)
+
+    def test_accepts_transfer_checks_registered_active_endpoint(self):
+        other = ("10.0.0.2", 8000)
+        self.assertFalse(self.table.accepts_transfer(1, self.endpoint))
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        # Registered receiver is accepted even before complete() (PP stages).
+        self.assertTrue(self.table.accepts_transfer(1, self.endpoint))
+        self.assertFalse(self.table.accepts_transfer(1, other))
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.assertFalse(self.table.accepts_transfer(1, self.endpoint))
+        self.table.register(1, other)
+        # Next request is promoted on close(success=True).
+        self.assertFalse(self.table.accepts_transfer(1, other))
+        self.table.close(1, self.owner, success=True)
+        self.assertTrue(self.table.accepts_transfer(1, other))
+        self.assertFalse(self.table.accepts_transfer(1, self.endpoint))
+
+    def test_cancel_on_concluded_room_preserves_next_endpoint_on_old_endpoint_abort(
+        self,
+    ):
+        next_ep = ("10.0.0.2", 8000)
+        stranger = ("10.0.0.3", 8000)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.table.register(1, next_ep)
+
+        self.assertFalse(self.table.cancel(1, self.endpoint))
+        self.assertFalse(self.table.rooms[1].failed)
+        self.assertFalse(self.table.cancel(1, stranger))
+        self.assertFalse(self.table.rooms[1].failed)
+        self.assertTrue(self.table.cancel(1, next_ep))
+        self.assertTrue(self.table.rooms[1].failed)
+
     def test_no_lock_escapes_any_operation(self):
         for operation in (
             lambda: self.table.open(1, self.owner),
             lambda: self.table.register(1, self.endpoint),
+            lambda: self.table.accepts_transfer(1, self.endpoint),
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
-            lambda: self.table.cancel(1),
+            lambda: self.table.cancel(1, self.endpoint),
             lambda: self.table.close(1, self.owner),
         ):
             operation()
