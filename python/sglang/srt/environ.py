@@ -1460,6 +1460,9 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Use cann/ops-transformer FlashAttn (device-side cu_seqlens/seqused_kv) for
+    # the non-MLA GQA attention path instead of FIA host-length launches.
+    SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
 
     # ===================================================================
     # MUSA
@@ -1971,6 +1974,8 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
+    # Qwen MTP draft prefill with full KV writes and last-token attention/FFN.
+    SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
