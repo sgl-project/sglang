@@ -66,8 +66,9 @@ SGL_DEVICE int32_t find_req_id(const int64_t* __restrict__ verify_offsets, int32
 }
 
 // The band's label row of a request-table id, table[id / unit] * unit + id % unit through the band's
-// table, or kUnboundRow: an id outside the table, a table entry <= 0 (the padding row: a window's
-// evicted rows, a page map's sink) or a row outside [1, num_label_rows).
+// table, or kUnboundRow: an id outside the table (any id, for an empty one), a table entry <= 0 (the
+// padding row: a window's evicted rows, a page map's sink) or a row outside [1, num_label_rows). An
+// entry past (num_label_rows - 1) / unit is unbound before the multiply, which could wrap.
 template <bool HAS_ID_TABLE>
 SGL_DEVICE int64_t resolve_row(const PlanEntriesParams& p, int64_t id) {
   int64_t row = id;
@@ -76,7 +77,7 @@ SGL_DEVICE int64_t resolve_row(const PlanEntriesParams& p, int64_t id) {
       return kUnboundRow;
     }
     const int64_t entry = p.id_table[id / p.id_table_unit];
-    if (entry <= 0) {
+    if (entry <= 0 || entry > (p.num_label_rows - 1) / p.id_table_unit) {
       return kUnboundRow;
     }
     row = entry * p.id_table_unit + id % p.id_table_unit;

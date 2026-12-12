@@ -179,8 +179,6 @@ def _validate_offsets_kernel_inputs(
         raise ValueError(
             f"kv-canary: req_to_token_stride0 must be positive, got {req_to_token_stride0}"
         )
-    if has_id_table and table_len <= 0:
-        raise ValueError("kv-canary: an id table must not be empty")
     if id_table_unit < 1:
         raise ValueError(
             f"kv-canary: id_table_unit must be positive, got {id_table_unit}"

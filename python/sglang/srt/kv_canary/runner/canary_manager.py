@@ -77,9 +77,16 @@ class CanaryManager:
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._is_eagle_draft_decode = is_eagle_draft_decode
+        # Canary info reads the first full band's labels.
+        self._canary_info_band: Optional[int] = next(
+            (i for i, band in enumerate(self._bands) if band.kind is PoolKind.FULL),
+            None,
+        )
         self._canary_info_buf: Optional[torch.Tensor] = (
-            next((g.labels for g in self._bands if g.kind is PoolKind.FULL), None)
-            if config.enable_info and not is_eagle_draft_decode
+            self._bands[self._canary_info_band].labels
+            if config.enable_info
+            and not is_eagle_draft_decode
+            and self._canary_info_band is not None
             else None
         )
         if config.enable_info and not is_eagle_draft_decode:
@@ -371,14 +378,16 @@ class CanaryManager:
     ) -> None:
         if not self._canary_info_enabled:
             return
+        bs = accept_lens.numel()
+        # The verify forward's new rows, as its plan resolved its out_cache_loc
+        # before the forward, in the same order; no forward of this manager ran since.
+        rows = self._workspace.write_rows[self._canary_info_band]
         logits_output.auxiliary_device_output = append_auxiliary_output(
             logits_output.auxiliary_device_output,
             self._compute_canary_info(
                 forward_batch=verify_forward_batch,
-                out_cache_loc=verify_forward_batch.out_cache_loc[
-                    : accept_lens.numel() * num_draft_tokens
-                ].view(accept_lens.numel(), num_draft_tokens),
-                next_token_ids=predict.view(accept_lens.numel(), num_draft_tokens),
+                out_cache_loc=rows[: bs * num_draft_tokens].view(bs, num_draft_tokens),
+                next_token_ids=predict.view(bs, num_draft_tokens),
                 accept_lens=accept_lens,
             ),
         )
