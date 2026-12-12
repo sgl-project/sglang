@@ -364,6 +364,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.scheduler_components.target_worker import create_target_worker
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
@@ -1177,30 +1178,12 @@ class Scheduler(
         self.require_mlp_sync = require_mlp_sync()
 
     def init_tp_model_worker(self):
-        worker_kwargs = dict(
+        self.tp_worker = create_target_worker(
             server_args=self.server_args,
-            gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
-            sampling_barrier=(
-                self._sampling_barrier
-                if get_schedule().launches_before_result
-                and (
-                    self.spec_algorithm.is_none()
-                    or self.spec_algorithm.supports_sampling_barrier()
-                )
-                else None
-            ),
+            spec_algorithm=self.spec_algorithm,
+            sampling_barrier=self._sampling_barrier,
         )
-
-        # FIXME: move tp worker's init logic outside of the scheduler.
-        if use_mlx():
-            from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
-
-            self.tp_worker = MlxTpModelWorker(**worker_kwargs)
-        else:
-            from sglang.srt.managers.tp_worker import TpModelWorker
-
-            self.tp_worker = TpModelWorker(**worker_kwargs)
 
     def maybe_init_draft_worker(self):
         if self.spec_algorithm.is_none():
