@@ -16,7 +16,6 @@ from sglang.srt.models.iquest_q1 import (
     IQuestQ1Attention,
     IQuestQ1MoEBlock,
     IQuestQ1RMSNorm,
-    iquest_q1_sliding_layer_window_size,
     load_iquest_q1_weights,
 )
 
@@ -139,7 +138,6 @@ class IQuestQ1MTPModel(nn.Module):
 
 class IQuestQ1MTP(nn.Module):
     fall_back_to_pt_during_load = False
-    sliding_layer_window_size = staticmethod(iquest_q1_sliding_layer_window_size)
 
     def __init__(
         self,
@@ -171,9 +169,6 @@ class IQuestQ1MTP(nn.Module):
 
     def set_embed_and_head(self, embed, head):
         return
-
-    def get_attention_sliding_window_size(self) -> Optional[int]:
-        return self.sliding_layer_window_size(self.config)
 
     @torch.no_grad()
     def forward(

@@ -62,11 +62,6 @@ from sglang.srt.utils import LazyValue
 logger = logging.getLogger(__name__)
 
 
-def laguna_sliding_layer_window_size(config: LagunaConfig) -> Optional[int]:
-    """HF's inclusive `sliding_window` as SGLang's exclusive window."""
-    return config.sliding_window - 1 if config.sliding_window else None
-
-
 class LagunaMLP(nn.Module):
     def __init__(
         self,
@@ -621,7 +616,6 @@ class LagunaModel(nn.Module):
 
 class LagunaForCausalLM(nn.Module):
     fall_back_to_pt_during_load = False
-    sliding_layer_window_size = staticmethod(laguna_sliding_layer_window_size)
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -697,9 +691,6 @@ class LagunaForCausalLM(nn.Module):
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
         return hidden_states
-
-    def get_attention_sliding_window_size(self) -> Optional[int]:
-        return self.sliding_layer_window_size(self.config)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens

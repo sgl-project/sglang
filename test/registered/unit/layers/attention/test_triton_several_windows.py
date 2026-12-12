@@ -159,15 +159,20 @@ class _Model:
         window_dim=_HEAD_DIM,
         full_last=False,
         model_window="longest",
+        kept=0,
     ):
         """``model_window`` is the model's own sliding window: the longest
-        window by default, or None for a model that states none."""
+        window by default, or None for a model that states none. Each window
+        sub-pool keeps ``kept`` more keys than its layer attends."""
         setup_allocator_context()
         storage = _storage(
-            windows, full_dim=full_dim, window_dim=window_dim, full_last=full_last
+            tuple(window + kept for window in windows),
+            full_dim=full_dim,
+            window_dim=window_dim,
+            full_last=full_last,
         )
         if model_window == "longest":
-            model_window = max(windows)
+            model_window = max(windows) + kept
         case = DenseAttentionCase(
             name="several_windows",
             backend="triton",
@@ -209,7 +214,6 @@ class _Model:
                 enable_deterministic_inference=True
             )
             self.config.install()
-        self.backend = TritonAttnBackend(runner)
         layers = [(-1, full_dim), *zip(windows, _per_window(window_dim, windows))]
         if full_last:
             layers = layers[1:] + layers[:1]
@@ -224,6 +228,8 @@ class _Model:
             )
             for layer_id, (window, dim) in enumerate(layers)
         ]
+        runner.model = torch.nn.ModuleList(self.layers)
+        self.backend = TritonAttnBackend(runner)
         # Per request row: its virtual token ids, then per layer its K and V.
         self.ids = {}
         self.kv = {}
@@ -447,6 +453,19 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
                 model.bind()
                 self.assertGreater(model.backend.max_window_sub_pools, len(windows) - 1)
                 self._extend_and_decode(model)
+
+    def test_decode_reads_the_layers_window_inside_a_wider_sub_pool(self):
+        """A runner may keep a key more than its layers attend (Inkling2 under
+        DSPARK, models whose runner takes HF's `sliding_window`); decode, eager
+        and graph, still reads each layer's own window."""
+        for check in (self._extend_and_decode, self._graph_decode):
+            with self.subTest(check=check.__name__):
+                model = _Model((8, 4), kept=1)
+                model.bind()
+                self.assertEqual(
+                    sorted(model.backend.decode_window_keys.values()), [5, 9]
+                )
+                check(model)
 
     def test_a_draft_window_band_is_the_drafts_alone(self):
         """A target without windows whose fused draft keeps a window band of

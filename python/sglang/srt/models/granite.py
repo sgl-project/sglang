@@ -56,11 +56,6 @@ logger = logging.getLogger(__name__)
 SWA_MODEL_TYPES = frozenset({"granite_swa", "granitemoe_swa"})
 
 
-def granite_sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
-    """HF's inclusive `sliding_window` as SGLang's exclusive window."""
-    return config.sliding_window - 1 if config.sliding_window else None
-
-
 def granite_layer_attn_params(
     config: PretrainedConfig, layer_id: int
 ) -> Tuple[int, float, bool]:
@@ -540,10 +535,7 @@ class GraniteForCausalLM(nn.Module):
 
 
 class GraniteSWAForCausalLM(GraniteForCausalLM):
-    sliding_layer_window_size = staticmethod(granite_sliding_layer_window_size)
-
-    def get_attention_sliding_window_size(self) -> Optional[int]:
-        return self.sliding_layer_window_size(self.config)
+    pass
 
 
 EntryClass = [GraniteForCausalLM, GraniteSWAForCausalLM]

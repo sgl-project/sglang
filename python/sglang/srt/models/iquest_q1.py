@@ -49,11 +49,6 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 
-def iquest_q1_sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
-    """HF's inclusive `sliding_window` as SGLang's exclusive window."""
-    return config.sliding_window - 1 if config.sliding_window else None
-
-
 @triton.jit(do_not_specialize=["num_tokens"])
 def _apply_learned_sink_kernel(
     query,
@@ -751,7 +746,6 @@ def load_iquest_q1_weights(
 
 class IQuestQ1ForCausalLM(nn.Module):
     fall_back_to_pt_during_load = False
-    sliding_layer_window_size = staticmethod(iquest_q1_sliding_layer_window_size)
 
     def __init__(
         self,
@@ -779,9 +773,6 @@ class IQuestQ1ForCausalLM(nn.Module):
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
-
-    def get_attention_sliding_window_size(self) -> Optional[int]:
-        return self.sliding_layer_window_size(self.config)
 
     @torch.no_grad()
     def forward(

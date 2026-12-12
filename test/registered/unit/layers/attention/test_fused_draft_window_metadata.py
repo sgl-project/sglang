@@ -205,6 +205,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         runner = SimpleNamespace(
             req_to_token_pool=req,
             device="cuda",
+            model=SimpleNamespace(modules=lambda: layers),
             model_config=SimpleNamespace(get_max_num_attention_heads=lambda: 1),
             server_args=self.args,
             sliding_window_size=window,
