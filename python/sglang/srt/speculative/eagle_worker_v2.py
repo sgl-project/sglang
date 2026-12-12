@@ -969,14 +969,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Forward multiple steps
         scores = None
         # An adaptive worker can switch its width between steps.
-        draft_logits_processor = (
-            self._bf16_draft_logits_processor
-            if draft_tokens_topk1 is not None
+        draft_logits_processor = self._bf16_draft_logits_processor
+        use_bf16_logits = (
+            draft_logits_processor is not None
+            and draft_tokens_topk1 is not None
             and fold is None
             and self.speculative_num_draft_tokens == _BF16_DRAFT_LOGITS_TOKENS
-            else None
         )
-        if draft_logits_processor is not None:
+        if use_bf16_logits:
             draft_logits_processor.keep_decode_logits_dtype = True
         try:
             with IndexTopKShareState.mtp_iteration(
@@ -1081,7 +1081,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         topk_index = self.hot_token_id[topk_index]
                     hidden_states = logits_output.hidden_states
         finally:
-            if draft_logits_processor is not None:
+            if use_bf16_logits:
                 draft_logits_processor.keep_decode_logits_dtype = False
         forward_batch.draft_step_fold = captured_fold
 
