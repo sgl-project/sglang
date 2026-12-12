@@ -1919,6 +1919,14 @@ class Envs:
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Replay DMTP post-verify (accept, Mamba commit, draft-KV append, MTP
+    # draft-extend + T1) as CUDA graph(s) (speculative/dmtp_post_verify_graph.py).
+    SGLANG_OPT_DMTP_POST_VERIFY_GRAPH = EnvBool(False)
+    # Stream overlap for DMTP post-verify graphs: 0=serial 1-graph,
+    # 1=2-stream (DF_KV+Mamba || MTP+T1), 2=3-stream (DF_KV || MTP+T1, deferred Mamba).
+    SGLANG_OPT_DMTP_POST_VERIFY_OVERLAP = EnvInt(2)
+    # Run eligible local DFlash prefill KV appends alongside native MTP.
+    SGLANG_OPT_DMTP_PREFILL_OVERLAP = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

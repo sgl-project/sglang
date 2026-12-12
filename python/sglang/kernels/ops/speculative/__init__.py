@@ -56,6 +56,17 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
+for _fn in ("dmtp_sample_scatter", "dmtp_fill_tokens", "dmtp_prepare_embeds"):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.dmtp:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="speculative.simulated_accept",

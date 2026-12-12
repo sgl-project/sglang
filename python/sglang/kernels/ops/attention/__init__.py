@@ -259,6 +259,15 @@ for _mod, _fn in [
 del _mod, _fn
 
 
+register_kernel(
+    KernelSpec(
+        op="attention.native_bf16_rope",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.rotary_triton:native_bf16_rope",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _device in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, CapabilityRequirement.CUDA),

@@ -13,15 +13,17 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestDFlashDraftGraphEligibility(unittest.TestCase):
+class TestDFlashDraftGraphEligibility(CustomTestCase):
     def test_scheduler_admission_reaches_the_draft_forward_batch(self):
         worker = object.__new__(DFlashWorkerV2)
         worker.device = "cpu"
         worker.block_size = 2
+        worker.draft_block_size = 2
         worker.draft_model = SimpleNamespace()
         embedding = torch.nn.Embedding(16, 4)
         target_model = SimpleNamespace(
@@ -95,7 +97,9 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
             ):
                 worker.forward_batch_generation(batch)
             forward_batch = worker.draft_model_runner.forward.call_args.args[0]
-            iteration_ids.bind.assert_called_with(forward_batch, draft_translator)
+            iteration_ids.bind.assert_called_with(
+                forward_batch, draft_translator, cols=None
+            )
             self.assertIs(forward_batch.can_run_decode_cuda_graph, allowed)
             self.assertEqual(forward_batch.forward_mode, ForwardMode.TARGET_VERIFY)
             torch.testing.assert_close(forward_batch.input_ids, torch.tensor([1, 2]))
