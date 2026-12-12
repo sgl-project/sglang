@@ -5,11 +5,13 @@ A bucket is one doubling of the longest segment and one of the total tokens, and
 whether the segments are equal. A kernel replaces the platform default for a
 bucket only when it is at least 5% faster back to back and no slower on the GPU
 at the call that opened the bucket, and no slower in either timing at the
-bucket's two extremes, where rankings flip with the number of waves. A kernel
-that pays a compile for each new exact shape (cuDNN SDPA) must also earn it back
-within one forward: its smallest saving per call, times the calls a forward makes
-in the bucket, has to cover the compile. Until a forward has been counted, the
-fastest kernel without such a cost stands in.
+bucket's two extremes, where rankings flip with the number of waves. Kernels
+within 5% of each other at the call are settled by their worst ratio to the
+default across the call and the extremes. A kernel that pays a compile for each
+new exact shape (cuDNN SDPA) must also earn it back within one forward: its
+smallest saving per call, times the calls a forward makes in the bucket, has to
+cover the compile. Until a forward has been counted, the fastest kernel without
+such a cost stands in.
 
 Kernels are timed only during the first forward of a layer shape, which a
 server's warmup request runs: on the buckets that forward meets and on a set of
@@ -31,7 +33,7 @@ import math
 import os
 import tempfile
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import msgspec
 import torch
@@ -520,30 +522,45 @@ class VisionAutoAttention(nn.Module):
 
     def _decide(self, key: tuple, call: dict, state: _LayerShapeState) -> _Decision:
         """Kernels clearly faster at the call are tried fastest first at the
-        bucket's extremes: the first no slower there is ``best``, the first with
-        no compile to repay is ``fallback``."""
+        bucket's extremes: ``best`` is the first no slower there, or a kernel
+        within 5% of it at the call with a smaller worst ratio; ``fallback`` is
+        chosen the same way among those with no compile to repay."""
         started = time.perf_counter()
         _note_lengths(call, state)
         at_call = self._measure(call, names=self._backends)
         reports = [at_call]
-        best = fallback = None
-        required_calls = 0
-        for name in _ranked_survivors(at_call, incumbent=self._incumbent):
-            points = self._edges(key, call, state, name=name)
-            reports.extend(points)
-            if not all(
+        edges: dict[str, list[Measurement]] = {}
+
+        def points_of(name: str) -> list[Measurement]:
+            if name not in edges:
+                edges[name] = self._edges(key, call, state, name=name)
+                reports.extend(edges[name])
+            return [at_call, *edges[name]]
+
+        def holds(name: str) -> bool:
+            return all(
                 _no_slower_at(point, name, incumbent=self._incumbent)
-                for point in points
-            ):
-                continue
-            needed = _required_calls(
-                [at_call, *points], name, incumbent=self._incumbent
+                for point in points_of(name)[1:]
             )
-            if best is None:
-                best, required_calls = name, needed
-            if needed == 0:
-                fallback = name
-                break
+
+        def required(name: str) -> int:
+            return _required_calls(points_of(name), name, incumbent=self._incumbent)
+
+        ranked = _ranked_survivors(at_call, incumbent=self._incumbent)
+        pick = functools.partial(
+            _closest,
+            ranked,
+            at_call=at_call,
+            points_of=points_of,
+            incumbent=self._incumbent,
+        )
+        best = pick(accept=holds)
+        required_calls = 0 if best is None else required(best)
+        fallback = (
+            best
+            if required_calls == 0
+            else pick(accept=lambda name: holds(name) and required(name) == 0)
+        )
         decision = _Decision(
             fallback=fallback or self._incumbent,
             best=best or self._incumbent,
@@ -600,6 +617,41 @@ def _ranked_survivors(at_call: Measurement, *, incumbent: str) -> list[str]:
     ]
     return sorted(
         survivors, key=lambda name: max(at_call.timings[name].ratios_to(baseline))
+    )
+
+
+def _closest(
+    ranked: list[str],
+    *,
+    at_call: Measurement,
+    points_of: Callable[[str], list[Measurement]],
+    accept: Callable[[str], bool],
+    incumbent: str,
+) -> Optional[str]:
+    """The first of ``ranked`` that ``accept``s, unless another it does not lead
+    by ``_MIN_RELATIVE_GAIN`` at the call has a smaller worst ratio to the
+    incumbent: a lead that small does not hold across a bucket."""
+    leader = next((name for name in ranked if accept(name)), None)
+    if leader is None:
+        return None
+    lead = at_call.timings[leader]
+    close = [
+        name
+        for name in ranked
+        if name == leader
+        or (
+            not replaces_incumbent(lead, at_call.timings[name], _MIN_RELATIVE_GAIN)
+            and accept(name)
+        )
+    ]
+    return min(
+        close, key=lambda name: _worst_ratio(points_of(name), name, incumbent=incumbent)
+    )
+
+
+def _worst_ratio(points: list[Measurement], name: str, *, incumbent: str) -> float:
+    return max(
+        max(point.timings[name].ratios_to(point.timings[incumbent])) for point in points
     )
 
 

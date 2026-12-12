@@ -267,6 +267,40 @@ def test_a_candidate_slower_at_a_bucket_edge_stays_out(stubbed, monkeypatch):
     assert min(edge_tokens) <= 4100
 
 
+@pytest.mark.parametrize(
+    "lead_ms, expected, steady_timed_at_edges",
+    [(0.49, "steady", True), (0.4, "leader", False)],
+)
+def test_a_lead_under_5_percent_at_the_call_is_settled_at_the_extremes(
+    stubbed, monkeypatch, lead_ms, expected, steady_timed_at_edges
+):
+    """RTX PRO 6000, 128 frames of 1025-2048 patches: SDPA led FlashAttention-2 by
+    1.7% at 2048 and took 2.6x its time at 1025. A lead that small must not decide
+    the bucket; a clear lead must not cost the others a timing at the extremes."""
+
+    class Leader(_Stub):
+        cost = staticmethod(lambda tokens: lead_ms if tokens > 6000 else 0.9)
+
+    class Steady(_Stub):
+        cost = staticmethod(lambda tokens: 0.5)
+
+    monkeypatch.setitem(vision_auto._IMPL, "leader", Leader)
+    monkeypatch.setitem(vision_auto._IMPL, "steady", Steady)
+    monkeypatch.setattr(
+        vision_auto,
+        "candidate_backends",
+        lambda incumbent, head_dim: ["leader", "steady"],
+    )
+    call = _call([1936] * 4)  # 7744 tokens; the bucket's fewest are 4097
+    _auto().forward(**call)
+    decision = _chosen(_auto(), call)
+    assert (decision.best, decision.fallback) == (expected, expected)
+    steady_tokens = {
+        keywords["q"].shape[0] for name, keywords in stubbed if name == "Steady"
+    }
+    assert (steady_tokens != {7744}) == steady_timed_at_edges
+
+
 def test_a_compiling_candidate_must_repay_its_compile_within_one_forward(
     stubbed, monkeypatch
 ):
