@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Optional, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Optional, Protocol, TypeVar
 
-from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import (
+    CANARY_SLOT_BYTES,
+    CanaryLaunchTag,
+    VerifyPlan,
+)
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
     get_spec,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.kv_canary.config import CanaryConfig
 
 
 class _PoolSizes(Protocol):
@@ -25,32 +34,83 @@ def size_pool_beside_canary(
     *,
     available_bytes: int,
     labels_draft_pool: bool,
+    page_size: int,
+    fixed_bytes: Callable[[_Config], int],
 ) -> _Config:
     """Size the KV pool so that it and what the canary allocates beside it fit
-    in ``available_bytes``."""
-    config = config_from_budget(available_bytes)
-    reserved = pool_proportional_bytes(
-        full_slots=config.max_total_num_tokens,
-        window_slots=config.swa_max_total_num_tokens or 0,
-        draft_slots=config.max_total_num_tokens if labels_draft_pool else 0,
-    )
-    # Both grow with the slot count, so the pool's share is A / (A + reserved);
-    # a fixed overhead inside config_from_budget only leaves more room.
-    return config_from_budget(
-        available_bytes * available_bytes // (available_bytes + reserved)
-    )
+    in ``available_bytes``.
+
+    ``fixed_bytes(c)`` does not grow with a pool ``c``'s slots; taken at the
+    whole budget's pool, it bounds every smaller one's. Of the budget A left,
+    with f = config_from_budget and R(c) the bytes that grow with ``c``'s
+    slots, the pool is f(min(S, A - R(f(S)))) for S = A * A // (A + R(f(A))).
+    Either that is f(S), which fits by the second bound, or it has no more
+    slots than f(S), so no more R and a pool within A - R(f(S)); uncapped and
+    without fixed costs, it is the exact share A / (A + R)."""
+
+    def grows(config: _Config) -> int:
+        return pool_proportional_bytes(
+            full_slots=config.max_total_num_tokens,
+            window_slots=config.swa_max_total_num_tokens or 0,
+            draft_slots=config.max_total_num_tokens if labels_draft_pool else 0,
+            page_size=page_size,
+        )
+
+    budget = available_bytes - fixed_bytes(config_from_budget(available_bytes))
+    share = budget * budget // (budget + grows(config_from_budget(budget)))
+    return config_from_budget(min(share, budget - grows(config_from_budget(share))))
 
 
 def pool_proportional_bytes(
-    *, full_slots: int, window_slots: int, draft_slots: int
+    *, full_slots: int, window_slots: int, draft_slots: int, page_size: int
 ) -> int:
-    """The canary's device bytes that grow with the KV pool: a label row per
-    slot of each band, and the verify plan of each band's workspace, sized from
-    the target's full slots; a draft pool brings one band of each."""
-    num_bands = 1 + (window_slots > 0) + (draft_slots > 0)
-    labels = CANARY_SLOT_BYTES * (full_slots + window_slots + draft_slots)
-    verify_plans = num_bands * VerifyPlan.allocation_bytes(_verify_capacity(full_slots))
+    """The canary's device bytes that grow with the KV pool's slots: each
+    band's label rows, one per slot and a padding page, and each band's verify
+    plan, sized from the target's full slots. A draft pool brings one band of
+    each."""
+    band_slots = [slots for slots in (full_slots, window_slots, draft_slots) if slots]
+    labels = sum(CANARY_SLOT_BYTES * (slots + page_size) for slots in band_slots)
+    verify_plans = len(band_slots) * VerifyPlan.allocation_bytes(
+        _verify_capacity(full_slots)
+    )
     return labels + verify_plans
+
+
+def fixed_canary_bytes(
+    *,
+    config: CanaryConfig,
+    num_target_bands: int,
+    labels_draft_pool: bool,
+    req_pool_size: int,
+    req_to_token_rows: int,
+    req_to_token_row_width: int,
+) -> int:
+    """The canary's device bytes that do not grow with the pool's slots, beside
+    a request table of ``req_pool_size`` requests: each canary manager's (the
+    target's, and a labelled draft pool's) forward workspace but its verify
+    plans, and its device state, the expected-token table included."""
+    capacities = CanaryLaunchCapacities.from_args(
+        req_to_token_pool_size=req_pool_size,
+        max_seq_len_per_req=req_to_token_row_width,
+        # Only the verify plans read it, and they grow with the pool.
+        pool_slot_count=1,
+    )
+    state = CanaryDeviceState.allocation_bytes(
+        config=config,
+        num_tags=len(CanaryLaunchTag),
+        req_to_token_alloc_size=req_to_token_rows,
+        req_to_token_row_width=req_to_token_row_width,
+    )
+    bands_per_manager = (num_target_bands, *((1,) if labels_draft_pool else ()))
+    return sum(
+        ForwardWorkspace.request_bytes(
+            num_bands=num_bands,
+            write_req_capacity=capacities.per_forward_write_req_capacity,
+            write_entry_capacity=capacities.per_forward_write_entry_capacity,
+        )
+        + state
+        for num_bands in bands_per_manager
+    )
 
 
 def _verify_capacity(pool_slot_count: int) -> int:
