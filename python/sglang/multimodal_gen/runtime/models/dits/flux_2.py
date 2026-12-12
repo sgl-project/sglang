@@ -765,14 +765,15 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             self.norm_added_q = RMSNorm(dim_head, eps=eps)
             self.norm_added_k = RMSNorm(dim_head, eps=eps)
             if self.use_fused_added_qkv:
-                # txt_attn.qkv is BF16 in the packed NVFP4 checkpoint, while
-                # ModelOpt FP8 keeps it quantized like the image projection.
+                # Packed NVFP4 checkpoints differ here: FLUX.2-dev keeps
+                # txt_attn.qkv in BF16, Klein quantizes it. The exclude list
+                # inferred from the checkpoint decides, as it does for to_qkv.
                 self.to_added_qkv = MergedColumnParallelLinear(
                     added_kv_proj_dim,
                     [self.inner_dim] * 3,
                     bias=added_proj_bias,
                     gather_output=False,
-                    quant_config=None if fp4_packed_qkv else quant_config,
+                    quant_config=quant_config,
                     prefix=f"{prefix}.to_added_qkv" if prefix else "to_added_qkv",
                 )
             else:

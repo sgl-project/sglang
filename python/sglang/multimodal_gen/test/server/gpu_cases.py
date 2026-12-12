@@ -6,6 +6,7 @@ from pathlib import Path
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
+    MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
     MODELOPT_FLUX2_NVFP4_WEIGHTS,
     MODELOPT_HUNYUANVIDEO_FP8_TRANSFORMER,
     MODELOPT_NVFP4_B200_ENV_VARS,
@@ -776,6 +777,16 @@ else:
             modality="image",
             sampling_params=MODELOPT_T2I_CI_sampling_params,
             extras=["--transformer-weights-path", MODELOPT_FLUX2_NVFP4_WEIGHTS],
+            env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+            run_consistency_check=True,
+            run_perf_check=True,
+        ),
+        _make_modelopt_ci_case(
+            "flux_2_klein_modelopt_nvfp4_t2i",
+            model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
+            modality="image",
+            sampling_params=T2I_sampling_params,
+            extras=[],
             env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
             run_consistency_check=True,
             run_perf_check=True,

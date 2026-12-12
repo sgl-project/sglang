@@ -6,6 +6,11 @@ import json
 import pytest
 
 from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    Flux2KleinBasePipelineConfig,
+    Flux2KleinPipelineConfig,
+    Flux2PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     TurboWanT2V1_3B480PConfig,
     Wan2_2_I2V_A14B_Config,
@@ -14,6 +19,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
 from sglang.multimodal_gen.runtime.models import registry as model_registry
+from sglang.multimodal_gen.runtime.pipelines.flux_2_nvfp4 import (
+    Flux2NvfpPipeline,
+    _resolve_flux2_base_model_name,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -192,6 +201,58 @@ def test_model_id_with_a_shared_short_name(
         )
     else:
         assert "--model-id" not in caplog.text
+
+
+@pytest.mark.parametrize("as_hf_cache_path", [False, True])
+@pytest.mark.parametrize(
+    ("repo_id", "config_cls", "base_repo_id"),
+    [
+        (
+            "black-forest-labs/FLUX.2-dev-NVFP4",
+            Flux2PipelineConfig,
+            "black-forest-labs/FLUX.2-dev",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-4b-nvfp4",
+            Flux2KleinPipelineConfig,
+            "black-forest-labs/FLUX.2-klein-4B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-9b-nvfp4",
+            Flux2KleinPipelineConfig,
+            "black-forest-labs/FLUX.2-klein-9B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-base-4b-nvfp4",
+            Flux2KleinBasePipelineConfig,
+            "black-forest-labs/FLUX.2-klein-base-4B",
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-base-9b-nvfp4",
+            Flux2KleinBasePipelineConfig,
+            "black-forest-labs/FLUX.2-klein-base-9B",
+        ),
+    ],
+)
+def test_flux2_nvfp4_repo_routes_to_its_own_variant(
+    repo_id, config_cls, base_repo_id, as_hf_cache_path
+):
+    """A transformer-only FLUX.2 NVFP4 repo runs on the native NVFP4 pipeline
+    with the config and base repo of its own variant, not FLUX.2-dev's."""
+    path = (
+        f"/hub/models--{repo_id.replace('/', '--')}/snapshots/0123abcd"
+        if as_hf_cache_path
+        else repo_id
+    )
+    info = registry.get_model_info(path)
+    assert info.pipeline_cls is Flux2NvfpPipeline
+    assert info.pipeline_config_cls is config_cls
+    assert _resolve_flux2_base_model_name(path) == base_repo_id
+
+
+def test_flux2_nvfp4_base_model_is_not_guessed_for_an_unknown_checkpoint():
+    with pytest.raises(ValueError, match="--transformer-weights-path"):
+        _resolve_flux2_base_model_name("/models/my-flux2-nvfp4-finetune")
 
 
 @pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
