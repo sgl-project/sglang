@@ -2,21 +2,36 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, List, Optional, Set, Union
+from functools import partial
+from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
-from sglang.srt.managers.schedule_batch import FINISH_LENGTH, Req, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
-from sglang.srt.mem_cache.common import release_kv_cache
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
+from sglang.srt.managers.scheduler_components.request_retirer import (
+    stream_then_release,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_exec, get_schedule
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.scheduler import GenerationBatchResult, Scheduler
+    from sglang.srt.managers.io_struct import AbortReq
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.utils import GenerationBatchResult
 
 
 class SchedulerDllmMixin:
@@ -26,7 +41,25 @@ class SchedulerDllmMixin:
             if get_exec().dllm.dllm_algorithm is not None
             else None
         )
-        self.dllm_manager = DllmManager(dllm_config=self.dllm_config)
+        if (
+            self.dllm_config is not None
+            and self.dllm_config.algorithm == "NemotronFastDiffuser"
+            and self.max_req_input_len < 2
+        ):
+            raise ValueError(
+                f"NemotronFastDiffuser block_size ({self.dllm_config.block_size}) "
+                f"leaves no prompt headroom "
+                f"(max_req_len={self.max_req_len}, "
+                f"max_req_input_len={self.max_req_input_len})"
+            )
+        self.dllm_manager = DllmManager(
+            dllm_config=self.dllm_config,
+            abort=self._abort_dllm_req,
+        )
+
+    def _abort_dllm_req(self: Scheduler, req: Req) -> None:
+        self.request_retirer.abort(req)
+        logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
     def validate_dllm_request(self: Scheduler, req: Req) -> Optional[str]:
         if self.dllm_config is None:
@@ -34,7 +67,7 @@ class SchedulerDllmMixin:
         return self.dllm_config.validate_request(req)
 
     def get_new_batch_dllm(
-        self: Scheduler, running_batch: ScheduleBatch
+        self: Scheduler, running_batch: ScheduleBatch, staged: List[Req]
     ) -> Optional[ScheduleBatch]:
         """Generate a new batch for DLLM (Diffusion LLM) scheduling."""
         if self.enable_priority_preemption:
@@ -45,13 +78,17 @@ class SchedulerDllmMixin:
             return None
 
         running_bs = len(running_batch.reqs)
-        self.policy.calc_priority(self.waiting_queue)
+        self._ack_waiting_health_checks()
+        self.waiting_queue.reorder(
+            self.schedule_planner.calc_priority(self.waiting_queue)
+        )
 
         # Create prefill adder with resource constraints
         adder = self._create_dllm_prefill_adder(running_bs, running_batch=running_batch)
 
-        # Initialize DLLM manager and transfer requests
-        self.dllm_manager.init_next_round()
+        # The last round's requests start their next block.
+        for req in staged:
+            req.init_next_round_input()
         self._fetch_waiting_reqs()
 
         # Process batches
@@ -63,7 +100,7 @@ class SchedulerDllmMixin:
 
         # Record metrics and update state
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(can_run_list, adder)
+        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
@@ -76,6 +113,11 @@ class SchedulerDllmMixin:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
+        # Commits every row without a membership check, so no step may be in
+        # flight when a request leaves; server args turn overlap off for dLLM.
+        assert not get_schedule().launches_before_result, (
+            "dLLM requires overlap scheduling off"
+        )
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -83,6 +125,10 @@ class SchedulerDllmMixin:
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()
         ):
+            # A causal context pass can seed the following denoising block.
+            if result.dllm_algo_state is not None:
+                for req, state in zip(batch.reqs, result.dllm_algo_state):
+                    req.dllm_algo_state = state
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -102,6 +148,7 @@ class SchedulerDllmMixin:
             algo_states = result.dllm_algo_state
 
             self.token_to_kv_pool_allocator.free_group_begin()
+            release_ops: List[Callable[[], None]] = []
             for idx in range(batch.batch_size()):
                 req = batch.reqs[idx]
 
@@ -118,7 +165,7 @@ class SchedulerDllmMixin:
 
                     req.output_ids.extend(next_token_ids)
                     req.update_finish_state(new_accepted_len=new_tokens)
-                    self._finish_dllm_request_if_needed(req)
+                    self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
                 next_token_ids = result.next_token_ids[idx]
@@ -156,9 +203,15 @@ class SchedulerDllmMixin:
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
-                self._finish_dllm_request_if_needed(req)
+                self._finish_dllm_request_if_needed(req, release_ops)
 
-            self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+            stream_then_release(
+                stream=lambda: self.output_streamer.stream_output(
+                    batch.reqs, batch.return_logprob
+                ),
+                reqs=batch.reqs,
+                release_ops=release_ops,
+            )
             self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.report_prefill_stats(
@@ -168,18 +221,27 @@ class SchedulerDllmMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
 
-    def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
+    def _finish_dllm_request_if_needed(
+        self: Scheduler, req: Req, release_ops: List[Callable[[], None]]
+    ) -> None:
         if (
             not req.finished()
             and req.seqlen + self.dllm_config.block_size > self.model_config.context_len
         ):
-            req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
+            req.finish_outside_step(
+                FINISH_LENGTH(
+                    length=len(req.output_ids),
+                    ignored_stop_position=req.ignored_stop_token_len,
+                )
+            )
 
         if req.finished():
-            release_kv_cache(
-                req,
-                self.tree_cache,
-                checkpoint=not self.dllm_config.requires_separate_context_encoding,
+            release_ops.append(
+                partial(
+                    self.request_retirer.release,
+                    req,
+                    checkpoint=not self.dllm_config.requires_separate_context_encoding,
+                )
             )
             req.time_stats.set_completion_time()
 
@@ -198,8 +260,7 @@ class SchedulerDllmMixin:
             ]
             self.token_to_kv_pool_allocator.free_segment(slots, start_pos=free_start)
 
-        req.kv.kv_committed_len = context_len
-        req.kv.kv_allocated_len = context_len
+        req.kv.set_row_len(context_len)
         assert req.kv.max_evicted_seqlen <= context_len
         req.extend_end = context_len
         self.stash_chunked_request(req)
@@ -227,9 +288,7 @@ class SchedulerDllmMixin:
         num_requests_to_add = min(max_dllm_capacity, len(self.waiting_queue))
 
         if num_requests_to_add > 0:
-            requests_to_add = self.waiting_queue[:num_requests_to_add]
-            self.dllm_manager.add_waiting_reqs(requests_to_add)
-            self.waiting_queue = self.waiting_queue[num_requests_to_add:]
+            self.dllm_manager.add_waiting_reqs(self.waiting_queue[:num_requests_to_add])
 
     def _should_skip_prefill(self: Scheduler, running_batch: ScheduleBatch) -> bool:
         """Check if DLLM prefill should be skipped."""
@@ -319,18 +378,12 @@ class SchedulerDllmMixin:
                 adder, incoming_reqs, running_batch=running_batch
             )
 
-    def _update_state_for_batch(
-        self: Scheduler, can_run_list: List[Req], adder: PrefillAdder
-    ) -> None:
+    def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
         """Update state for the batch."""
 
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
-
-        if can_run_list:
-            self.dllm_manager.add_staging_reqs(can_run_list)
-            self.dllm_manager.increment_inflight_middle_chunks()
 
     def _create_dllm_batch(
         self: Scheduler,
@@ -346,11 +399,11 @@ class SchedulerDllmMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        self.sampling_params_pool.write(new_batch.reqs)
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None
 
@@ -376,13 +429,16 @@ class SchedulerDllmMixin:
         for req in reqs:
             # Check if batch is full
             running_bs = len(running_batch.reqs)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
+            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+                running_bs, num_held_rows=num_held_rows
+            ):
                 running_batch.batch_is_full = True
 
             # Try preemption if batch is full
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                    req, self.request_retirer
                 ):
                     break
 
@@ -414,21 +470,17 @@ class SchedulerDllmMixin:
 
 
 class DllmManager:
-    """
-    Manager for Diffusion LLM request scheduling.
+    """Manager for Diffusion LLM request scheduling: `waiting_queue` holds every
+    dLLM request until it finishes, the ones a round runs included."""
 
-    Maintains two queues:
-    - waiting_queue: The requests waiting to be scheduled with max running requests limit
-    - staging_queue: Requests allocated resources by PrefillAdder
-    """
-
-    def __init__(self, dllm_config: Optional[DllmConfig] = None):
+    def __init__(
+        self,
+        dllm_config: Optional[DllmConfig],
+        abort: Callable[[Req], None],
+    ):
         self.dllm_config = dllm_config
-        self.max_running_reqs = (
-            dllm_config.max_running_requests if dllm_config is not None else 1
-        )
-        self.waiting_queue: List[Req] = []
-        self.staging_queue: List[Req] = []
+        self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
+        self._abort_one = abort
 
     def get_prefill_requests(self) -> List[Req]:
         """Get all prefill requests from waiting queue."""
@@ -438,69 +490,32 @@ class DllmManager:
         """Get all decode requests from waiting queue."""
         return [req for req in self.waiting_queue if not req.is_dllm_prefill()]
 
-    def add_waiting_reqs(self, reqs: Union[Req, List[Req]]) -> None:
-        """Add requests to waiting queue with redundancy check."""
+    def add_waiting_reqs(self, reqs: List[Req]) -> None:
+        """Move requests into the waiting queue, with a redundancy check."""
         assert self.dllm_config is not None, "Diffusion LLM config is not set."
 
-        reqs_to_add = reqs if isinstance(reqs, list) else [reqs]
-
         # Check for duplicate request IDs
-        if self._has_duplicate_reqs(reqs_to_add):
+        if self._has_duplicate_reqs(reqs):
             raise RuntimeError("Redundant requests detected in dLLM requests.")
 
-        self.waiting_queue.extend(reqs_to_add)
-
-    def add_staging_reqs(self, reqs: Union[Req, List[Req]]) -> None:
-        """Add requests to staging queue (allocated by PrefillAdder)."""
-        reqs_to_add = reqs if isinstance(reqs, list) else [reqs]
-        self.staging_queue.extend(reqs_to_add)
+        move(reqs, self.waiting_queue)
 
     def _has_duplicate_reqs(self, reqs: List[Req]) -> bool:
         """Check if any request ID already exists in waiting queue."""
         existing_rids: Set[str] = {r.rid for r in self.waiting_queue}
         return any(req.rid in existing_rids for req in reqs)
 
-    def any_staging_reqs(self) -> bool:
-        """Check if there are requests in staging queue."""
-        return self.dllm_config is not None and len(self.staging_queue) > 0
+    def staged_reqs(self, last_batch: Optional[ScheduleBatch]) -> List[Req]:
+        """The requests the last round ran that are still waiting, in its order."""
+        if last_batch is None:
+            return []
+        return [req for req in last_batch.reqs if req in self.waiting_queue]
 
     def is_empty(self) -> bool:
-        """Check if both queues are empty or DLLM is not configured."""
         if self.dllm_config is None:
             return True
         return len(self.waiting_queue) == 0
 
-    def increment_inflight_middle_chunks(self) -> None:
-        """Increment chunked count for all staging requests."""
-        for req in self.staging_queue:
-            req.inflight_middle_chunks += 1
-
-    def filter_finished_reqs(self) -> None:
-        """Remove finished requests from both queues."""
-        self.waiting_queue = [req for req in self.waiting_queue if not req.finished()]
-        self.staging_queue = [req for req in self.staging_queue if not req.finished()]
-
-    def pop_aborted_reqs(self, abort_all: bool, rid: str) -> List[Req]:
-        aborted_reqs: List[Req] = []
-        seen: Set[int] = set()
-
-        for queue_name in ("waiting_queue", "staging_queue"):
-            queue = getattr(self, queue_name)
-            kept_queue = []
-            for req in queue:
-                if abort_all or req.rid.startswith(rid):
-                    req_id = id(req)
-                    if req_id not in seen:
-                        aborted_reqs.append(req)
-                        seen.add(req_id)
-                else:
-                    kept_queue.append(req)
-            setattr(self, queue_name, kept_queue)
-
-        return aborted_reqs
-
-    def init_next_round(self) -> None:
-        """Initialize staging requests for next round and clear staging queue."""
-        for req in self.staging_queue:
-            req.init_next_round_input()
-        self.staging_queue = []
+    def _abort(self, recv_req: AbortReq) -> None:
+        for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
+            self._abort_one(req)

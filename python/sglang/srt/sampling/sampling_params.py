@@ -13,11 +13,19 @@
 # ==============================================================================
 """Sampling parameters for text generation."""
 
+import copy
 import logging
 import math
-from typing import Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
+
+from sglang.srt.environ import envs
+from sglang.srt.sampling.stop_regex import validate_stop_regex
+from sglang.srt.sampling.watermarking.config import (
+    WatermarkRequestConfig,
+    normalize_watermark_request,
+)
 
 # sre_parse is deprecated in Python 3.11+, use re._parser instead
 try:
@@ -36,6 +44,12 @@ CustomParamValue = Union[
 
 _SAMPLING_EPS = 1e-6
 TOP_K_ALL = 1 << 30
+# 2**64 / golden ratio: a request's samples get seeds far from each other and from
+# the small seeds clients pick by hand.
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
+# The float32 bias is divided by a temperature of at least _SAMPLING_EPS; larger
+# values overflow to inf and NaN the softmax.
+LOGIT_BIAS_ABS_MAX = 1e30
 MAX_STOP_COUNT = 32
 MAX_STOP_REGEX_LEN = 256
 MAX_STOP_REGEX_COUNT = 32
@@ -104,9 +118,102 @@ def set_request_reasoning_end_token_ids(
         type(token_id) is not int or token_id < 0 for token_id in token_ids
     ):
         raise ValueError("reasoning end token IDs must be non-empty integers")
+    _set_custom_param(
+        sampling_params, REQUEST_REASONING_END_TOKEN_IDS_KEY, list(token_ids)
+    )
+
+
+def _set_custom_param(sampling_params: Dict, key: str, value: CustomParamValue) -> None:
     custom_params = dict(sampling_params.get("custom_params") or {})
-    custom_params[REQUEST_REASONING_END_TOKEN_IDS_KEY] = list(token_ids)
+    custom_params[key] = value
     sampling_params["custom_params"] = custom_params
+
+
+def _get_request_flag(
+    custom_params: Optional[Dict[str, CustomParamValue]], key: str
+) -> bool:
+    return isinstance(custom_params, dict) and custom_params.get(key) is True
+
+
+# Private transport, like the reasoning terminator above: the request's grammar
+# also describes the reasoning, so it applies from the first output token.
+REQUEST_REASONING_IN_GRAMMAR_KEY = "__sglang_reasoning_in_grammar"
+
+
+def get_request_reasoning_in_grammar(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_IN_GRAMMAR_KEY)
+
+
+def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> None:
+    """Mark a request whose grammar also describes the reasoning."""
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_IN_GRAMMAR_KEY, True)
+
+
+# Private transport: the prompt ends inside a reasoning block, as a continued
+# assistant message can, so output continues the reasoning rather than opening it.
+REQUEST_REASONING_OPEN_KEY = "__sglang_reasoning_open"
+
+
+def get_request_reasoning_open(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_OPEN_KEY)
+
+
+def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_OPEN_KEY, True)
+
+
+# Private transport: how the reasoning format's answer frame (see
+# ``sglang.srt.parser.answer_frame``) shapes this request's grammar. Unset, the
+# frame constrains the answer alone.
+REQUEST_ANSWER_FRAME_KEY = "__sglang_answer_frame"
+# The request offers tools, so the framed turn may end in tool calls instead.
+ANSWER_FRAME_ALLOWS_TOOLS = "allows_tools"
+# The chat template does not tell the model the requested format, which a frame
+# that constrains only the answer relies on, so the grammar is left unframed.
+ANSWER_FRAME_OFF = "off"
+
+
+def get_request_answer_frame(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    mode = custom_params.get(REQUEST_ANSWER_FRAME_KEY)
+    return mode if mode in (ANSWER_FRAME_ALLOWS_TOOLS, ANSWER_FRAME_OFF) else None
+
+
+def set_request_answer_frame(sampling_params: Dict, mode: Optional[str]) -> None:
+    if mode is not None:
+        _set_custom_param(sampling_params, REQUEST_ANSWER_FRAME_KEY, mode)
+
+
+def validate_custom_params(custom_params: Any) -> None:
+    if custom_params is None:
+        return
+    # The scheduler decodes this field against its declared type under
+    # msgpack IPC, and custom logit processors read it as a dict.
+    try:
+        msgspec.convert(custom_params, Dict[str, CustomParamValue])
+    except msgspec.ValidationError as e:
+        raise ValueError(
+            "custom_params must be an object whose values are scalars, "
+            f"lists of scalars, or objects of scalars: {e}"
+        ) from None
+
+
+def validate_n(n: Any) -> int:
+    # A negative limit disables the cap, matching the Rust server.
+    max_n = envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.get()
+    if type(n) is not int or n < 1 or 0 <= max_n < n:
+        bound = f"in [1, {max_n}]" if max_n >= 0 else ">= 1"
+        raise ValueError(f"n must be an integer {bound}, got {n!r}.")
+    return n
 
 
 class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
@@ -150,6 +257,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     logit_bias: Optional[Dict[str, float]] = None
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
+    watermark: Optional[WatermarkRequestConfig] = None
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -204,6 +312,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.no_stop_trim = (
             self.no_stop_trim if self.no_stop_trim is not None else False
         )
+        self.watermark = normalize_watermark_request(self.watermark)
 
         # An empty grammar constraint means "unset", not "constrain to nothing".
         self.json_schema = self.json_schema or None
@@ -220,6 +329,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             self.top_k = TOP_K_ALL  # whole vocabulary
 
     def verify(self, vocab_size):
+        validate_n(self.n)
         if self.beam_width is not None and self.beam_width < 1:
             raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
         if not math.isfinite(self.temperature) or self.temperature < 0.0:
@@ -263,11 +373,23 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.min_new_tokens}."
                 )
         if self.logit_bias is not None:
-            for token_id in self.logit_bias:
+            for token_id, bias in self.logit_bias.items():
                 if not 0 <= int(token_id) < vocab_size:
                     raise ValueError(
                         f"logit_bias must has keys in [0, {vocab_size - 1}], got "
                         f"{token_id}."
+                    )
+                if type(bias) not in (int, float):
+                    finite = False
+                else:
+                    try:
+                        finite = math.isfinite(bias) and abs(bias) <= LOGIT_BIAS_ABS_MAX
+                    except OverflowError:  # int beyond float64
+                        finite = False
+                if not finite:
+                    raise ValueError(
+                        "logit_bias values must be finite numbers with magnitude <= 1e30, "
+                        f"got {bias!r} for token {token_id}."
                     )
         if self.sampling_seed is not None:
             if not isinstance(self.sampling_seed, int):
@@ -280,6 +402,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     "sampling_seed must be in [-2**63, 2**63 - 1], got "
                     f"{self.sampling_seed}."
                 )
+        validate_custom_params(self.custom_params)
 
         get_request_reasoning_end_token_ids(
             self.custom_params,
@@ -342,8 +465,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                         f"stop_regex is {stop_regex_len} bytes, over the "
                         f"{MAX_STOP_REGEX_LEN}-byte limit"
                     )
+                parsed_stop_regex = validate_stop_regex(stop_regex)
                 stop_regex_max_len = max(
-                    stop_regex_max_len, get_max_seq_length(stop_regex)
+                    stop_regex_max_len, _max_length_from_subpattern(parsed_stop_regex)
                 )
 
             self.stop_regex_max_len = stop_regex_max_len
@@ -357,6 +481,22 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.stop = None
         self.stop_regex = None
         self.is_normalized = True
+
+    def for_sample(self, sample_index: int) -> "SamplingParams":
+        """These params for sample `sample_index` of the request's n samples.
+
+        Sample 0 keeps the request's seed, so n=1 is unchanged; the others get seeds
+        of their own, or n samples sharing a seed and prompt would be n copies. The
+        Rust server's `SamplingParams::for_sample` derives the same seeds.
+        """
+        if self.sampling_seed is None or sample_index == 0:
+            return self
+        seed = (self.sampling_seed + sample_index * _SAMPLE_SEED_STRIDE) % (1 << 64)
+        if seed >= 1 << 63:
+            seed -= 1 << 64
+        params = copy.copy(self)
+        params.sampling_seed = seed
+        return params
 
 
 # This function gets a strict upperbound on the maximum number of tokens that would need

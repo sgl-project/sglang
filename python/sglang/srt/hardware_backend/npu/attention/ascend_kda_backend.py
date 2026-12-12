@@ -1,9 +1,12 @@
-import math
 from typing import Optional
 
 import torch
-from sgl_kernel_npu.fla.kda_gate import fused_kda_gate_npu
-from sgl_kernel_npu.fla.kda_target_verify import kda_target_verify_npu
+from sgl_kernel_npu.operators.attention.kda import (
+    chunk_kda_fwd,
+    fused_kda_gate,
+    kda_target_verify,
+)
+from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.layers.attention.linear.kda_backend import (
@@ -13,11 +16,12 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-_LOG2_E = math.log2(math.e)
-
 
 class _AscendKDAExtendKernel:
     """Ascend-only KDA prefill decomposition backed by sgl-kernel-npu."""
+
+    uses_state_checkpoints: bool = False
+    wants_int64_query_start_loc: bool = False
 
     def extend(
         self,
@@ -58,7 +62,7 @@ class _AscendKDAExtendKernel:
         scale = k.shape[-1] ** -0.5
         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
 
-        outputs = torch.ops.npu.chunk_kda_fwd(
+        outputs = chunk_kda_fwd(
             q,
             k,
             v,
@@ -151,14 +155,14 @@ class AscendKDAAttnBackend(KDAAttnBackend):
     ):
         """Run KDA decode against the native channel-first Ascend cache."""
         assert isinstance(mixed_qkv, torch.Tensor)
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         # setting activation_mode to 1 means using SiLU activation after conv.
-        qkv = torch.ops.npu.causal_conv1d(
+        qkv = causal_conv1d(
             mixed_qkv.contiguous(),
             self._get_conv_weights_t(layer, mixed_qkv.dtype),
             conv_states=conv_states,
@@ -241,7 +245,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
 
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
-        cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        cache = self.state_layer_cache(layer.layer_id)
         conv_states = cache.conv[0]
         ssm_states = cache.temporal
 
@@ -259,7 +263,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
 
         kernel_size = layer.conv_weights.shape[-1]
         conv_states_for_prefill = conv_states[:, -(kernel_size - 1) :, :].contiguous()
-        mixed_qkv = torch.ops.npu.causal_conv1d(
+        mixed_qkv = causal_conv1d(
             mixed_qkv.contiguous(),
             self._get_conv_weights_t(layer, mixed_qkv.dtype),
             conv_states=conv_states_for_prefill,
@@ -320,8 +324,10 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         Optional[torch.Tensor],
     ]:
         """Activate raw gate and beta projections in FP32 for Ascend prefill."""
-        preactivated_g = fused_kda_gate_npu(
-            g.flatten(-2),
+        if g.ndim == 3:
+            g = g.unflatten(-1, (-1, layer.head_k_dim))
+        preactivated_g = fused_kda_gate(
+            g.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,
@@ -343,7 +349,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         query_start_loc = metadata.query_start_loc
         cache_indices = metadata.mamba_cache_indices
 
-        cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        cache = self.state_layer_cache(layer.layer_id)
         intermediate_state = cache.intermediate_ssm
         if intermediate_state is None:
             raise RuntimeError(
@@ -353,7 +359,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         draft_token_num = forward_batch.spec_info.draft_token_num
         batch_size = query_start_loc.shape[0] - 1
         num_dense_tokens = batch_size * draft_token_num
-        ragged_layout = forward_batch.spec_info.ragged_verify_layout
+        ragged_layout = forward_batch.ragged_verify_layout
         if ragged_layout is None and seq_len == num_dense_tokens:
             dense_token_indices = None
             dense_qkv = mixed_qkv.view(batch_size, draft_token_num, -1)
@@ -390,7 +396,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             dtype=torch.int32,
             device=mixed_qkv.device,
         )
-        processed_qkv = torch.ops.npu.causal_conv1d(
+        processed_qkv = causal_conv1d(
             dense_qkv.reshape(num_dense_tokens, -1).contiguous(),
             self._get_conv_weights_t(layer, mixed_qkv.dtype),
             conv_states=conv_states,
@@ -410,15 +416,17 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         # Activate the forget gate and beta in FP32 before entering the
         # recurrent kernel to match the checkpoint's verify contract.
         # This stays in the Ascend backend so shared/GPU model code is unchanged.
-        preactivated_a = fused_kda_gate_npu(
-            dense_a.flatten(-2),
+        if dense_a.ndim == 3:
+            dense_a = dense_a.unflatten(-1, (-1, layer.head_k_dim))
+        preactivated_a = fused_kda_gate(
+            dense_a.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
         )
         preactivated_b = dense_b.float().sigmoid()
-        out = kda_target_verify_npu(
+        out = kda_target_verify(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             q=q,
@@ -492,25 +500,28 @@ class AscendKDAHybridLinearAttnBackend:
                 mamba_steps_to_track,
                 model,
                 req_pool_indices=None,
+                state_slots=None,
             ):
-                from sgl_kernel_npu.mamba.mamba_state_update_triton import (
+                from sgl_kernel_npu.operators.mamba import (
                     conv_state_rollback,
                     move_intermediate_cache_kda,
-                )
-                from sgl_kernel_npu.mamba.speculative_state_scatter import (
-                    speculative_state_scatter_npu,
+                    speculative_state_scatter,
                 )
 
                 del req_pool_indices
                 request_number = last_correct_step_indices.shape[0]
 
-                state_indices_tensor = (
-                    self.linear_attn_backend.forward_metadata.mamba_cache_indices[
-                        :request_number
-                    ]
-                )
+                if state_slots is None:
+                    state_slots = self.forward_state_slots(
+                        request_number, mamba_track_indices
+                    )
+                state_indices_tensor = state_slots.working[:request_number]
+                # Checkpoints go to the slots the same forward resolved.
+                if mamba_track_indices is not None:
+                    assert state_slots.track is not None
+                    mamba_track_indices = state_slots.track[:request_number]
 
-                mamba_caches = self.linear_attn_backend.req_to_token_pool.get_speculative_mamba2_params_all_layers()
+                mamba_caches = self.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers()
 
                 conv_states = mamba_caches.conv[0]
                 ssm_states = mamba_caches.temporal
@@ -541,7 +552,7 @@ class AscendKDAHybridLinearAttnBackend:
                     intermediate_conv_window_cache = (
                         mamba_caches.intermediate_conv_window[0]
                     )
-                    speculative_state_scatter_npu(
+                    speculative_state_scatter(
                         conv_states,
                         intermediate_conv_window_cache,
                         dst_indices_tensor,
@@ -563,7 +574,7 @@ class AscendKDAHybridLinearAttnBackend:
                     )
 
                     if has_conv_snapshots:
-                        speculative_state_scatter_npu(
+                        speculative_state_scatter(
                             conv_states,
                             intermediate_conv_window_cache,
                             mamba_track_indices,
