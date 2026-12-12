@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
-from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
@@ -85,7 +85,8 @@ _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
 # on: no MLA, and no transferred state but these. Others keep the result path.
-_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset()
+# Mamba's send reads the request's own slot, which only its release frees.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
 
 
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
@@ -347,7 +348,7 @@ class SchedulerPPMixin:
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
             and isinstance(self.tree_cache, UnifiedRadixCache)
-            and not kv_mgr.is_mla_backend
+            and not (kv_mgr.is_mla_backend or kv_mgr.is_hybrid_mla_backend)
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
             and get_disagg().disaggregation_decode_allocation_policy
             != "prefill_complete"
@@ -528,6 +529,9 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 d2h_event = None
                 next_batch_result = None
+                # A forward launched from here on has no KV slot in the tree yet
+                # for a checkpoint of this iteration to find.
+                self.disagg_prefill_result_wait_event = self.launch_event
 
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()

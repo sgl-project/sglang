@@ -930,6 +930,70 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert allocator.available_size() == 32
         cache.sanity_check()
 
+    def test_prefetch_marks_restored_prefix_stored_and_skips_reoffload(self):
+        cache, backend, req, allocator = self._fixture()
+        offloaded = []
+        backend.offload = lambda transfers, session_id=None: (
+            offloaded.append(transfers) or True
+        )
+
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        match = self._match(cache, req)
+        assert match.device_prefix_len == 6
+        assert cache.tree_core.is_external_cache_stored(match.last_device_node)
+        assert offloaded == []
+
+        prefix = cache.path_device_indices(match.last_device_node)
+        new_slots = allocator.alloc(2)
+        extended = array("q", range(1, 9))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(extended),
+                value=torch.cat([prefix, new_slots]),
+                prev_prefix_len=6,
+                inserted_len=6,
+            )
+        )
+        assert len(offloaded) == 1
+        (kv_offload,) = offloaded[0]
+        assert len(kv_offload.keys) == 1
+        self._assert_balanced(cache, allocator)
+
+    def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=True)
+        seen_results = []
+        reduce_calls = []
+
+        def select_path(result, num_pages, prefetch_size, reduce):
+            seen_results.append(result)
+            mask = torch.zeros(num_pages + 1, dtype=torch.int)
+            if isinstance(result, tuple):
+                for page in result[0]:
+                    mask[page] = 1
+            reduce(mask, torch.distributed.ReduceOp.MIN)
+            reduce_calls.append(mask.tolist())
+            return int(mask.sum().item()), backend.prefetch
+
+        backend.select_prefetch_path = select_path
+
+        self._enqueue(cache, req, complete_lookup=False)
+        backend.lookup_futures[-1].set_exception(RuntimeError("lookup boom"))
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
+            level="WARNING",
+        ):
+            cache.linker.check_prefetch_events()
+
+        assert seen_results == [[]]
+        assert len(reduce_calls) == 1
+        assert all(v == 0 for v in reduce_calls[0])
+        assert not backend.prefetch.called
+        assert not cache.linker.prefetches
+        self._assert_balanced(cache, allocator)
+
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
     ):

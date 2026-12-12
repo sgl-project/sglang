@@ -895,6 +895,7 @@ class TestAllocationIntegration(CustomTestCase):
                 pending_bootstrap=True,
                 to_finish=None,
                 finished_reason=None,
+                kv=SimpleNamespace(cache_protected_len=0),
             )
             scheduler = self.inflight_scheduler([] if waiting else [req])
             scheduler.pp_group = None
@@ -1473,6 +1474,20 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertNotIn(1, self.decode.failure_records)
 
+    def test_recompute_http_error_after_success_is_ignored_in_early_mode(self):
+        """A rebootstrap /generate error that lands after the KV transfer
+        succeeded used to flip the early-mode room to Failed."""
+        self.decode.defer_decode_allocation = False
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            receiver = self.receiver(policy="early")
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+            self.decode.update_status(1, KVPoll.Success)
+            self.decode._fail_prefill_recompute(receiver, "late HTTP timeout")
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+            self.assertNotIn(1, self.decode.failure_records)
+
     def test_receiver_retirement_waits_for_recompute_error_callback(self):
         receiver = self.receiver()
         error_started = threading.Event()
@@ -1506,6 +1521,47 @@ class TestAllocationIntegration(CustomTestCase):
             error.result(timeout=5)
             retirement.result(timeout=5)
         self.assertFalse(receiver._owns_bootstrap_room)
+
+    def test_early_mode_retirement_waits_for_recompute_error_callback(self):
+        """Early mode had no lifecycle lock, so clear() could pop the room while
+        the error callback was still recording its failure."""
+        self.decode.defer_decode_allocation = False
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            receiver = self.receiver(policy="early")
+            error_started = threading.Event()
+            finish_error = threading.Event()
+            retirement_started = threading.Event()
+            record_failure = self.decode.record_failure
+
+            def delayed_failure(room, reason):
+                error_started.set()
+                if not finish_error.wait(timeout=5):
+                    raise TimeoutError("test did not release the error callback")
+                record_failure(room, reason)
+
+            def retire():
+                retirement_started.set()
+                receiver.clear()
+
+            self.decode.record_failure = delayed_failure
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                error = executor.submit(
+                    self.decode._fail_prefill_recompute, receiver, "HTTP error"
+                )
+                try:
+                    self.assertTrue(error_started.wait(timeout=5))
+                    retirement = executor.submit(retire)
+                    self.assertTrue(retirement_started.wait(timeout=5))
+                    with self.assertRaises(TimeoutError):
+                        retirement.result(timeout=0.05)
+                finally:
+                    finish_error.set()
+                error.result(timeout=5)
+                retirement.result(timeout=5)
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+            self.assertNotIn(1, self.decode.request_status)
         self.assertEqual(self.decode.failure_records[1], "HTTP error")
 
     def test_rebootstrap_dispatch_precedes_ready_without_allocating(self):

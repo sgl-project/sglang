@@ -207,7 +207,7 @@ impl ChatModel {
             self.model_type.as_deref(),
             Some("gemma4" | "gemma4_unified")
         ) || self.is_kimi_k3()
-            || reasoning_parser == Some("kimi_k3")
+            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -423,6 +423,7 @@ const GENERIC_ROLES: &[&str] = &[
     "function",
     "developer",
     "latest_reminder",
+    "root",
 ];
 
 /// Lower a chat body into a `/generate` body, as
@@ -561,9 +562,6 @@ pub fn lower_chat(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
     lowered.custom_labels = labels;
-    // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
-    // its structural tag, unless the request is already constrained; Python
-    // tests the constraints by truthiness, so empty strings are unset.
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
         .as_mut()
@@ -571,6 +569,23 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
+    if reasoning_parser == Some("beam") {
+        if request.continue_final_message {
+            return Err(Unsupported("continue_final_message"));
+        }
+        if sampling.structural_tag.is_none()
+            && sampling
+                .json_schema
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(Unsupported("response_format"));
+        }
+        sampling.spaces_between_special_tokens = Some(false);
+    }
+    // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
+    // its structural tag, unless the request is already constrained; Python
+    // tests the constraints by truthiness, so empty strings are unset.
     if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
         && tool_parser == "kimi_k3"
         && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
@@ -771,49 +786,68 @@ fn valid_effort(effort: &Value) -> bool {
     }
 }
 
-/// `ChatCompletionRequest.normalize_reasoning_inputs`: lift `reasoning` into
-/// `reasoning_effort` and return the `thinking` it implies.
+fn apply_effort_field(raw: &mut Map<String, Value>, effort: &Value) -> Result<(), Unsupported> {
+    match effort {
+        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
+            raw.insert("reasoning_effort".into(), effort.clone());
+        }
+        Value::Number(n) => {
+            raw.insert("reasoning_effort".into(), json!(n.as_f64()));
+        }
+        Value::Null => {}
+        _ => return Err(Unsupported("invalid_request")),
+    }
+    Ok(())
+}
+
+fn normalize_reasoning_object(
+    raw: &mut Map<String, Value>,
+    reasoning: &Map<String, Value>,
+) -> Result<Option<Value>, Unsupported> {
+    let effort = reasoning
+        .get("effort")
+        .filter(|e| !e.is_null())
+        .or_else(|| reasoning.get("reasoning_effort"))
+        .unwrap_or(&Value::Null);
+    apply_effort_field(raw, effort)?;
+    let enabled = reasoning
+        .get("enabled")
+        .filter(|e| !e.is_null())
+        .or_else(|| reasoning.get("enable"));
+    let enabled = match enabled {
+        Some(Value::String(s)) => {
+            ["1", "true", "yes", "y", "on"].contains(&s.trim().to_lowercase().as_str())
+        }
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) | None => false,
+        Some(_) => return Err(Unsupported("invalid_request")),
+    };
+    Ok(enabled.then_some(Value::Bool(true)))
+}
+
+/// `ChatCompletionRequest.normalize_reasoning_inputs`.
 fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Value>, Unsupported> {
-    let mut thinking = None;
-    if let Some(Value::Object(reasoning)) = raw.get("reasoning").cloned() {
-        let effort = match reasoning.get("effort").filter(|e| !e.is_null()) {
-            Some(effort) => effort.clone(),
-            None => reasoning
-                .get("reasoning_effort")
-                .cloned()
-                .unwrap_or(Value::Null),
-        };
-        match &effort {
-            Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
-                raw.insert("reasoning_effort".into(), effort.clone());
-            }
-            Value::Number(n) => {
-                raw.insert("reasoning_effort".into(), json!(n.as_f64()));
-            }
-            Value::Null => {}
-            _ => return Err(Unsupported("invalid_request")),
+    let mut thinking = match raw.get("reasoning").cloned() {
+        Some(Value::Object(reasoning)) => normalize_reasoning_object(raw, &reasoning)?,
+        _ => None,
+    };
+    let mut thinking_type = None;
+    if let Some(Value::Object(thinking_cfg)) = raw.get("thinking").cloned() {
+        if let Some(effort) = thinking_cfg.get("effort").filter(|e| !e.is_null()) {
+            apply_effort_field(raw, effort)?;
         }
-        let enabled = match reasoning.get("enabled").filter(|e| !e.is_null()) {
-            Some(enabled) => Some(enabled),
-            None => reasoning.get("enable"),
-        };
-        let enabled = match enabled {
-            Some(Value::String(s)) => {
-                ["1", "true", "yes", "y", "on"].contains(&s.trim().to_lowercase().as_str())
-            }
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Null) | None => false,
-            Some(_) => return Err(Unsupported("invalid_request")),
-        };
-        if enabled {
-            thinking = Some(Value::Bool(true));
-        }
+        thinking_type = thinking_cfg.get("type").filter(|t| !t.is_null()).cloned();
     }
     if let Some(effort) = raw.get("reasoning_effort").filter(|e| !e.is_null()) {
         if effort.is_boolean() {
             return Err(Unsupported("invalid_request"));
         }
         thinking = Some(Value::Bool(effort != "none"));
+    }
+    if let Some(kind) = thinking_type {
+        thinking = Some(Value::Bool(kind != "disabled"));
+    } else if raw.get("thinking").is_some_and(Value::is_object) && thinking.is_none() {
+        thinking = Some(Value::Bool(true));
     }
     Ok(thinking)
 }

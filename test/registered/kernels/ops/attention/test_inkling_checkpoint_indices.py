@@ -1147,6 +1147,158 @@ class TestInklingCheckpointIndices(CustomTestCase):
                 else:
                     self.assertIsNone(captured[0].mamba_track_indices)
 
+    def test_verify_commits_read_the_writers_request_unit_rows(self):
+        """Under request-unit verify scratch, the conv-window writer saves each
+        request's windows at its unit, and both the generic commit and a direct
+        DFlash/DSpark commit read them back from the forward's own slots and units.
+        Rows, units, batch positions and slots all differ; a padded request writes
+        the sink row 0. On graph replay the recorded prep refills the units."""
+        for direct in (False, True):
+            for graph in (False, True):
+                with self.subTest(direct=direct, graph=graph):
+                    self._check_request_unit_verify_commit(direct, graph)
+
+    def _check_request_unit_verify_commit(self, direct, graph):
+        from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+            save_intermediate_conv_windows,
+        )
+        from sglang.srt.speculative import spec_utils
+
+        backend, _, pool, slots = self.make_backend(fused=True, slot_count=8)
+        req_pool = backend.req_to_token_pool
+        req_pool.req_index_to_mamba_index_mapping = torch.cat(
+            [slots.new_zeros(1), slots[4:7]]
+        ).to(torch.int32)
+        # Request rows 1, 2, 3 hold units 2, 3, 1; unit 0 is the padding sink.
+        table = torch.tensor([-1, 2, 3, 1], dtype=torch.int32, device="cuda")
+        backend._request_ids = SimpleNamespace(ids=lambda rows: table[rows])
+        hybrid = InklingShortConvHybridAttnBackend.__new__(
+            InklingShortConvHybridAttnBackend
+        )
+        hybrid.short_conv_backend = hybrid.linear_attn_backend = backend
+        steps, n = 3, 3
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=n,
+            req_pool_indices=torch.tensor([2, 3, 0], device="cuda"),
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+        )
+        conv = pool.mamba_cache.conv[0]  # [layers, slots, W - 1, D]
+        conv.copy_(torch.randn_like(conv, dtype=torch.float32))
+        window = torch.zeros(
+            conv.shape[0], 4, steps, *conv.shape[2:], dtype=conv.dtype, device="cuda"
+        )
+        hidden = torch.randn(n, steps, conv.shape[-1], device="cuda").to(conv.dtype)
+
+        def verify():
+            backend.init_forward_metadata_in_graph(batch)
+            rows = backend.sconv_metadata.verify_scratch_rows
+            for layer in range(conv.shape[0]):
+                save_intermediate_conv_windows(
+                    conv[layer], hidden, backend._cache_indices, window[layer],
+                    n, steps, out_rows=rows,
+                )  # fmt: skip
+
+        params = SimpleNamespace(
+            temporal=torch.empty(0, device="cuda"),
+            intermediate_ssm=None,
+            conv=[conv],
+            intermediate_conv_window=[window],
+        )
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    InklingShortConvAttnBackend,
+                    "_holds_verify_scratch",
+                    return_value=True,
+                )
+            )
+            stack.enter_context(
+                patch.object(type(pool), "verify_scratch_by_request_unit", True)
+            )
+            stack.enter_context(
+                patch.object(
+                    pool,
+                    "get_speculative_mamba2_params_all_layers",
+                    return_value=params,
+                    create=True,
+                )
+            )
+            stack.enter_context(patch.object(backend, "_refresh_extend_metadata"))
+            verify()
+            if graph:
+                captured = torch.cuda.CUDAGraph()
+                with _capture(captured):
+                    verify()
+                # The replay's requests: other rows, units and slots.
+                batch.req_pool_indices.copy_(torch.tensor([3, 1, 0], device="cuda"))
+                window.zero_()
+                captured.replay()
+            else:
+                batch.req_pool_indices = torch.tensor([3, 1, 0], device="cuda")
+                verify()
+            rows = batch.req_pool_indices
+            state_slots = hybrid.forward_state_slots(n, None)
+            self.assertEqual(state_slots.request_units.tolist(), [1, 2, -1])
+            self.assertEqual(
+                backend.sconv_metadata.verify_scratch_rows.tolist(), [1, 2, 0]
+            )
+            working = backend._translate_mamba_indices(
+                req_pool.get_mamba_indices(rows)
+            ).to(torch.int64)
+            torch.testing.assert_close(state_slots.working.long(), working)
+            # The windows each request saved, at its batch position.
+            compact = torch.zeros(
+                conv.shape[0], n, steps, *conv.shape[2:], dtype=conv.dtype,
+                device="cuda",
+            )  # fmt: skip
+            for layer in range(conv.shape[0]):
+                save_intermediate_conv_windows(
+                    conv[layer], hidden, working.to(torch.int32), compact[layer],
+                    n, steps,
+                )  # fmt: skip
+            last = torch.tensor([2, 0, -1], device="cuda")
+            if direct:
+                hybrid.update_mamba_state_after_mtp_verify(
+                    last_correct_step_indices=last,
+                    mamba_track_indices=None,
+                    mamba_steps_to_track=None,
+                    model=None,
+                    req_pool_indices=rows,
+                    state_slots=hybrid.forward_state_slots(n, None),
+                )
+            else:
+                stack.enter_context(
+                    patch.object(spec_utils, "mambaish_config", return_value=True)
+                )
+                worker = SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        model_config=None,
+                        model=torch.nn.Module(),
+                        attn_backend=hybrid,
+                        token_to_kv_pool=SimpleNamespace(
+                            layer_router=SimpleNamespace(part_view=lambda _: pool)
+                        ),
+                    )
+                )
+                spec_utils.commit_mamba_states_after_verify(
+                    worker,
+                    batch,
+                    last + 1,
+                    torch.zeros(n, steps, dtype=torch.int64, device="cuda"),
+                    steps,
+                    prepared_step_indices=(last, None),
+                )
+        for layer in range(conv.shape[0]):
+            for seq in range(2):
+                torch.testing.assert_close(
+                    conv[layer, working[seq]],
+                    compact[layer, seq, last[seq]],
+                    rtol=0,
+                    atol=0,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

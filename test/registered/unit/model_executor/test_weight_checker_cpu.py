@@ -7,6 +7,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import NpuHostInt8Engram
 from sglang.srt.model_executor.weight_checker import ChecksumInfo, WeightChecker
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
@@ -15,6 +16,32 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestChecksumWithoutCuda(CustomTestCase):
+    def test_engram_mapped_addresses_survive_reset_and_reload(self):
+        """Reloading checkpoint weights must preserve both live mapping addresses."""
+        model = nn.Module()
+        # Stand in for the Ascend allocation with two CPU address tables.
+        with patch.object(NpuHostInt8Engram, "__init__", nn.Module.__init__):
+            table = model.table = NpuHostInt8Engram()
+        table.register_buffer("weight_bases", torch.tensor([4096]), persistent=False)
+        table.register_buffer("scale_bases", torch.tensor([8192]), persistent=False)
+        # An unrelated checkpoint buffer at the old hard-coded path participates.
+        model.npu_host_table = nn.Module()
+        model.npu_host_table.register_buffer("weight_bases", torch.tensor([123]))
+        checkpoint = {name: buf.clone() for name, buf in model.state_dict().items()}
+
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: model)
+            checker.handle("reset_tensors", role="target")
+            model.load_state_dict(checkpoint)
+            self.assertEqual(table.weight_bases.item(), 4096)
+            self.assertEqual(table.scale_bases.item(), 8192)
+            for action in ("checksum", "raw_checksum"):
+                with self.subTest(action=action):
+                    result = checker.handle(action, role="target")
+                    self.assertEqual(
+                        set(result["checksums"]), {"npu_host_table.weight_bases"}
+                    )
+
     def test_checksum_does_not_require_cuda(self):
         """The checksum action must work on hosts without CUDA, e.g. TPU engines
         checked by an RL trainer after every weight update."""

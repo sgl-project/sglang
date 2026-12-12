@@ -22,7 +22,13 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    WindowLayers,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
@@ -94,10 +100,8 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=(
-                    ("full", f"window_{target_window}") if target_window else ("full",)
-                ),
-                target_windows=(target_window,) if target_window else (),
+                target_lifetimes=(FullLifetime(),)
+                + ((WindowLifetime(window=target_window),) if target_window else ()),
             ),
             store_dtype=torch.bfloat16,
         )
@@ -862,7 +866,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "swa"), target_windows=(128,)),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=128))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         self.assertEqual(placement.hosts(), ("full",))

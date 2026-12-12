@@ -57,9 +57,9 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick your hardware to generate the launch command. Each platform ships a **Balanced** recipe (plain decode) and a **DSpark** recipe (speculative decoding on the bundled MTP draft head). Both serve the full 1M-token context.
+Pick your hardware to generate the launch command. Each GPU platform ships a **Balanced** recipe (plain decode) and a **DSpark** recipe (speculative decoding on the bundled MTP draft head); TPU7x ships the DSpark recipe only. Both serve the full 1M-token context.
 
-Every recipe enables the `inkling` reasoning parser and the Inkling-2-Small tool-call parser, which is named `inkling2` in SGLang and `inkling` in sglang-torchtpu.
+Every recipe enables the `inkling` reasoning parser and the `inkling2` tool-call parser.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/thinkingmachines/inkling-2-small.jsx";
@@ -95,7 +95,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **Speculative decoding.** DSpark proposes from the bundled MTP draft head and verifies 8 tokens per request per step.
 
-**Multimodal.** The recipes pass `--enable-multimodal` so the server accepts image inputs; drop it for text-only serving.
+**Multimodal.** The GPU recipes pass `--enable-multimodal` so the server accepts image inputs; drop it for text-only serving. The TPU7x recipe serves text only.
 
 **PD disaggregation.** The Playground's **PD Disaggregation** card turns the selected recipe into a prefill or decode role and prints the router command; on GB200 / GB300 it adds the Mooncake MNNVL environment. It was validated with the NVFP4 checkpoint as 1P1D on one 4-GPU GB300 tray: prefill at TP2 / EP2 on GPUs 0–1 and decode at TP2 / EP2 on GPUs 2–3. With MegaMoE, the default there, set `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8192` on the prefill server so one MegaMoE call covers the 16384-token chunk at EP2; it cut prefill time to first token by 24–28% against the routed kernels. Set `--mem-fraction-static 0.86` on the decode server there; the automatic value (0.963) ran out of memory at startup. This split does not fit the MXFP8 checkpoint, whose weights take about 311 GB per GPU at TP2; keep each MXFP8 role at the TP of its recipe. See [PD disaggregation](../../../docs/advanced_features/pd_disaggregation) for the general setup.
 
@@ -112,10 +112,10 @@ import { Playground } from "/src/snippets/_playground.jsx";
 Inkling-2-Small runs on a 4-chip TPU7x slice (one host, 8 TensorCores) as one TP8 · EP8 engine through [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu). Run its recipe from the repository root:
 
 ```bash Command
-python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server.py
+python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server_dspark.py
 ```
 
-Prefix caching, KV offloading and tool calls are supported for Inkling-2-Small on TPU7x. TPU7x supports KV offloading with `--enable-hierarchical-cache --hicache-io-backend raiden --hicache-mem-layout page_first_fused --hicache-ratio 3`; storage tiers are not supported.
+The recipe runs DSpark on the bundled MTP head with 8 verify tokens per step. The prefix cache is off because DSpark is not validated with it yet; KV offloading needs the prefix cache, so it is off too. The grammar backend is off: speculative decoding on TPU7x does not support grammar-constrained requests (JSON schema, regex, EBNF, structural tags) or logprobs, and the server answers such requests with HTTP 400. Tool calls are parsed by the `inkling2` parser.
 
 ## 4. Advanced Usage
 

@@ -29,7 +29,7 @@ export const config = (() => {
     supportedHardware: ["cuda", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,

@@ -198,7 +198,7 @@ jobs:
     needs: [set-image-config]
     if: ${{ inputs.coverage_mode == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       SGLANG_IS_IN_CI: true
     steps:
@@ -237,7 +237,7 @@ jobs:
           pip install coverage==7.8.*
 
       - name: Run test with coverage
-        timeout-minutes: 15
+        timeout-minutes: 40
         run: |
           # Hosted runners cannot write the shared disk, so stage locally;
           # run_tests_with_coverage.sh derives RUN_DIR/date tag from run-level
@@ -452,6 +452,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_1_npu_a3 }}
         run: |
           set -o pipefail
@@ -524,6 +525,20 @@ jobs:
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
 
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Coverage data is staged in the job-local /tmp/precise-test (see
+          # PRECISE_TEST_CACHE_ROOT above) and keeps the
+          # <run>-attempt-<n>/outputs/... layout, so setup-covstub can cp -a
+          # 1:1 into the shared cache exactly like the extra-a relay.
+          name: coverage-outputs-multimodal-gen-test-1-npu-a3-part${{ matrix.part }}
+          path: /tmp/precise-test/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
       - name: Upload diffusion failure artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -594,6 +609,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_4_npu_a3 }}
         run: |
           set -o pipefail
@@ -665,6 +681,18 @@ jobs:
             --partition-id ${{ matrix.part }} \
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
+
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Same local staging and layout as multimodal-gen-test-1-npu-a3
+          # above — setup-covstub cp -a's it 1:1 into the shared cache.
+          name: coverage-outputs-multimodal-gen-test-4-npu-a3-part${{ matrix.part }}
+          path: /tmp/precise-test/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
 
       - name: Upload diffusion failure artifacts
         if: always()
@@ -1020,17 +1048,39 @@ jobs:
           name: coverage-outputs-extra-a-test-npu
           path: /tmp/extra-a-coverage
 
-      - name: Merge extra-a coverage and earlier attempts into shared run dir
+      - name: Collect multimodal coverage artifacts
+        # Multimodal gen tests stage coverage in their job-local /tmp and ship
+        # it here via artifacts — same relay pattern as extra-a. Two partitions
+        # per suite → two artifacts each. A pattern that matches nothing is a
+        # no-op (e.g. all suites skipped), while a real download failure fails
+        # this job instead of silently publishing a baseline with gaps.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-outputs-multimodal-gen-test-*-part*
+          path: /tmp/multimodal-coverage
+          merge-multiple: true
+
+      - name: Merge coverage artifacts and earlier attempts into shared run dir
         shell: bash
         run: |
           set -euo pipefail
 
-          # Artifact stages {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
+          # Artifacts stage {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
           CACHE_ROOT="/root/.cache/tests/precise-test"
           mkdir -p "${CACHE_ROOT}"
           cp -a /tmp/extra-a-coverage/. "${CACHE_ROOT}/"
           echo "Merged extra-a coverage into ${CACHE_ROOT}:"
           find "${CACHE_ROOT}" -maxdepth 3 -type d | head -20 || true
+
+          # Multimodal coverage (2 suites × 2 partitions) is staged exactly
+          # like extra-a: <run>-attempt-<n>/outputs/... → cp -a 1:1.
+          if [ -d /tmp/multimodal-coverage ]; then
+            cp -a /tmp/multimodal-coverage/. "${CACHE_ROOT}/"
+            echo "Merged multimodal coverage into ${CACHE_ROOT}:"
+            find "${CACHE_ROOT}" -maxdepth 6 -path '*multimodal_gen*' -type d | head -20 || true
+          else
+            echo "No multimodal coverage artifact downloaded (not a scheduled run or all suites skipped)"
+          fi
 
           # Re-run only re-executes failed jobs; union all attempts of this run
           # (newest first, current attempt wins) so the report stays complete.
@@ -1168,8 +1218,8 @@ jobs:
             echo "    */python/sglang/"
           } > /tmp/report-rc
 
-          # --keep preserves the per-test raw coverage files: coverage-data.tar.gz
-          # archives them after this step for manual map rebuilds.
+          # --keep preserves the per-test raw coverage files: the
+          # coverage/openlibing outputs.tar.gz archives them after this step.
           COVERAGE_FILE=/tmp/.coverage-all \
             python3 -m coverage combine --rcfile=/tmp/report-rc --keep \
             $(find "${COV_ROOT}" -name 'coverage.*' -type f)
@@ -1259,14 +1309,18 @@ jobs:
           set -euo pipefail
 
           RUN_DIR="/root/.cache/tests/precise-test/${{ github.run_id }}-attempt-${{ github.run_attempt }}"
-          # Source-only baseline: recommend mode needs covstub only, and it
-          # shrinks the package from ~300MB to a few MB.
+          # Source-only baseline for coverage/pr: recommend mode needs covstub
+          # only, and it shrinks the package from ~300MB to a few MB.
           tar -czf "${RUN_DIR}/outputs.tar.gz" -C "${RUN_DIR}" outputs/covstub
-          # Raw coverage data for manual map rebuilds: extract both archives
-          # under one root to reconstruct outputs/. Unguarded on purpose —
-          # "Prepare build-map inputs" guarantees the coverage dir exists.
-          # COV_DATE_TAG comes from the "Prepare build-map inputs" step.
-          tar -czf "${RUN_DIR}/coverage-data.tar.gz" -C "${RUN_DIR}" "outputs/sglang@${COV_DATE_TAG}"
+          # coverage/openlibing (dashboard data source) needs the source tree
+          # AND the raw coverage data under one outputs/ tree, so it is a
+          # distinct archive from the covstub-only outputs.tar.gz above. It is
+          # uploaded there under the object name outputs.tar.gz, hence the
+          # different local name.
+          # COV_DATE_TAG comes from the "Prepare build-map inputs" step, which
+          # also guarantees the coverage dir exists.
+          tar -czf "${RUN_DIR}/openlibing-outputs.tar.gz" -C "${RUN_DIR}" \
+            outputs/covstub "outputs/sglang@${COV_DATE_TAG}"
 
       - name: Upload baseline to OBS
         shell: bash
@@ -1281,10 +1335,12 @@ jobs:
           OBS_ENDPOINT="${OBS_ENDPOINT:-obs.cn-southwest-2.myhuaweicloud.com}"
           OBS_BUCKET="${OBS_BUCKET:-sglang-npu}"
           OBS_PREFIX="${OBS_PREFIX:-coverage/pr}"
+          # Dashboard data source; stores the covstub + raw-data outputs.tar.gz.
+          OBS_OPENLIBING_PREFIX="${OBS_OPENLIBING_PREFIX:-coverage/openlibing}"
 
-          # All three files are the baseline product; a missing or empty file
+          # Every baseline product must be present; a missing or empty file
           # must fail the run rather than silently keep the previous baseline.
-          for f in outputs.tar.gz test_case_map.json coverage-data.tar.gz; do
+          for f in outputs.tar.gz test_case_map.json openlibing-outputs.tar.gz; do
             if [ ! -s "${RUN_DIR}/${f}" ]; then
               echo "::error::expected baseline file missing or empty: ${RUN_DIR}/${f}"
               exit 1
@@ -1337,14 +1393,22 @@ jobs:
           # recommend job fetches these over anonymous HTTPS. Pass ACL in the
           # upload request itself so an interruption cannot leave behind an
           # object that exists but is private.
-          # Raw coverage data for manual map rebuilds; guaranteed to exist now
-          # that "Prepare build-map inputs" fails without coverage data.
-          FILES=(outputs.tar.gz test_case_map.json coverage-data.tar.gz)
+          # coverage/pr holds the covstub-only baseline used to recommend tests;
+          # the raw coverage data is no longer published there.
+          FILES=(outputs.tar.gz test_case_map.json)
 
           for f in "${FILES[@]}"; do
             obj="obs://${OBS_BUCKET}/${OBS_PREFIX}/${f}"
             obsutil cp "${RUN_DIR}/${f}" "${obj}" -f -acl=public-read
           done
+
+          # coverage/openlibing is the dashboard data source: covstub + raw
+          # coverage data packed as outputs.tar.gz (different content from the
+          # coverage/pr outputs.tar.gz above).
+          OBS_OPENLIBING_OBJECT="outputs.tar.gz"
+          obsutil cp "${RUN_DIR}/openlibing-outputs.tar.gz" \
+            "obs://${OBS_BUCKET}/${OBS_OPENLIBING_PREFIX}/${OBS_OPENLIBING_OBJECT}" \
+            -f -acl=public-read
 
           # Anonymous-read check: a stale private ACL here would only surface
           # as a confusing failure in the next run's download steps.
@@ -1358,10 +1422,20 @@ jobs:
             fi
           done
 
+          code="$(curl -s -o /dev/null -w '%{http_code}' -I -L \
+            "https://${OBS_BUCKET}.${OBS_ENDPOINT}/${OBS_OPENLIBING_PREFIX}/${OBS_OPENLIBING_OBJECT}")"
+          echo "openlibing ${OBS_OPENLIBING_OBJECT}: anonymous HEAD -> HTTP ${code}"
+          if [ "${code}" != "200" ]; then
+            echo "::error::openlibing ${OBS_OPENLIBING_OBJECT} not publicly readable (HTTP ${code}); check its ACL"
+            exit 1
+          fi
+
           echo "Uploaded baseline to obs://${OBS_BUCKET}/${OBS_PREFIX}/"
+          echo "Uploaded dashboard package to obs://${OBS_BUCKET}/${OBS_OPENLIBING_PREFIX}/${OBS_OPENLIBING_OBJECT}"
           for f in "${FILES[@]}"; do
             ls -lh "${RUN_DIR}/${f}"
           done
+          ls -lh "${RUN_DIR}/openlibing-outputs.tar.gz"
 
       - name: Clean up per-run directory
         # Only this run's own attempt dirs are removed — earlier attempts are

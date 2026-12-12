@@ -204,6 +204,7 @@ class LTX2PipelineConfig(PipelineConfig):
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
             keep_resident_min_available_gb=70,
             keep_resident_components=("dit",),
             auto_cfg_parallel_degree_by_num_gpus=((4, 1), (8, 1)),

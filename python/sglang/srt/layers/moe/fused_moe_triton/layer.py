@@ -356,6 +356,11 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return
 
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, Mxfp4MoEMethod) and quant_method.use_deep_gemm:
+        return
+
     config = (
         quant_method.quant_config if isinstance(quant_method, Fp8MoEMethod) else None
     )
@@ -375,8 +380,8 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if reason is not None:
         raise ValueError(
             "--moe-a2a-backend deepep_v2 requires 128x128 blockwise FP8 or 1x32 MXFP8 "
-            "experts with dynamic activation scaling or unquantized BF16 "
-            f"experts, but this layer {reason}. Use a compatible checkpoint or "
+            "experts with dynamic activation scaling, MXFP4 experts on the DeepGEMM "
+            f"runner, or unquantized BF16 experts, but this layer {reason}. Use a compatible checkpoint or "
             "--moe-a2a-backend deepep."
         )
 

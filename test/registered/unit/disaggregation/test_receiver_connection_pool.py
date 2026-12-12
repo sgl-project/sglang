@@ -29,11 +29,9 @@ from sglang.srt.disaggregation.mooncake.conn import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
-from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -322,7 +320,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 frames = sent[0][1]
                 if backend == "nixl":
                     frames = frames[1:]
-                    parse_register = NixlKVArgsRegisterInfo.from_zmq
+                    parse_register = nixl_legacy.parse_register
                 else:
                     parse_register = mooncake_legacy.parse_register
                 info = parse_register(frames)
