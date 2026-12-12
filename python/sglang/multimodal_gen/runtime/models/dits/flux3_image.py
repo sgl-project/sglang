@@ -37,6 +37,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_reduce,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
+    get_ulysses_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     gather_seq,
     shard_like,
@@ -60,6 +64,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.usp import _can_use_packed_qkv_a2a_4d
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     set_forward_context,
@@ -75,7 +80,10 @@ from sglang.multimodal_gen.runtime.models.dits.flux3 import (
     rope_cos_sin,
     timestep_embedding,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
@@ -83,6 +91,28 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
+
+_is_rocm = current_platform.is_rocm()
+
+
+def _flux3_ulysses_qkv(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Q/K/V for the Ulysses exchange; q/k/v are strided views of the fused projection.
+
+    The ROCm packed exchange reads them through their row strides. Every other
+    exchange needs dense tensors.
+    """
+    if (
+        _is_rocm
+        and get_ring_parallel_world_size() == 1
+        and _can_use_packed_qkv_a2a_4d(
+            q, k, v, world_size=get_ulysses_parallel_world_size()
+        )
+    ):
+        return q, k, v
+    return q.contiguous(), k.contiguous(), v.contiguous()
+
 
 # (cos_sin, positions): fp32 ``(L, head_dim)`` ``[cos | sin]`` rows and the
 # int64 row index of each token, as the fused QK-norm + RoPE kernels consume.
@@ -330,13 +360,11 @@ class Flux3ImageAttention(nn.Module):
             # Replicated input: every rank holds the whole packed sequence.
             out = usp(q, k, v, skip_sequence_parallel_override=True, seq_lens=seq_lens)
         else:
-            # q/k/v are strided views of the fused projection; the SP exchanges
-            # need dense tensors.
             out = usp(
-                q.contiguous(),
-                k.contiguous(),
-                v.contiguous(),
+                *_flux3_ulysses_qkv(q, k, v),
                 attn_mask_meta=sp.attn_mask_meta,
+                # The ROCm Triton head merge writes only into a caller-owned output.
+                output=q.new_empty(q.shape) if _is_rocm else None,
             )
         return out.flatten(2) if out.dim() == 4 else out
 
