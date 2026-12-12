@@ -32,6 +32,14 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
+from sglang.srt.layers.attention.bidir_flash_attn import (
+    BidirFlashPlan,
+    BidirKvGatherWorkspace,
+    can_use_bidir_flash_dtypes,
+    forward_bidir_flash_extend,
+    load_bidir_flash_varlen,
+    plan_bidir_flash_extend,
+)
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mha,
@@ -184,6 +192,8 @@ class ForwardMetadata:
     # Per-sequence block-bidirectional (state end, question end) int32 pairs,
     # (-1, -1) = causal; extend only
     block_boundaries: Optional[torch.Tensor] = None
+    # FlashAttention (FA3/FA4) partition plan for block-bidirectional extends
+    bidir_plan: Optional[BidirFlashPlan] = None
 
     @property
     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
@@ -308,6 +318,24 @@ class TritonAttnBackend(AttentionBackend):
             self.topk,
             self.use_mla,
             self.use_verify_splitkv,
+        )
+        if (
+            _is_cuda
+            and not self.use_mla
+            and can_use_bidir_flash_dtypes(
+                getattr(model_runner, "dtype", None),
+                getattr(model_runner, "kv_cache_dtype", None),
+            )
+        ):
+            from sglang.srt.utils.device import get_device_capability
+
+            self._bidir_fa_varlen, self._bidir_fa_ver = load_bidir_flash_varlen(
+                get_device_capability()
+            )
+        else:
+            self._bidir_fa_varlen, self._bidir_fa_ver = None, 0
+        self._bidir_kv_workspace = (
+            BidirKvGatherWorkspace() if self._bidir_fa_varlen is not None else None
         )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # SWA verify kernel + one-launch verify metadata.
@@ -1357,6 +1385,7 @@ class TritonAttnBackend(AttentionBackend):
         self._set_window_write_ids(forward_batch, windows)
 
         block_boundaries = None
+        bidir_plan = None
         if (
             forward_batch.forward_mode.is_extend_without_speculative()
             and forward_batch.bidir_blocks is not None
@@ -1364,6 +1393,28 @@ class TritonAttnBackend(AttentionBackend):
             block_boundaries = torch.tensor(
                 forward_batch.bidir_blocks, dtype=torch.int32, device=self.device
             )
+            if self._bidir_fa_varlen is not None:
+                req_pool_cpu = (
+                    forward_batch.req_pool_indices_cpu
+                    if forward_batch.req_pool_indices_cpu is not None
+                    else forward_batch.req_pool_indices[:bs].tolist()
+                )
+                bidir_read_source = self.runner_ids.read_source(
+                    forward_batch.iteration_ids,
+                    req_pool_indices=forward_batch.req_pool_indices[:bs],
+                    bs=bs,
+                    kind=IdSpaceKind.FULL,
+                )
+                bidir_plan = plan_bidir_flash_extend(
+                    bidir_blocks=forward_batch.bidir_blocks,
+                    extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
+                    extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    bidir_state_group_ids=forward_batch.bidir_state_group_ids,
+                    req_pool_indices=req_pool_cpu,
+                    req_to_token=self.req_to_token,
+                    device=self.device,
+                    read_source=bidir_read_source,
+                )
 
         self.forward_metadata = ForwardMetadata(
             attn_logits,
@@ -1383,6 +1434,7 @@ class TritonAttnBackend(AttentionBackend):
             lean_locks=lean_locks,
             uneven_batch=uneven_batch,
             block_boundaries=block_boundaries,
+            bidir_plan=bidir_plan,
         )
 
     def init_cuda_graph_state(
@@ -2299,6 +2351,42 @@ class TritonAttnBackend(AttentionBackend):
                 self, q, k, v, o, lse, layer, kv_indptr, kv_indices, causal
             )
             return (o, lse) if return_lse else o
+
+        if (
+            self.forward_metadata.bidir_plan is not None
+            and self._bidir_fa_varlen is not None
+            and causal
+            and sliding_window_size == -1
+            and custom_mask is None
+            and score_mod is None
+            and aux_tensors is None
+            and sinks is None
+            and rel_bias is None
+            and gate_sink is None
+            and not return_lse
+            and self.dllm_attention is None
+            and not self.use_mla
+            and layer.qk_head_dim == layer.v_head_dim
+            and (layer.xai_temperature_len is None or layer.xai_temperature_len <= 0)
+            and layer.logit_capping_method in (None, "tanh")
+            and k_descale == 1.0
+            and v_descale == 1.0
+        ):
+            key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
+            if can_use_bidir_flash_dtypes(q.dtype, key_cache.dtype, value_cache.dtype):
+                return forward_bidir_flash_extend(
+                    plan=self.forward_metadata.bidir_plan,
+                    q=q,
+                    k=k,
+                    v=v,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    layer=layer,
+                    flash_attn_varlen_func=self._bidir_fa_varlen,
+                    ver=self._bidir_fa_ver,
+                    out=o,
+                    kv_workspace=getattr(self, "_bidir_kv_workspace", None),
+                )
 
         self._forward_extend_kernel(
             layer,

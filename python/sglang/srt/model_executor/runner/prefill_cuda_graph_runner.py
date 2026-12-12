@@ -2403,6 +2403,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            bidir_state_group_ids=forward_batch.bidir_state_group_ids,
         )
         forward_batch.iteration_ids.bind_replay(
             static_forward_batch,
