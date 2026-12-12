@@ -343,6 +343,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
+    _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
@@ -365,6 +367,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         quant_config: Optional[QuantizationConfig] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
         config=None,
+        enable_flashindexer: bool = False,
     ):
         super().__init__()
         index_rope_dim = getattr(config, "index_rope_dim", None)
@@ -519,7 +522,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
-        # FlashIndexer's head-selection gate; enable_flashindexer() builds both.
+        # FlashIndexer's head-selection gate; _init_flashindexer_gate() builds both.
         self.linear_gate: Optional[nn.Linear] = None
         self.flashindexer_bias: Optional[nn.Parameter] = None
         # [wk | weights_proj] rows for the merged GEMM
@@ -531,6 +534,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
+        if enable_flashindexer:
+            self._init_flashindexer_gate()
         self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
@@ -699,7 +704,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return SampledPrefillTopk.HALOPS
         return None
 
-    def enable_flashindexer(self) -> None:
+    def _init_flashindexer_gate(self) -> None:
         """The checkpoint supplies linear_gate.weight and flashindexer_bias."""
         reason = flashindexer_select_heads_unsupported_reason(
             self.n_heads, self.hidden_size, FLASHINDEXER_TOPK_HEADS
@@ -712,7 +717,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.flashindexer_bias = nn.Parameter(
             torch.zeros(self.n_heads, dtype=torch.float32), requires_grad=False
         )
-        self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         return (
@@ -2099,14 +2103,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
-            and self._sampled_prefill_topk_pays_off(
-                forward_batch,
-                metadata,
-                num_heads=q_fp8.shape[1],
-                max_seq_len=max_seq_len,
-                num_rows=q_offset,
-                num_kv_rows=k_offset,
-            )
         ):
             row_lo, row_hi = 0, q_offset
             shard_q_bounds = metadata.attn_metadata.shard_q_bounds
@@ -2114,17 +2110,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
                 row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
-            self._run_sampled_prefill_topk(
-                q_fp8[row_lo:row_hi],
-                weights[row_lo:row_hi],
-                kv_fp8,
-                ks[row_lo:row_hi],
-                ke[row_lo:row_hi],
+            if self._sampled_prefill_topk_pays_off(
+                forward_batch,
                 metadata,
-                topk_result[row_lo:row_hi],
+                num_heads=q_fp8.shape[1],
+                max_seq_len=max_seq_len,
+                num_rows=q_offset,
                 row_lo=row_lo,
-            )
-            return topk_result
+                row_hi=row_hi,
+                num_kv_rows=k_offset,
+            ):
+                self._run_sampled_prefill_topk(
+                    q_fp8[row_lo:row_hi],
+                    weights[row_lo:row_hi],
+                    kv_fp8,
+                    ks[row_lo:row_hi],
+                    ke[row_lo:row_hi],
+                    metadata,
+                    topk_result[row_lo:row_hi],
+                    row_lo=row_lo,
+                )
+                return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
@@ -2239,9 +2245,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
+        filter_topk = (
+            _is_gfx95_supported
+            and global_topk_offset is not None
+            and dst.is_contiguous()
+            and dsa_indexer_hip.filter_topk_usable(
+                self, metadata, forward_batch, row_hi - row_lo, k_offset
+            )
+        )
+        if filter_topk and need_chunk:
+            max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
+
+            if filter_topk:
+                dsa_indexer_hip.filter_topk(
+                    self, q_fp8[start:end], weights[start:end], kv_fp8,
+                    ks[start:end], ke[start:end], global_topk_offset[start:end],
+                    dst[start - dst_base : end - dst_base],
+                )  # fmt: skip
+                start = end
+                continue
 
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
@@ -2347,6 +2374,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         num_heads: int,
         max_seq_len: int,
         num_rows: int,
+        row_lo: int,
+        row_hi: int,
         num_kv_rows: int,
     ) -> bool:
         if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
@@ -2368,6 +2397,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             num_heads=num_heads,
             topk=self.index_topk,
             num_rows=num_rows,
+            row_lo=row_lo,
+            row_hi=row_hi,
             num_kv_rows=num_kv_rows,
             seq_lens_cpu=seq_lens_cpu,
             extend_lens_cpu=extend_lens_cpu,

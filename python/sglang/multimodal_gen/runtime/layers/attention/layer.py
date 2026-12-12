@@ -110,13 +110,33 @@ _VARLEN_FA_ENABLED = os.environ.get("SGLANG_VARLEN_FA", "1") != "0"
 # and run dense attention on the padded layout.
 _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 
-# Dense backends the head-group pipeline runs against: each computes a head
-# independently, so a head group comes out as those heads do in the full call
-# (FlashAttention on Hopper, cuDNN SDPA on Blackwell).
+# Backends the head-group pipeline runs against: each computes a head
+# independently, so a head group comes out as those heads do in the full call.
+# Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
+# and SubBlock sparse attention.
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+    AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
 )
+
+
+def supports_pipelined_attention(
+    backend: AttentionBackendEnum, impl: AttentionImpl, device: torch.device
+) -> bool:
+    if backend not in PIPELINED_ATTENTION_BACKENDS:
+        return False
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        # Prepared Sage opt-in quantizes before A2A in _minimax_h3_attention_core_impl.
+        if getattr(impl.schedule, "quantize_before_a2a", False):
+            return False
+        # SpargeAttention's SM90 Sage kernels launch on the default CUDA stream.
+        if (
+            impl.schedule.compute_mode == "sage_fp8"
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        ):
+            return False
+    return True
 
 
 def _resolve_sp_attention_mode(
@@ -1757,7 +1777,7 @@ class USPAttention(nn.Module):
             envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
             or not q.is_cuda
             or groups in (0, 1)
-            or self.backend not in PIPELINED_ATTENTION_BACKENDS
+            or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
         ):

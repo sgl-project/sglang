@@ -1778,6 +1778,64 @@ class TestAnthropicServing(unittest.TestCase):
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
 
+    def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
+        from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
+
+        ks = "open close reasoning_open reasoning_close function_open function_close"
+        ids_map = dict(zip((f"{k}_id" for k in ks.split()), (99, 100, 1, 2, 3, 4)))
+        tok = SimpleNamespace(
+            control_protocol=SimpleNamespace(**ids_map),
+            encode=lambda s: [s] if s else [],
+        )
+        kw = dict(tokenizer=tok, reasoning_parser="ergo", tool_call_parser="ergo")
+        adp = ErgoChatEncodingAdapter(**kw, chat_hooks=None)
+
+        def _proc(req, _mm):
+            ms = [m.model_dump(exclude_none=True) for m in req.messages]
+            ids = adp.encode_messages(
+                messages=ms, request=req, tools=None, thinking=True, image_data=[]
+            )
+            return SimpleNamespace(prompt_ids=ids)
+
+        chat = _FakeOpenAIServingChat()
+        chat.native_reasoning_history = True
+        chat.encoding_adapter, chat._process_messages = adp, _proc
+        chat.tokenizer_manager.model_config = SimpleNamespace(is_multimodal=False)
+        srv = AnthropicServing(chat)
+        tu = lambda i, n: {"type": "tool_use", "id": i, "name": n, "input": {}}
+        tr = lambda i, c: {"type": "tool_result", "tool_use_id": i, "content": c}
+        tu1, tu2 = tu("c1", "f1"), tu("c2", "f2")
+        tr1, tr2 = tr("c1", "r1"), tr("c2", "r2")
+        _t = lambda s: {"type": "text", "text": s}
+        _th = lambda s: {"type": "thinking", "thinking": s}
+        _a = lambda c: {"role": "assistant", "content": c}
+        _u = lambda c: {"role": "user", "content": c}
+        u = _u("hi")
+        adj = [u, _a([tu1]), _a([tu2]), _u([tr2, tr1])]
+        post = [u, _a([_t("A"), tu1]), _a("B"), _u([tr1])]
+        tail = [u, _a([tu1]), _a([tu2, _t("Z")]), _u([tr1, tr2])]
+        mid = [u, _a([_t("T1"), tu1, _t("T2"), tu2, _t("T3")]), _u([tr1, tr2])]
+        th_mid = [u, _a([tu1, _th("R2"), _t("T2")]), _u([tr1])]
+        th_both = [u, _a([_th("R1"), tu1, _th("R2"), _t("T2")]), _u([tr1])]
+        cases = [(adj, {2}, ("r1", "r2")), (post, {2}, ("B", "r1"))]
+        cases += [(tail, {2, 3}, ("f2", "Z", "r1", "r2"))]
+        cases += [([u, _a("a"), _a("b")], (), None)]
+        cases += [(mid, {2, 3}, ("T1", "f1", "T2", "f2", "T3", "r1", "r2"))]
+        cases += [(th_mid, {2}, ("f1", "R2", "T2", "r1"))]
+        cases += [(th_both, {2}, ("R1", "f1", "R2", "T2", "r1"))]
+        for msgs, exp, order in cases:
+            ar = self._anthropic_request(messages=msgs)
+            req = srv._convert_to_chat_completion_request(ar)
+            self.assertEqual(req._joined_assistant_indices, frozenset(exp))
+            if order:
+                enc = "".join(map(str, _proc(req, False).prompt_ids))
+                pos = [enc.index(s) for s in order]
+                self.assertEqual(pos, sorted(pos))
+        for msgs in (adj, tail, mid, th_mid):
+            ct = AnthropicCountTokensRequest(model="m", messages=msgs)
+            res = asyncio.run(srv.handle_count_tokens(ct, object()))
+            self.assertEqual(res.status_code, 200)
+
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
     """Chat-template detection for mid-conversation system messages (#28883)."""
