@@ -11,6 +11,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
@@ -20,7 +21,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
-from sglang.srt.distributed.utils import get_pp_indices
+from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -187,6 +188,8 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+    # Rank-local: whether the result stays on each stage. Decided once, at launch.
+    pd_local_result: bool = False
 
 
 class SchedulerPPMixin:
@@ -207,6 +210,8 @@ class SchedulerPPMixin:
     _pp_reqs_awaiting_verdict: Tuple[
         Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
     ] = ()
+    # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
+    _pp_pd_local_result_on: bool = False
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -387,11 +392,8 @@ class SchedulerPPMixin:
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
-            pp_size = get_parallel().pp_size
-            last_stage_layers = range(
-                *get_pp_indices(
-                    self.model_config.num_hidden_layers, pp_size - 1, pp_size
-                )
+            last_stage_layers = get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers, get_parallel().pp_size
             )
             for _, req in reqs:
                 # A decode rank that never pulls the last stage (decode runs PP)
@@ -469,6 +471,72 @@ class SchedulerPPMixin:
             stats["deferred"],
         )
 
+    def _pp_pd_local_result_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_LOCAL_RESULT, where an earlier stage needs nothing the
+        output ring brings and the engine can leave the aux to the last stage (only
+        the Mooncake sender takes ``send_aux``)."""
+        parallel = get_parallel()
+        if not (envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.get() and parallel.pp_size > 1):
+            return False
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        stage_layers = range(
+            *get_pp_indices(
+                self.model_config.num_hidden_layers, parallel.pp_rank, parallel.pp_size
+            )
+        )
+        return (
+            get_disagg().disaggregation_transfer_backend == "mooncake"
+            # Each stage's checksum travels in its own aux.
+            and self.kv_checksum_computer is None
+            and not self._pp_spec_relay
+            # On any other KV layout a decode's registration cannot show that it
+            # pulls the last stage, and every request would fail.
+            and kv_mgr.kv_layout_shows_pulled_layers(stage_layers)
+            # Both reach the first stage only over the ring.
+            and not get_exec().features.enable_return_routed_experts
+            and self.tp_worker.model_runner.sampling_observer is None
+            and not _is_npu
+        )
+
+    def _pp_pd_local_result(self: Scheduler, batch: ScheduleBatch) -> bool:
+        """Whether this PD prefill micro-batch's result stays on each stage: the
+        output ring would bring an earlier stage nothing but the sampled token and
+        draft state, which only decode's aux needs and the last stage writes."""
+        return (
+            self._pp_pd_local_result_on
+            and batch.forward_mode == ForwardMode.EXTEND
+            # A pure middle chunk already skips the ring, with nothing to keep.
+            and not _pp_can_skip_output_comm(batch)
+            # The output trip carries the linker load verdict back to every stage.
+            and not batch.pp_linker_load
+            and not batch.return_logprob
+            and not any(
+                req.grammar is not None
+                or req.return_sampling_mask
+                # No decode reads the aux: the first stage may stream this token as
+                # the whole response, and the fake sender takes no ``send_aux``.
+                or req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST)
+                for req in batch.reqs
+            )
+        )
+
+    def _pp_make_local_result(
+        self: Scheduler, batch: ScheduleBatch, mb_metadata: PPBatchMetadata, mb_id: int
+    ) -> Tuple[None, GenerationBatchResult, torch.Event]:
+        """This stage's own result for a micro-batch off the output ring."""
+        if not self.pp_group.is_last_rank:
+            # The last stage owns the draft state decode needs.
+            batch.spec_info = None
+            return self._pp_make_skip_output_result(batch, mb_metadata)
+        ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
+        with self.copy_stream_ctx:
+            self.copy_stream.wait_stream(self.schedule_stream)
+            self.copy_stream.wait_event(ready_event)
+            batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
+            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            d2h_event = self._pp_result_done_event(mb_metadata)
+        return None, batch_result, d2h_event
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -498,12 +566,25 @@ class SchedulerPPMixin:
         self.init_pp_loop_state()
 
         # All stages or none: results hold their checkpoint frees alike, even
-        # when stages have different settings or unsupported layouts.
+        # when stages have different settings or unsupported layouts. Likewise a
+        # stage must not wait on the output ring for a result no one sends.
         votes = [None] * get_parallel().pp_size
         torch.distributed.all_gather_object(
-            votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
+            votes,
+            (self._pp_pd_early_send_enabled(), self._pp_pd_local_result_enabled()),
+            group=self.pp_group.cpu_group,
         )
-        early_send = all(votes)
+        early_send = all(vote[0] for vote in votes)
+        if all(vote[1] for vote in votes):
+            self._pp_pd_local_result_on = True
+            self.disagg_prefill_leaves_aux_to_last_stage = (
+                not self.pp_group.is_last_rank
+            )
+            logger.info(
+                "PP PD prefill: a micro-batch's result stays on each stage, and "
+                "only the last stage sends decode's aux "
+                "(SGLANG_ENABLE_PP_PD_LOCAL_RESULT)."
+            )
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
@@ -968,6 +1049,9 @@ class SchedulerPPMixin:
         self.mb_metadata: List[Optional[PPBatchMetadata]] = [None] * self.pp_loop_size
         self.pp_outputs: Optional[PPProxyTensors] = None
         self.last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]] = deque()
+        # Last stage, by micro-batch slot: its own outputs of a micro-batch off the
+        # output ring, from the slot's send turn until the slot is processed.
+        self._pp_local_outputs: Dict[int, Tuple[torch.Event, PPProxyTensors]] = {}
         self._pp_spec_relay = (
             pp_spec_stable_rows_enabled()
             and get_parallel().pp_size > 1
@@ -1457,8 +1541,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
-        bs = len(batch.reqs)
-        placeholder = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        # On the host: read back from the device, it would wait for the schedule
+        # stream, which follows the newest forward.
+        placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
         # next_pp_outputs = None so non-last ranks skip forwarding
         # (pp_outputs is None gate). Placeholder carried in
         # batch_result.next_token_ids for process_batch_result_prefill.
@@ -1978,7 +2063,13 @@ class SchedulerPPMixin:
             target = mbs[next_first_rank_mb_id]
             if target is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
-                if (
+                if self.mb_metadata[next_first_rank_mb_id].pd_local_result:
+                    # This stage processes them itself; nothing to send.
+                    self._pp_local_outputs[next_first_rank_mb_id] = (
+                        q_event,
+                        pp_outputs_to_send,
+                    )
+                elif (
                     not target.forward_mode.is_prebuilt()
                     and not _pp_can_skip_output_comm(target)
                 ):
@@ -2062,6 +2153,11 @@ class SchedulerPPMixin:
             if _pp_can_skip_output_comm(target):
                 next_pp_outputs, batch_result, d2h_event = (
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
+                )
+                return
+            if mb_metadata[next_mb_id].pd_local_result:
+                next_pp_outputs, batch_result, d2h_event = self._pp_make_local_result(
+                    target, mb_metadata[next_mb_id], next_mb_id
                 )
                 return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
@@ -2278,12 +2374,22 @@ class SchedulerPPMixin:
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
+                    pd_local_result=self._pp_pd_local_result(cur_batch),
                 )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
                     tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
                     ready_event = event
-                    if pp_output_rows_to_host(tensor_dict):
+                    if mb_metadata[mb_id].pd_local_result:
+                        # Kept until this stage processes the micro-batch: copy
+                        # out of buffers a later forward (a CUDA graph replay) reuses.
+                        tensor_dict = {
+                            key: value.clone() if torch.is_tensor(value) else value
+                            for key, value in tensor_dict.items()
+                        }
+                        ready_event = self.device_module.Event()
+                        ready_event.record(self.device_module.current_stream())
+                    elif pp_output_rows_to_host(tensor_dict):
                         # The send waits for these copies, which follow the forward.
                         ready_event = self.device_module.Event()
                         ready_event.record(self.device_module.current_stream())
