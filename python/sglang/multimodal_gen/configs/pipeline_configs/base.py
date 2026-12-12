@@ -180,6 +180,12 @@ class PipelineConfig:
     vae_config: VAEConfig = field(default_factory=VAEConfig)
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = None
+    # Optional light decoder loaded beside the VAE; requests pick one with
+    # SamplingParams.vae_decoder. Models set light_decoder_arch to the
+    # architecture that matches their latent space.
+    light_decoder_path: str | None = None
+    light_decoder_arch: str | None = None
+    default_vae_decoder: str = "full"
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
@@ -933,6 +939,30 @@ class PipelineConfig:
 
         # VAE configuration
         parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-path",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_path",
+            default=PipelineConfig.light_decoder_path,
+            help="Weights of a light decoder (TAESD/TAEHV family) to load beside "
+            "the VAE. Requests opt in with vae_decoder='light'.",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-arch",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_arch",
+            default=None,
+            help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
+            "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}default-vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            dest=f"{prefix_with_dot.replace('-', '_')}default_vae_decoder",
+            default=None,
+            help="Decoder for requests that do not set vae_decoder (default: full)",
+        )
+        parser.add_argument(
             f"--{prefix_with_dot}vae-precision",
             type=str,
             dest=f"{prefix_with_dot.replace('-', '_')}vae_precision",
@@ -1126,6 +1156,7 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
                 if model_info is None:
                     from sglang.multimodal_gen.registry import (
@@ -1147,6 +1178,7 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
             except (ValueError, OSError):
                 if (

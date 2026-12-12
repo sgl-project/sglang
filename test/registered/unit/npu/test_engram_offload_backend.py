@@ -259,6 +259,19 @@ class TestPoolOpenAndAddressing(CustomTestCase):
 
 
 class TestPoolConfig(CustomTestCase):
+    def test_host_uva_config(self):
+        cpu = {"placement": "cpu"}
+        self.assertFalse(EngramConfig.from_dict(cpu).host_uva)
+        for raw in (
+            {"host_uva": True},
+            {**cpu, "host_uva": 1},
+            {**cpu, "host_uva": "false"},
+            {**cpu, "host_uva": True, "replication": "per_node"},
+            {**cpu, "host_uva": True, "pool": {}},
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                EngramConfig.from_dict(raw)
+
     def test_pool_config_rejects_invalid_fields_and_topologies(self):
         for pool in (
             None,
@@ -840,48 +853,53 @@ class TestGatherEquivalence(CustomTestCase):
             self.assertIsNone(backend._buffers)
 
 
-def _patch_engram_config(config: EngramConfig):
-    """Select the layer configuration without argument resolution."""
-    return patch.object(engram_mod, "resolve_engram_config", return_value=config)
-
-
 @contextlib.contextmanager
-def _routing_patches(config, is_arch35: bool):
-    """Patch NPU detection while constructing CPU modules."""
-    with contextlib.ExitStack() as stack:
-        for cm in (
-            _patch_engram_config(config),
-            patch.object(engram_mod, "is_npu", return_value=True),
-            patch.object(
-                engram_mod.torch,
-                "npu",
-                SimpleNamespace(get_device_name=lambda: "Ascend910B"),
-                create=True,
-            ),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
-                return_value=is_arch35,
-            ),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_arch22",
-                return_value=False,
-            ),
-            patch.object(
-                engram_mod,
-                "get_parallel",
-                return_value=SimpleNamespace(tp_size=2, tp_rank=1),
-            ),
-        ):
-            stack.enter_context(cm)
+def _routing_patches(config, soc_version):
+    """Simulate the device reported by torch_npu while constructing CPU modules."""
+    with (
+        patch.object(engram_mod, "resolve_engram_config", return_value=config),
+        patch.object(engram_mod, "is_npu", return_value=soc_version is not None),
+        patch.object(
+            engram_mod.torch,
+            "npu",
+            SimpleNamespace(get_soc_version=lambda: soc_version),
+            create=True,
+        ),
+        patch(
+            "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+            return_value=soc_version == 260,
+        ),
+        patch(
+            "sglang.srt.hardware_backend.npu.utils.is_npu_arch22",
+            return_value=soc_version is not None and 220 <= soc_version < 260,
+        ),
+        patch.object(
+            engram_mod,
+            "get_parallel",
+            return_value=SimpleNamespace(tp_size=2, tp_rank=1),
+        ),
+    ):
         yield
 
 
 class TestPlacementRouting(CustomTestCase):
+    _int8_storage = {
+        "format": "int8_sym",
+        "weight_dtype": "I8",
+        "layout": "row_major",
+        "group_size": FP8_BLOCK_SIZE,
+        "axis": 1,
+        "scale_suffix": "scale",
+        "scale_dtype": "F8_E8M0",
+        "weight_shape": [_NUM_EMBEDDINGS, _HEAD_DIM],
+        "scale_shape": [_NUM_EMBEDDINGS, _HEAD_DIM // FP8_BLOCK_SIZE],
+    }
+
     def test_mxfp4_offload_rejected_before_pool_allocation(self):
         config = EngramConfig(placement=EngramPlacement.CPU)
         with (
             _OffloadHarness(joined_rank=1),
-            _routing_patches(config, is_arch35=True),
+            _routing_patches(config, soc_version=260),
         ):
             with self.assertRaisesRegex(ValueError, "MXFP4"):
                 EngramEmbedding(
@@ -894,63 +912,91 @@ class TestPlacementRouting(CustomTestCase):
                 )
             self.assertIsNone(engram_offload._MANAGER)
 
-    def test_a3_int8_host_placement_uses_mapped_pool(self):
-        config = EngramConfig(
-            placement=EngramPlacement.CPU, replication=EngramReplication.PER_NODE
+    def _embedding(self, storage):
+        return EngramEmbedding(
+            _NUM_EMBEDDINGS,
+            _HEAD_DIM,
+            5,
+            column_bounds=(0, _NUM_EMBEDDINGS),
+            layout=_LAYOUT,
+            storage=storage,
         )
-        storage = {
-            "format": "int8_sym",
-            "weight_dtype": "I8",
-            "layout": "row_major",
-            "group_size": FP8_BLOCK_SIZE,
-            "axis": 1,
-            "scale_suffix": "scale",
-            "scale_dtype": "F8_E8M0",
-            "weight_shape": [_NUM_EMBEDDINGS, _HEAD_DIM],
-            "scale_shape": [_NUM_EMBEDDINGS, _HEAD_DIM // FP8_BLOCK_SIZE],
-        }
-        with (
-            _OffloadHarness(joined_rank=1),
-            _routing_patches(config, is_arch35=False),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_arch22",
-                return_value=True,
+
+    def test_a2_host_uva_maps_int8_shard(self):
+        config = EngramConfig.from_dict({"placement": "cpu", "host_uva": True})
+        rank_rows = _NUM_EMBEDDINGS // 2
+        mapped = SimpleNamespace(
+            weight=torch.empty(rank_rows, _HEAD_DIM, dtype=torch.int8),
+            scale=torch.empty(
+                rank_rows, _HEAD_DIM // FP8_BLOCK_SIZE, dtype=torch.uint8
             ),
-            patch.object(engram_offload, "is_npu_arch22", return_value=True),
-            patch.object(
-                _FakeOffloadEntity,
-                "get_mapped_pool",
-                lambda entity: (ctypes.addressof(entity._buf), entity._slot),
-                create=True,
-            ),
+        )
+        for soc_version in (220, 229):
+            with (
+                self.subTest(soc_version=soc_version),
+                _routing_patches(config, soc_version),
+                patch(
+                    "sglang.srt.hardware_backend.npu.dsv4.engram_host_uva.NpuHostInt8Engram",
+                    return_value=mapped,
+                ),
+            ):
+                embed = self._embedding(self._int8_storage)
+                self.assertEqual(embed.weight.data_ptr(), mapped.weight.data_ptr())
+                self.assertEqual(embed.scale.data_ptr(), mapped.scale.data_ptr())
+
+    def test_host_uva_rejects_unsupported_hardware_and_storage(self):
+        config = EngramConfig.from_dict({"placement": "cpu", "host_uva": True})
+        for soc_version, storage, error in (
+            (219, self._int8_storage, "A2"),
+            (230, self._int8_storage, "A2"),
+            (250, self._int8_storage, "A2"),
+            (260, self._int8_storage, "A2"),
+            (None, self._int8_storage, "A2"),
+            (220, None, "INT8"),
         ):
-            embed = EngramEmbedding(
-                _NUM_EMBEDDINGS,
-                _HEAD_DIM,
-                5,
-                column_bounds=(0, _NUM_EMBEDDINGS),
-                layout=_LAYOUT,
-                storage=storage,
+            with (
+                self.subTest(soc_version=soc_version),
+                _routing_patches(config, soc_version),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self._embedding(storage)
+
+    def test_int8_cpu_placement_defaults_to_mapped_pool(self):
+        for soc_version, replication in (
+            (220, EngramReplication.NONE),
+            (250, EngramReplication.NONE),
+            (250, EngramReplication.PER_NODE),
+        ):
+            config = EngramConfig(
+                placement=EngramPlacement.CPU, replication=replication
             )
-            self.assertEqual(embed.weight.dtype, torch.int8)
-            self.assertEqual(embed.weight.device.type, "meta")
-            self.assertEqual(embed.scale.device.type, "meta")
-            self.assertIsNotNone(embed._offload_backend._mapped_bases)
-        # Keep the existing A5 INT8 host-placement rejection; its FP8 staged
-        # entry_gather path is covered separately by the equivalence tests.
+            with (
+                self.subTest(soc_version=soc_version, replication=replication),
+                _OffloadHarness(joined_rank=1),
+                _routing_patches(config, soc_version),
+                patch.object(engram_offload, "is_npu_arch22", return_value=True),
+                patch.object(
+                    _FakeOffloadEntity,
+                    "get_mapped_pool",
+                    lambda entity: (ctypes.addressof(entity._buf), entity._slot),
+                    create=True,
+                ),
+            ):
+                embed = self._embedding(self._int8_storage)
+                self.assertEqual(embed.weight.dtype, torch.int8)
+                self.assertEqual(embed.weight.device.type, "meta")
+                self.assertEqual(embed.scale.device.type, "meta")
+                self.assertIsNotNone(embed._offload_backend._mapped_bases)
+
         with (
             _OffloadHarness(joined_rank=1),
-            _routing_patches(config, is_arch35=True),
+            _routing_patches(
+                EngramConfig(placement=EngramPlacement.CPU),
+                soc_version=260,
+            ),
             self.assertRaisesRegex(ValueError, "device-local table shards"),
         ):
-            EngramEmbedding(
-                _NUM_EMBEDDINGS,
-                _HEAD_DIM,
-                5,
-                column_bounds=(0, _NUM_EMBEDDINGS),
-                layout=_LAYOUT,
-                storage=storage,
-            )
+            self._embedding(self._int8_storage)
 
     def test_multinode_npu_replication_config_is_accepted(self):
         from sglang.srt.arg_groups import deepseek_v4_hook as hook
@@ -994,7 +1040,7 @@ class TestPlacementRouting(CustomTestCase):
 
     def test_gpu_placement_keeps_device_tables(self):
         with _OffloadHarness(joined_rank=1):
-            with _routing_patches(EngramConfig(), is_arch35=True):
+            with _routing_patches(EngramConfig(), soc_version=260):
                 embed = EngramEmbedding(
                     _NUM_EMBEDDINGS,
                     _HEAD_DIM,
@@ -1012,7 +1058,7 @@ class TestPlacementRouting(CustomTestCase):
             with (
                 self.subTest(replication=replication),
                 _OffloadHarness(joined_rank=1),
-                _routing_patches(config, is_arch35=False),
+                _routing_patches(config, soc_version=250),
             ):
                 embed = EngramEmbedding(
                     _NUM_EMBEDDINGS,

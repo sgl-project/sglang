@@ -93,16 +93,37 @@ def _resolve_speculative_algorithm_alias(
     speculative_draft_model_path: Optional[str],
     trust_remote_code: bool = False,
     kwargs: Optional[dict] = {},
+    target_model_path: Optional[str] = None,
+    target_revision: Optional[str] = None,
+    model_config_parser: str = "auto",
+    speculative_draft_model_revision: Optional[str] = None,
 ) -> Optional[str]:
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
     is_gemma4_draft = False
     if speculative_draft_model_path:
-        from sglang.srt.hf_transformers import get_config
+        if speculative_algorithm == "DSPARK" and not kwargs:
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                load_dspark_hf_config,
+            )
 
-        cfg = get_config(
-            speculative_draft_model_path, trust_remote_code=trust_remote_code, **kwargs
-        )
+            cfg = load_dspark_hf_config(
+                speculative_draft_model_path,
+                trust_remote_code=trust_remote_code,
+                revision=speculative_draft_model_revision,
+                model_override_args={},
+                model_config_parser=model_config_parser,
+                target_model_path=target_model_path,
+                target_revision=target_revision,
+            )
+        else:
+            from sglang.srt.hf_transformers import get_config
+
+            cfg = get_config(
+                speculative_draft_model_path,
+                trust_remote_code=trust_remote_code,
+                **{"revision": speculative_draft_model_revision, **kwargs},
+            )
         draft_archs = getattr(cfg, "architectures", None) or []
         is_gemma4_draft = any(
             arch in ("Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM")
@@ -181,6 +202,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             cfg.speculative_draft_model_path,
             trust_remote_code=cfg.trust_remote_code,
             kwargs=kwargs,
+            speculative_draft_model_revision=cfg.speculative_draft_model_revision,
+            target_model_path=getattr(cfg, "model_path", None),
+            target_revision=getattr(cfg, "revision", None),
+            model_config_parser=getattr(cfg, "model_config_parser", "auto"),
         ),
     )
 
@@ -837,9 +862,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     if cfg.attn_dp_size > 1:
         if not cfg.enable_dp_lm_head:
             raise ValueError("DSpark with dp attention requires --enable-dp-lm-head.")
-        allowed_a2a_backends = dspark_dp_a2a_backends(
-            model_config_of(server_args).hf_config.architectures[0]
-        )
+        architecture = model_config_of(server_args).hf_config.architectures[0]
+        allowed_a2a_backends = dspark_dp_a2a_backends(architecture)
         # DeepEP under dp attention is only wired through the SAIL DeepGEMM MoE
         # stack; every other platform keeps the per-model upstream allowlist.
         if get_platform().is_sail and "deepep" not in allowed_a2a_backends:
@@ -849,6 +873,20 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 "DSpark with dp attention supports moe_a2a_backend "
                 f"{', '.join(map(repr, allowed_a2a_backends))} for this model, got "
                 f"{cfg.moe_a2a_backend!r}."
+            )
+        cuda_deepep = (
+            cfg.device.startswith("cuda")
+            and not get_platform().is_sail
+            and cfg.moe_a2a_backend == "deepep"
+        )
+        bailing_deepep = cuda_deepep and architecture in (
+            "BailingMoeV3ForCausalLM",
+            "BailingMoeV3VLForConditionalGeneration",
+        )
+        if bailing_deepep and not get_platform().is_sm90:
+            raise ValueError(
+                "DSpark with dp attention and moe_a2a_backend 'deepep' is only "
+                "validated on Hopper (SM90); use 'none', 'megamoe', or 'mori'."
             )
         if not _is_npu and (
             cfg.moe_a2a_backend != "none"
@@ -864,7 +902,11 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."
                 )
-
+        if bailing_deepep and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
+            raise ValueError(
+                "DSpark DP with CUDA DeepEP requires "
+                "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION to remain disabled."
+            )
         if not _is_npu and cfg.attn_cp_size > 1:
             raise ValueError(
                 "DSpark with dp attention does not support context parallel "
@@ -1265,7 +1307,9 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         draft_kv_ring_unsupported_reason,
     )
 
-    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get():
+        logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
     reason = draft_kv_ring_unsupported_reason(
@@ -1279,12 +1323,16 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_unified_memory=cfg.enable_unified_memory,
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
+        enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
     )
     if reason is not None:
-        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
     logger.info("DFLASH draft KV ring: on.")
     declare_resolution(
         server_args,
@@ -1480,6 +1528,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "BailingMoeForCausalLM",
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
         "MistralLarge3ForCausalLM",
         "PixtralForConditionalGeneration",
         "HYV3ForCausalLM",

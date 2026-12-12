@@ -2222,6 +2222,7 @@ class DeepseekV2AttentionMLA(
         is_nextn: bool = False,
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
+        enable_flashindexer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2335,6 +2336,9 @@ class DeepseekV2AttentionMLA(
                 )
                 if indexer_cls is IndexerKPool:
                     indexer_kwargs["skip_rope"] = skip_rope
+                # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
+                if enable_flashindexer:
+                    indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
 
         self.kv_b_proj = ColumnParallelLinear(
