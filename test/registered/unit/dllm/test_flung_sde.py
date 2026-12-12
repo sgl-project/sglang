@@ -2,8 +2,10 @@ import hashlib
 import math
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+from torch import nn
 
 from sglang.srt.dllm.algorithm.flung_sde import (
     BLOCK_SEED_STRIDE,
@@ -15,6 +17,10 @@ from sglang.srt.dllm.algorithm.flung_sde import (
 )
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
+from sglang.srt.models.flung import FlungModel
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -398,6 +404,35 @@ class TestFlungSDEValidation(unittest.TestCase):
         config.block_size = 64
         with self.assertRaises(ValueError):
             FlungSDE(config)
+
+
+class TestFlungWeightUpdates(unittest.TestCase):
+    def test_direct_update_is_refused_before_any_write(self):
+        model = FlungModel.__new__(FlungModel)
+        nn.Module.__init__(model)
+        model.self_cond_proj = nn.Linear(2, 2, bias=False)
+        original = model.self_cond_proj.weight.detach().clone()
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        with patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ):
+            result = updater.update_weights_from_tensor(
+                [("self_cond_proj.weight", torch.zeros_like(original))],
+                load_format="direct",
+            )
+        self.assertEqual(result, (False, FlungModel._direct_weight_update_error))
+        self.assertTrue(torch.equal(model.self_cond_proj.weight, original))
 
 
 if __name__ == "__main__":

@@ -284,6 +284,12 @@ class FlungOutputHead(nn.Module):
 
 
 class FlungModel(nn.Module):
+    _direct_weight_update_error = (
+        "load_format='direct' does not refresh FLUNG's normalized embedding "
+        "table and context modulation; update weights with the default load "
+        "format."
+    )
+
     def __init__(
         self,
         config: FlungConfig,
