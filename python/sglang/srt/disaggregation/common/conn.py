@@ -258,6 +258,54 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+# Auxiliary states a decode worker can place once prefill has finished: each is
+# addressed through the request's own KV rows, so reserving those rows late
+# reserves the state too. A state with its own per-request slots is not listed.
+_DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
+    {
+        StateType.DSA,
+        StateType.MINIMAX_INDEX_K,
+        StateType.MINIMAX_DENSE_KV,
+    }
+)
+
+
+def check_deferred_allocation_state_types(
+    state_types, prefill_pp_size: int = 1
+) -> None:
+    """Refuse pools the prefill_complete policy cannot serve.
+
+    prefill_pp_size is the pipeline-stage count of a prefill worker, and 1 for
+    a decode worker.
+    """
+    unsupported = [
+        str(getattr(state, "value", state))
+        for state in state_types
+        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+    ]
+    if unsupported:
+        raise ValueError(
+            "prefill_complete supports full-attention, DSA and MiniMax sparse KV "
+            f"pools only; unsupported state: {', '.join(sorted(set(unsupported)))}"
+        )
+    # The decode worker this policy requires has one pipeline stage, so it
+    # registers the index-K state whenever the model has a sparse layer. A
+    # prefill stage without one registers a different state list, and the state
+    # handshake refuses the pair on the first request.
+    if (
+        prefill_pp_size > 1
+        and StateType.MINIMAX_DENSE_KV in state_types
+        and StateType.MINIMAX_INDEX_K not in state_types
+    ):
+        raise ValueError(
+            "prefill_complete cannot serve a prefill pipeline stage that holds "
+            "only dense MiniMax layers: its state pools do not match the "
+            "single-stage decode worker this policy requires. Change the layer "
+            "partition so every pipeline stage has a sparse layer, or use one "
+            "pipeline stage."
+        )
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -456,10 +504,14 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
-                )
+            check_deferred_allocation_state_types(
+                args.state_types,
+                prefill_pp_size=(
+                    self.pp_size
+                    if disaggregation_mode == DisaggregationMode.PREFILL
+                    else 1
+                ),
+            )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
