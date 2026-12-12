@@ -12,10 +12,12 @@
 // -0.0 can come out as +0.0.
 //
 // The data is its own flag (Lamport): inbox records start as the BF16 -0.0 pattern (0x8000), senders map -0.0 to
-// +0.0, readers spin with cache-bypassing volatile loads until no lane holds the sentinel. Each row keeps a call
-// counter and the owner of its previous call (advanced identically on every rank because every rank runs the same
-// shapes); row-call c uses inbox slot c % 3 and resets the records the previous row-call left in this rank's inbox
-// (slot (c + 2) % 3, placed by that call's owner), which no peer can write again before this rank's next call.
+// +0.0, readers spin with cache-bypassing volatile loads until no lane holds the sentinel. Each row keeps its call
+// count mod 3 and the owner of its previous call (advanced identically on every rank because every rank runs the same
+// shapes); row-call c uses inbox slot c % 3 and resets the whole records the previous row-call left in this rank's
+// inbox (slot (c + 2) % 3, placed by that call's owner), which no peer can write again before this rank's next call.
+// The inbox and the counters are shared with muse_spark_attn_all_reduce_boundary.hip (see muse_spark_ipc_inbox.py),
+// whose row-calls interleave with these on the same counters.
 // Inbox accesses are raw buffer ops with the sc0|sc1 cache policy on coarse-grained IPC memory.
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -44,7 +46,7 @@ struct Args {
     const int32_t* ids;      // [M, 8] global expert ids
     uint4* out;              // [M, 4096] bf16
     Peers peers;
-    int32_t* row_state;      // [max_rows][2]: row-call count, owner of the previous row-call (-1 before the first)
+    int32_t* row_state;      // [max_rows][2]: call count mod 3, owner of the previous row-call (-1 before the first)
     int32_t local_start;
     int32_t num_local;
     float eps;
@@ -53,8 +55,10 @@ struct Args {
     int32_t rows;
     uint32_t max_rows;
     uint32_t oneshot;
+    uint32_t slot_stride;    // bytes of one inbox call slot
+    uint32_t rec_bytes;      // bytes of one inbox record (>= ROW_BYTES)
 };
-static_assert(sizeof(Args) == 144, "Args is mirrored by a ctypes struct");
+static_assert(sizeof(Args) == 152, "Args is mirrored by a ctypes struct");
 
 __device__ __forceinline__ rsrc_t make_rsrc(const void* base) {
     return __builtin_amdgcn_make_buffer_rsrc((void*)base, 0, 0x7fffffff, 0x00020000);
@@ -99,21 +103,29 @@ __device__ __forceinline__ uint4 pack_acc(const float* acc) {
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-// Inbox of each rank: stage-1 records [3 slots][NR senders][max_rows][ROW_BYTES], then stage-2 records
-// [3 slots][max_rows][ROW_BYTES].
+// Inbox of each rank: [3 slots of slot_stride] of stage-1 records [NR senders][max_rows], then stage-2 records
+// [max_rows]; records of rec_bytes, of which this kernel uses the first ROW_BYTES.
 __device__ __forceinline__ uint32_t s1_off(const Args& a, uint32_t slot, int sender, int row) {
-    return ((slot * NR + sender) * a.max_rows + row) * ROW_BYTES;
+    return slot * a.slot_stride + (sender * a.max_rows + row) * a.rec_bytes;
 }
 __device__ __forceinline__ uint32_t s2_off(const Args& a, uint32_t slot, int row) {
-    return (3u * NR * a.max_rows + slot * a.max_rows + row) * ROW_BYTES;
+    return slot * a.slot_stride + (NR * a.max_rows + row) * a.rec_bytes;
+}
+
+// Write the empty-record pattern over the record at byte offset base of this rank's inbox.
+__device__ __forceinline__ void reset_record(const Args& a, rsrc_t my, uint32_t base) {
+    const uint4 sent = make_uint4(SENT2, SENT2, SENT2, SENT2);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) bst_x4(my, base + (threadIdx.x + i * 256) * 16, sent);
+    for (uint32_t o = ROW_BYTES + threadIdx.x * 16u; o < a.rec_bytes; o += 256u * 16u) bst_x4(my, base + o, sent);
 }
 
 extern "C" __global__ void __launch_bounds__(256) muse_finalize_allreduce(Args a) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
-    const uint32_t call = (uint32_t)a.row_state[2 * r];
+    const uint32_t slot = (uint32_t)a.row_state[2 * r];
     const int prev_owner = a.row_state[2 * r + 1];
-    const uint32_t slot = call % 3u, prev = (call + 2u) % 3u;
+    const uint32_t prev = (slot + 2u) % 3u;
     // a one-shot row is summed by every rank: each counts as its owner (for the inbox reset below)
     const int owner = a.oneshot ? a.rank : r / (a.rows / NR);
     __shared__ float sums[TOPK * 4];
@@ -235,33 +247,15 @@ extern "C" __global__ void __launch_bounds__(256) muse_finalize_allreduce(Args a
             outrow[p] = sum;
         }
     }
-    const uint4 sent = make_uint4(SENT2, SENT2, SENT2, SENT2);
     if (prev_owner == a.rank) {
 #pragma unroll
-        for (int k = 1; k < NR; ++k) {
-            const uint32_t cbase = s1_off(a, prev, (a.rank + k) % NR, r);
-#pragma unroll
-            for (int i = 0; i < 2; ++i) bst_x4(my, cbase + (tid + i * 256) * 16, sent);
-        }
+        for (int k = 1; k < NR; ++k) reset_record(a, my, s1_off(a, prev, (a.rank + k) % NR, r));
     } else if (prev_owner >= 0) {
-        const uint32_t cbase = s2_off(a, prev, r);
-#pragma unroll
-        for (int i = 0; i < 2; ++i) bst_x4(my, cbase + (tid + i * 256) * 16, sent);
+        reset_record(a, my, s2_off(a, prev, r));
     }
     wg_barrier();  // every wave has read row_state[r] before it advances
     if (tid == 0) {
-        a.row_state[2 * r] = (int32_t)(call + 1u);
+        a.row_state[2 * r] = (int32_t)((slot + 1u) % 3u);
         a.row_state[2 * r + 1] = owner;
     }
-}
-
-struct FillArgs {
-    uint4* p;
-    uint64_t n16;
-};
-static_assert(sizeof(FillArgs) == 16, "FillArgs is mirrored by a ctypes struct");
-extern "C" __global__ void muse_finalize_allreduce_fill(FillArgs a) {
-    const uint4 s = make_uint4(SENT2, SENT2, SENT2, SENT2);
-    for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < a.n16; i += (uint64_t)gridDim.x * blockDim.x)
-        a.p[i] = s;
 }

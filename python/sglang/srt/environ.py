@@ -2753,6 +2753,9 @@ class Envs:
     # Ulysses all-to-alls in row chunks on a side stream, overlapped with the chunks' QKV / O projections
     # (needs SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE).
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
+    # TP4 decode / verify on gfx950: one kernel all-reduces the attention output and runs the attention boundary on
+    # it (off with --disable-custom-all-reduce).
+    SGLANG_ROCM_MUSE_ATTN_AR_BOUNDARY = EnvBool(True)
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)

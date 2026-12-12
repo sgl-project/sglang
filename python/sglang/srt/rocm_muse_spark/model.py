@@ -67,6 +67,9 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.layers.communication import (
+    muse_spark_attn_all_reduce_boundary as attn_ar_boundary,
+)
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -1193,6 +1196,7 @@ class MuseSpark1xMoE(nn.Module):
             finalize_allreduce.ensure_finalize_allreduce(
                 get_parallel().tp_group.cpu_group,
                 torch.device("cuda", torch.cuda.current_device()),
+                inbox_row_bytes=attn_ar_boundary.inbox_row_bytes(),
             )
             if _FINALIZE_AR_PUSH
             and _is_rocm()
@@ -1627,6 +1631,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.post_attention_residual_gate,
             self.pre_feedforward_layernorm,
         )
+        # the attention all-reduce fused with this boundary (_attach_attn_all_reduce_boundary), None off that path
+        self.attn_ar_boundary = None
 
     @staticmethod
     def _is_moe_layer(config: MuseSparkTextConfig, layer_idx: int) -> bool:
@@ -1650,6 +1656,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
+        fused_ar = False
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1668,12 +1675,25 @@ class MuseSpark1xDecoderLayer(nn.Module):
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
         else:
+            fused_ar = (
+                self.attn_ar_boundary is not None
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and self.attn_ar_boundary.applies(attn_input.shape[0])
+                and stream.dtype == torch.float32
+            )
             attn_output = self.self_attn(
-                positions, attn_input, forward_batch, x_fp8=attn_input_fp8
+                positions,
+                attn_input,
+                forward_batch,
+                reduce=not fused_ar,
+                x_fp8=attn_input_fp8,
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
+        want_fp8 = (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -1687,7 +1707,14 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     and fp8_prefill_gemm_applies(attn_output, self._pooler_fp8_weight())
                 )
             )
-        ):
+        )
+        if fused_ar:
+            ffn_input, stream, fp8, scale = self.attn_ar_boundary(
+                attn_output, stream.contiguous(), self._fused_attn_boundary, want_fp8
+            )
+            if want_fp8:
+                ffn_input_fp8 = (fp8, scale)
+        elif want_fp8:
             # The FFN input's per-row FP8 copy feeds the joint router / pooler's FP8 pooler tiles (decode /
             # verify) or the FP8 pooler GEMM (prefill).
             ffn_input, stream, _, fp8, scale = self._fused_attn_boundary.forward_fp8(
@@ -2081,6 +2108,23 @@ def _a4w4_keeps_native(experts: list) -> bool:
         free / 1e9,
     )
     return keep
+
+
+def _attach_attn_all_reduce_boundary(layers) -> None:
+    """Route every layer's attention all-reduce + boundary to the fused kernel when all of them qualify (collective
+    and allocating: at load, never under graph capture)."""
+    tp = get_parallel().tp_group
+    if not attn_ar_boundary.enabled() or not all(
+        layer.self_attn.tp_size == tp.world_size
+        and attn_ar_boundary.boundary_supported(layer._fused_attn_boundary)
+        for layer in layers
+    ):
+        return
+    op = attn_ar_boundary.ensure_attn_all_reduce_boundary(
+        tp.cpu_group, next(layers[0].parameters()).device
+    )
+    for layer in layers:
+        layer.attn_ar_boundary = op
 
 
 class MuseSparkTextForCausalLM(nn.Module):
@@ -2571,6 +2615,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             ensure = getattr(op, "_ensure_cached_weights", None)
             if ensure is not None:
                 ensure(torch.bfloat16)
+        _attach_attn_all_reduce_boundary(self.model.layers)
 
 
 __all__ = [
