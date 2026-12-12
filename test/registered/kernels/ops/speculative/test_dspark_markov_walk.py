@@ -388,12 +388,15 @@ def test_host_rejects_bad_arguments(case):
         mw.MAX_BS + 1, walker.gamma, walker.vocab, dtype=torch.bfloat16, device=DEV
     )
     # attn-DP + dp-lm-head gather layout: a [bs, steps, dp, V] buffer cropped
-    # on the last axis -> strided view with dp*V row stride. The host must
-    # reject it (never a device fault); the caller passes .contiguous().
+    # on the last axis -> strided view with dp*V row stride. Rank 0's slice
+    # carries base so the .contiguous() copy below walks the same logits as
+    # the dense launch. The host must reject the strided view itself.
     dp = 8
-    strided = torch.zeros(
+    dp_buf = torch.zeros(
         bs, walker.gamma, dp, walker.vocab, dtype=torch.bfloat16, device=DEV
-    )[:, :, 0, :]
+    )
+    dp_buf[:, :, 0] = base
+    strided = dp_buf[:, :, 0, :]
     assert not strided.is_contiguous()
     bad_calls = [
         dict(base_logits=strided),
