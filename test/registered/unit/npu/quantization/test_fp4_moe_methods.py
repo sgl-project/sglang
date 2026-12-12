@@ -428,6 +428,7 @@ class TestDeepEPLowLatencyMxfp8Dispatch(CustomTestCase):
         dispatcher.use_mxfp4 = False
         dispatcher.use_mxfp8 = quant_mode == "mxfp8"
         dispatcher.use_nvfp4 = False
+        dispatcher.use_per_token_nvfp4 = False
         dispatcher.num_max_dispatch_tokens_per_rank = 2
         dispatcher.num_experts = 2
         dispatcher.return_recv_hook = False
