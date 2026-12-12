@@ -288,6 +288,36 @@ def test_router_matches_exact_sigmoid_selection():
         assert (w - w_ref).abs().max().item() < 1e-6
 
 
+@pytest.mark.parametrize("tokens", [1, 4, 64])
+def test_router_ids_stay_in_range_on_nan_rows(tokens):
+    """Rows of negative-NaN router logits must still select ids in [0, 384); the finite
+    rows next to them keep their ids and weights bitwise."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.kernels.ops.moe.inkling2_route_hip import (
+        ROUTE_FUSED_MAX_TOKENS,
+        route_topk_metadata,
+    )
+
+    experts = 384
+    torch.manual_seed(tokens)
+    one = torch.ones((), device="cuda")
+    bias = torch.randn(experts, device="cuda") * 0.1
+    partials = torch.randn(2, tokens, experts, device="cuda") * 3
+    nan_rows = torch.arange(tokens, device="cuda") % 2 == 0  # rows 0, 2, ...
+    with_nan = partials.clone()
+    with_nan.view(torch.int32)[:, nan_rows] = -0x400000  # bits 0xFFC00000: -NaN
+    _, ids_ref, w_ref = route_topk(partials, bias, 8, 8.0, one)
+    _, ids, w = route_topk(with_nan, bias, 8, 8.0, one)
+    assert int(ids.min()) >= 0 and int(ids.max()) < experts
+    finite = ~nan_rows
+    assert torch.equal(ids[finite], ids_ref[finite])
+    assert torch.equal(w[finite].view(torch.int32), w_ref[finite].view(torch.int32))
+    if tokens <= ROUTE_FUSED_MAX_TOKENS:
+        _, f_ids, _, _ = route_topk_metadata(with_nan, bias, 8.0, one, 0, 48, 16)
+        assert int(f_ids.min()) >= 0 and int(f_ids.max()) < experts
+        assert torch.equal(f_ids[finite], ids_ref[finite])
+
+
 def test_dynamic_conv_projection_partials():
     """On ROCm the global layers' dynamic conv projections (4 outputs per rank) take
     the paired split-K partials path, which uses_k_groups otherwise leaves to
