@@ -88,3 +88,9 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
         destroy_mega_moe_buffers()
+
+    def supports_encoder_swa_bounded_replay(self) -> bool:
+        return True
+
+    def supports_decoder_swa_bounded_replay(self, cfg) -> bool:
+        return cfg.moe_a2a_backend in ("none", "deepep", "ascend_ops")
