@@ -3,8 +3,8 @@
 
 """``fast_file``: a portable, performance-oriented local-file HiCache backend.
 
-It keeps the reference ``file`` backend's on-disk format (one raw
-``<key><suffix>.bin`` page per file, same key suffix) and adds what a local
+It shares the reference ``file`` backend's raw page format, but keeps its
+legacy filenames inside namespace directories. It adds what a local
 NVMe or filesystem tier needs to keep up with serving:
 
 - vectored ``readv``/``writev`` straight between page-first host pool buffers
@@ -101,7 +101,9 @@ class HiCacheFastFile(HiCacheFile):
         # reference backend's evictor and metadata cache. The key scheme and
         # the storage-root settings are shared.
         extra_config = storage_config.extra_config or {}
-        self._init_config_suffix(storage_config)
+        # FastFile namespaces host layouts by directory. Keep its existing
+        # filenames readable and visible to startup eviction accounting.
+        self._init_config_suffix(storage_config, include_format_tags=False)
         if self._unified_suffixes is not None:
             raise ValueError(
                 "HiCacheFastFile stores whole pages and does not support the "
