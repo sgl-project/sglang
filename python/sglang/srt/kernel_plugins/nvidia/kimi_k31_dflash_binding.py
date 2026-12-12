@@ -171,6 +171,8 @@ BINDINGS: dict[str, WorkerMember] = {
         "_update_target_mamba_state_after_verify", Callable
     ),
 }
+# The corrector's state; a runtime that binds both serves corrector drafts.
+CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
 
 
 # ---- Round: what a runtime reads of one decode round.
@@ -236,6 +238,10 @@ class DFlashBinding:
             raise RuntimeError(f"{FLAG}: the DFLASH binding has no name {unknown}")
         self._worker = worker
         self._names = names
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._names
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
@@ -466,9 +472,12 @@ def bind_dflash_runtime(
 
     runtime_cls = pkgutil.resolve_name(path)
     binding = DFlashBinding(worker, frozenset(runtime_cls.bindings))
-    # A runtime's round proposes with its own head and never fills the corrector's
-    # window, so it serves a corrector draft only when it says so.
-    unmet = DFlashGuard({"corrector": False, **runtime_cls.guards}).unmet(worker)
+    # A runtime that does not bind the corrector's state never fills its window, so
+    # it serves no corrector draft.
+    defaults = {}
+    if not CORRECTOR_BINDINGS <= binding.names:
+        defaults["corrector"] = False
+    unmet = DFlashGuard({**defaults, **runtime_cls.guards}).unmet(worker)
     if unmet:
         if tp0:
             logger.warning(

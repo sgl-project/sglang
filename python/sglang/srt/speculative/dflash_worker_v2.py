@@ -572,13 +572,14 @@ class DFlashWorkerV2(BaseSpecWorker):
     """
 
     _hosts_draft: bool = True
-    _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
 
     @property
     def has_bound_runtime(self) -> bool:
-        return self._runtime is not None
+        return self._megakernel_dflash_runtime is not None
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -901,12 +902,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
         # one; built before the KV pools are sized, so its allocations come out of the KV
         # budget.
-        self._runtime = bind_dflash_runtime(self, target_model)
+        self._megakernel_dflash_runtime = bind_dflash_runtime(self, target_model)
         # Side stream only where KV frees wait on it (overlap scheduler, no unified
         # memory or HiCache), and beside a bound runtime only if it joins the aux.
         self._aux_overlap = (
             self._use_aux_graph
-            and (self._runtime is None or "join_aux" in self._runtime.bindings)
+            and (
+                self._megakernel_dflash_runtime is None
+                or "join_aux" in self._megakernel_dflash_runtime.bindings
+            )
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
             and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
@@ -1441,8 +1445,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
-            if self._runtime is not None:
-                sampler = self._runtime.draft_sampler(lm_head)
+            if self._megakernel_dflash_runtime is not None:
+                sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
                 if sampler is not None:
                     return _BoundRuntimeDraftSampler(sampler)
             if self._target_tp_rank == 0:
@@ -1484,6 +1488,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._corrector_sampler = self._build_corrector_sampler(
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs)
             )
+            # A bound runtime picks its round's phases here; None keeps this sampler.
+            if self._megakernel_dflash_runtime is not None:
+                sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
+                if sampler is not None:
+                    return sampler
             return self._corrector_sampler
         if not hasattr(lm_head, "weight"):
             return _eager("quantized lm_head has no dense weight")
@@ -3517,9 +3526,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
-        if self._runtime is not None:
+        if self._megakernel_dflash_runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
-            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            result = self._megakernel_dflash_runtime.decode_round(
+                batch, on_publish=on_publish
+            )
             if result is not None:
                 return result
 
