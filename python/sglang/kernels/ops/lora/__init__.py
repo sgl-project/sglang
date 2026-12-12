@@ -68,7 +68,8 @@ for _mod, _fn in (
 del _mod, _fn
 
 # CuTeDSL grouped GEMMs: each compiles once and returns the launchable kernel.
-# Their kernel classes exist for SM90 (WGMMA) and SM100 (tcgen05) only.
+# Their kernel classes exist for SM90 (WGMMA), SM100 (tcgen05), and SM120
+# (Blackwell GeForce/Workstation warp MMA).
 _ENGINE_CUTE_DSL_KERNELS = (
     "prepare_masked_bf16",
     "prepare_contiguous_bf16",
@@ -80,7 +81,7 @@ for _fn in _ENGINE_CUTE_DSL_KERNELS:
         f"lora.{_fn}",
         KernelBackend.CUTE_DSL,
         module="moe.cutedsl.api",
-        capabilities=spec.CUDA_SM9X_SM10X,
+        capabilities=spec.CUDA_SM9X_SM10X | spec.CUDA_SM12X,
     )
 del _fn
 
