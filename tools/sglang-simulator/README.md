@@ -175,7 +175,7 @@ export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
 export SGLANG_ADMIN_API_KEY=<key>
 
-python3 benchmark/simulator/bench_serving.py \
+python3 benchmark/simulator/server_traffic.py \
   --simulator-mode offline \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
@@ -293,7 +293,7 @@ End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simu
      --disable-overlap-schedule
    ```
    Use `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` with `SGLANG_SIMULATOR_OUTPUT_DIR`
-   and `benchmark/simulator/bench_serving.py --simulator-mode offline` to export
+   and `benchmark/simulator/server_traffic.py --simulator-mode offline` to export
    per-step `stage_latencies` and `pp_comm_latency` in `iteration.jsonl`.
 
 When comparing a CPU simulation with a CUDA deployment, copy the resolved
@@ -321,8 +321,8 @@ process/HTTP path, see
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
 In `BLOCKING`, point your usual serving client at the simulator. For example,
-run `python -m sglang.benchmark.serving` with the same arguments used for a real
-server. The client measures TTFT, inter-token latency, throughput and end-to-end
+run `python -m sglang.benchmark.server_traffic` (`sglang.benchmark.serving` in releases
+before the rename) with the same arguments used for a real server. The client measures TTFT, inter-token latency, throughput and end-to-end
 duration. The simulator keeps no request or iteration history. Profiling, an
 admin key and a shared output directory are unnecessary for these measurements.
 
