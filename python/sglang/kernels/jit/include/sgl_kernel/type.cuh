@@ -87,6 +87,13 @@ struct DTypeTrait<fp32_t> {
 };
 
 template <>
+struct DTypeTrait<double> {
+  SGL_REGISTER_PACKED(double, void);
+  SGL_REGISTER_UNPACK(double, 1);
+  SGL_REGISTER_FROM_DEFAULT();
+};
+
+template <>
 struct DTypeTrait<fp32x2_t> {
   SGL_REGISTER_PACKED(fp32x2_t, fp32x4_t);
   SGL_REGISTER_UNPACK(fp32_t, 2);
