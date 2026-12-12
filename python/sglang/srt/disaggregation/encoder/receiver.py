@@ -12,7 +12,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from enum import IntEnum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import aiohttp
 import numpy as np
@@ -1099,19 +1099,28 @@ class WaitingMMRequestBase(ABC):
         self._fail_and_release(f"Failed to assemble multimodal inputs: {e}")
 
     def _bind_pool_slot_to_mm_inputs(self, mm_inputs) -> bool:
-        """Bind pool-slot release to mm_inputs GC. Returns True if bound."""
+        """Bind pool-slot release to the lifetime of mm_inputs and its items. Returns True if bound."""
         if (
             mm_inputs is None
             or self._pool_slot_id is None
             or self.embedding_pool is None
         ):
             return False
-        # Keep the handle so abort can release the slot immediately.
-        self._mm_finalizer = self.embedding_pool.release_on_gc(
-            mm_inputs, self._pool_slot_id
-        )
+        lease = self.embedding_pool.acquire_lease(self._pool_slot_id)
+        # Keep the lease alive across MultimodalInputs.from_processor_output(),
+        # Req.extend_image_inputs()/merge(), and chunked-prefill splits by attaching
+        # it to both the wrapper (covers empty mm_items) and every item holding views.
+        mm_inputs.__dict__["_embedding_pool_lease"] = lease
+        for item in mm_inputs.mm_items:
+            if hasattr(item, "set_embedding_pool_lease"):
+                item.set_embedding_pool_lease(lease)
+            else:
+                item.__dict__["_embedding_pool_lease"] = lease
+        # Non-owning finalizer handle so abort/fail/timeout can release immediately
+        # without pinning `lease` past WaitingMMRequestBase handoff.
+        self._mm_finalizer = lease._finalizer
         _mark_keep_device_embedding(mm_inputs)
-        # Detach so _cleanup_gpu_buffer no-ops; finalize now owns release.
+        # Detach so _cleanup_gpu_buffer no-ops; lease finalizer now owns release.
         self._pool_slot_id = None
         self.embeddings_buffer = None
         return True
@@ -1681,6 +1690,50 @@ def _sort_responses_and_compute_total_bytes(response_json_list, total_num_parts)
     return embedding_sizes, response_sorted, total_bytes
 
 
+class _PoolSlotLease:
+    """Refcounted ownership handle for one EmbeddingPool slot.
+
+    Shared across the MultimodalProcessorOutput wrapper and every MultimodalDataItem
+    viewing that slot. Also tracks consuming device streams via lightweight events so
+    EmbeddingPool defers segment recycling until device reads finish.
+    """
+
+    def __init__(self, pool: "EmbeddingPool", slot_id: int):
+        self._slot_id = slot_id
+        self._device_type = pool.device_type
+        self._use_events: List[Tuple[Any, Any]] = []
+        self._lock = threading.Lock()
+        # Pass `(_lock, _use_events)` (not `self`) so the finalizer never creates a ref cycle.
+        self._finalizer = weakref.finalize(
+            self, pool.release, slot_id, self._use_events, self._lock
+        )
+
+    def record_use(self, stream: Any, *, event: Any = None) -> None:
+        """Record a completion event on the device stream reading this slot's views."""
+        if stream is None and event is None:
+            return
+        with self._lock:
+            if not self._finalizer.alive:
+                return
+            if event is None:
+                device_mod = torch.get_device_module(self._device_type)
+                event = device_mod.Event()
+                event.record(stream)
+            stream_key = getattr(stream, "cuda_stream", None)
+            if stream_key is None:
+                stream_key = getattr(stream, "stream_id", None)
+            if stream_key is not None:
+                for idx, (key, _) in enumerate(self._use_events):
+                    if key == stream_key:
+                        self._use_events[idx] = (stream_key, event)
+                        return
+            self._use_events.append((stream_key, event))
+
+    def release_now(self) -> None:
+        """Release the underlying slot immediately (at-most-once)."""
+        self._finalizer()
+
+
 class EmbeddingPool:
     """Persistent GPU buffer pool for received multimodal embeddings.
 
@@ -1694,8 +1747,10 @@ class EmbeddingPool:
     """
 
     _ALIGN = 256
+    _PENDING_POLL_INTERVAL_S = 0.002
 
     def __init__(self, *, device_type: str, gpu_id: int, size_bytes: int, engine=None):
+        self.device_type = device_type
         self.gpu_id = gpu_id
         self.size_bytes = size_bytes
         self.buffer = torch.empty(
@@ -1707,6 +1762,7 @@ class EmbeddingPool:
             engine.register(self.base, self.buffer.nbytes)
         self._segments_free: List[Tuple[int, int]] = [(0, size_bytes)]
         self._inflight: Dict[int, Tuple[int, int]] = {}
+        self._pending_free: List[Tuple[List[Any], int, int]] = []
         self._next_slot_id = 0
         self._total_inflight = 0
         self._lock = threading.Lock()
@@ -1744,6 +1800,10 @@ class EmbeddingPool:
             offset += nbytes
         return slot_view, slot_id
 
+    def acquire_lease(self, slot_id: int) -> _PoolSlotLease:
+        """Create a refcounted lease that releases ``slot_id`` once all holders drop it."""
+        return _PoolSlotLease(self, slot_id)
+
     def release_on_gc(self, obj, slot_id: int) -> weakref.finalize:
         """Release ``slot_id`` when ``obj`` is GC'd; the returned finalizer
         can be called early to release now (at-most-once either way)."""
@@ -1775,12 +1835,13 @@ class EmbeddingPool:
         aligned = (nbytes + self._ALIGN - 1) & ~(self._ALIGN - 1)
         deadline = time.monotonic() + timeout
         warned = False
+        waited_for_pending = False
         with self._cond:
             while True:
                 slot = self._try_alloc_locked(nbytes, aligned)
                 if slot is not None:
                     return slot
-                if not warned:
+                if not warned and (not self._pending_free or waited_for_pending):
                     inflight_mb = self._total_inflight // (1024 * 1024)
                     cap_mb = self.size_bytes // (1024 * 1024)
                     logger.warning(
@@ -1798,11 +1859,49 @@ class EmbeddingPool:
                         f"{timeout}s waiting for {nbytes // (1024 * 1024)}MB."
                     )
                     return None
-                self._cond.wait(timeout=remaining)
+                if self._pending_free:
+                    waited_for_pending = True
+                    wait_timeout = min(remaining, self._PENDING_POLL_INTERVAL_S)
+                else:
+                    wait_timeout = remaining
+                self._cond.wait(timeout=wait_timeout)
+
+    def _is_event_complete(self, event: Any) -> bool:
+        """Query an event safely across threads without corrupting pool state on device error."""
+        if self.device_type != "cpu":
+            device_mod = torch.get_device_module(self.device_type)
+            event_cls = getattr(device_mod, "Event", None)
+            if event_cls is not None and isinstance(event, event_cls):
+                with device_mod.device(self.gpu_id):
+                    return bool(event.query())
+        return bool(event.query())
+
+    def _reclaim_pending_locked(self) -> bool:
+        """Reclaim deferred segments whose recorded GPU stream events have completed."""
+        if not self._pending_free:
+            return False
+        reclaimed = False
+        still_pending: List[Tuple[List[Any], int, int]] = []
+        for idx, (events, off, aligned) in enumerate(self._pending_free):
+            try:
+                unfinished = [ev for ev in events if not self._is_event_complete(ev)]
+            except Exception:
+                # Preserve remaining segments in _pending_free rather than dropping or leaking them.
+                still_pending.extend(self._pending_free[idx:])
+                self._pending_free = still_pending
+                raise
+            if not unfinished:
+                self._coalesce_free_locked(off, aligned)
+                reclaimed = True
+            else:
+                still_pending.append((unfinished, off, aligned))
+        self._pending_free = still_pending
+        return reclaimed
 
     def _try_alloc_locked(
         self, nbytes: int, aligned: int
     ) -> Optional[Tuple[torch.Tensor, int, int]]:
+        self._reclaim_pending_locked()
         for i, (off, length) in enumerate(self._segments_free):
             if length >= aligned:
                 if length == aligned:
@@ -1817,17 +1916,37 @@ class EmbeddingPool:
                 return view, self.base + off, slot_id
         return None
 
-    def release(self, slot_id: int) -> None:
-        """Return a previously-allocated slot to the free list and wake any
-        blocked alloc() waiters."""
+    def release(
+        self,
+        slot_id: int,
+        use_events: Optional[List[Tuple[Any, Any]]] = None,
+        events_lock: Optional[threading.Lock] = None,
+    ) -> None:
+        """Return a previously-allocated slot to the free list (or defer until
+        recorded GPU events complete) and wake any blocked alloc() waiters."""
+        if use_events is not None:
+            if events_lock is not None:
+                with events_lock:
+                    snapshot = list(use_events)
+            else:
+                snapshot = list(use_events)
+        else:
+            snapshot = []
         with self._cond:
             seg = self._inflight.pop(slot_id, None)
             if seg is None:
                 return
             off, aligned = seg
             self._total_inflight -= aligned
-            self._coalesce_free_locked(off, aligned)
-            self._cond.notify_all()
+            events = [ev for _, ev in snapshot if ev is not None]
+            if events:
+                self._pending_free.append((events, off, aligned))
+            else:
+                self._coalesce_free_locked(off, aligned)
+            try:
+                self._reclaim_pending_locked()
+            finally:
+                self._cond.notify_all()
 
     def _coalesce_free_locked(self, off: int, length: int) -> None:
         self._segments_free.append((off, length))
@@ -2461,6 +2580,9 @@ class MMReceiverBase(ABC):
         for i, waiting_req in enumerate(self.waiting_list):
             status_value = local_status[i].item()
             if status_value == WaitingMMRequestStatus.SUCCESS:
+                # Ownership has transferred to the scheduler; revoke early release on waiting_req.
+                if hasattr(waiting_req, "_mm_finalizer"):
+                    waiting_req._mm_finalizer = None
                 new_recv_reqs.append(waiting_req.recv_req)
             elif status_value == WaitingMMRequestStatus.FAIL:
                 self._sync_fail_info_across_tp(waiting_req)
