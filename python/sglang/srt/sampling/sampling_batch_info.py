@@ -173,19 +173,15 @@ class SamplingBatchInfo:
 
         # Group the step's requests by custom logit processor.
         enable_custom_processor = get_exec().features.enable_custom_logit_processor
-        has_custom_logit_processor = any(
-            r.custom_logit_processor
-            and (
-                enable_custom_processor
-                or r.custom_logit_processor == UOCR_PAGE_GUARD_PROCESSOR
-            )
-            for r in reqs
-        )
+        rows_by_processor: Dict[str, List[int]] = {}
+        for i, r in enumerate(reqs):
+            processor_str = r.custom_logit_processor
+            if processor_str and (
+                enable_custom_processor or processor_str == UOCR_PAGE_GUARD_PROCESSOR
+            ):
+                rows_by_processor.setdefault(processor_str, []).append(i)
+        has_custom_logit_processor = bool(rows_by_processor)
         if has_custom_logit_processor:
-            rows_by_processor: Dict[str, List[int]] = {}
-            for i, r in enumerate(reqs):
-                if r.custom_logit_processor is not None:
-                    rows_by_processor.setdefault(r.custom_logit_processor, []).append(i)
             self.custom_params = [r.sampling_params.custom_params for r in reqs]
             self.custom_logit_processors = [
                 ProcessorRows(

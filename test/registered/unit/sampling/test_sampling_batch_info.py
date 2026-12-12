@@ -603,6 +603,108 @@ class TestStepBuilds(CustomTestCase):
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
 
+    def test_external_processor_filtered_out_in_mixed_batch_with_builtin_page_guard(
+        self,
+    ):
+        from array import array
+
+        from sglang.srt.sampling.custom_logit_processor import (
+            CustomLogitProcessor,
+            apply_custom_logit_processor,
+        )
+
+        self.assertFalse(self._exec_ns.features.enable_custom_logit_processor)
+
+        req_guard = self._make_req()
+        req_guard.origin_input_ids = array("q", [7, 20])
+        req_guard.output_ids = array("q", [7, 10, 11, 12, 13])
+        req_guard.uocr_doc = None
+        req_guard.page_guard_state = None
+        req_guard.custom_logit_processor = UOCR_PAGE_GUARD_PROCESSOR
+        req_guard.sampling_params.custom_params = dict(
+            __req__=req_guard,
+            page_token_id=7,
+            eos_token_id=1,
+            max_page_tokens=3,
+        )
+
+        req_ext = self._make_req()
+        req_ext.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
+        req_ext.sampling_params.custom_params = {"token_ids": [2]}
+
+        info = _make_info()
+        with patch.object(
+            CustomLogitProcessor,
+            "from_str",
+            wraps=CustomLogitProcessor.from_str,
+        ) as spy_from_str:
+            info.set_launch_state([req_ext, req_guard], _rows(), num_prefill_rows=0)
+            spy_from_str.assert_called_once_with(UOCR_PAGE_GUARD_PROCESSOR)
+
+        self.assertTrue(info.facts.custom_logit_processor)
+        self.assertIsNotNone(info.custom_logit_processors)
+        self.assertEqual(len(info.custom_logit_processors), 1)
+        self.assertEqual(info.custom_logit_processors[0].rows_host, [1])
+        self.assertEqual(info.custom_logit_processors[0].rows.tolist(), [1])
+        self.assertEqual(len(info.custom_params), 2)
+
+        logits = torch.zeros(2, VOCAB_SIZE)
+        apply_custom_logit_processor(logits, info)
+        self.assertTrue(torch.equal(logits[0], torch.zeros(VOCAB_SIZE)))
+        self.assertEqual(torch.isfinite(logits[1]).nonzero().flatten().tolist(), [1])
+
+    def test_empty_string_custom_logit_processor_ignored(self):
+        from sglang.srt.sampling.custom_logit_processor import (
+            apply_custom_logit_processor,
+        )
+
+        # Standalone empty string keeps the stage inactive under both flag states.
+        for enabled in (False, True):
+            self._exec_ns.features.enable_custom_logit_processor = enabled
+            req_empty = self._make_req()
+            req_empty.custom_logit_processor = ""
+            info = _make_info()
+            info.set_launch_state([req_empty], _rows(), num_prefill_rows=0)
+            self.assertFalse(info.facts.custom_logit_processor)
+            self.assertIsNone(info.custom_logit_processors)
+            self.assertIsNone(info.custom_params)
+
+        # Mixed with valid processors when enabled: empty/None rows are skipped.
+        self._exec_ns.features.enable_custom_logit_processor = True
+        proc_str = DisallowedTokensLogitsProcessor.to_str()
+
+        req0 = self._make_req()
+        req0.custom_logit_processor = proc_str
+        req0.sampling_params.custom_params = {"token_ids": [1]}
+
+        req1 = self._make_req()
+        req1.custom_logit_processor = ""
+        req1.sampling_params.custom_params = None
+
+        req2 = self._make_req()
+        req2.custom_logit_processor = None
+        req2.sampling_params.custom_params = None
+
+        req3 = self._make_req()
+        req3.custom_logit_processor = proc_str
+        req3.sampling_params.custom_params = {"token_ids": [1]}
+
+        info = _make_info()
+        info.set_launch_state([req0, req1, req2, req3], _rows(), num_prefill_rows=0)
+
+        self.assertTrue(info.facts.custom_logit_processor)
+        self.assertEqual(len(info.custom_logit_processors), 1)
+        self.assertEqual(info.custom_logit_processors[0].rows_host, [0, 3])
+        self.assertEqual(info.custom_logit_processors[0].rows.tolist(), [0, 3])
+        self.assertEqual(len(info.custom_params), 4)
+
+        logits = torch.zeros(4, VOCAB_SIZE)
+        apply_custom_logit_processor(logits, info)
+        self.assertTrue(torch.isneginf(logits[0, 1]))
+        self.assertTrue(torch.equal(logits[1], torch.zeros(VOCAB_SIZE)))
+        self.assertTrue(torch.equal(logits[2], torch.zeros(VOCAB_SIZE)))
+        self.assertTrue(torch.isneginf(logits[3, 1]))
+
 
 if __name__ == "__main__":
     unittest.main()
