@@ -397,6 +397,7 @@ class TestPackedDecisionAttention(CustomTestCase):
                         + query_bias
                         for value in (1, 2, 4, 11, 12, 17)
                     ]
+                    + [torch.zeros_like(q[-16:])]
                 )
                 attention = PackedDecisionAttention(use_fa4=True)
                 positions = torch.arange(112, device="cuda")
@@ -410,11 +411,13 @@ class TestPackedDecisionAttention(CustomTestCase):
                         decision_layouts=[[8, 8]], extend_seq_lens_cpu=[16]
                     )
                     attention.prepare(small_batch, positions)
-                    small = attention.run(q, k, v, layer).view_as(expected[:16])
+                    small = attention.run(q[:16], k, v, layer).view_as(expected[:16])
                     self.assertTrue(torch.equal(small, expected[:16]))
                     initial_rows = attention.fa4_keys.shape[0]
                     attention.prepare(batch, positions)
-                    actual = attention.run(q, k, v, layer).view_as(expected)
+                    actual = attention.run(q, k, v, layer)
+                    self.assertEqual(actual.shape, (q.shape[0], query_heads * 128))
+                    actual = actual.view_as(expected)
                     self.assertTrue(torch.equal(actual, expected))
                     self.assertGreater(attention.fa4_keys.shape[0], initial_rows)
                     self.assertGreater(attention.fa4_values.shape[0], initial_rows)

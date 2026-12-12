@@ -234,8 +234,9 @@ class PackedDecisionAttention:
         query = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
         keys = k.view(-1, layer.tp_k_head_num, layer.head_dim)
         values = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+        total_tokens = q.shape[0]
         output = torch.empty(
-            self.num_tokens,
+            total_tokens,
             layer.tp_q_head_num,
             layer.v_head_dim,
             dtype=q.dtype,
@@ -259,7 +260,9 @@ class PackedDecisionAttention:
                 causal=False,
                 num_splits=self.fa4_num_splits,
             )
-        return output.reshape(self.num_tokens, -1)
+        if total_tokens > self.num_tokens:
+            output[self.num_tokens :].zero_()
+        return output.reshape(total_tokens, -1)
 
 
 class NemotronDecisionRadixAttention(RadixAttention):
