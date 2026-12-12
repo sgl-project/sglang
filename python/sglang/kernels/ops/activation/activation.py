@@ -10,14 +10,27 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_musa
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+    from sglang.srt.hardware_backend.musa.kernels.activation import (
+        TorchActivationModule,
+    )
+
 
 @cache_once
-def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
+def activation_module(
+    dtype: torch.dtype, *, fast_math: bool
+) -> Module | TorchActivationModule:
+    if is_musa():
+        from sglang.srt.hardware_backend.musa.kernels.activation import (
+            TorchActivationModule,
+        )
+
+        return TorchActivationModule(dtype, fast_math=fast_math)
     args = make_cpp_args(dtype, is_arch_support_pdl(), fast_math)
     return load_jit(
         "activation",
