@@ -65,6 +65,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.benchmark.options import PROFILE_ACTIVITIES, BatchRunArgs
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -232,13 +233,8 @@ def stop_profile(
 
 
 @dataclasses.dataclass
-class BenchArgs:
-    run_name: str = "default"
-    batch_size: Tuple[int] = (1,)
-    input_len: Tuple[int] = (1024,)
-    output_len: Tuple[int] = (16,)
+class ModelBatchArgs(BatchRunArgs):
     prompt_filename: str = ""
-    result_filename: str = "result.jsonl"
     correctness_test: bool = False
     # This is only used for correctness test
     cut_len: int = 4
@@ -251,30 +247,16 @@ class BenchArgs:
     profile_start_step: Optional[int] = None
     profile_steps: Optional[int] = None
 
-    @staticmethod
-    def add_cli_args(parser: argparse.ArgumentParser):
-        parser.add_argument("--run-name", type=str, default=BenchArgs.run_name)
-        parser.add_argument(
-            "--batch-size", type=int, nargs="+", default=BenchArgs.batch_size
-        )
-        parser.add_argument(
-            "--input-len", type=int, nargs="+", default=BenchArgs.input_len
-        )
-        parser.add_argument(
-            "--output-len", type=int, nargs="+", default=BenchArgs.output_len
-        )
-        parser.add_argument(
-            "--prompt-filename", type=str, default=BenchArgs.prompt_filename
-        )
-        parser.add_argument(
-            "--result-filename", type=str, default=BenchArgs.result_filename
-        )
+    @classmethod
+    def add_cli_args(cls, parser: argparse.ArgumentParser):
+        super().add_cli_args(parser)
+        parser.add_argument("--prompt-filename", type=str, default=cls.prompt_filename)
         parser.add_argument("--correctness-test", action="store_true")
-        parser.add_argument("--cut-len", type=int, default=BenchArgs.cut_len)
+        parser.add_argument("--cut-len", type=int, default=cls.cut_len)
         parser.add_argument(
             "--log-decode-step",
             type=int,
-            default=BenchArgs.log_decode_step,
+            default=cls.log_decode_step,
             help="Log decode latency by step, default is set to zero to disable.",
         )
         parser.add_argument("--profile", action="store_true", help="Enable profiling.")
@@ -287,14 +269,14 @@ class BenchArgs:
             "--profile-activities",
             type=str,
             nargs="+",
-            default=["CPU", "GPU"],
-            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU"],
+            default=list(cls.profile_activities),
+            choices=list(PROFILE_ACTIVITIES),
             help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
         )
         parser.add_argument(
             "--profile-stage",
             type=str,
-            default=BenchArgs.profile_stage,
+            default=cls.profile_stage,
             choices=["all", "prefill", "decode"],
             help="Which stage to profile: all, prefill, or decode only.",
         )
@@ -302,7 +284,7 @@ class BenchArgs:
             "--profile-prefix",
             dest="profile_prefix",
             type=str,
-            default=BenchArgs.profile_prefix,
+            default=cls.profile_prefix,
             help="Prefix of the profiling file names. The full profiling result file(s) be "
             '"[profile_prefix]_batch[batch_size]_input[input_len]_output[output_len].trace.json.gz"',
         )
@@ -332,6 +314,10 @@ class BenchArgs:
             else:
                 result[attr] = attr_type(value)
         return cls(**result)
+
+
+# The old name, kept for callers outside the repo for one release.
+BenchArgs = ModelBatchArgs
 
 
 def load_model(server_args, port_args, gpu_id, tp_rank):
@@ -463,7 +449,7 @@ def prepare_extend_inputs_for_correctness_test(
 
 
 def prepare_synthetic_inputs_for_latency_test(
-    batch_size, input_len, custom_inputs=None, output_len=BenchArgs.output_len[0]
+    batch_size, input_len, custom_inputs=None, output_len=ModelBatchArgs.output_len[0]
 ):
     input_ids = (
         custom_inputs
@@ -1125,10 +1111,10 @@ def main(server_args, bench_args):
 def cli_main():
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
-    BenchArgs.add_cli_args(parser)
+    ModelBatchArgs.add_cli_args(parser)
     args = parser.parse_args()
     server_args = ServerArgs.from_cli_args(args)
-    bench_args = BenchArgs.from_cli_args(args)
+    bench_args = ModelBatchArgs.from_cli_args(args)
 
     logging.basicConfig(
         level=getattr(logging, server_args.log_level.upper()),

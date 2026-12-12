@@ -53,8 +53,7 @@ SUPPORTED_DATASETS = frozenset({"random", "random-ids", "sharegpt"})
 #: needing conversion is handled in :func:`build_config`.
 _DIRECT_FIELDS = (
     "backend",
-    # Rust-only: ``http`` (default) or ``grpc``. `server_traffic.py` has no such
-    # flag, so this arrives only from a programmatic caller.
+    # Rust-only, ``http`` or ``grpc``; set only by programmatic callers.
     "protocol",
     "base_url",
     "host",
@@ -100,6 +99,7 @@ _UNSUPPORTED_OPTIONS = {
     "use_trace_timestamps": False,
     "apply_chat_template": False,
     "plot_throughput": False,
+    "steady_state_concurrency_ratio": None,
     "cache_report": False,
     "pd_separated": False,
     "return_routed_experts": False,

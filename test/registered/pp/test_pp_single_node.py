@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -190,7 +190,7 @@ class TestFixedBugs(unittest.TestCase):
     def test_chunked_prefill_with_small_bs(self):
         model = DEFAULT_MODEL_NAME_FOR_TEST
         server_args = ServerArgs(model_path=model)
-        bench_args = ServerBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             batch_size=(1,),
             input_len=(1,),
             output_len=(1,),
