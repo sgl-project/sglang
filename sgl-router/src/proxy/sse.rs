@@ -139,6 +139,27 @@ pub fn has_error_event(body: &[u8]) -> bool {
     ErrorEventScanner::default().feed(body)
 }
 
+/// Whether a buffered Chat stream contains a complete [DONE] event.
+pub(crate) fn has_done_event(body: &[u8]) -> bool {
+    let mut data = None;
+    for line in body.split_inclusive(|&byte| byte == b'\n') {
+        let Some(line) = line.strip_suffix(b"\n") else {
+            break;
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            if data.take() == Some(true) {
+                return true;
+            }
+        } else if let Some(value) = line.strip_prefix(b"data:") {
+            data = Some(data.is_none() && value.strip_prefix(b" ").unwrap_or(value) == b"[DONE]");
+        } else if line == b"data" {
+            data = Some(false);
+        }
+    }
+    false
+}
+
 /// The status and JSON error body of a buffered SSE body's first error event,
 /// when the engine gave it a 4xx code: the engine refused the request, so the
 /// client receives the 4xx a non-streaming response would have carried.

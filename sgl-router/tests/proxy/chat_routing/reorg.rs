@@ -101,7 +101,19 @@ fn group(id: &str, policy: Arc<FirstPolicy>) -> EngineGroup {
 }
 
 fn context(workers: &[(&str, Stage, &MockWorker)], buckets: Vec<Bucket>) -> Arc<AppContext> {
-    let config = config_for("");
+    let mut ctx = context_with_config(config_for(""), workers);
+    ctx.chat_routing = ChatRouting::Reorg(
+        [(
+            ModelId("tiny".into()),
+            BucketResolver::new(buckets).unwrap(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    Arc::new(ctx)
+}
+
+fn context_with_config(config: Config, workers: &[(&str, Stage, &MockWorker)]) -> AppContext {
     let registry = Arc::new(WorkerRegistry::default());
     for &(id, mode, worker) in workers {
         registry
@@ -116,23 +128,14 @@ fn context(workers: &[(&str, Stage, &MockWorker)], buckets: Vec<Bucket>) -> Arc<
             .unwrap();
     }
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&config).unwrap());
-    let mut ctx = AppContext::new(
+    AppContext::new(
         config,
         tokenizers,
         Arc::new(Proxy::new(TEST_TIMEOUT).unwrap()),
         registry,
         // The reorg route must not require the legacy policy registry.
         Arc::new(PolicyRegistry::default()),
-    );
-    ctx.chat_routing = ChatRouting::Reorg(
-        [(
-            ModelId("tiny".into()),
-            BucketResolver::new(buckets).unwrap(),
-        )]
-        .into_iter()
-        .collect(),
-    );
-    Arc::new(ctx)
+    )
 }
 
 fn request(value: serde_json::Value) -> Request<Body> {
@@ -1094,5 +1097,147 @@ async fn embeddings_fallback_batches_use_per_prompt_context_limits() {
         let status = response.status();
         let body = crate::common::streaming::collect_body(response.into_body()).await;
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[path = "../../fixtures/kimi_k3.rs"]
+mod kimi_fixture;
+
+mod kimi_placement {
+    use super::*;
+    use serde_json::json;
+    use sgl_router::config::{AffinityConfig, AffinityMode, CacheAwareConfig, CachePrefixProvider};
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::{KvEventIndex, RadixTreePrefixProvider};
+    use std::sync::atomic::Ordering;
+
+    fn kimi_pd_context(
+        tokenizer: &std::path::Path,
+        state: &KvEventIndex,
+        workers: &[(&str, Stage, &MockWorker)],
+    ) -> Arc<AppContext> {
+        let mut config = config_for("");
+        config.model.tokenizer_path = Some(tokenizer.join("tiktoken.model").display().to_string());
+        config.model.policy = PolicyKind::CacheAware;
+        config.model.cache_aware = Some(CacheAwareConfig {
+            prefix_provider: CachePrefixProvider::RadixTree,
+            media_affinity_ttl_ms: 30_000,
+            ..Default::default()
+        });
+        config.model.affinity = Some(AffinityConfig {
+            mode: AffinityMode::Prefer,
+            ..Default::default()
+        });
+        config.model.reorg_admission.max_inflight_requests = Some(3);
+        config.proxy.stream_after_prefill = true;
+        let mut ctx = context_with_config(config, workers);
+        let (resolver, _) = build_resolver(&ctx.config.model, state, None).unwrap();
+        ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+        let tree = state.tree();
+        tree.media().enable(Duration::from_secs(30));
+        ctx.block_size_oracle = state.block_size_oracle();
+        ctx.engine_reported_load = state.engine_reported_load();
+        ctx.radix_tree_prefix_provider = Some(RadixTreePrefixProvider::new(
+            tree,
+            ctx.block_size_oracle.clone(),
+        ));
+        Arc::new(ctx)
+    }
+
+    fn image_chat() -> serde_json::Value {
+        json!({"model":"tiny","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/a"}},
+            {"type":"image_url","image_url":{"url":"https://example.com/b"}}
+        ]}]})
+    }
+
+    #[tokio::test]
+    async fn kimi_pd_prefers_the_remembered_prefill_for_the_same_images() {
+        let tokenizer = kimi_fixture::tokenizer();
+        let a = MockWorker::start(vec![]).await;
+        let b = MockWorker::start(vec![]).await;
+        let d = MockWorker::start(vec![]).await;
+        let state = KvEventIndex::new();
+        let ctx = kimi_pd_context(
+            tokenizer.path(),
+            &state,
+            &[
+                ("a", Stage::Prefill, &a),
+                ("b", Stage::Prefill, &b),
+                ("d", Stage::Decode, &d),
+            ],
+        );
+        let worker_a = ctx.registry.get(&WorkerId("a".into())).unwrap();
+        let worker_b = ctx.registry.get(&WorkerId("b".into())).unwrap();
+        let app = build_router(ctx);
+
+        let warm = image_chat();
+        let mut continuation = warm.clone();
+        continuation["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        let mut changed = continuation.clone();
+        changed["messages"][0]["content"][1]["image_url"]["url"] = json!("https://example.com/c");
+        for (body, load_a, load_b, winner) in [
+            (warm.clone(), 0, 4, &a),
+            (continuation, 2, 0, &a),
+            (changed, 2, 0, &b),
+            (warm, 4, 0, &b),
+        ] {
+            worker_a.active_requests.store(load_a, Ordering::Relaxed);
+            worker_b.active_requests.store(load_b, Ordering::Relaxed);
+            let response = app.clone().oneshot(request(body.clone())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body().collect().await.unwrap();
+            assert_eq!(winner.captured_json().await["messages"], body["messages"]);
+        }
+        assert_eq!(state.tree().media().hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn kimi_pd_writes_placement_only_after_a_complete_prefill_stream() {
+        let tokenizer = kimi_fixture::tokenizer();
+        let d = MockWorker::start(vec!["data: [DONE]\n\n"]).await;
+        let mut body = image_chat();
+        body["stream"] = json!(true);
+        for (chunks, status, recorded) in [
+            (vec![": keepalive\n\n"], StatusCode::OK, false),
+            (vec!["data: [DONE]\n"], StatusCode::OK, false),
+            (vec!["data: [DO", "NE]\n\n"], StatusCode::OK, true),
+            (
+                vec![
+                    "data: {\"error\":{\"message\":\"bad image\",\"code\":400}}\n\n",
+                    "data: [DONE]\n\n",
+                ],
+                StatusCode::BAD_REQUEST,
+                false,
+            ),
+        ] {
+            let p = MockWorker::start(chunks).await;
+            let state = KvEventIndex::new();
+            let ctx = kimi_pd_context(
+                tokenizer.path(),
+                &state,
+                &[("p", Stage::Prefill, &p), ("d", Stage::Decode, &d)],
+            );
+            let key = ctx
+                .preprocessor
+                .tokenizers()
+                .kimi_image_key("tiny", &body, &Default::default())
+                .unwrap();
+            let response = build_router(ctx)
+                .oneshot(request(body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            response.into_body().collect().await.unwrap();
+            let expected = if recorded {
+                vec![(Arc::from(p.url.as_str()), 1)]
+            } else {
+                vec![]
+            };
+            assert_eq!(state.tree().media().depths(&[key]), expected);
+        }
     }
 }

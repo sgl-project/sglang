@@ -241,7 +241,7 @@ impl ChatFormatter {
             ChatFormatter::Glm53(formatter) => {
                 render_glm53(formatter, request, default_kwargs).map(text)
             }
-            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
+            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs, false),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
@@ -341,6 +341,20 @@ impl ChatFormatter {
                 })
             });
         Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+    }
+
+    /// Render a validated image chat for placement, never for engine tokenization.
+    pub fn render_kimi_chat_for_placement(
+        &self,
+        request: Value,
+        defaults: &HashMap<String, Value>,
+    ) -> Option<RenderedPrompt> {
+        if !matches!(self, Self::KimiK3) {
+            return None;
+        }
+        render_kimi_k3(request, defaults, true)
+            .ok()
+            .map(|(prompt, _)| prompt)
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`

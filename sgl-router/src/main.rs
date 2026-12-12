@@ -434,12 +434,11 @@ fn build_app_context(
             let tree = engine_state.tree();
             tree.media().enable(ttl);
             tree.media_ranks().enable(ttl);
-            let ids = app_context
-                .preprocessor
-                .tokenizers()
-                .media_token_ids()
-                .to_vec();
-            if ids.is_empty() {
+            let tokenizers = app_context.preprocessor.tokenizers();
+            let ids = tokenizers.media_token_ids().to_vec();
+            if ids.is_empty()
+                && tokenizers.chat_model().chat_encoding_spec.as_deref() != Some("kimi_k3")
+            {
                 tracing::warn!(
                     "--cache-media-affinity-ttl-ms is set but the tokenizer declares no image \
                      placeholder token; media affinity stays inactive"

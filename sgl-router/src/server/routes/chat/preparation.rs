@@ -570,6 +570,24 @@ impl Preprocessor {
 }
 
 impl PreparedRequest {
+    pub(super) fn kimi_image_key(&self, tokenizers: &TokenizerRegistry) -> Option<i64> {
+        if self.path != CHAT_PATH || self.media.images == 0 {
+            return None;
+        }
+        let parsed;
+        let body = match &self.parsed_body {
+            Some(body) => body,
+            // Dispatch consumes the cached parse before a retry.
+            None => {
+                parsed = crate::off_worker::run_for_body(self.body.len(), || {
+                    serde_json::from_slice(&self.body).ok()
+                })?;
+                &parsed
+            }
+        };
+        tokenizers.kimi_image_key(&self.model.0, body, &self.cache_namespace)
+    }
+
     /// SGLang's `V1RerankReqInput`, forwarded as sent: the engine renders and
     /// tokenizes each query-document pair as its own prompt.
     pub(super) fn rerank(model: ModelId, body: Bytes) -> Result<Self, ApiError> {

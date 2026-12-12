@@ -641,6 +641,18 @@ impl ChatFormatter {
         Ok((ids, Vec::new()))
     }
 
+    pub(super) fn kimi_image_key(
+        &self,
+        model: &str,
+        request: &JsonValue,
+        namespace: &crate::state::kv_events::CacheNamespace,
+    ) -> Option<i64> {
+        let processor @ ProcessorFormatter::KimiK3 = self.processor.as_ref()? else {
+            return None;
+        };
+        super::kimi::image_key(processor, &self.worker_defaults, model, request, namespace)
+    }
+
     /// Use `encode` for token ids to preserve continuation boundaries.
     pub fn render(&self, request: &JsonValue) -> Result<String> {
         let (prompt, prefix) = self.render_parts(request)?;

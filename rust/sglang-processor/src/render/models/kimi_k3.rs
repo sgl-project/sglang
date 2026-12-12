@@ -30,13 +30,14 @@ const TOKENIZER_ARGS: [&str; 8] = [
 pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    placement_only: bool,
 ) -> Result<(RenderedPrompt, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(message), placement_only))
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -64,6 +65,20 @@ pub(crate) fn render(
     for (key, value) in defaults {
         kwargs.entry(key).or_insert_with(|| value.clone());
     }
+    if placement_only {
+        // The native worker discards this argument and always adds the stub.
+        kwargs.remove("add_generation_prompt");
+        if kwargs.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "thinking" | "thinking_effort" | "reasoning_effort"
+            )
+        }) {
+            return Err(RenderError::Declined(
+                "Kimi image placement template override".into(),
+            ));
+        }
+    }
     // Kimi's `apply_chat_template` and `build_chat_segments` take these as their
     // own arguments: SGLang truncates or pads the ids, or fails on a duplicate argument.
     if TOKENIZER_ARGS.iter().any(|arg| kwargs.contains_key(*arg)) {
@@ -79,16 +94,43 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = requested_effort(request);
+    if placement_only
+        && let (Some(request), Some(template)) = (request_effort, kwargs_effort.as_ref())
+        && request != template
+    {
+        return Err(RenderError::Declined(
+            "conflicting Kimi image placement efforts".into(),
+        ));
+    }
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort)
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
+    // Keep the established text renderer unchanged. Placement is conservative
+    // when the pinned renderer cannot express the worker's effective effort.
+    let placement_effort = if placement_only && thinking && kwargs.get("thinking_effort").is_none()
+    {
+        match effort.and_then(Value::as_str) {
+            Some("minimal") => Some("low"),
+            Some("xhigh" | "ultra") => Some("max"),
+            Some("low" | "high" | "max") => None,
+            None if effort.is_none() => None,
+            _ => {
+                return Err(RenderError::Declined(
+                    "unsupported Kimi image placement effort".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
+        None => placement_effort
+            .map(Value::from)
+            .or_else(|| effort.filter(|effort| supported(effort)).cloned())
             .unwrap_or_else(|| "max".into()),
     };
     // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
@@ -177,18 +219,23 @@ pub(crate) fn render(
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
-fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+fn prepare_message(mut message: Value, placement_only: bool) -> Result<Value, RenderError> {
+    let user = message["role"] == "user";
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if !placement_only
+            && parts.iter().any(|part| {
+                matches!(
+                    part["type"].as_str(),
+                    Some("image_url" | "video_url" | "audio_url" | "input_audio")
+                )
+            })
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
         }
-        parts.retain(|part| part["type"] == "text");
+        parts.retain(|part| {
+            part["type"] == "text" || (placement_only && user && part["type"] == "image_url")
+        });
     }
     neutralize(&mut message["content"]);
     if let Some(reasoning) = message.get_mut("reasoning_content") {

@@ -81,6 +81,19 @@ impl RadixTreePrefixProvider {
         self.pending_consult_below
     }
 
+    pub(crate) fn kimi_placement_owners(&self, key: i64) -> Vec<Arc<str>> {
+        self.tree
+            .media()
+            .depths(&[key])
+            .into_iter()
+            .map(|(owner, _)| owner)
+            .collect()
+    }
+
+    pub(crate) fn record_kimi_placement(&self, key: i64, worker: &str) {
+        self.tree.media().record(worker, &[key]);
+    }
+
     pub fn match_request_tokens(
         &self,
         tokens: &[u32],
