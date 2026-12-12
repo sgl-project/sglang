@@ -671,9 +671,8 @@ class SchedulerPPMixin:
 
                 self._pp_mark_capacity_digest()
                 # Even an empty retract list has a consensus reply in flight.
-                recv_reqs = self._pp_ingest_requests(
-                    pending_pd=any(rids is not None for rids in rmbs)
-                )
+                pending_pd = any(rids is not None for rids in rmbs)
+                recv_reqs = self._pp_ingest_requests(pending_pd=pending_pd)
                 self._pp_check_capacity_digest()
 
                 if not self.pp_group.is_last_rank:
@@ -683,7 +682,9 @@ class SchedulerPPMixin:
                 retract_rids = prealloc_rids = transferred_rids = None
                 # A new queue reply may need PP0's next turn to finish its send.
                 # Keep batch admission independent for cross-DP MLP sync.
-                if may_launch and not self._pp_deferred_controls:
+                if may_launch and not (
+                    self._pp_deferred_controls or self._pp_flush_probe
+                ):
                     retract_rids = self._pp_pd_get_retract_ids(mb_id)
                     prealloc_rids = self._pp_pd_get_prealloc_ids()
                     transferred_rids = self._pp_pd_get_decode_transferred_ids()
@@ -806,6 +807,10 @@ class SchedulerPPMixin:
                         send_transfer_work = []
                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
                         self._pp_send_proxy_to_next_stage(result)
+
+                if pending_pd and self._pp_flush_probe:
+                    # PP0 keeps the caller and retries after the queue drains.
+                    self._pp_flush_probe = False
                 self._pp_finish_control_requests()
 
                 self.pp_outputs = next_pp_outputs
