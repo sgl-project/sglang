@@ -3,6 +3,7 @@ weights with the MoE choices its layers were built with, so a draft built with
 its own MoE runner prepares reloaded weights for that runner."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -52,6 +53,77 @@ def _moe_view():
 
 
 class TestWeightUpdateScope(CustomTestCase):
+    def test_disk_source_is_checked_before_restore_and_keeps_its_first_tensor(self):
+        """Lazy empty-checkpoint errors must precede storage restoration;
+        checking the iterator must not consume the first valid weight."""
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                _, updater = self._updater(False)
+                updater = replace(
+                    updater,
+                    model_config=SimpleNamespace(model_path="old", dtype=torch.float32),
+                )
+                loader = mock.Mock(spec=updater_module.DefaultModelLoader)
+                seen = []
+
+                def weights(*args):
+                    if empty:
+                        raise ValueError("empty checkpoint")
+                    yield "first", torch.ones(1)
+                    yield "second", torch.ones(1)
+
+                loader._get_weights_iterator.side_effect = weights
+                loader.load_weights_and_postprocess.side_effect = (
+                    lambda model, values, device: seen.extend(
+                        name for name, _ in values
+                    )
+                )
+                with (
+                    mock.patch.object(updater_module, "assert_weight_cache_inactive"),
+                    mock.patch.object(
+                        updater_module,
+                        "_unsupported_derived_weight_cache_error",
+                        return_value=None,
+                    ),
+                    mock.patch.object(
+                        updater_module, "get_available_gpu_memory", return_value=1.0
+                    ),
+                    mock.patch.object(
+                        updater_module, "get_model_loader", return_value=loader
+                    ),
+                    mock.patch.object(updater_module, "_discard_pending_weight_halves"),
+                    mock.patch.object(
+                        updater_module.DefaultModelLoader.Source, "init_new"
+                    ),
+                    mock.patch.object(
+                        updater_module.DefaultModelLoader,
+                        "restore_weights_before_loading",
+                    ) as restore,
+                ):
+                    success, _ = updater.update_weights_from_disk(
+                        "checkpoint", "safetensors"
+                    )
+                self.assertEqual(success, not empty)
+                self.assertEqual(restore.call_count, 0 if empty else 1)
+                self.assertEqual(seen, [] if empty else ["first", "second"])
+
+    def test_deferred_graph_recapture_reenters_the_owning_model_scope(self):
+        """Moving recapture past load agreement must retain the target/draft
+        MoE view used by the original in-loader recapture."""
+        for is_draft, expected in ((False, _TARGET_VIEW), (True, _DRAFT_VIEW)):
+            with self.subTest(is_draft=is_draft):
+                _, updater = self._updater(is_draft)
+                seen = []
+                updater = replace(
+                    updater,
+                    device="cuda",
+                    recapture_cuda_graph=lambda: seen.append(_moe_view()),
+                )
+                updater.recapture_cuda_graph_if_requested(False)
+                self.assertEqual(seen, [])
+                updater.recapture_cuda_graph_if_requested(True)
+                self.assertEqual(seen, [expected])
+
     def setUp(self):
         enter_scope(self, use_context(RuntimeContext(ParallelContext())))
         override = get_context().override_server_args(
@@ -157,6 +229,7 @@ class TestWeightUpdateScope(CustomTestCase):
             mock.patch.object(updater_module, "assert_weight_cache_inactive"),
             mock.patch.object(updater_module, "monkey_patch_torch_reductions"),
             mock.patch.object(updater_module, "_engine_rank", return_value=0),
+            mock.patch.object(updater_module, "monkey_patch_torch_reductions"),
         ):
             ok, message = updater.update_weights_from_tensor(
                 [("w", torch.zeros(1))], load_format=None

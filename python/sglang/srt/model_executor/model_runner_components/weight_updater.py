@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -18,7 +19,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadGroup
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     _modules_with_quant_method,
@@ -29,7 +30,7 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
-    get_pp_stage_load_group,
+    get_online_weight_load_group,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -213,6 +214,8 @@ class WeightUpdater:
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
+        load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        on_load_start: Optional[Callable[[], None]] = None,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
@@ -229,7 +232,10 @@ class WeightUpdater:
         self.model_config.model_path = model_path
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
-            load_format=load_format, load_group=get_pp_stage_load_group()
+            load_format=load_format,
+            load_group=get_online_weight_load_group()
+            if load_group is _DEFAULT_LOAD_GROUP
+            else load_group,
         )
 
         # Only support DefaultModelLoader for now
@@ -239,43 +245,52 @@ class WeightUpdater:
             return False, message
 
         def get_weight_iter(config):
-            iter = loader._get_weights_iterator(
+            weight_iter = loader._get_weights_iterator(
                 DefaultModelLoader.Source.init_new(config, self.get_model())
             )
             if weight_name_filter is not None:
-                iter = (
-                    (name, weight) for name, weight in iter if weight_name_filter(name)
+                weight_iter = (
+                    (name, weight)
+                    for name, weight in weight_iter
+                    if weight_name_filter(name)
                 )
+            # Check lazy sources before restoring or writing model storage, and
+            # retain the first tensor for the loader.
+            weight_iter = iter(weight_iter)
+            first = next(weight_iter)
+            return itertools.chain((first,), weight_iter)
 
-            return iter
-
-        def model_load_weights(model, iter):
+        def model_load_weights(model, weight_iter):
+            if on_load_start is not None:
+                on_load_start()
             # A half held by an earlier load (a failed one, say) must not pair
             # with this load's other half.
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            loader.load_weights_and_postprocess(model, weight_iter, target_device)
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(self.model_config)
+                weight_iter = get_weight_iter(self.model_config)
             except Exception as e:
-                message = f"Failed to get weights iterator: {e}."
+                message = (
+                    f"Failed to get weights iterator: {e or 'no matching weights'}."
+                )
                 return False, message
             try:
-                model = model_load_weights(self.get_model(), iter)
+                model = model_load_weights(self.get_model(), weight_iter)
             except Exception as e:
                 message = (
                     f"Failed to update weights: {e}.\nRolling back to original weights."
                 )
-                del iter
+                del weight_iter
                 gc.collect()
-                iter = get_weight_iter(self.model_config)
-                model_load_weights(self.get_model(), iter)
+                weight_iter = get_weight_iter(self.model_config)
+                model_load_weights(self.get_model(), weight_iter)
                 return False, message
 
         self.update_model_fields(
@@ -285,7 +300,14 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
+        self.recapture_cuda_graph_if_requested(recapture_cuda_graph)
+
+        logger.info("Update weights end.")
+        return True, "Succeeded to update model weights."
+
+    @_in_weight_scope
+    def recapture_cuda_graph_if_requested(self, requested: bool) -> None:
+        if requested and (
             self.device == "cuda"
             or self.device == "musa"
             or self.device == "mlu"
@@ -295,9 +317,6 @@ class WeightUpdater:
             )
         ):
             self.recapture_cuda_graph()
-
-        logger.info("Update weights end.")
-        return True, "Succeeded to update model weights."
 
     def receive_weights_from_distributed(
         self: WeightUpdater,

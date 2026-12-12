@@ -2650,7 +2650,8 @@ class Scheduler(
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
-            received_reqs, stop_at_pause=stop_at_pause
+            self.weight_updater.take_held_control_requests(received_reqs),
+            stop_at_pause=stop_at_pause,
         )
 
         if recv_reqs:
@@ -2660,7 +2661,10 @@ class Scheduler(
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
-        # Before any early exit, so every request releases its CUDA IPC pool slot.
+        if self.weight_updater.defer_control_request(recv_req):
+            return
+        # Materialize dispatched inputs once; held inputs retain their IPC
+        # slot until dispatch, just as inputs held by PauseState do.
         for tokenized_req in self._tokenized_requests(recv_req):
             if tokenized_req.positional_embed_overrides is not None:
                 tokenized_req.positional_embed_overrides.reconstruct(
@@ -2699,7 +2703,11 @@ class Scheduler(
             output = self._rust_control_ack(recv_req)
         if output is not None:
             if get_parallel().pp_size > 1 and isinstance(
-                output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+                output,
+                (
+                    ReleaseMemoryOccupationReqOutput,
+                    RpcReqOutput,
+                ),
             ):
                 # Answered by the first stage once every stage has run it.
                 self._pp_pass_verdict(output, recv_req)
@@ -3160,6 +3168,8 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            get_pending_weight_receive=self.weight_updater.has_pending_rejected_receive,
+            on_weight_receive_ready=self.weight_updater.drain_pending_rejected_receive,
             **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )
