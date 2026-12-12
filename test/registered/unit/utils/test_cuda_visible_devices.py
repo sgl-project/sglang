@@ -168,6 +168,13 @@ class TestCudaVisibleDevices(CustomTestCase):
                 torch.cuda, "_raw_device_uuid_nvml", return_value=list(self.uuids)
             )
         )
+        self.enterContext(
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                side_effect=RuntimeError("no CUDA device"),
+            )
+        )
         self.enterContext(patch.object(torch.version, "hip", None))
         self.nvml = self.enterContext(patch.object(cuda_vmm_utils, "pynvml"))
         self.enterContext(patch.dict(os.environ))
@@ -572,19 +579,189 @@ class TestCudaVisibleDevices(CustomTestCase):
                     else:
                         self.assertEqual(run_mock.call_count, 2)
 
+    def test_can_p2p_matches_peers_by_cuda_uuid_across_mixed_masks(self):
+        """With mixed integer and UUID masks when CUDA and NVML enumerate GPUs
+        in different orders, can_p2p must match peers by CUDA-reported UUID."""
+        # Host GPUs: GPU_7 is CUDA 0 / NVML 1; GPU_2 is CUDA 1 / NVML 0.
+        self.nvml_uuids.return_value = [GPU_2, GPU_7]
+        uid_7 = GPU_7.removeprefix("GPU-")
+        uid_2 = GPU_2.removeprefix("GPU-")
+        rank_cuda_uuids = {
+            0: [uid_7, uid_2],  # CUDA_VISIBLE_DEVICES="0,1"
+            1: [uid_2, uid_7],  # CUDA_VISIBLE_DEVICES="GPU_2,GPU_7"
+        }
+
+        def get_props(local_idx: int):
+            return SimpleNamespace(
+                uuid=rank_cuda_uuids[self.dist.global_rank][local_idx]
+            )
+
+        masks = {0: "0,1", 1: f"{GPU_2},{GPU_7}"}
+        for skip_probe in (True, False):
+            with (
+                self.subTest(case="distinct_gpus", skip_probe=skip_probe),
+                envs.SGLANG_SKIP_P2P_CHECK.override(skip_probe),
+                envs.SGLANG_CACHE_DIR.override(tempfile.mkdtemp(dir=self.cache_dir)),
+                patch.object(
+                    os, "environ", _PerRankEnviron(os.environ, self.dist, masks)
+                ),
+                patch.object(torch.cuda, "device_count", return_value=2),
+                patch.object(
+                    torch.cuda, "get_device_properties", side_effect=get_props
+                ),
+                patch.object(
+                    torch.cuda,
+                    "can_device_access_peer",
+                    side_effect=lambda s, t: (s, t) == (0, 1),
+                ) as peer_mock,
+                self._mock_p2p_probe({(0, 1)}) as run_mock,
+            ):
+                group = _FakeGroup("tp:mixed-order", [0, 1])
+                got = self.dist.run_ranks(
+                    [0, 1],
+                    lambda _: custom_all_reduce_utils.can_p2p(
+                        group, torch.device("cuda:0")
+                    ),
+                )
+                self.assertEqual(got, [True, True])
+                if skip_probe:
+                    self.assertEqual(peer_mock.call_count, 2)
+                    run_mock.assert_not_called()
+                else:
+                    self.assertEqual(run_mock.call_count, 2)
+
+        # Same physical GPU on both ranks via different masks must still reject P2P.
+        rank_cuda_uuids[1] = [uid_7, uid_2]
+        same_gpu_masks = {0: "0,1", 1: f"{GPU_7},{GPU_2}"}
+        with (
+            envs.SGLANG_SKIP_P2P_CHECK.override(True),
+            patch.object(
+                os, "environ", _PerRankEnviron(os.environ, self.dist, same_gpu_masks)
+            ),
+            patch.object(torch.cuda, "device_count", return_value=2),
+            patch.object(torch.cuda, "get_device_properties", side_effect=get_props),
+            patch.object(
+                torch.cuda, "can_device_access_peer", return_value=True
+            ) as peer_mock,
+        ):
+            group = _FakeGroup("tp:mixed-same-gpu", [0, 1])
+            got = self.dist.run_ranks(
+                [0, 1],
+                lambda _: custom_all_reduce_utils.can_p2p(
+                    group, torch.device("cuda:0")
+                ),
+            )
+            self.assertEqual(got, [False, False])
+            peer_mock.assert_not_called()
+
+        # Reversed NVML (A=0, B=1, C=2) vs CUDA (C=0, B=1, A=2): A-B has NVLink
+        # while C-B is PCIe-only. v2 admission must resolve NVLink handles by CUDA
+        # UUID (checking C-B -> False) instead of mischecking A-B via ordinal 0.
+        gpu_a = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        gpu_b = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        gpu_c = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
+        nvml_order = [gpu_a, gpu_b, gpu_c]
+        self.nvml_uuids.return_value = list(nvml_order)
+        rank_uuids_v2 = {
+            0: [gpu_c.removeprefix("GPU-"), gpu_b.removeprefix("GPU-")],
+            1: [gpu_b.removeprefix("GPU-"), gpu_c.removeprefix("GPU-")],
+        }
+        masks_v2 = {0: "0,1", 1: f"{gpu_b},{gpu_c}"}
+        fake_pynvml = MagicMock()
+        fake_pynvml.NVML_P2P_CAPS_INDEX_NVLINK = 0
+        fake_pynvml.NVML_P2P_STATUS_OK = 0
+        fake_pynvml.nvmlDeviceGetHandleByUUID.side_effect = lambda u: nvml_order.index(
+            u
+        )
+        fake_pynvml.nvmlDeviceGetIndex.side_effect = lambda h: h
+        fake_pynvml.nvmlDeviceGetHandleByIndex.side_effect = lambda idx: idx
+        fake_pynvml.nvmlDeviceGetP2PStatus.side_effect = lambda h1, h2, _cap: (
+            0 if {h1, h2} == {0, 1} else 1
+        )
+        with (
+            envs.SGLANG_SKIP_P2P_CHECK.override(True),
+            patch.object(
+                os, "environ", _PerRankEnviron(os.environ, self.dist, masks_v2)
+            ),
+            patch.object(torch.cuda, "device_count", return_value=2),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                side_effect=lambda i: SimpleNamespace(
+                    uuid=rank_uuids_v2[self.dist.global_rank][i]
+                ),
+            ),
+            patch.object(torch.cuda, "can_device_access_peer", return_value=True),
+            patch.multiple(
+                custom_all_reduce_utils,
+                _is_cuda=True,
+                pynvml=fake_pynvml,
+                create=True,
+            ),
+        ):
+            group = _FakeGroup("tp:v2-mixed-nvlink", [0, 1])
+            got_v2 = self.dist.run_ranks(
+                [0, 1],
+                lambda _: custom_all_reduce_v2.can_use_custom_all_reduce_v2(
+                    group, torch.device("cuda:0")
+                ),
+            )
+            self.assertEqual(got_v2, [False, False])
+
+        # Fallback when one rank lacks CUDA UUID and ranks mix integer vs UUID
+        # masks must conservatively reject P2P rather than comparing mismatched IDs.
+        mixed_fallback_masks = {0: "0,2", 1: f"{gpu_c},{gpu_a}"}
+        with (
+            envs.SGLANG_SKIP_P2P_CHECK.override(True),
+            patch.object(
+                os,
+                "environ",
+                _PerRankEnviron(os.environ, self.dist, mixed_fallback_masks),
+            ),
+            patch.object(torch.cuda, "device_count", return_value=2),
+            patch.object(
+                torch.cuda, "can_device_access_peer", return_value=True
+            ) as fallback_peer_mock,
+        ):
+            group = _FakeGroup("tp:mixed-fallback", [0, 1])
+            got_fb = self.dist.run_ranks(
+                [0, 1],
+                lambda _: custom_all_reduce_utils.can_p2p(
+                    group, torch.device("cuda:0")
+                ),
+            )
+            self.assertEqual(got_fb, [False, False])
+            fallback_peer_mock.assert_not_called()
+
     def test_p2p_cache_atomic_write_preserves_umask_permissions(self):
-        """Atomic P2P cache publication must apply 0666 & ~umask instead of
-        keeping NamedTemporaryFile's 0600 mode in shared cache directories."""
+        """Atomic P2P cache publication must open exclusively with mode 0666
+        and avoid chmod so both umask and default directory ACLs apply."""
         os.environ["CUDA_VISIBLE_DEVICES"] = "7,2"
+        real_open = os.open
         for umask_val, expected_mode in ((0o022, 0o644), (0o027, 0o640)):
             with self.subTest(umask=oct(umask_val)):
                 sub_dir = tempfile.mkdtemp(dir=self.cache_dir)
+                open_calls: list[tuple[int, int]] = []
+
+                def record_open(path, flags, mode=0o777, *args, **kwargs):
+                    if os.path.dirname(path) == sub_dir:
+                        open_calls.append((flags, mode))
+                    return real_open(path, flags, mode, *args, **kwargs)
+
                 prev_umask = os.umask(umask_val)
                 try:
                     with (
                         envs.SGLANG_CACHE_DIR.override(sub_dir),
                         patch.object(torch.cuda, "device_count", return_value=2),
                         patch.object(self.dist, "is_initialized", return_value=False),
+                        patch.object(
+                            custom_all_reduce_utils.os, "open", side_effect=record_open
+                        ),
+                        patch.object(
+                            custom_all_reduce_utils.os,
+                            "chmod",
+                            side_effect=AssertionError("chmod must not override ACLs"),
+                        ),
                         self._mock_p2p_probe({(0, 1), (1, 0)}),
                     ):
                         self.assertTrue(
@@ -592,6 +769,12 @@ class TestCudaVisibleDevices(CustomTestCase):
                         )
                 finally:
                     os.umask(prev_umask)
+                self.assertEqual(len(open_calls), 1)
+                flags, mode = open_calls[0]
+                self.assertEqual(
+                    flags & (os.O_CREAT | os.O_EXCL), os.O_CREAT | os.O_EXCL
+                )
+                self.assertEqual(mode, 0o666)
                 cache_path = os.path.join(sub_dir, "gpu_p2p_access_cache_for_7,2.json")
                 self.assertEqual(
                     stat.S_IMODE(os.stat(cache_path).st_mode), expected_mode

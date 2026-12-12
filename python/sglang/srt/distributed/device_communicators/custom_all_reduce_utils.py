@@ -8,11 +8,12 @@ import logging
 import os
 import pickle
 import re
+import secrets
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
+import uuid
 from functools import wraps
 from hashlib import sha256
 from itertools import product
@@ -250,21 +251,25 @@ def can_actually_p2p(
 _gpu_p2p_access_cache: Optional[Dict[str, bool]] = None
 _gpu_p2p_access_cache_path: Optional[str] = None
 _gpu_p2p_access_cache_by_path: Dict[str, Dict[str, bool]] = {}
-_UMASK_LOCK = threading.Lock()
 
 
-def _current_umask() -> int:
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("Umask:"):
-                    return int(line.split()[1], 8)
-    except (OSError, IndexError, ValueError):
-        pass
-    with _UMASK_LOCK:
-        mask = os.umask(0o077)
-        os.umask(mask)
-        return mask
+def _open_atomic_temp_file(cache_dir: str) -> tuple[int, str]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    for _ in range(16):
+        candidate = os.path.join(
+            cache_dir,
+            f".gpu_p2p_access_cache_{os.getpid()}_{secrets.token_hex(8)}.tmp",
+        )
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        return fd, candidate
+    raise FileExistsError(
+        f"Failed to create unique temporary P2P cache file in {cache_dir}"
+    )
 
 
 def _gpu_p2p_cache_filename(visible_devices: str) -> str:
@@ -377,19 +382,16 @@ def gpu_p2p_access_check(
                         result = pickle.load(f)
                 for _i, _j, r in zip(batch_src, batch_tgt, result):
                     cache[f"{_i}->{_j}"] = r
-            # Publish atomically with umask-derived permissions so concurrent TP
-            # groups never observe a partial file and shared cache dirs stay
-            # readable across accounts instead of keeping NamedTemporaryFile's 0600.
-            with tempfile.NamedTemporaryFile(
-                "w",
-                dir=cache_dir,
-                prefix=".gpu_p2p_access_cache_",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                tmp_path = f.name
+            # Create exclusively with 0666 so the filesystem applies umask or
+            # directory default ACLs directly, then atomically replace.
+            fd, tmp_path = _open_atomic_temp_file(cache_dir)
+            try:
+                f = os.fdopen(fd, "w")
+            except Exception:
+                os.close(fd)
+                raise
+            with f:
                 json.dump(cache, f, indent=4)
-            os.chmod(tmp_path, 0o666 & ~_current_umask())
             os.replace(tmp_path, path)
             tmp_path = None
         except Exception as e:
@@ -530,17 +532,97 @@ def is_weak_contiguous(inp: torch.Tensor):
     )
 
 
-def _local_device_by_physical_id() -> Dict[int, int]:
+def _visible_device_count() -> int:
     visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible_devices is None:
-        num_visible = torch.cuda.device_count()
-    elif not visible_devices:
-        num_visible = 0
-    else:
-        num_visible = len(visible_devices.split(","))
+        return torch.cuda.device_count()
+    if not visible_devices:
+        return 0
+    return len(visible_devices.split(","))
 
+
+def _local_cuda_device_uuid(local_idx: int) -> Optional[str]:
+    try:
+        props = torch.cuda.get_device_properties(local_idx)
+    except Exception:
+        return None
+    raw_uuid = getattr(props, "uuid", None)
+    if raw_uuid is None:
+        return None
+    if isinstance(raw_uuid, (bytes, bytearray)):
+        if not any(raw_uuid):
+            return None
+        if len(raw_uuid) == 16:
+            return str(uuid.UUID(bytes=bytes(raw_uuid)))
+        return raw_uuid.hex()
+    uuid_str = str(raw_uuid).strip().lower()
+    if not uuid_str or not any(ch not in "0-" for ch in uuid_str):
+        return None
+    return uuid_str
+
+
+def _local_device_by_uuid() -> Dict[str, int]:
+    mapping: Dict[str, int] = {}
+    for local_idx in range(_visible_device_count()):
+        dev_uuid = _local_cuda_device_uuid(local_idx)
+        if dev_uuid is not None:
+            mapping.setdefault(dev_uuid, local_idx)
+    return mapping
+
+
+def _uses_uuid_visible_devices() -> bool:
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not visible_devices:
+        return False
+    return any(device_id.startswith("GPU-") for device_id in visible_devices.split(","))
+
+
+def _gather_cuda_device_uuids(
+    group: torch.distributed.ProcessGroup,
+    device: torch.device,
+    *,
+    enabled: bool = True,
+) -> Optional[List[str]]:
+    world_size = dist.get_world_size(group=group)
+    if not enabled:
+        own_uuid: Optional[str] = None
+    else:
+        try:
+            src_dev: Optional[int] = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+        except Exception:
+            src_dev = None
+        own_uuid = _local_cuda_device_uuid(src_dev) if src_dev is not None else None
+    peer_uuids: List[Optional[str]] = [None] * world_size
+    dist.all_gather_object(peer_uuids, own_uuid, group=group)
+    if all(peer_uuid is not None for peer_uuid in peer_uuids):
+        return [peer_uuid for peer_uuid in peer_uuids if peer_uuid is not None]
+    return None
+
+
+@with_nvml_context
+def _nvml_indices_from_cuda_uuids(device_uuids: Sequence[str]) -> List[int]:
+    indices: List[int] = []
+    for dev_uuid in device_uuids:
+        nvml_uuid = f"GPU-{dev_uuid.removeprefix('gpu-')}"
+        handle = pynvml.nvmlDeviceGetHandleByUUID(nvml_uuid)
+        indices.append(int(pynvml.nvmlDeviceGetIndex(handle)))
+    return indices
+
+
+def _has_mixed_visible_device_namespaces(
+    group: torch.distributed.ProcessGroup,
+) -> bool:
+    world_size = dist.get_world_size(group=group)
+    mask_kinds: List[bool] = [False] * world_size
+    dist.all_gather_object(mask_kinds, _uses_uuid_visible_devices(), group=group)
+    return any(mask_kinds) and not all(mask_kinds)
+
+
+def _local_device_by_physical_id() -> Dict[int, int]:
     mapping: Dict[int, int] = {}
-    for local_idx in range(num_visible):
+    for local_idx in range(_visible_device_count()):
         try:
             phys_id = get_physical_device_id(torch.device("cuda", local_idx))
         except Exception:
@@ -550,10 +632,6 @@ def _local_device_by_physical_id() -> Dict[int, int]:
 
 
 def can_p2p(group: torch.distributed.ProcessGroup, device: torch.device) -> bool:
-    physical_device_ids = gather_physical_device_ids(group, device)
-    if physical_device_ids is None:
-        return False
-
     rank = dist.get_rank(group=group)
     world_size = dist.get_world_size(group=group)
     try:
@@ -563,20 +641,40 @@ def can_p2p(group: torch.distributed.ProcessGroup, device: torch.device) -> bool
     except Exception as error:
         logger.warning("Failed to resolve local CUDA device for %s: %s", device, error)
         src_dev = None
-    physical_to_local = _local_device_by_physical_id()
+
+    # Prefer CUDA-reported device UUIDs when available on every rank so mixed
+    # integer/UUID masks stay consistent even if CUDA and NVML enumerate GPUs
+    # in different orders.
+    peer_uuids = _gather_cuda_device_uuids(group, device)
+    if peer_uuids is not None:
+        peer_ids: Sequence[object] = peer_uuids
+        peer_to_local: Dict[object, int] = _local_device_by_uuid()
+    else:
+        if _has_mixed_visible_device_namespaces(group):
+            if rank == 0:
+                logger.warning_once(
+                    "Mixed integer and UUID CUDA_VISIBLE_DEVICES masks cannot be "
+                    "compared safely without CUDA device UUIDs; disabling custom P2P."
+                )
+            return False
+        physical_device_ids = gather_physical_device_ids(group, device)
+        if physical_device_ids is None:
+            return False
+        peer_ids = physical_device_ids
+        peer_to_local = _local_device_by_physical_id()
 
     skip_p2p_check = sglang_envs.SGLANG_SKIP_P2P_CHECK.get()
     if skip_p2p_check:
         logger.info("Skipping P2P check and trusting the driver's P2P report.")
 
-    own_phys_id = physical_device_ids[rank]
+    own_peer_id = peer_ids[rank]
     local_p2p_ok = src_dev is not None
     synced_cache = False
-    for i, peer_phys_id in enumerate(physical_device_ids):
+    for i, peer_id in enumerate(peer_ids):
         if i == rank:
             continue
-        tgt_dev = physical_to_local.get(peer_phys_id)
-        same_device = peer_phys_id == own_phys_id or (
+        tgt_dev = peer_to_local.get(peer_id)
+        same_device = peer_id == own_peer_id or (
             src_dev is not None and tgt_dev == src_dev
         )
         if skip_p2p_check:
@@ -656,14 +754,31 @@ def _query_group_full_nvlink(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> Optional[bool]:
     """Return group-agreed NVLink status, or None if any rank's probe fails."""
-    physical_device_ids = gather_physical_device_ids(group, device)
-    if physical_device_ids is None:
-        return None
-
     world_size = dist.get_world_size(group=group)
+    peer_uuids = _gather_cuda_device_uuids(group, device, enabled=_is_cuda)
+    if peer_uuids is None:
+        if _has_mixed_visible_device_namespaces(group):
+            if dist.get_rank(group=group) == 0:
+                logger.warning_once(
+                    "Mixed integer and UUID CUDA_VISIBLE_DEVICES masks cannot be "
+                    "compared safely without CUDA device UUIDs; skipping NVLink check."
+                )
+            return None
+        physical_device_ids = gather_physical_device_ids(group, device)
+        if physical_device_ids is None:
+            return None
+    else:
+        physical_device_ids = None
+
     nvlink_failure_reason = None
     try:
-        local_full_nvlink = 1 if is_full_nvlink(physical_device_ids, world_size) else 0
+        resolved_ids = (
+            _nvml_indices_from_cuda_uuids(peer_uuids)
+            if peer_uuids is not None
+            else physical_device_ids
+        )
+        assert resolved_ids is not None
+        local_full_nvlink = 1 if is_full_nvlink(resolved_ids, world_size) else 0
     except Exception as error:
         nvlink_failure_reason = str(error)
         local_full_nvlink = -1
