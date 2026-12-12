@@ -20,6 +20,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.utils import set_default_torch_dtype
+from sglang.srt.models import inkling2 as inkling2_model
 from sglang.srt.models.inkling2 import (
     Inkling2ForConditionalGeneration,
     Inkling2LogitsProcessor,
@@ -611,6 +612,16 @@ def test_epd_rebuild_matches_colocated_expansion():
         )
     with pytest.raises(ValueError, match="images only"):
         build_encoder_inputs(images, Modality.VIDEO)
+
+
+def test_sm90_fuses_attn_res_norm_for_small_only():
+    """On Hopper, Small (hidden 4608) runs the attn_res + RMSNorm seams through the SM90
+    fused kernel, and Mini (hidden 2304) keeps the unfused chain."""
+    with override_platform(is_sm90=True, is_sm120=False):
+        small = inkling2_model._fused_attn_res_norm(4608)
+        mini = inkling2_model._fused_attn_res_norm(2304)
+    assert small[1] is inkling2_model.attn_res_norm_sm90.attn_res_norm_sm90
+    assert mini is None
 
 
 def test_mxfp8_cache_needs_the_fused_decode_prologue():
