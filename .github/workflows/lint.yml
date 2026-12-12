@@ -64,7 +64,15 @@ jobs:
           node-version: "20"
 
       - name: Run pre-commit checks
-        run: SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure
+        run: SKIP=no-commit-to-branch,check-license-header pre-commit run --all-files --show-diff-on-failure
+
+      # check-license-header is a ratchet: --all-files would demand headers on
+      # ~8.6k grandfathered files, so it is SKIPPED above and run here against
+      # only the files this PR touches (checkout uses fetch-depth: 0, so the
+      # merge-base is available).
+      - name: Check license headers on changed files
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/lint/check_license_headers.py --diff origin/${{ github.base_ref }}
 
       - name: Run lychee docs checks (offline references)
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2

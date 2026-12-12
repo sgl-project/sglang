@@ -124,6 +124,14 @@ repos:
         entry: python3 scripts/lint/check_no_bare_pytest_main.py
         language: system
         files: ^(python|test)/.*\.py$
+      - id: check-license-header
+        name: "check SPDX license headers (ratchet: enforced on touched files)"
+        # Ratchet: pre-commit passes only changed files, so untouched legacy
+        # files are grandfathered. CI skips this hook in --all-files mode and
+        # runs scripts/lint/check_license_headers.py --diff <base> instead.
+        entry: python3 scripts/lint/check_license_headers.py
+        language: system
+        files: \.(py|pyi|cu|cuh|cpp|cc|h|hpp|rs)$
       - id: export-cookbook-commands
         name: regenerate python/sglang/cli/_commands/ from the Cookbook configs
         entry: node docs/scripts/export_commands.mjs
