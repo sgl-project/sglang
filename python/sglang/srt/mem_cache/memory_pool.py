@@ -657,6 +657,26 @@ class MambaPool:
         so a slot never changes owner with a stale sibling row attached."""
         self._slot_siblings = [*self._slot_siblings, state]
 
+    def slot_state_bytes_per_slot(self) -> int:
+        """Bytes every registered slot side state adds to one Mamba slot.
+
+        The post-build truth: any registrant is priced, not just PLE, so a new
+        side state cannot be allocated outside the budget. Before the pools
+        exist the KV budget prices the same declaration through
+        ``ple_state_pool.slot_state_bytes_per_slot``.
+        """
+        return sum(
+            int(getattr(state, "slot_state_bytes_per_slot", lambda: 0)())
+            for state in self._slot_siblings
+        )
+
+    def slot_state_spec_scratch_bytes_per_row(self) -> int:
+        """Bytes of registered verify scratch per request row (not per slot)."""
+        return sum(
+            int(getattr(state, "slot_state_spec_scratch_bytes_per_row", lambda: 0)())
+            for state in self._slot_siblings
+        )
+
     @dataclass(frozen=True, kw_only=True)
     class State:
         conv: List[torch.Tensor]

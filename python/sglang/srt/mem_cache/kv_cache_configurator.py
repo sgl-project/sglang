@@ -3937,6 +3937,54 @@ class KVCacheConfigurator:
             and not get_exec().kernel.enable_amd_monokernel
         )
 
+    def _ple_slot_state_bytes(self) -> tuple:
+        """(per-slot, per-request-row) bytes of the PLE side states this rank builds.
+
+        Prices the same kwargs the pools are built from (stage-local layer ids),
+        before the pools exist. The per-slot part rides ``extra_per_slot``; the
+        verify scratch is per request row and follows #42388's
+        ``spec_intermediate_bytes_per_req`` precedent -- reusing the
+        ``request_rows`` count of ``extra_mamba_cache_bytes_per_request_row``
+        would under-charge under attn_dp > 1 and over-charge a PD decode's
+        pre-allocated rows.
+        """
+        from sglang.srt.mem_cache.ple_state_pool import (
+            slot_state_bytes_per_slot,
+            slot_state_spec_scratch_bytes_per_row,
+        )
+
+        kwargs = self._get_ple_req_pool_kwargs()
+        if not kwargs:
+            return 0, 0
+        conv_dtype = self.mambaish_config.mamba2_cache_params.dtype.conv
+        fields = dict(
+            short_conv_layer_ids=kwargs["short_conv_layer_ids"],
+            short_conv_state_shape=kwargs["short_conv_state_shape"],
+            conv_dtype=conv_dtype,
+            ngram_context_len=kwargs["ngram_context_len"],
+        )
+        draft_tokens = (
+            None
+            if _pd_prefill_skips_mamba_spec_state()
+            else (
+                max_speculative_num_draft_tokens()
+                or get_spec().speculative_num_draft_tokens
+            )
+        )
+        return (
+            slot_state_bytes_per_slot(**fields),
+            slot_state_spec_scratch_bytes_per_row(
+                **fields, speculative_num_draft_tokens=draft_tokens
+            ),
+        )
+
+    @property
+    def ple_slot_state_bytes_per_slot(self) -> int:
+        """Per-slot PLE side-state bytes; 0 without them. Every consumer of the
+        per-slot Mamba price reads this, so the KV budget and paged-experts
+        sizing cannot disagree."""
+        return self._ple_slot_state_bytes()[0]
+
     def _spec_intermediate_bytes(
         self, n_slots: int, stage_per_req: int, pp_layer_scale: float
     ) -> int:
@@ -3948,7 +3996,12 @@ class KVCacheConfigurator:
         per draft token, ~K x less; charging it the snapshot cost would park the
         difference as idle memory instead of KV cache, so ask memory_pool, which
         owns the allocation, for the real size.
+
+        The PLE side states keep their own per-draft-token scratch beside it
+        (``intermediate_conv_state`` / ``intermediate_context``), priced per
+        request row the same way.
         """
+        ple_per_row = self._ple_slot_state_bytes()[1]
         if not self._linear_lossless_verify_enabled():
             # Charge the same adaptive-aware maximum draft width the pool
             # builders use, so the budget stays exact when a published draft
@@ -3960,6 +4013,7 @@ class KVCacheConfigurator:
                     max_speculative_num_draft_tokens()
                     or get_spec().speculative_num_draft_tokens
                 )
+                + ple_per_row * n_slots
             )
         per_req = spec_intermediate_bytes_per_req(
             self.mambaish_config.mamba2_cache_params,
@@ -3969,7 +4023,7 @@ class KVCacheConfigurator:
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
             enable_linear_lossless_verify=True,
         )
-        return int(per_req * pp_layer_scale) * n_slots
+        return (int(per_req * pp_layer_scale) + ple_per_row) * n_slots
 
     def _unified_config_from_budget(self, budget_bytes, *, cap_tokens=None):
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
@@ -4212,8 +4266,12 @@ class KVCacheConfigurator:
             attn_dp_size=self.attn_dp_size,
             pre_alloc_rows=decode_pre_alloc_size,
         )
-        extra_per_slot = replayssm_ring_per_slot + int(
-            self.extra_mamba_cache_bytes_per_req * pp_layer_scale
+        extra_per_slot = (
+            replayssm_ring_per_slot
+            + int(self.extra_mamba_cache_bytes_per_req * pp_layer_scale)
+            # PLE short_conv / ngram ride every slot but were never priced:
+            # their layer ids are already stage-local, so no pp scale here.
+            + self.ple_slot_state_bytes_per_slot
         )
         fixed_state_bytes = replayssm_fixed_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
