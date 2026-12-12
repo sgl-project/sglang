@@ -2423,6 +2423,48 @@ def test_parking_leaves_streamed_layer_weights_alone(monkeypatch):
         assert restored[name].shape == host_tensor.shape
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_permanent_parameters_stay_on_device_when_parking(monkeypatch):
+    comp = _ParkableResidentComponent(4).cuda()
+    comp.configure_layerwise_offload(
+        _server_args(
+            performance_mode="memory",
+            dit_layerwise_resident_layers=2,
+            dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
+        )
+    )
+    _headroom(monkeypatch, 0)
+    permanent = comp.blocks[0].weight
+    pointer = permanent.data_ptr()
+
+    for _ in range(2):
+        comp.park_non_layer_weights()
+        assert set(comp._parked_non_layer_weights) == {"non_layer"}
+        assert permanent.data_ptr() == pointer
+        assert comp.non_layer.shape == (1,)
+        comp.restore_non_layer_weights()
+        assert comp.non_layer.shape == (2,)
+
+
+def test_non_layer_parking_excludes_permanent_layers(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    comp = _ParkableResidentComponent(4)
+    comp.configure_layerwise_offload(
+        _server_args(
+            performance_mode="memory",
+            dit_layerwise_resident_layers=2,
+            dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
+        )
+    )
+    _headroom(monkeypatch, 0)
+    managed = comp._managed_layer_parameter_names()
+    assert {"blocks.0.weight", "blocks.1.weight"} <= managed
+    assert "non_layer" not in managed
+
+    comp.park_non_layer_weights()
+    assert not (managed & comp._parked_non_layer_weights.keys())
+
+
 def test_parking_is_a_no_op_outside_memory_mode(monkeypatch):
     comp = _ParkableResidentComponent(4)
     comp.configure_layerwise_offload(_server_args(performance_mode="speed"))

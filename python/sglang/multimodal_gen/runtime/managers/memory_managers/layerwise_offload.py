@@ -1139,6 +1139,7 @@ class LayerwiseOffloadManager:
         # layer_idx -> {name: {dtype, offset, numel, shape}}
         # stores the offset and numel of each weight from a same layer, of same dtype
         self._weight_metadata: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        self._permanent_parameter_names: set[str] = set()
         # layer indices that are already in gpu
         self._gpu_layers: Set[int] = set()
         # mapped layers handed to the courier and not yet collected
@@ -1480,7 +1481,7 @@ class LayerwiseOffloadManager:
         with torch.inference_mode(False), torch.no_grad():
             for layer_idx, dtype_to_params in layer_groups.items():
                 for weights in dtype_to_params.values():
-                    for _, weight in weights:
+                    for name, weight in weights:
                         device_tensor = self._copy_to_device_keeping_layout(
                             self._to_local_tensor(weight)
                         )
@@ -1488,6 +1489,7 @@ class LayerwiseOffloadManager:
                             device_tensor.numel() * device_tensor.element_size()
                         )
                         weight.data = self._wrap_for_target(weight, device_tensor)
+                        self._permanent_parameter_names.add(name)
                 self._gpu_layers.add(layer_idx)
         logger.info(
             "Layerwise offload: %s placed %d permanent resident layers (%.2f GiB) "
@@ -1710,6 +1712,7 @@ class LayerwiseOffloadManager:
                     tensor,
                     self._copy_to_device_keeping_layout(self._to_local_tensor(tensor)),
                 )
+                self._permanent_parameter_names.add(name)
                 self._gpu_layers.add(layer_idx)
                 continue
             local_tensor = self._to_local_tensor(tensor).detach()
@@ -2791,6 +2794,10 @@ class LayerwiseOffloadableModuleMixin:
         """Managed parameter names, including ``*.base_layer.weight`` aliases."""
         names: set[str] = set()
         for manager in self.layerwise_offload_managers:
+            # Permanent layers have no host storage metadata, but still belong
+            # to the manager and must remain on the device between uses.
+            for name in manager._permanent_parameter_names:
+                names.update(offload_param_name_aliases(name))
             for layer_names in manager._weight_metadata.values():
                 for name in layer_names:
                     names.update(offload_param_name_aliases(name))
