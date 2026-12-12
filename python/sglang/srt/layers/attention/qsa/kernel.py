@@ -14,6 +14,15 @@ from sglang.srt.utils import is_hip, is_npu
 _is_npu = is_npu()
 
 
+def full_kv_layout(cache):
+    """Return page size and page/token/head/dim element strides."""
+    if cache.ndim == 3:
+        return (1, cache.stride(0), *cache.stride())
+    if cache.ndim == 4:
+        return (cache.shape[1], *cache.stride())
+    raise ValueError(f"Full KV must have rank 3 or 4, got {cache.shape}")
+
+
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
     """FP32-average complete key groups shaped ``[groups, ratio, kv_heads, dim]``."""
 
@@ -268,8 +277,11 @@ def _gather_qsa_compressed_keys_kernel(
     cu_blocks,
     table_stride,
     total_blocks,
+    page_stride,
+    slot_stride,
+    PAGE_SIZE: tl.constexpr,
     RATIO: tl.constexpr,
-    ROW: tl.constexpr,
+    WORDS: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     sequence = tl.program_id(1)
@@ -285,13 +297,14 @@ def _gather_qsa_compressed_keys_kernel(
         mask=valid,
         other=0,
     ).to(tl.int64)
-    cols = tl.arange(0, ROW)
-    keys = tl.load(
-        compressed + (first // RATIO)[:, None] * ROW + cols[None, :],
-        mask=valid[:, None],
-    )
-    rows = (start + blocks).to(tl.int64)
-    tl.store(output + rows[:, None] * ROW + cols[None, :], keys, mask=valid[:, None])
+    cols = tl.arange(0, WORDS)
+    slots = first // RATIO
+    # Strides are in copy words (int32 for aligned dense rows, uint8 otherwise).
+    offsets = (slots // PAGE_SIZE) * page_stride + (slots % PAGE_SIZE) * slot_stride
+    source = compressed + offsets[:, None] + cols[None, :]
+    keys = tl.load(source, mask=valid[:, None])
+    rows = start.to(tl.int64) + blocks
+    tl.store(output + rows[:, None] * WORDS + cols[None, :], keys, mask=valid[:, None])
 
 
 def gather_qsa_compressed_keys(
@@ -305,26 +318,53 @@ def gather_qsa_compressed_keys(
     """Every sequence's complete compressed keys, packed in sequence order, in
     one launch: rows ``cu_blocks[i]:cu_blocks[i + 1]`` are sequence ``i``'s
     blocks. ``total_blocks``/``max_blocks`` are host ints."""
-    heads, dim = compressed.shape[1:]
+    heads, dim = compressed.shape[-2:]
+    page_size, page_stride, slot_stride, head_stride, dim_stride = full_kv_layout(
+        compressed
+    )
     output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
         return output
-    # Copy raw bytes: one kernel for every cache dtype (bf16 or FP8).
-    row = heads * dim * compressed.element_size()
-    assert compressed.is_contiguous() and row == triton.next_power_of_2(row)
+    # Copy raw storage words for every cache dtype (bf16 or FP8).
+    itemsize = compressed.element_size()
+    row = heads * dim * itemsize
+    assert (heads == 1 or head_stride == dim) and dim_stride == 1
+    assert row == triton.next_power_of_2(row)
     assert token_slot_table.stride(-1) == 1
+    page_stride_bytes = page_stride * itemsize
+    slot_stride_bytes = slot_stride * itemsize
+    use_words = (
+        row % 4 == 0
+        and page_stride_bytes % 4 == 0
+        and slot_stride_bytes % 4 == 0
+        and compressed.data_ptr() % 4 == 0
+        and output.data_ptr() % 4 == 0
+    )
+    if use_words:
+        # Flatten only the dense row dimensions before reinterpreting: the
+        # individual head dimension need not itself be four-byte aligned.
+        source = compressed.flatten(-2).view(torch.int32)
+        destination = output.flatten(-2).view(torch.int32)
+        copy_size = 4
+    else:
+        source = compressed.view(torch.uint8)
+        destination = output.view(torch.uint8)
+        copy_size = 1
     block_b = 64
     _gather_qsa_compressed_keys_kernel[
         (triton.cdiv(max_blocks, block_b), cu_blocks.shape[0] - 1)
     ](
-        compressed.view(torch.uint8),
-        output.view(torch.uint8),
+        source,
+        destination,
         token_slot_table,
         cu_blocks,
         token_slot_table.stride(0),
         total_blocks,
+        page_stride_bytes // copy_size,
+        slot_stride_bytes // copy_size,
+        PAGE_SIZE=page_size,
         RATIO=compress_ratio,
-        ROW=row,
+        WORDS=row // copy_size,
         BLOCK_B=block_b,
         num_warps=4,
     )
@@ -389,8 +429,8 @@ def qsa_sparse_attention(
 ) -> torch.Tensor:
     """Torch reference for sparse GQA over physical token slots."""
 
-    if q.ndim != 3 or k_cache.ndim != 3 or v_cache.ndim != 3:
-        raise ValueError("q, k_cache and v_cache must be rank-3 tensors")
+    if q.ndim != 3 or k_cache.ndim not in (3, 4) or v_cache.ndim not in (3, 4):
+        raise ValueError("q must be rank 3 and K/V caches rank 3 or 4")
     if token_slots.ndim != 2 or token_slots.shape[0] != q.shape[0]:
         raise ValueError(
             "token slots must be [query_tokens, selected_tokens], got "
@@ -398,7 +438,7 @@ def qsa_sparse_attention(
         )
     if q.shape[-1] != k_cache.shape[-1] or q.shape[-1] != v_cache.shape[-1]:
         raise ValueError("Q/K/V head dimensions must match")
-    if q.shape[1] % k_cache.shape[1] != 0:
+    if q.shape[1] % k_cache.shape[-2] != 0:
         raise ValueError("query heads must be divisible by KV heads")
     return qsa_sparse_attention_reference(
         q, k_cache, v_cache, token_slots, softmax_scale
@@ -416,15 +456,23 @@ def qsa_sparse_attention_reference(
 
     scale = softmax_scale or q.shape[-1] ** -0.5
     outputs = []
-    repeats = q.shape[1] // k_cache.shape[1]
+    repeats = q.shape[1] // k_cache.shape[-2]
     for row in range(q.shape[0]):
         valid = token_slots[row] >= 0
         slots = token_slots[row, valid].long()
         if slots.numel() == 0:
             outputs.append(torch.zeros_like(q[row]))
             continue
-        keys = k_cache.index_select(0, slots).repeat_interleave(repeats, dim=1)
-        values = v_cache.index_select(0, slots).repeat_interleave(repeats, dim=1)
+        keys = (
+            k_cache[slots // k_cache.shape[1], slots % k_cache.shape[1]]
+            if k_cache.ndim == 4
+            else k_cache.index_select(0, slots)
+        ).repeat_interleave(repeats, dim=1)
+        values = (
+            v_cache[slots // v_cache.shape[1], slots % v_cache.shape[1]]
+            if v_cache.ndim == 4
+            else v_cache.index_select(0, slots)
+        ).repeat_interleave(repeats, dim=1)
         scores = torch.einsum("hd,khd->hk", q[row].float(), keys.float()) * scale
         probabilities = torch.softmax(scores, dim=-1)
         outputs.append(
@@ -434,6 +482,7 @@ def qsa_sparse_attention_reference(
 
 
 __all__ = [
+    "full_kv_layout",
     "average_pool_qsa_keys",
     "expand_qsa_block_indices",
     "gather_qsa_compressed_keys",

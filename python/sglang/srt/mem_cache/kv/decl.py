@@ -147,7 +147,9 @@ class StateGeometry(msgspec.Struct, frozen=True, kw_only=True):
     conv_slice_axis: int = 0
     extra_parts: Tuple["TensorPartDecl", ...] = ()
     # Payload a running request owns beside its slot and the prefix tree never
-    # caches; planned as the request sub-pool's entry (`RequestGeometry`).
+    # caches; planned as the request sub-pool's entry (`RequestGeometry`). Each
+    # part has its own shape and layer_ids, independent of the state layers
+    # (e.g. ReplaySSM on linear layers and a QSA ring on full-attention layers).
     request_parts: Tuple["TensorPartDecl", ...] = ()
     scratch_parts: Tuple["TensorPartDecl", ...] = ()
     replay: Optional[StateReplay] = None
@@ -331,6 +333,7 @@ class TensorPartDecl(msgspec.Struct, frozen=True, kw_only=True):
     ``shape`` excludes the id and layer axes. Layered tensors have shape
     [layer, id, *shape]; request-wide tensors have shape [id, *shape].
     ``slice_axis`` names the TP axis within shape, or None for replicated data.
+    ``alignment`` is the required byte alignment of each layer row and entry.
     """
 
     name: str
@@ -339,8 +342,13 @@ class TensorPartDecl(msgspec.Struct, frozen=True, kw_only=True):
     layer_ids: Tuple[int, ...] = ()
     reset_value: Union[int, float] = 0
     slice_axis: Optional[int] = None
+    alignment: int = 1
 
     def __post_init__(self):
+        if self.alignment <= 0:
+            raise ValueError(
+                f"alignment must be positive for tensor part {self.name!r}"
+            )
         if not self.name or any(n < 0 for n in self.shape):
             raise ValueError(f"invalid tensor part {self.name!r}: {self.shape}")
         if len(set(self.layer_ids)) != len(self.layer_ids):

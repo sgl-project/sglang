@@ -347,13 +347,16 @@ if HAS_TILELANG:
         sub_pages = GROUP // page_size
         batch = T.dynamic("batch")
         pages = T.dynamic("pages")
+        k_page_stride = T.dynamic("k_page_stride", "int64")
         max_pages = T.dynamic("max_pages")
         max_model_len = T.dynamic("max_model_len")
 
         @T.prim_func
         def kernel(
             Q: T.Tensor([batch, 1, heads, head_dim], dtype),  # type: ignore
-            KCache: T.Tensor([pages, page_size, 1, head_dim], dtype),  # type: ignore
+            KCache: T.StridedTensor(  # type: ignore
+                (pages, page_size, head_dim), (k_page_stride, head_dim, 1), dtype
+            ),
             PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
             ContextLens: T.Tensor([batch], T.int32),  # type: ignore
             Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
@@ -405,7 +408,6 @@ if HAS_TILELANG:
                                         KCache[
                                             PageTable[bx, group * sub_pages + sp],
                                             :,
-                                            0,
                                             :,
                                         ],
                                         k_shared[
@@ -453,13 +455,16 @@ if HAS_TILELANG:
         sub_pages = GROUP // page_size
         batch = T.dynamic("batch")
         pages = T.dynamic("pages")
+        k_page_stride = T.dynamic("k_page_stride", "int64")
         max_pages = T.dynamic("max_pages")
         max_model_len = T.dynamic("max_model_len")
 
         @T.prim_func
         def kernel(
             Q: T.Tensor([batch, 1, heads, head_dim], dtype),
-            KCache: T.Tensor([pages, page_size, 1, head_dim], dtype),
+            KCache: T.StridedTensor(
+                (pages, page_size, head_dim), (k_page_stride, head_dim, 1), dtype
+            ),
             PageTable: T.Tensor([batch, max_pages], T.int32),
             ContextLens: T.Tensor([batch], T.int32),
             Logits: T.Tensor([batch, max_model_len], T.float32),
@@ -499,7 +504,6 @@ if HAS_TILELANG:
                                     KCache[
                                         PageTable[table_row, group * sub_pages + sp],
                                         :,
-                                        0,
                                         :,
                                     ],
                                     k_shared[sp * page_size : (sp + 1) * page_size, :],
@@ -772,6 +776,18 @@ def tilelang_qsa_mqa_decode(
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
     )
     scoring_dtype = _scoring_dtype(q, k_cache)
+    k_kernel = k_cache.squeeze(2)
+    if k_kernel.dtype != scoring_dtype:
+        if not k_kernel.is_contiguous():
+            # Casting composite pages would materialize the entire cache on
+            # every decode. Gather only the requested pages in the reference
+            # path until the TileLang kernel supports mixed operand dtypes.
+            return torch_qsa_mqa_decode(
+                q, k_cache, page_table, context_lens, max_model_len, score_scale
+            )
+        k_kernel = k_kernel.to(scoring_dtype)
+    if k_kernel.stride(1) != head_dim or k_kernel.stride(2) != 1:
+        raise ValueError("TileLang QSA decode requires dense slots within each K page")
     q_kernel = q.to(scoring_dtype)
     if kernel_heads != query_heads:
         q_kernel = torch.cat(
@@ -815,7 +831,7 @@ def tilelang_qsa_mqa_decode(
         **gfx95_launch,
     )(
         q_kernel.unsqueeze(1).contiguous(),
-        k_cache.to(scoring_dtype).contiguous(),
+        k_kernel,
         page_table.to(device=q.device, dtype=torch.int32).contiguous(),
         context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
         logits,

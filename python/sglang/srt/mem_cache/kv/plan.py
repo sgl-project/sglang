@@ -42,7 +42,10 @@ from sglang.srt.mem_cache.kv.layout.composite import (
     UnitPart,
     UnitPartGeometry,
 )
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.mha import (
+    MHAPageRows,
+    MHASubPoolSpec,
+)
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
@@ -428,7 +431,7 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
     named by its state sub-pool; None when no state declares any."""
     parts, layer_ids = [], set()
     for (lifetime, _), entries in groups.items():
-        for geometry, layers in entries:
+        for geometry, _ in entries:
             if not isinstance(geometry, StateGeometry) or not geometry.request_parts:
                 continue
             name = sub_pool_name(lifetime)
@@ -436,7 +439,8 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
                 msgspec.structs.replace(part, name=f"{name}.{part.name}")
                 for part in geometry.request_parts
             )
-            layer_ids.update(layers)
+            for part in geometry.request_parts:
+                layer_ids.update(part.layer_ids)
     if not parts:
         return None
     return RequestGeometry(parts=tuple(parts)), sorted(layer_ids)
@@ -460,18 +464,26 @@ def _part_name(geometry: PartGeometry) -> str:
 
 def _has_unit_view(geometry: PartGeometry) -> bool:
     """Whether a view reads the geometry's part from a composite unit: what
-    `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
-    return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
-        isinstance(geometry, MLAGeometry)
-        and geometry.layer_major
-        and geometry.row_format is not None
-        and geometry.row_format.name == FP8_DS_MLA
+    `build._unit_view` builds. Token-major MLA rows and MXFP8 MHA have none yet."""
+    return (
+        isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry))
+        or (isinstance(geometry, MHAGeometry) and not geometry.is_mxfp8)
+        or (
+            isinstance(geometry, MLAGeometry)
+            and geometry.layer_major
+            and geometry.row_format is not None
+            and geometry.row_format.name == FP8_DS_MLA
+        )
     )
 
 
 def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart:
     """A geometry's bytes in a composite unit."""
     assert _has_unit_view(geometry), geometry
+    if isinstance(geometry, MHAGeometry):
+        return MHAPageRows.from_geometry(
+            name=name, layer_num=layer_num, geometry=geometry
+        )
     if isinstance(geometry, IndexKeyGeometry):
         return PageBlobs(
             name=name, layer_num=layer_num, bytes_per_token=geometry.bytes_per_token
@@ -543,19 +555,33 @@ def _composite_spec(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> CompositeSubPoolSpec:
-    if fused_draft is not None and fused_draft.region(name) is not None:
-        raise ValueError(
-            f"a fused draft cannot ride in composite sub-pool {name!r} yet"
-        )
+    draft_region = None if fused_draft is None else fused_draft.region(name)
+    unit_parts = tuple(
+        _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids)) for p in parts
+    )
+    if draft_region is not None:
+        if (
+            not isinstance(parts[0].geometry, MHAGeometry)
+            or not isinstance(draft_region, DenseDraftRegion)
+            or draft_region.token_replicas != 1
+        ):
+            raise ValueError(
+                f"composite sub-pool {name!r} supports fused draft only on MHA "
+                "pages, with unreplicated dense draft lanes"
+            )
+        draft_region.validate()
+        if any(p.name == "draft" for p in parts):
+            raise ValueError(
+                "the 'draft' composite part name is reserved for fused draft"
+            )
+        unit_parts += (MHAPageRows.from_draft(draft_region),)
     return CompositeSubPoolSpec(
         name=name,
         layer_num=len(parts[0].layer_ids),
         grow_direction=grow_direction,
         page_size=page_size,
-        parts=tuple(
-            _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
-            for p in parts
-        ),
+        parts=unit_parts,
+        draft_region=draft_region,
     )
 
 
@@ -605,6 +631,9 @@ def _spec_for(
             layer_num=layer_num,
             grow_direction=grow_direction,
             parts=geometry.parts,
+            row_alignments=tuple(
+                (p.name, p.alignment) for p in geometry.parts if p.alignment > 1
+            ),
         )
     assert isinstance(geometry, StateGeometry), f"unknown geometry {geometry}"
     return MambaSubPoolSpec(

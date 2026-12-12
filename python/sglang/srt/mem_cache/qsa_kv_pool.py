@@ -8,18 +8,30 @@ full/linear KV pool.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from typing import List, Optional
+from dataclasses import dataclass
+from typing import ClassVar, List, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.mem_cache.device_pool_info import (
     DevicePoolInfo,
     IndexKeyBufferInfo,
     IndexKeyLayout,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.kv.decl import (
+    FullLayerParts,
+    TensorPartDecl,
+)
+from sglang.srt.mem_cache.kv.layout.composite import PER_PAGE, UnitPart
+from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
@@ -56,7 +68,139 @@ def qsa_pending_ring_size(compress_ratio: int, max_rows_per_request: int = 1) ->
     return 1 << (span - 1).bit_length()
 
 
-class QSATokenToKVPool(HybridLinearKVPool):
+@dataclass(frozen=True, kw_only=True)
+class _CompressedKeyPart(UnitPart):
+    placement: ClassVar[str] = PER_PAGE
+    head_num: int
+    head_dim: int
+    compress_ratio: int
+    dtype: torch.dtype
+
+    @property
+    def page_addressable(self):
+        return True
+
+    def _rows(self, page_size):
+        if page_size % self.compress_ratio:
+            raise ValueError("QSA page size must be a multiple of compress_ratio")
+        return page_size // self.compress_ratio
+
+    def _decl(self, page_size):
+        return TensorPartDecl(
+            name=self.name,
+            shape=(self._rows(page_size), self.head_num, self.head_dim),
+            dtype=self.dtype,
+            layer_ids=tuple(range(self.layer_num)),
+            alignment=self.alignment(),
+        )
+
+    def nbytes(self, page_size):
+        return TensorEntryLayout((self._decl(page_size),)).entry_bytes
+
+    def alignment(self):
+        return max(self.dtype.itemsize, 16)
+
+    def views(self, raw, *, offset, spec, pages):
+        return list(
+            TensorEntryLayout((self._decl(spec.page_size),))
+            .views(raw, pages, entry_bytes=spec.page_bytes(), offset_bytes=offset)[
+                self.name
+            ]
+            .unbind(0)
+        )
+
+
+class QSACompressedKeyGeometry(msgspec.Struct, frozen=True, kw_only=True):
+    """Compressed rows kept with full KV; opts into whole-page relocation."""
+
+    head_num: int
+    head_dim: int
+    compress_ratio: int
+    dtype: torch.dtype = torch.bfloat16
+    part_name: str = "qsa_compressed_k"
+
+    def __post_init__(self):
+        if min(self.head_num, self.head_dim, self.compress_ratio) <= 0:
+            raise ValueError("QSA key dimensions and compress_ratio must be positive")
+
+    def requires_unit_layout(self):
+        return True
+
+    def unit_part(self, *, name, layer_num):
+        return _CompressedKeyPart(
+            name=name,
+            layer_num=layer_num,
+            head_num=self.head_num,
+            head_dim=self.head_dim,
+            compress_ratio=self.compress_ratio,
+            dtype=self.dtype,
+        )
+
+    def unit_view(self, *, arena, spec, part, page_size):
+        return tuple(spec.part_views(arena, part.name))
+
+
+class _QSAIndexPoolMixin:
+    """Indexer buffer access common to static and unified QSA storage."""
+
+    # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
+    index_state_dtype = torch.bfloat16
+
+    def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
+        return self.qsa_key_state_buffer_pool[
+            self._transfer_full_attention_id(layer_id)
+        ]
+
+    def set_qsa_key_state_buffer(
+        self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
+    ) -> None:
+        buffer = self.get_qsa_key_state_buffer(layer_id)
+        buffer[self._slot_index(buffer, loc, grouped_ndim=4)] = token_k.to(buffer.dtype)
+
+    @staticmethod
+    def _slot_index(buffer: torch.Tensor, loc: torch.Tensor, grouped_ndim: int):
+        loc = loc.long()
+        size = buffer.shape[1]
+        return (loc // size, loc % size) if buffer.ndim == grouped_ndim else loc
+
+    def set_qsa_rope_position_buffer(
+        self, loc: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        positions = positions.long()
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        if positions.ndim != 2 or positions.shape[0] != 3:
+            raise ValueError(
+                f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
+            )
+        buffer = self.qsa_rope_position_buffer
+        buffer[self._slot_index(buffer, loc, grouped_ndim=3)] = positions.transpose(
+            0, 1
+        )
+
+    def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
+        buffer = self.qsa_rope_position_buffer
+        return buffer[self._slot_index(buffer, loc, grouped_ndim=3)]
+
+    def get_qsa_compressed_k_buffer(self, layer_id: int) -> torch.Tensor:
+        # The indexer reads compressed keys before attention reads the full KV.
+        self._wait_for_layer(layer_id)
+        return self.qsa_compressed_k_buffer_pool[
+            self._transfer_full_attention_id(layer_id)
+        ]
+
+    def set_qsa_compressed_k_buffer(
+        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
+    ) -> None:
+        buffer = self.get_qsa_compressed_k_buffer(layer_id)
+        indices = self._slot_index(buffer, loc, grouped_ndim=4)
+        # Byte stores also support FP8, whose index_put is not implemented.
+        buffer.view(torch.uint8)[indices] = compressed_k.to(buffer.dtype).view(
+            torch.uint8
+        )
+
+
+class QSATokenToKVPool(_QSAIndexPoolMixin, HybridLinearKVPool):
     """Hybrid KV pool with the minimal BF16 state required by simple QSA."""
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
@@ -79,8 +223,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
     # ``compressed_slot = full_slot // ratio`` needs no ownership bookkeeping;
     # lifecycle rides the full-KV allocator and radix tree.
     # Full slot 0 is the reserved padding slot; compressed slot 0 is the inert dump.
-    # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
-    index_state_dtype = torch.bfloat16
 
     @classmethod
     def qsa_bytes_per_token(
@@ -264,45 +406,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
 
-    def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.qsa_key_state_buffer_pool[
-            self._transfer_full_attention_id(layer_id)
-        ]
-
-    def set_qsa_key_state_buffer(
-        self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
-    ) -> None:
-        buffer = self.get_qsa_key_state_buffer(layer_id)
-        buffer[loc.long()] = token_k.to(buffer.dtype)
-
-    def set_qsa_rope_position_buffer(
-        self, loc: torch.Tensor, positions: torch.Tensor
-    ) -> None:
-        positions = positions.long()
-        if positions.ndim == 1:
-            positions = positions.unsqueeze(0).expand(3, -1)
-        if positions.ndim != 2 or positions.shape[0] != 3:
-            raise ValueError(
-                f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
-            )
-        self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
-
-    def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
-        return self.qsa_rope_position_buffer[loc.long()]
-
-    def get_qsa_compressed_k_buffer(self, layer_id: int) -> torch.Tensor:
-        # The indexer reads compressed keys before attention reads the full KV.
-        self._wait_for_layer(layer_id)
-        return self.qsa_compressed_k_buffer_pool[
-            self._transfer_full_attention_id(layer_id)
-        ]
-
-    def set_qsa_compressed_k_buffer(
-        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
-    ) -> None:
-        buffer = self.get_qsa_compressed_k_buffer(layer_id)
-        buffer[loc.long()] = compressed_k.to(buffer.dtype)
-
     @staticmethod
     def _get_paged_state_buf_infos(tensors, page_size: int):
         return (
@@ -363,3 +466,150 @@ class QSATokenToKVPool(HybridLinearKVPool):
             + self.qsa_rope_position_buffer.numel() * 8
         )
         return k_size + qsa_k_size, v_size
+
+
+class QSAUnifiedKVCache(_QSAIndexPoolMixin, RoutedKVCache):
+    """Unified KV cache exposing QSA compressed-key and pending-ring buffers."""
+
+    @staticmethod
+    def storage_parts(
+        layer_ids: Sequence[int],
+        profile: QSAProfile,
+        compressed_dtype: torch.dtype,
+        *,
+        page_size: int,
+        fused_draft: FusedDraftPlacement | None = None,
+        draft_profile: QSAProfile | None = None,
+        max_verify_tokens: int | None = None,
+    ) -> tuple[tuple[FullLayerParts, ...], tuple[TensorPartDecl, ...]]:
+        """Declare target/draft page parts and request rings before planning storage."""
+        layers = tuple(layer_ids)
+        if not layers:
+            raise ValueError("QSA storage needs at least one attention layer")
+        specs = [("qsa", profile, layers, layers)]
+        if fused_draft is not None and draft_profile is None:
+            raise ValueError(
+                "QSA unified memory requires the fused draft model to use QSA attention"
+            )
+        if draft_profile is not None:
+            if fused_draft is None:
+                raise ValueError("QSA draft storage requires a fused draft placement")
+            for runner in range(len(fused_draft.runners)):
+                lanes = fused_draft.lanes_for(runner, "full")
+                if len(lanes) != 1:
+                    raise ValueError(
+                        "QSA composite pages require one fused draft FULL lane"
+                    )
+                # One draft payload per page, anchored to one host layer rather
+                # than repeated over every target layer. Pending rings keep the
+                # draft's own layer IDs.
+                specs.append(
+                    (
+                        f"qsa_draft_{runner}",
+                        draft_profile,
+                        tuple(range(len(lanes))),
+                        layers[:1],
+                    )
+                )
+        max_rows = max(int(max_verify_tokens or 1), 2 if fused_draft is not None else 1)
+        page_parts = []
+        requests = []
+        for prefix, part_profile, part_layers, anchor_layers in specs:
+            ratio = part_profile.compress_ratio
+            if page_size < ratio or page_size % ratio:
+                raise ValueError(
+                    f"QSA page size {page_size} must be a multiple of ratio {ratio}"
+                )
+            page_parts.append(
+                FullLayerParts(
+                    layer_ids=anchor_layers,
+                    geometry=QSACompressedKeyGeometry(
+                        head_num=part_profile.kv_heads,
+                        head_dim=part_profile.head_dim,
+                        compress_ratio=ratio,
+                        dtype=compressed_dtype,
+                        part_name=f"{prefix}_compressed_k",
+                    ),
+                )
+            )
+            # Each request unit owns the complete ring; its outer stride also includes
+            # any other request parts (for example the linear layers' ReplaySSM ring).
+            pending_size = qsa_pending_ring_size(ratio, max_rows)
+            requests.extend(
+                (
+                    TensorPartDecl(
+                        name=f"{prefix}_pending_k",
+                        shape=(
+                            pending_size,
+                            part_profile.kv_heads,
+                            part_profile.head_dim,
+                        ),
+                        dtype=_QSAIndexPoolMixin.index_state_dtype,
+                        layer_ids=part_layers,
+                        alignment=16,
+                    ),
+                    TensorPartDecl(
+                        name=f"{prefix}_pending_rope",
+                        shape=(pending_size, 3),
+                        dtype=torch.int64,
+                    ),
+                )
+            )
+        return tuple(page_parts), tuple(requests)
+
+    def __init__(
+        self,
+        *,
+        profile: QSAProfile,
+        request_parts: Mapping[str, torch.Tensor],
+        draft_runner: int | None = None,
+        **kwargs,
+    ):
+        if tuple(name for name, _, _ in kwargs["layer_maps"]) != (kwargs["owner"],):
+            raise ValueError(
+                "QSA full-attention layers must reside on one owner sub-pool"
+            )
+        super().__init__(**kwargs)
+        indices = {
+            layer_id: self.layer_router.route(layer_id).index
+            for layer_id in self._layer_maps[0][2]
+        }
+        if set(indices.values()) != set(range(self.layer_num)):
+            raise ValueError(
+                "QSA routed layer indices must be contiguous from 0 to layer_num - 1"
+            )
+        self.qsa_compress_ratio = profile.compress_ratio
+        self.qsa_block_topk = profile.block_topk
+        self.qsa_token_topk = profile.budget
+        self.qsa_index_kv_heads = profile.kv_heads
+        self.qsa_index_head_dim = profile.head_dim
+        self.qsa_compressed_page_size = self.page_size // profile.compress_ratio
+        prefix = "qsa" if draft_runner is None else f"qsa_draft_{draft_runner}"
+        # cache_factory runs before _bind_unit_parts, and draft pools never call
+        # _bind_unit_parts, so read compressed keys directly from
+        # self._owner_view.part_views(...), indexed by layer_router.route(layer_id).index.
+        # Composite target and draft views expose the live, page-strided
+        # tensors. Flattening pages into rows would detach them from the arena.
+        self.qsa_compressed_k_buffer_pool = tuple(
+            self._owner_view.part_views(f"{prefix}_compressed_k")
+        )
+        pending = request_parts[f"{prefix}_pending_k"]
+        self.qsa_ring_size = pending.shape[2]
+        # Keep the request-unit axis: flattening these interleaved arena views
+        # would allocate a disconnected copy instead of reading live state.
+        self.qsa_key_state_buffer_pool = pending.unbind(0)
+        if (
+            len(self.qsa_compressed_k_buffer_pool) != self.layer_num
+            or len(self.qsa_key_state_buffer_pool) != self.layer_num
+        ):
+            raise ValueError(
+                "QSA compressed and pending layer counts must match layer_num"
+            )
+        self.qsa_compressed_dtype = self.qsa_compressed_k_buffer_pool[0].dtype
+        self.qsa_rope_position_buffer = request_parts[f"{prefix}_pending_rope"]
+
+    def _transfer_full_attention_id(self, layer_id: int) -> int:
+        return self.layer_router.route(layer_id).index
+
+    def _wait_for_layer(self, layer_id: int) -> None:
+        self.layer_router.read(layer_id)
