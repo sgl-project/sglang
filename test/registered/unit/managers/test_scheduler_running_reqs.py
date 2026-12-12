@@ -96,6 +96,7 @@ def _invariant_checker(s):
 
 def _scheduler():
     s = _Scheduler.__new__(_Scheduler)
+    s.decode_preemptor = None
     empty_request_lists(s)
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])
@@ -289,6 +290,7 @@ class TestRunningReqsHooks(CustomTestCase):
         # No custom logit processor: under NGRAM one would process every result early.
         running.sampling_info.facts = SamplingFacts()
         s = Scheduler.__new__(Scheduler)
+        s.decode_preemptor = None
         empty_request_lists(s)
         s.running_batch = running
         s.last_batch = None

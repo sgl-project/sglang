@@ -6206,6 +6206,42 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 args(**kwargs).check_server_args()
 
 
+class TestUniboostDecodeTimeSlicingArgs(CustomTestCase):
+    def check(self, **kwargs):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            page_size=1,
+            chunked_prefill_size=4096,
+            **kwargs,
+        ).check_server_args()
+
+    def test_each_invalid_combination_is_rejected(self):
+        # Released decodes resume only from their radix-cached KV.
+        on = dict(schedule_policy="uniboost", uniboost_preempt_wait_s=30.0)
+        for kwargs in (
+            dict(on, schedule_policy="lpm"),
+            dict(on, disable_radix_cache=True),
+            dict(on, uniboost_preempt_quantum_tokens=0),
+            dict(on, uniboost_preempt_max_per_req=0),
+            dict(uniboost_preempt_wait_s=-1.0),
+        ):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self.check(**kwargs)
+
+    def test_context_parallelism_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "requires attention CP size 1"):
+            self.check(
+                schedule_policy="uniboost",
+                uniboost_preempt_wait_s=30.0,
+                tp_size=2,
+                attn_cp_size=2,
+            )
+
+    def test_on_with_uniboost_is_accepted(self):
+        self.check(schedule_policy="uniboost", uniboost_preempt_wait_s=30.0)
+
+
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias

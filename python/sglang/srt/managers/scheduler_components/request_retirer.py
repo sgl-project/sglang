@@ -117,10 +117,19 @@ class RequestRetirer:
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
-    def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
-        """Free a retracted request's memory without a checkpoint and reset it
-        for re-admission; return whether it can resume. Also evicts tree cache
-        for `evict_for_req_count` requests' next decode steps."""
+    def retract(
+        self,
+        req: Req,
+        *,
+        evict_for_req_count: int,
+        offload_kv: bool,
+        checkpoint: bool = False,
+    ) -> bool:
+        """Release a retracted request's KV and reset it for re-admission.
+
+        Time-slicing checkpoints KV for reuse. Under decode memory pressure,
+        evict space for the remaining requests' next decode steps.
+        """
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.
@@ -148,12 +157,12 @@ class RequestRetirer:
             )
         else:
             resumable = req.resumable_by_rebootstrap
-        # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
-        # NOTE(lsyin): we should use the newly evictable memory instantly.
-        num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
-        evict_from_tree_cache(self.tree_cache, num_tokens)
+            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        if not checkpoint:
+            # Use the newly evictable memory for the next decode steps.
+            num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
+            evict_from_tree_cache(self.tree_cache, num_tokens)
 
         req.reset_for_retract()
         return resumable
