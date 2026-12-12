@@ -5579,6 +5579,43 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 )
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
+    def test_cached_tool_schema_and_streaming_usage_dict_parity(self):
+        from sglang.srt.entrypoints.openai.protocol import PromptTokensDetails
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _check_tool_parameters_schema,
+        )
+        from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
+
+        good = {"type": "object", "properties": {"x": {"type": "string"}}}
+        bad = {"type": "object", "properties": {"x": {"type": 123}}}
+        self.assertIsNone(_check_tool_parameters_schema(good))
+        self.assertIsNone(_check_tool_parameters_schema(good))
+        err1 = _check_tool_parameters_schema(bad)
+        err2 = _check_tool_parameters_schema(bad)
+        self.assertIsNotNone(err1)
+        self.assertEqual(err1, err2)
+
+        for cached, img in [
+            (None, 0),
+            (PromptTokensDetails(cached_tokens=7), 0),
+            (None, 3),
+        ]:
+            expected = UsageProcessor.calculate_token_usage(
+                prompt_tokens=10,
+                completion_tokens=4,
+                reasoning_tokens=2,
+                cached_tokens=cached,
+                image_tokens=img,
+            ).model_dump()
+            actual = UsageProcessor.calculate_token_usage_dict(
+                prompt_tokens=10,
+                completion_tokens=4,
+                reasoning_tokens=2,
+                cached_tokens=cached,
+                image_tokens=img,
+            )
+            self.assertEqual(actual, expected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

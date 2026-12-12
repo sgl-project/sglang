@@ -66,23 +66,22 @@ def init_http_request_metrics():
         _http_request_metrics = _HttpRequestMetrics()
 
 
-def add_http_request_metrics_middleware(app):
-    """Records nothing until init_http_request_metrics() runs in this process."""
-    # Fix: replace BaseHTTPMiddleware's call_next with a pure ASGI version
-    # that passes `receive` through, so request.is_disconnected() keeps working.
-    from sglang.srt.utils.http_middleware_patch import patch_app_http_middleware
+class _HttpRequestMetricsMiddleware:
+    """Pure ASGI middleware that passes straight through when metrics are disabled."""
 
-    patch_app_http_middleware(app)
+    def __init__(self, app):
+        self.app = app
 
-    @app.middleware("http")
-    async def track_http_status_code(request, call_next):
+    async def __call__(self, scope, receive, send):
         metrics = _http_request_metrics
-        if metrics is None:
-            return await call_next(request)
+        if metrics is None or scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        # With recording all requests, we have the risk of high cardinality if requests have arbitrary unhandled paths.
-        # But given that SGLang engines with metrics enabled are usually behind routers this looks safe.
-        path, is_handled_path = _get_fastapi_request_path(request)
+        from starlette.requests import Request
+
+        request = Request(scope, receive)
+        path, _is_handled_path = _get_fastapi_request_path(request)
         method = request.method
         routing_key = request.headers.get(ROUTING_KEY_HEADER)
 
@@ -91,20 +90,35 @@ def add_http_request_metrics_middleware(app):
         if routing_key:
             metrics.routing_keys_active.inc(routing_key)
 
-        try:
-            response = await call_next(request)
+        status_code = 500
 
+        async def send_and_capture(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_and_capture)
             metrics.responses_total.labels(
                 endpoint=path,
                 method=method,
-                status_code=str(response.status_code),
+                status_code=str(status_code),
             ).inc()
-
-            return response
         finally:
             metrics.requests_active.labels(endpoint=path, method=method).dec()
             if routing_key:
                 metrics.routing_keys_active.dec(routing_key)
+
+
+def add_http_request_metrics_middleware(app):
+    """Records nothing until init_http_request_metrics() runs in this process."""
+    # Preserve patch_app_http_middleware so any @app.middleware("http") callers
+    # keep receiving the untouched ASGI receive channel for disconnect checks.
+    from sglang.srt.utils.http_middleware_patch import patch_app_http_middleware
+
+    patch_app_http_middleware(app)
+    app.add_middleware(_HttpRequestMetricsMiddleware)
 
 
 # https://github.com/blueswen/fastapi-observability/blob/132a3c576f8b09e5311c68bd553215013bc75685/fastapi_app/utils.py#L98

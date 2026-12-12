@@ -67,8 +67,9 @@ def build_sse_content(
     internal_content: Optional[list[dict]] = None,
     choice_usage: Optional[dict] = None,
     omit_null_reasoning: bool = False,
-) -> str:
-    """Build an SSE chunk string for content/reasoning updates.
+    return_bytes: bool = False,
+) -> Union[str, bytes]:
+    """Build an SSE chunk payload for content/reasoning updates.
 
     Args:
         chunk_id: Request ID for this chunk
@@ -82,9 +83,10 @@ def build_sse_content(
         logprobs: Log probabilities if requested
         matched_stop: Stop token/string that was matched
         usage: Token usage statistics
+        return_bytes: Return UTF-8 bytes directly for ASGI streaming responses
 
     Returns:
-        SSE-formatted string "data: {...}\\n\\n"
+        SSE-formatted string or bytes "data: {...}\\n\\n"
     """
     if reasoning_content is None and omit_null_reasoning:
         reasoning_content = msgspec.UNSET
@@ -112,4 +114,5 @@ def build_sse_content(
         choices=[choice],
         usage=usage,
     )
-    return (_SSE_DATA_B + _stream_encoder.encode(chunk) + _SSE_NL_B).decode()
+    payload = _SSE_DATA_B + _stream_encoder.encode(chunk) + _SSE_NL_B
+    return payload if return_bytes else payload.decode()

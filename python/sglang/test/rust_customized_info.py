@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import copy
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import Mock
 
@@ -99,6 +98,7 @@ def hook_inputs(outputs: list[SchedulerOutput], mode: str) -> list[list[list]]:
 def _request_state(stream: bool):
     """A TokenizerManager `ReqState` for one request, as it tracks
     customized_info."""
+    from sglang.srt.managers.io_struct import GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import ReqState
     from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 
@@ -106,7 +106,7 @@ def _request_state(stream: bool):
         out_list=[],
         finished=False,
         event=asyncio.Event(),
-        obj=SimpleNamespace(rid="rid", stream=stream, background=False),
+        obj=GenerateReqInput(rid="rid", stream=stream, background=False),
         time_stats=APIServerReqTimeStats(),
     )
 
