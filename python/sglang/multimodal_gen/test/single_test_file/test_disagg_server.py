@@ -749,9 +749,18 @@ class TestStageEncoderPools(CustomTestCase):
                             for t in tree_leaves(expected)
                         )
                     )
-                    torch.testing.assert_close(
-                        await client.encode(request), expected, rtol=0, atol=0
-                    )
+                    actual = await client.encode(request)
+                    if torch.version.hip:
+                        # MIOpen's VAE convolutions are not run-to-run
+                        # bit-exact on ROCm, so the image latent can differ
+                        # by a bf16 ulp between two encodes of the same image.
+                        torch.testing.assert_close(
+                            actual.pop("image_latent"),
+                            expected.pop("image_latent"),
+                            rtol=1.6e-2,
+                            atol=2e-2,
+                        )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                     references.append(text)
                 self.assertNotEqual(
                     tree_leaves(references[0])[0].shape,
