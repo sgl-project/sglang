@@ -21,7 +21,7 @@ from sglang.kernels.ops.attention.verify_mla import (
     can_handle,
 )
 from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
-from sglang.kernels.ops.kvcache.paged_rows import paged_row_offset
+from sglang.kernels.ops.kvcache.paged_rows import head_offset, paged_row_offset
 
 # The MLA draft (Dv 512) splits further: at bs1 / 64K the 3 head blocks x 32 splits
 # walk 2K keys each and leave most MI350X CUs idle.
@@ -118,8 +118,9 @@ def _draft_verify_prefix_stage1(
         # MLA has a single latent head; keeping the offset out of that path
         # entirely preserves the original address arithmetic in the inner loop.
         if HAS_KV_HEADS:
-            kv_head_off_k = (head_start // KV_GROUP_NUM) * stride_buf_kh
-            kv_head_off_v = (head_start // KV_GROUP_NUM) * stride_buf_vh
+            kv_head = head_start // KV_GROUP_NUM
+            kv_head_off_k = head_offset(kv_head, stride_buf_kh)
+            kv_head_off_v = head_offset(kv_head, stride_buf_vh)
         else:
             kv_head_off_k = 0
             kv_head_off_v = 0

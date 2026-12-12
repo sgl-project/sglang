@@ -10,6 +10,7 @@ from sglang.kernels.ops.kvcache.paged_rows import (
     PagedRows,
     flat_row_view,
     head_offset,
+    heads_fit_int32,
     kernel_page_size,
     page_and_row_stride,
     paged_row_offset,
@@ -154,6 +155,9 @@ def test_head_offsets_stay_exact_past_2_31_elements():
     """A reader's KV head offset stays exact past 2**31 elements: in this legal
     strided view head 2 starts at element 2**31, which a 32-bit product wraps."""
     view = torch.empty_strided((1, 2, 3, 16), (32, 16, 2**30, 1), device="meta")
+    # The verify kernels read such a view on their wide path, heads included.
+    assert not rows_fit_int32(view)
+    assert not heads_fit_int32(view)
     page_size, page_stride, row_stride = paged_rows(view).kernel_args()
     tokens, heads = [0, 1, 0, 1], [1, 1, 2, 2]
     out = torch.empty(len(tokens), dtype=torch.int64, device=_DEVICE)
@@ -216,3 +220,24 @@ def test_rows_fit_int32_bounds_the_last_element_not_the_count():
     assert not rows_fit_int32(paged)
     # Every cache a kernel reads must fit.
     assert not rows_fit_int32(flat, paged)
+
+
+def test_heads_fit_int32_bounds_the_last_head_and_its_padded_columns():
+    """The split-KV verify kernel keeps its head offset in 32 bits on its wide
+    path only where the last head's offset, plus twice the head dim (no less
+    than the head dim padded to a power of two), sits below element 2**31."""
+
+    def view(head_stride):
+        return torch.empty_strided(
+            (1, 2, 3, 16), (32, 16, head_stride, 1), device="meta"
+        )
+
+    assert heads_fit_int32(view(2**30 - 17))
+    assert not heads_fit_int32(view(2**30 - 16))
+    # Pages past 2**31 elements whose heads sit close together.
+    paged = torch.empty_strided(
+        (65409, 16, 8, 128), (32832, 1024, 128, 1), dtype=torch.bfloat16, device="meta"
+    )
+    assert not rows_fit_int32(paged)
+    assert heads_fit_int32(paged)
+    assert not heads_fit_int32(paged, view(2**30 - 16))

@@ -105,6 +105,16 @@ def rows_fit_int32(*buffers: torch.Tensor) -> bool:
     )
 
 
+def heads_fit_int32(*buffers: torch.Tensor) -> bool:
+    """Whether a head offset inside each buffer's row fits int32 with its
+    columns: the last head's offset, plus a last-dim span padded to a power of
+    two, lies below element 2**31. `head_offset` may then stay 32-bit
+    (``NARROW``) while the row offset is int64."""
+    return all(
+        (b.shape[-2] - 1) * b.stride(-2) + 2 * b.shape[-1] < 2**31 for b in buffers
+    )
+
+
 @triton.jit
 def paged_row_offset(
     loc,
@@ -125,7 +135,11 @@ def paged_row_offset(
 
 
 @triton.jit
-def head_offset(head, head_stride):
-    """Element offset of KV head ``head`` within a row, as int64: a strided view's
-    head stride can carry the product past 2**31 on its own."""
-    return head.to(tl.int64) * head_stride
+def head_offset(head, head_stride, NARROW: tl.constexpr = False):
+    """Element offset of KV head ``head`` within a row. It is int64 unless
+    ``NARROW``, which a caller sets only where `rows_fit_int32` or
+    `heads_fit_int32` holds for the buffer."""
+    if not NARROW:
+        # A strided view's head stride can carry the product past 2**31 on its own.
+        head = head.to(tl.int64)
+    return head * head_stride

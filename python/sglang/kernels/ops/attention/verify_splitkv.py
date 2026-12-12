@@ -37,6 +37,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    heads_fit_int32,
     kernel_page_size,
     page_and_row_stride,
     paged_row_offset,
@@ -153,6 +155,8 @@ def _verify_prefix_stage1(
     PAGE_SIZE: tl.constexpr,
     # `rows_fit_int32` for both caches: an int32 kv_indices stream stays 32-bit.
     ROWS_I32: tl.constexpr,
+    # ROWS_I32, or `heads_fit_int32` for both caches: the head offset stays 32-bit.
+    HEADS_I32: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -197,8 +201,12 @@ def _verify_prefix_stage1(
         )
         q_k = q.to(K_Buffer.dtype.element_ty)
 
-        base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+        base_offs_k = (
+            head_offset(cur_kv_head, stride_buf_kh, HEADS_I32) + offs_d[:, None]
+        )
+        base_offs_v = (
+            head_offset(cur_kv_head, stride_buf_vh, HEADS_I32) + offs_dv[None, :]
+        )
 
         for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
@@ -507,6 +515,7 @@ class VerifySplitKV:
         page_size = kernel_page_size(k_buffer, v_buffer)
         k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
         v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
+        rows_i32 = rows_fit_int32(k_buffer, v_buffer)
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
             q_extend,
@@ -545,7 +554,8 @@ class VerifySplitKV:
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
             PAGE_SIZE=page_size,
-            ROWS_I32=rows_fit_int32(k_buffer, v_buffer),
+            ROWS_I32=rows_i32,
+            HEADS_I32=rows_i32 or heads_fit_int32(k_buffer, v_buffer),
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,

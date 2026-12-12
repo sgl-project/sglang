@@ -18,6 +18,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
 from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
     kernel_page_size,
     page_and_row_stride,
     paged_row_offset,
@@ -141,8 +142,9 @@ def _verify_mla_prefix_stage1(
         # MLA has a single latent head; keeping the offset out of that path
         # entirely preserves the original address arithmetic in the inner loop.
         if HAS_KV_HEADS:
-            kv_head_off_k = (head_start // KV_GROUP_NUM) * stride_buf_kh
-            kv_head_off_v = (head_start // KV_GROUP_NUM) * stride_buf_vh
+            kv_head = head_start // KV_GROUP_NUM
+            kv_head_off_k = head_offset(kv_head, stride_buf_kh, ROWS_I32)
+            kv_head_off_v = head_offset(kv_head, stride_buf_vh, ROWS_I32)
         else:
             kv_head_off_k = 0
             kv_head_off_v = 0
