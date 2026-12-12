@@ -3,11 +3,15 @@ import unittest
 
 import torch
 
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
+    build_dense_attention_fixture,
     make_dense_cases,
     run_dense_attention_case,
     run_dense_pool_layout_case,
@@ -441,6 +445,74 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
         for case in self.POOL_LAYOUT_CASES:
             with self.subTest(case=case.name):
                 run_dense_pool_layout_case(self, case)
+
+    @unittest.skipIf(is_hip(), "the CUDA fused RoPE store")
+    def test_rope_store_on_a_head_major_pool_lands_on_the_token_row(self):
+        """Regression: the CUDA fused RoPE store took a static HND pool's
+        [pages, heads, page_size, dim] buffer as one row per page, while its
+        write ids are token slots."""
+        heads, head_dim, page_size = 2, 64, 4
+        case = DenseAttentionCase(
+            name="hnd_rope_store",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=2 * heads,
+            num_kv_heads=heads,
+            page_size=page_size,
+            prefix_lens=(2,),
+            extend_lens=(1,),
+            pool_layout="hnd",
+        )
+        # The fused store serves bf16 pools and the JIT RoPE head sizes only.
+        fixture = build_dense_attention_fixture(
+            self,
+            case,
+            head_dim=head_dim,
+            dtype=torch.bfloat16,
+            loc_layout="contiguous",
+        )
+        batch = fixture.forward_batch
+        # The new token is row 2 of page 1, the page after the padding page.
+        self.assertEqual(batch.out_cache_loc.tolist(), [page_size + 2])
+        rows = fixture.runner.token_to_kv_pool.layer_router.layer(0).kv_rows()
+        # Every (page, head) of K and of V holds its own sentinel, exact in bf16.
+        for sign, buffer in zip((1, -1), rows):
+            pages = buffer.shape[0]
+            sentinels = sign * torch.arange(1, pages * heads + 1, device="cuda")
+            buffer.copy_(sentinels.view(pages, 1, heads, 1).expand(buffer.shape))
+        expected = [buffer.clone() for buffer in rows]
+
+        rope = RotaryEmbedding(
+            head_size=head_dim,
+            rotary_dim=head_dim,
+            max_position_embeddings=64,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        ).to("cuda")
+        layer = RadixAttention(
+            num_heads=case.num_heads,
+            head_dim=head_dim,
+            scaling=head_dim**-0.5,
+            num_kv_heads=heads,
+            layer_id=0,
+            rotary_emb=rope,
+        )
+        q, k, v = (
+            torch.randn(1, n * head_dim, dtype=torch.bfloat16, device="cuda")
+            for n in (case.num_heads, heads, heads)
+        )
+        _, rotated_k = rope(batch.positions, q.clone(), k.clone())
+        expected[0][1, 2] = rotated_k.view(heads, head_dim)
+        expected[1][1, 2] = v.view(heads, head_dim)
+        with (
+            torch.no_grad(),
+            forward_context(ForwardContext(attn_backend=fixture.backend)),
+        ):
+            fixture.backend.init_forward_metadata(batch)
+            layer(q, k, v, batch, positions=batch.positions)
+        for name, got, want in zip("KV", rows, expected):
+            self.assertTrue(torch.equal(got, want), name)
 
     def test_pool_layouts_cuda_graph_decode(self):
         for case in self.CUDA_GRAPH_CASES[:2]:

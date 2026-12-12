@@ -195,6 +195,7 @@ class TestPagedOnlyRows(CustomTestCase):
             )
             with self.subTest(paged_kv_only=paged_kv_only):
                 self.assertEqual(pool.layer_router.paged_kv_only, paged_kv_only)
+                self.assertEqual(pool.layer_router.flat_token_rows, not paged_kv_only)
                 self.assertEqual(_cuda_gate(pool), not paged_kv_only)
                 self.assertEqual(_hip_gate(pool), not paged_kv_only)
 

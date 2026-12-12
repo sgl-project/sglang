@@ -193,10 +193,12 @@ def _rows_by_token(buffer):
 
 
 def paged_row_layout(view) -> Optional[str]:
-    """The layout in which ``view`` keeps a layer's K and V rows by page: an MHA
-    pool's ``kv_cache_layout`` such as head-major ``"hnd"`` or AITER's
-    ``"vectorized_5d"``. None when `KVLayer.key` and `KVLayer.value` give one
-    row per token."""
+    """The layout in which ``view`` keeps a layer's K and V rows by page:
+    ``"paged_kv_only"``, or an MHA pool's ``kv_cache_layout`` such as head-major
+    ``"hnd"`` or AITER's ``"vectorized_5d"``. None when `KVLayer.key` and
+    `KVLayer.value` give one row per token."""
+    if view.paged_kv_only:
+        return "paged_kv_only"
     if isinstance(view, MHAKVView) and view.kv_cache_layout not in _FLAT_MHA_LAYOUTS:
         return view.kv_cache_layout
     return None
