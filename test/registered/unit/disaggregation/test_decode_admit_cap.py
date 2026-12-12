@@ -1,0 +1,209 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.admit_cap import (
+    DecodeAdmitCap,
+    maybe_create_decode_admit_cap,
+)
+from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+    move,
+)
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _req(rid: str, *, finished: bool = False) -> FakeReq:
+    return FakeReq(
+        rid=rid,
+        finished=lambda: finished,
+        kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
+        last_node=None,
+        init_next_round_input=lambda tree_cache: None,
+    )
+
+
+def _cap(*, k, max_wait_s=float("inf"), sync_groups=(), clock=None):
+    return DecodeAdmitCap(
+        k=k,
+        max_wait_s=max_wait_s,
+        sync_groups=sync_groups,
+        log_stats=False,
+        clock=clock or _Clock(),
+    )
+
+
+class TestDecodeAdmitCap(CustomTestCase):
+    def test_admits_up_to_k_unfinished_runners_within_free_slots(self):
+        cap = _cap(k=2)
+        waiting = [_req("a"), _req("b"), _req("c")]
+        # A finished request still in the batch does not count toward k.
+        running = [_req("r0"), _req("r1", finished=True)]
+
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting, running_reqs=running, free_slots=6),
+            1,
+        )
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting, running_reqs=[], free_slots=1), 1
+        )
+        # A queue the cap would admit whole keeps the usual allowance.
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting[:1], running_reqs=[], free_slots=6),
+            6,
+        )
+
+    def test_max_wait_admits_only_leading_expired_requests(self):
+        clock = _Clock()
+        cap = _cap(k=1, max_wait_s=1.5, clock=clock)
+        running = [_req("r0")]
+        waiting = [_req("a"), _req("b")]
+
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting, running_reqs=running, free_slots=6),
+            0,
+        )
+        clock.now = 1.0
+        waiting.append(_req("c"))
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting, running_reqs=running, free_slots=6),
+            0,
+        )
+        # a and b have waited 1.5 s; c, seen at 1.0 s, has not.
+        clock.now = 1.5
+        self.assertEqual(
+            cap.allowance(waiting_queue=waiting, running_reqs=running, free_slots=6),
+            2,
+        )
+
+    def test_health_check_is_never_held(self):
+        cap = _cap(k=1)
+        waiting = [_req(f"{HEALTH_CHECK_RID_PREFIX}0"), _req("a")]
+
+        self.assertEqual(
+            cap.allowance(
+                waiting_queue=waiting, running_reqs=[_req("r0")], free_slots=6
+            ),
+            1,
+        )
+
+    def test_expired_count_follows_the_slowest_rank(self):
+        """Ranks see different clocks; all must admit as many as the rank that
+        sees the most expired requests, or their batches diverge."""
+        group = object()
+        cap = _cap(k=1, max_wait_s=1.0, sync_groups=[group])
+        waiting = [_req("a"), _req("b"), _req("c")]
+
+        def other_rank_saw_two_expired(flag, op, group):
+            flag[0] = max(int(flag[0]), 2)
+
+        with patch(
+            "sglang.srt.disaggregation.admit_cap.dist.all_reduce",
+            side_effect=other_rank_saw_two_expired,
+        ) as all_reduce:
+            allowed = cap.allowance(
+                waiting_queue=waiting, running_reqs=[_req("r0")], free_slots=6
+            )
+            self.assertEqual(allowed, 2)
+            self.assertEqual(all_reduce.call_args.kwargs["group"], group)
+
+            # Nothing held back: no collective on this iteration.
+            all_reduce.reset_mock()
+            cap.allowance(waiting_queue=waiting[:1], running_reqs=[], free_slots=6)
+            all_reduce.assert_not_called()
+
+
+class TestMaybeCreateDecodeAdmitCap(CustomTestCase):
+    def test_off_unless_set_and_off_under_pp(self):
+        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(0):
+            self.assertIsNone(
+                maybe_create_decode_admit_cap(
+                    pp_size=1, sync_groups=[], log_stats=False
+                )
+            )
+        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1):
+            self.assertIsNone(
+                maybe_create_decode_admit_cap(
+                    pp_size=2, sync_groups=[], log_stats=False
+                )
+            )
+
+    def test_reads_cap_and_max_wait_in_ms(self):
+        with (
+            envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1),
+            envs.SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS.override(1500),
+        ):
+            cap = maybe_create_decode_admit_cap(
+                pp_size=1, sync_groups=[None], log_stats=False
+            )
+        self.assertEqual(cap.k, 1)
+        self.assertAlmostEqual(cap.max_wait_s, 1.5)
+
+        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1):
+            cap = maybe_create_decode_admit_cap(
+                pp_size=1, sync_groups=[], log_stats=False
+            )
+        self.assertEqual(cap.max_wait_s, float("inf"))
+
+
+class TestPrebuiltBatchHonoursCap(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def test_prebuilt_batch_admits_only_up_to_the_cap(self):
+        waiting = [_req("a"), _req("b"), _req("c")]
+        waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(waiting, waiting_queue)
+        scheduler = SimpleNamespace(
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            waiting_queue=waiting_queue,
+            running_reqs=KeyedReqList(ListKind.DECODING),
+            enable_priority_scheduling=False,
+            req_to_token_pool=SimpleNamespace(size=8),
+            max_running_requests=8,
+            token_to_kv_pool_allocator=None,
+            tree_cache=None,
+            model_config=None,
+            enable_overlap=False,
+            spec_algorithm=None,
+            sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
+            disagg_decode_admit_cap=_cap(k=1),
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                side_effect=lambda reqs, *args: MagicMock(reqs=reqs),
+            ),
+            patch("sglang.srt.disaggregation.decode.set_time_batch"),
+        ):
+            batch = SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
+                scheduler, SimpleNamespace(batch_size=lambda: 0, reqs=[])
+            )
+
+        self.assertEqual([req.rid for req in batch.reqs], ["a"])
+        self.assertEqual([req.rid for req in waiting_queue], ["b", "c"])
+
+
+if __name__ == "__main__":
+    unittest.main()
