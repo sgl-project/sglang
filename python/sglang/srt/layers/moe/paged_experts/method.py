@@ -22,7 +22,6 @@ from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_s
 from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
-    PostLoad,
     expert_params,
     format_for,
 )
@@ -262,12 +261,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         )
 
     def process_weights_after_loading(self, layer):
-        step = PostLoad(
-            layer,
-            self.base_method,
-            self.loads,
-            self.contract.repacks,
-            self.format.unpaged,
+        step = self.contract.make_post_load(
+            layer, self.base_method, self.loads, self.format.unpaged
         )
         cache = self._expert_cache(layer)
         if self.tiered:
@@ -335,7 +330,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
         """Point the slot tables at ``slab`` from ``offset`` and fill them with experts
         0..K-1 from the host store (as the post-load step leaves them)."""
-        for name, host in self.store.host.items():
+        self.store.place_extra_slots(layer, num_resident, slab.device)
+        for name, host in self.store.slab_tables():
             param = getattr(layer, name)
             nbytes = num_resident * _row_bytes(host)
             table = slab[offset : offset + nbytes].view(host.dtype)
@@ -454,18 +450,21 @@ def _slot_table_bytes(method, num_resident: int) -> int:
     """A layer's slot tables for ``num_resident`` experts, each padded to ``_ALIGN``."""
     return sum(
         -(-num_resident * _row_bytes(h) // _ALIGN) * _ALIGN
-        for h in method.store.host.values()
+        for _, h in method.store.slab_tables()
     )
 
 
 def pooled_empty(nbytes: int, device: torch.device):
-    """``(uint8 tensor, pool)``: on CUDA the tensor lives in a memory pool of its own, whose
-    segments go back to the driver once both are dropped (``None`` pool elsewhere)."""
-    if device.type != "cuda":
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), None
-    pool = torch.cuda.MemPool()
-    with torch.cuda.use_mem_pool(pool):
-        return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    """``(uint8 tensor, pool)``: on a device whose module provides ``MemPool`` (CUDA, NPU),
+    the tensor lives in a memory pool of its own, whose segments go back to the driver once
+    both are dropped (``None`` pool elsewhere)."""
+    if device.type != "cpu":
+        dev_mod = torch.get_device_module(device)
+        if hasattr(dev_mod, "MemPool") and hasattr(dev_mod, "use_mem_pool"):
+            pool = dev_mod.MemPool()
+            with dev_mod.use_mem_pool(pool):
+                return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
+    return torch.empty(nbytes, dtype=torch.uint8, device=device), None
 
 
 def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
@@ -578,11 +577,6 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             "prefill CUDA graphs must use the breakable backend or be disabled"
         )
-    if not (
-        check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
-        or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
-    ):
-        problems.append("decode CUDA graphs must use the full backend or be disabled")
     load_format = _load_format()
     if load_format not in _LOAD_FORMATS:
         problems.append(

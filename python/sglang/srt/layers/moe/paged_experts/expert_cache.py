@@ -59,7 +59,14 @@ _SOURCE_FILES = tuple(
 )
 _SOURCE_DIRS = ("kernels/jit/csrc/gemm/marlin",)
 _SOURCE_SUFFIXES = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp")
-_PACKAGES = ("torch", "triton", "sglang-kernel", "flashinfer-python")
+_PACKAGES = (
+    "torch",
+    "triton",
+    "sglang-kernel",
+    "flashinfer-python",
+    "torch-npu",
+    "sgl-kernel-npu",
+)
 # What the Marlin runner's post-load steps run beyond the base method's and its scheme's
 # modules: the repack helpers, the repack ops and their kernels.
 _REPACK_SOURCES = (
@@ -326,12 +333,23 @@ class ExpertCache:
         # there reaches every expert, and the checked groups catch it.
         key = _digest(f"v{_VERSION}", model.identity, _versions())
         scheme = getattr(layer, "scheme", None)
+        if scheme is None and (
+            hasattr(layer, "w13_scheme") or hasattr(layer, "w2_scheme")
+        ):
+            scheme_types = (
+                type(getattr(layer, "w13_scheme", None)),
+                type(getattr(layer, "w2_scheme", None)),
+            )
+        else:
+            scheme_types = (type(scheme),)
         backend = getattr(getattr(runner, "runner_backend", None), "value", "")
         layer_key = _digest(
             f"{type(expert_format).__name__}:{backend}",
-            f"{type(base_method).__qualname__}:{type(scheme).__qualname__}",
+            ":".join(
+                t.__qualname__ for t in (type(base_method), *scheme_types)
+            ),
             _sources(
-                (type(base_method), type(scheme)), _REPACK_SOURCES if repacks else ()
+                (type(base_method), *scheme_types), _REPACK_SOURCES if repacks else ()
             ),
             *(f"{n}:{shape}:{dtype}" for n, (shape, dtype) in rows.items()),
             str(num_experts),
@@ -773,7 +791,7 @@ def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStor
     restored = ran_check = False
     try:
         first = step.run(groups[0])  # also gives the paged layout
-        store = HostExpertStore(step.rows_like, loads.num_experts)
+        store = step.create_store()
         if cache.read(store.host):
             ran_check = True
             # Compared on the host: a repacking step's rows are views of the layer's whole
