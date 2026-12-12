@@ -63,6 +63,7 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.mem_cache.kv.pool_view import build_pool_view
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
@@ -782,70 +783,69 @@ class MegakernelBinding:
                     )
 
     def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
+        pv = build_pool_view(pool, req_pool)
+        mla = pv.full_kv()
+        if mla is None or mla.kind != "mla" or pv.state is None:
             return PreparationView()
-        full = pool.full_kv_pool
-        mapping = dict(pool.full_attention_layer_id_mapping)
-        mamba_mapping = dict(req_pool.mamba_map)
-        caches = {
-            layer: full.kv_buffer[index].view(-1, pool.page_size, full.kv_cache_dim)
-            for layer, index in mapping.items()
-        }
-        states = {}
-        for layer in mamba_mapping:
-            states[layer] = _hybrid_kda_state(pool, layer)
-        indexer = None
-        if pool.use_dsa:
-            indexer = IndexerPoolView(
-                page_size=full.index_page_size,
-                caches={
-                    layer: full.get_index_k_with_scale_buffer(index)
-                    for layer, index in mapping.items()
-                },
+        caches: dict[int, torch.Tensor] = {}
+        for layer, tensor in mla.kv_buffers.items():
+            paged = _paged_mla_cache(tensor, mla.page_size, mla.kv_cache_dim)
+            if paged is None:
+                return PreparationView()
+            caches[layer] = paged
+        if pv.indexer is None and any(
+            s.replayssm_buffers for s in pv.state.layers.values()
+        ):
+            raise ValueError("megakernel MLA/KDA state view does not support ReplaySSM")
+        states = {
+            layer: KdaStateView(
+                s.conv,
+                s.temporal,
+                s.intermediate_conv_window,
+                s.intermediate_ssm,
             )
+            for layer, s in pv.state.layers.items()
+        }
+        indexer = (
+            None
+            if pv.indexer is None
+            else IndexerPoolView(
+                page_size=pv.indexer.page_size,
+                caches=dict(pv.indexer.buffers),
+            )
+        )
         hybrid = HybridPoolView(
             mla=MlaPoolView(
-                reserved_capacity=full.size,
-                serving_capacity=full.size,
-                post_capture_active=full.post_capture_active,
-                page_size=pool.page_size,
+                reserved_capacity=mla.reserved_capacity,
+                serving_capacity=mla.serving_capacity,
+                post_capture_active=pv.post_capture_active,
+                page_size=mla.page_size,
                 logical_dtype_code=next(
-                    code for code, dtype in _VIEW_DTYPES.items() if dtype == full.dtype
+                    code for code, dtype in _VIEW_DTYPES.items() if dtype == mla.dtype
                 ),
                 storage_dtype_code=next(
                     code
                     for code, dtype in _VIEW_DTYPES.items()
-                    if dtype == full.store_dtype
+                    if dtype == mla.store_dtype
                 ),
-                layer_mapping=mapping,
+                layer_mapping=dict(mla.layer_mapping),
                 caches=caches,
             ),
             kda=KdaPoolView(
-                capacity=req_pool.mamba_pool.size,
-                layer_mapping=mamba_mapping,
+                capacity=pv.state.capacity,
+                layer_mapping=dict(pv.state.layer_mapping),
                 states=states,
             ),
             indexer=indexer,
         )
         self._hybrid_sources = pool, req_pool
-        self._hybrid_identity = self._pool_identity(pool, req_pool)
+        self._hybrid_identity = tuple(_identity(tensor) for tensor in pv.all_tensors())
         return PreparationView(hybrid=hybrid)
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
-        full = pool.full_kv_pool
-        tensors = list(full.kv_buffer)
-        if pool.use_dsa:
-            tensors.extend(full.index_k_with_scale_buffer)
-        for layer in req_pool.mamba_map:
-            state = _hybrid_kda_state(pool, layer)
-            tensors.extend((*state.conv, state.temporal))
-            tensors.extend(state.intermediate_conv_window)
-            if state.intermediate_ssm is not None:
-                tensors.append(state.intermediate_ssm)
-        return tuple(_identity(tensor) for tensor in tensors)
+        pv = build_pool_view(pool, req_pool)
+        return tuple(_identity(tensor) for tensor in pv.all_tensors())
 
     def finish_step(self, forward_batch: Any) -> None:
         # Prefix-cache snapshot; runs once every layer's state is final.
@@ -1036,21 +1036,21 @@ def _dsa_buffers(dsa: DsaView) -> dict[str, Optional[torch.Tensor]]:
     }
 
 
-def _hybrid_kda_state(pool: Any, layer: int) -> KdaStateView:
-    from sglang.srt.mem_cache.kv.decl import STATE_PART
-    from sglang.srt.mem_cache.memory_pool import MambaPool
-
-    route = pool.layer_router.read(layer, STATE_PART)
-    state = route.view.mamba2_layer_cache(route.view_layer_id)
-    if not pool.use_dsa and (
-        state.replayssm_d is not None or state.replayssm_rawv is not None
+def _paged_mla_cache(
+    tensor: torch.Tensor, page_size: int, kv_cache_dim: Optional[int]
+) -> Optional[torch.Tensor]:
+    # Unified LayerMajorMLAView: already paged (pages, page_size, 1, row_bytes).
+    if tensor.ndim == 4 and tensor.shape[1] == page_size and tensor.shape[2] == 1:
+        return tensor.squeeze(2)
+    # Legacy contiguous (tokens, 1, kv_cache_dim) -> (pages, page_size, kv_cache_dim).
+    if (
+        tensor.ndim == 3
+        and kv_cache_dim is not None
+        and tensor.is_contiguous()
+        and tensor.shape[0] % page_size == 0
     ):
-        raise ValueError("megakernel MLA/KDA state view does not support ReplaySSM")
-    windows, checkpoints = (), None
-    if isinstance(state, MambaPool.SpeculativeState):
-        windows = tuple(state.intermediate_conv_window)
-        checkpoints = state.intermediate_ssm
-    return KdaStateView(tuple(state.conv), state.temporal, windows, checkpoints)
+        return tensor.view(-1, page_size, kv_cache_dim)
+    return None
 
 
 def _identity(value: Any) -> tuple:

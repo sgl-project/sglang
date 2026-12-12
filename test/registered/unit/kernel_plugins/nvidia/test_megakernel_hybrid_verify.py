@@ -55,7 +55,9 @@ def fixture():
         kv_buffer=[torch.zeros(192, 1, 8, dtype=torch.uint8)],
     )
     pool.layer_transfer_counter = None
-    pool.layer_router = KVLayerRouter.from_layer_maps(pool, [])
+    pool.layer_router = KVLayerRouter.from_layer_maps(
+        pool, [("full", pool.full_kv_pool, pool.full_attention_layer_id_mapping)]
+    )
     pool.layer_router.bind_part(
         sub_pool=req.state_sub_pool,
         part=STATE_PART,
