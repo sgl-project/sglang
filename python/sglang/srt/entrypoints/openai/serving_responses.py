@@ -104,6 +104,7 @@ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAda
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _InlineThinkSplitter,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
@@ -820,7 +821,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if self.use_harmony:
                     self.msg_store[request.request_id] = messages[2:]
                 else:
-                    self._store_history(request, [])
+                    async with self.response_store_lock:
+                        if not self._is_response_id_active(request.request_id):
+                            self._store_history(request, [])
 
             if request.background and not request.stream and persist:
                 created_time = int(time.time())
@@ -989,6 +992,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         if self.uses_qwen4_thinking_kwargs:
             request._enable_thinking_from_effort = False
+            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
@@ -1410,6 +1414,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         """The reasoning, content and calls, and the indices of calls the
         output cut off."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1428,6 +1433,19 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             reasoning_content = None
             content = final_output
+            if (
+                content
+                and tool_parsing
+                and self.tool_call_parser
+                and request._inline_reasoning_open
+            ):
+                head, sep, tail = content.partition(self._inline_think_tokens()[1])
+                if sep:
+                    inline_reasoning_prefix = head + sep
+                    content = tail
+                else:
+                    inline_reasoning_prefix = content
+                    content = ""
 
         tool_choice = request.effective_tool_choice()
         is_required = tool_choice == "required" or isinstance(tool_choice, dict)
@@ -1470,6 +1488,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
+        if inline_reasoning_prefix:
+            content = inline_reasoning_prefix + (content or "")
         return reasoning_content, content, calls, incomplete_calls
 
     def _output_items(
@@ -2788,6 +2808,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         response_dict["tools"] = []
         yield _send_event(f"response.{final_response.status}", response=response_dict)
 
+    def _is_response_id_active(self, response_id: str) -> bool:
+        if response_id in self._active_stream_owners:
+            return True
+        stored = self.response_store.get(response_id)
+        return stored is not None and stored.status in ("queued", "in_progress")
+
     async def responses_stream_generator_non_harmony(
         self,
         request: ResponsesRequest,
@@ -2810,10 +2836,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         stream_owner: object | None = None
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
-                if (
-                    response_id not in self.response_store
-                    and response_id not in self._active_stream_owners
-                ):
+                if not self._is_response_id_active(response_id):
                     stream_owner = object()
                     self._active_stream_owners[response_id] = stream_owner
         try:
@@ -2982,6 +3005,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        inline_think_splitter = (
+            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
+            if (
+                token_stream is None
+                and reasoning_parser_obj is None
+                and tool_parser is not None
+                and request._inline_reasoning_open
+            )
+            else None
+        )
 
         current_output_index = -1
         reasoning_state = {
@@ -3443,12 +3476,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
 
-                if not delta and not flush and not token_calls:
+                inline_prefix = ""
+                if inline_think_splitter is not None:
+                    inline_prefix, delta = inline_think_splitter.feed(
+                        delta, finishing=finish_reason is not None
+                    )
+                    if not inline_think_splitter.in_reasoning:
+                        inline_think_splitter = None
+
+                if not inline_prefix and not delta and not flush and not token_calls:
                     continue
 
                 # Each segment is (text, calls); segments are in generation
                 # order.
-                if isinstance(tool_parser, JsonArrayParser):
+                if inline_think_splitter is not None:
+                    segments = [(inline_prefix, [])] if inline_prefix else []
+                elif isinstance(tool_parser, JsonArrayParser):
                     results = tool_parser.parse_streaming_segments(delta, chat_tools)
                     if flush:
                         results.append(tool_parser.finish(chat_tools))
@@ -3463,6 +3506,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 else:
                     segments = [(delta, [])]
+                if inline_prefix and inline_think_splitter is None:
+                    segments = [(inline_prefix, []), *segments]
 
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
@@ -3691,9 +3736,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             }
             if stream_owner is not None:
                 async with self.response_store_lock:
-                    if (
-                        self._active_stream_owners.get(failed.id) is stream_owner
-                        and failed.id not in self.response_store
+                    stored = self.response_store.get(failed.id)
+                    if self._active_stream_owners.get(failed.id) is stream_owner and (
+                        stored is None
+                        or stored.status not in ("queued", "in_progress", "cancelled")
                     ):
                         self.response_store[failed.id] = failed
             yield _send_event(
@@ -3741,7 +3787,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                 stored = self.response_store.get(final_response.id)
                 if self._active_stream_owners.get(
                     final_response.id
-                ) is stream_owner and (stored is None or stored.status != "cancelled"):
+                ) is stream_owner and (
+                    stored is None
+                    or stored.status not in ("queued", "in_progress", "cancelled")
+                ):
                     self.response_store[final_response.id] = final_response
                     self._store_history(request, final_response.output)
 

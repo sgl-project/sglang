@@ -2168,6 +2168,7 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False

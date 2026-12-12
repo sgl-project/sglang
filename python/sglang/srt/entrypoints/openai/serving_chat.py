@@ -1149,9 +1149,9 @@ class OpenAIServingChat(OpenAIServingBase):
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
         *,
-        finish_reason: dict[str, Any] | None,
-        stop_token_ids: list[int] | None,
-        tool_call_parsing_active: bool,
+        finish_reason: dict[str, Any] | None = None,
+        stop_token_ids: list[int] | None = None,
+        tool_call_parsing_active: bool | None = None,
         inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
@@ -1281,6 +1281,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     remaining_logprobs = None
 
         # Handle tool calls
+        if tool_call_parsing_active is None:
+            tool_call_parsing_active = self._tool_call_parsing_active(request)
         if (
             tool_call_parsing_active
             and not in_inline_reasoning

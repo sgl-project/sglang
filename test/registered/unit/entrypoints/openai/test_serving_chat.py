@@ -2859,8 +2859,6 @@ class ServingChatTestCase(CustomTestCase):
                     request=req,
                     has_tool_calls={},
                     created=123,
-                    finish_reason=None,
-                    stop_token_ids=req.stop_token_ids,
                 )
                 # Get first yielded SSE line
                 line = None
@@ -2904,8 +2902,6 @@ class ServingChatTestCase(CustomTestCase):
                     request=req,
                     has_tool_calls={},
                     created=0,
-                    finish_reason=None,
-                    stop_token_ids=req.stop_token_ids,
                 )
             ]
 
@@ -2957,8 +2953,6 @@ class ServingChatTestCase(CustomTestCase):
                     has_tool_calls=has_calls,
                     created=123,
                     flush=i == len(chunks) - 1,
-                    finish_reason=None,
-                    stop_token_ids=req.stop_token_ids,
                 ):
                     delta = json.loads(line.removeprefix("data: "))["choices"][0][
                         "delta"
@@ -3393,9 +3387,6 @@ class ServingChatTestCase(CustomTestCase):
             prompt_tokens={0: 5},
             reasoning_tokens={0: 0},
             completion_tokens={0: 1},
-            finish_reason=content["meta_info"].get("finish_reason"),
-            stop_token_ids=req.stop_token_ids,
-            tool_call_parsing_active=self.chat._tool_call_parsing_active(req),
         ):
             chunks.append(chunk)
         return chunks
@@ -4157,9 +4148,6 @@ class ServingChatTestCase(CustomTestCase):
                 prompt_tokens={0: 10},
                 reasoning_tokens={0: 0},
                 completion_tokens={0: 2},
-                finish_reason=content["meta_info"].get("finish_reason"),
-                stop_token_ids=req.stop_token_ids,
-                tool_call_parsing_active=self.chat._tool_call_parsing_active(req),
             ):
                 chunks.append(chunk)
             return chunks
@@ -4750,8 +4738,8 @@ class ServingChatTestCase(CustomTestCase):
         ts = [Tool(type="function", function=Function(name="f", parameters={}))]
         cut = "<tool_call>\n<function=f>\n<parameter=a>\nx"
         q, call = cut + "</think>ok", cut + "\n</parameter>\n</function>\n</tool_call>"
-        cs = [(q, 2, [1, 3], None), (call, 2, [1, 3, 4], None)]
         out, c = [], [1, 3, 4]
+        cs = ((q, 2, [1, 3], None), (call, 2, c, None))
         for t, mid, pids, st in (*cs, (cut, 9, c, [9]), (cut, 2, c, [9])):
             rq = ChatCompletionRequest(model="m", messages=msg, tools=ts)
             rq.separate_reasoning, rq.input_ids, rq.stop_token_ids = False, pids, st
