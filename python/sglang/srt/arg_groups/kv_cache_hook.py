@@ -1067,8 +1067,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);

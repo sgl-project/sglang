@@ -26,6 +26,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 )
 from sglang.srt.managers.mm_utils import (  # noqa: E402
     ShmPointerMMData,
+    _wrap_shm_or_inline,
     strip_mm_features_for_pp_relay,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -318,6 +319,24 @@ class TestShmStorageOwnership(unittest.TestCase):
                 del left, right, first, second
                 gc.collect()
                 self.assertTrue(torch.equal(view, source[:, ::2, ::2]))
+
+
+class TestInlineFallbackSize(CustomTestCase):
+    def test_exhausted_shm_sends_each_view_at_its_logical_size(self):
+        """Inline fallback must not pickle the whole batch storage per image."""
+        batch = torch.arange(16 * 1024, dtype=torch.float32).reshape(16, 1024)
+        compact = torch.ones(1024)
+        with patch(
+            "sglang.srt.managers.mm_utils.ShmPointerMMData",
+            side_effect=OSError("No space left on device"),
+        ):
+            inline = [_wrap_shm_or_inline(row) for row in batch.unbind(0)]
+            self.assertIs(_wrap_shm_or_inline(compact), compact)
+
+        logical_nbytes = 1024 * batch.element_size()
+        for row, sent in zip(batch.unbind(0), inline):
+            self.assertTrue(torch.equal(sent, row))
+            self.assertLess(len(pickle.dumps(sent)), 2 * logical_nbytes)
 
 
 class TestShmPointerFailureCleanup(CustomTestCase):

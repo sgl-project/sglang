@@ -169,6 +169,7 @@ def _admission(allocator, input_tokens, max_requests):
         supports_mamba=lambda: True,
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         transfers_in_flight=lambda: False,
         full_evictable_size=lambda: 0,
         mamba_evictable_size=lambda: 0,

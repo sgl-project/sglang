@@ -78,6 +78,7 @@ def get_model_sampling_defaults(server_args: ServerArgs) -> SamplingParams:
         server_args.model_path,
         backend=server_args.backend,
         model_id=server_args.model_id,
+        revision=getattr(server_args, "revision", None),
     )
     return _apply_warmup_sampling_overrides(server_args, defaults)
 
@@ -571,7 +572,10 @@ def should_include_warmup_image(
         # graphs and silently run eager. Capture the T2V signature instead;
         # image-conditioned requests fall back to eager.
         return False
-    if type(server_args.pipeline_config).__name__ == "GlmImagePipelineConfig":
+    if type(server_args.pipeline_config).__name__ in (
+        "GlmImagePipelineConfig",
+        "Ideogram46PipelineConfig",
+    ):
         return False
     if server_based_warmup:
         return task_type in (ModelTaskType.TI2I, ModelTaskType.TI2V)
@@ -687,25 +691,15 @@ def build_warmup_reqs(
             num_inference_steps=sampling_defaults.num_inference_steps,
             num_frames=num_frames,
         )
-        if (
-            server_args.enable_breakable_cuda_graph is True
-            and sampling_defaults.image_path
-        ):
-            # Optional image conditioning changes the captured signature. Use
-            # the configured references rather than capturing text-only inputs.
+        if sampling_defaults.image_path:
+            # The reference geometry can specialize attention even without CUDA graphs.
             req_kwargs["image_path"] = sampling_defaults.image_path
         elif include_warmup_image:
             if warmup_input_path is None:
                 raise RuntimeError(
                     "Warmup image path is required for image-input model"
                 )
-            default_image_path = sampling_defaults.image_path
-            image_count = (
-                len(default_image_path)
-                if isinstance(default_image_path, (list, tuple))
-                else 1
-            )
-            req_kwargs["image_path"] = [warmup_input_path] * max(1, image_count)
+            req_kwargs["image_path"] = [warmup_input_path]
         if task_type.requires_audio_input():
             if warmup_audio_path is None:
                 raise RuntimeError(

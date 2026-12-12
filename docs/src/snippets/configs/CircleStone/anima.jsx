@@ -1,10 +1,11 @@
 export const config = {
   modelName: "Anima Base v1.0",
-  supportedHardware: ["rtx5090", "dgx-spark", "h200", "xeon"],
+  supportedHardware: ["rtx5090", "dgx-spark", "h200", "xeon", "arc_b"],
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "dgx-spark", label: "DGX Spark", vram: "128GB unified", vendor: "blackwell" },
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
@@ -82,6 +83,7 @@ export const config = {
         { id: "h200-1gpu-resident-fa", hw: "h200", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, placement: "resident", attention: "fa", execution: "compile", cfg: "auto", vae: "auto" },
         { id: "h200-2gpu-resident-cfg", hw: "h200", nodes: 1, gpus_per_node: 2, tp_size: 1, ulysses_degree: 1, ring_degree: 1, placement: "resident", attention: "fa", execution: "compile", cfg: "auto", vae: "auto" },
         { id: "xeon-1cpu-resident-amx", hw: "xeon", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, placement: "resident", attention: "platform", execution: "eager", cfg: "auto", vae: "auto" },
+        { id: "arc_b-1gpu-resident-sdpa", hw: "arc_b", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1, placement: "resident", attention: "sdpa", execution: "compile", cfg: "auto", vae: "auto" },
       ],
       cfgDegree: (s) => s.cfg === "on" || (s.cfg === "auto" && s.topology_mode !== "manual" && s.hw === "h200" && Number(s.gpus_per_node) === 2) ? 2 : 1,
       vaeTiling: (s) => s.vae === "tiled" || (s.vae === "auto" && (s.hw !== "h200" || s.execution !== "compile")),
@@ -134,7 +136,7 @@ export const config = {
       };
     },
   },
-  runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["xeon", "arc_b"].includes(s.hw) ? ["python"] : ["python", "docker"]),
   modelNames: { default: "circlestone-labs/Anima-Base-v1.0-Diffusers" },
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },

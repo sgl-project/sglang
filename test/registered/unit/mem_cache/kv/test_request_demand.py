@@ -42,9 +42,19 @@ class _WindowCache(RadixCache):
     """One window whose rows the scheduler's own retirement frees, counting
     every row it frees."""
 
-    def __init__(self, *, window, page_size, rows, shares_prefixes, checkpoints=False):
+    def __init__(
+        self,
+        *,
+        window,
+        page_size,
+        rows,
+        shares_prefixes,
+        checkpoints=False,
+        reprefill_tail=0,
+    ):
         self.disable = False
         self.checkpoints = checkpoints
+        self.reprefill_tail = reprefill_tail
         self.sliding_window_size = window
         self.page_size = page_size
         self.shares_prefixes = shares_prefixes
@@ -78,6 +88,9 @@ class _WindowCache(RadixCache):
 
     def supports_prefix_sharing(self):
         return self.shares_prefixes
+
+    def window_reprefill_tail_tokens(self, req=None) -> int:
+        return self.reprefill_tail
 
     def swa_retain_floor(self, req):
         # As `UnifiedRadixCache.swa_retain_floor`: keep the window behind the
@@ -113,6 +126,7 @@ def _retired_peak(
     pages=False,
     reserve=None,
     full_kv_hit=0,
+    reprefill_tail=0,
 ):
     """The most window rows one request holds live (allocated, whole pages
     with ``pages``, less retired) while the scheduler's own retirement
@@ -129,6 +143,7 @@ def _retired_peak(
         rows=prompt + new_tokens + (reserve or 0) + 2 * page_size + 1,
         shares_prefixes=shares,
         checkpoints=bool(checkpoint_grid),
+        reprefill_tail=reprefill_tail,
     )
 
     def live(allocated):
@@ -452,6 +467,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
         hit = rng.choice((0, 0, rng.randint(0, prompt))) if grid else 0
         spec = rng.random() < 0.5
         reserve = rng.randint(1, 2 * rng.choice((4, 8, 32))) if spec else None
+        reprefill_tail = rng.choice((0, 0, window)) if shares else 0
         return dict(
             prompt=prompt,
             new_tokens=rng.randint(1, 320),
@@ -464,6 +480,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
             checkpoint_grid=grid,
             reserve=reserve,
             full_kv_hit=hit,
+            reprefill_tail=reprefill_tail,
         )
 
     def _demand(self, c):
@@ -481,6 +498,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
             decode_retire_lag=ahead,
             eviction_interval=c["interval"],
             checkpoint_interval=c["checkpoint_grid"],
+            reprefill_tail_tokens=c.get("reprefill_tail", 0),
         ).window_tokens["swa"]
 
     def test_an_early_branch_checkpoint_keeps_the_whole_chunk(self):
@@ -712,6 +730,47 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
             chunk_size=chunk,
         ).window_tokens["swa"]
         self.assertGreaterEqual(demand, live)
+
+
+class TestWindowDemandUnderReplayTail(CustomTestCase):
+    """A cache with a non-zero replay tail keeps an extra window behind the
+    trimmed match boundary; `request_demand` must cover that peak for windows
+    both within and larger than a page."""
+
+    def test_decode_and_prefill_cover_reprefill_tail(self):
+        for window, page, tail, prompt, new_tokens in (
+            # Window within a page (e.g. DSV4.1: window 128, page 256).
+            (128, 256, 128, 1024, 1024),
+            # Window larger than a page, including page=1 (no rounding slack).
+            (WINDOW, 1, WINDOW, 1, 3 * WINDOW),
+            (WINDOW, PAGE, WINDOW, 1024, 3 * WINDOW),
+            # Non-page-aligned window and tail.
+            (17, 16, 18, 256, 256),
+        ):
+            with self.subTest(window=window, page=page, tail=tail):
+                peak = _retired_peak(
+                    prompt,
+                    new_tokens,
+                    window=window,
+                    page_size=page,
+                    chunk=min(CHUNK, max(page, 256)),
+                    overlap=False,
+                    shares=True,
+                    interval=128,
+                    pages=True,
+                    reprefill_tail=tail,
+                )
+                demand = request_demand(
+                    prompt,
+                    new_tokens,
+                    windows={"swa": window},
+                    page_size=page,
+                    chunk_size=min(CHUNK, max(page, 256)),
+                    prefill_retire_lag=0,
+                    eviction_interval=128,
+                    reprefill_tail_tokens=tail,
+                ).window_tokens["swa"]
+                self.assertGreaterEqual(-(-demand // page), -(-peak // page))
 
 
 def _window_rows_beside_the_locked_prompt(
