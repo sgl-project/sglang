@@ -51,6 +51,22 @@ def vla_options(batch: Req) -> dict[str, Any]:
     return vla_state(batch).get("options") or {}
 
 
+def vla_action_output(batch: Req, actions: Any, start: float) -> OutputBatch:
+    """One action chunk, as list or NumPy, with the policy time since ``start``."""
+    options = batch.extra["vla"]["options"]
+    payload = {
+        "request_id": batch.request_id,
+        "actions": actions if options["output_format"] == "numpy" else actions.tolist(),
+        "parameters": {"num_inference_steps": batch.num_inference_steps},
+    }
+    if options["return_timing"]:
+        payload["timings"] = {
+            "policy_ms": vla_timings(batch)["preprocess_ms"]
+            + (time.perf_counter() - start) * 1000
+        }
+    return OutputBatch(output=[payload], metrics=batch.metrics)
+
+
 def materialize_vla_action_batch(
     actions: Any,
     action_dim: int,

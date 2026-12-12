@@ -423,6 +423,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
     },
     {
+      name: "RDT2-FM",
+      modelIds: ["robotics-diffusion-transformer/RDT2-FM"],
+      cookbook: "/cookbook/diffusion/RDT/RDT2-FM",
+    },
+    {
       name: "Motubrain 2.0",
       modelIds: [
         "GensPI/Motubrain2.0-Base",

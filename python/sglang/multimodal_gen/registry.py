@@ -44,6 +44,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.rdt2 import is_rdt2_package
 from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
     VIDU_S3_HF_ID,
     is_vidu_s3_model,
@@ -780,6 +781,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "Flux3ImagePipeline"
     if is_lingbot_vla2_package(model_path):
         return "LingBotVLA2Pipeline"
+    if is_rdt2_package(model_path):
+        return "RDT2Pipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)
