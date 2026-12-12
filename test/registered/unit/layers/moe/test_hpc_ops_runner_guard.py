@@ -154,6 +154,29 @@ def test_deepep_v2_runner_backstop(_moe_flags):
     assert MoeRunner(MoeRunnerBackend.DEEP_GEMM, MoeRunnerConfig()).runner_core
 
 
+@pytest.mark.parametrize(
+    ("runner_backend", "a2a_backend", "expected"),
+    [
+        (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.FLASHINFER, True),
+        (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.NONE, False),
+        (MoeRunnerBackend.TRITON, MoeA2ABackend.FLASHINFER, False),
+        (MoeRunnerBackend.AUTO, MoeA2ABackend.FLASHINFER, False),
+    ],
+)
+def test_unquantized_bf16_moe_flashinfer_trtllm_fallback(
+    _moe_flags, runner_backend, a2a_backend, expected
+):
+    """Unquantized BF16 MoE falls back to flashinfer_trtllm only under cutedsl + flashinfer A2A."""
+    from sglang.srt.layers.moe.fused_moe_triton.layer import (
+        _use_flashinfer_trtllm_for_unquantized_moe,
+    )
+
+    _moe_flags.runner_backend = runner_backend
+    _moe_flags.a2a_backend = a2a_backend
+    assert _use_flashinfer_trtllm_for_unquantized_moe(False) is expected
+    assert _use_flashinfer_trtllm_for_unquantized_moe(True) is True
+
+
 def test_deepep_v2_registration_uses_primary_architecture_and_rejects_conflicts():
     from sglang.srt.configs.moe_model_registry import (
         model_deepep_v2_prefill_dispatch_tokens,
