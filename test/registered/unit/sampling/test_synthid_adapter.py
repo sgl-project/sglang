@@ -283,6 +283,39 @@ class TestSynthIDEngine(CustomTestCase):
             synthid_state(watermark.state), synthid_state(twin.state)
         )
 
+    def test_verify_preserves_rows_already_filtered_by_synthid(self):
+        from sglang.srt.sampling.sampling_pipeline import _without_request_filters
+        from sglang.srt.speculative import dflash_utils, eagle_utils
+
+        width = 2
+        batch_size = 3
+        base = torch.tensor([[0.9, 0.1]]).repeat(batch_size * width, 1)
+        info = _info(batch_size, top_ps=torch.tensor([1.0, 0.75, 0.75]))
+        info.temperatures = torch.ones(batch_size, 1)
+
+        def renorm(probs, top_ps):
+            # FlashInfer can discard a positive tail even when passed p=1.
+            return torch.tensor([[1.0, 0.0]]).expand_as(probs)
+
+        baseline = eagle_utils._apply_joint_top_k_top_p(base, info, width, None, renorm)
+        for rows in (torch.tensor([1]), torch.arange(batch_size)):
+            with self.subTest(rows=rows.tolist()):
+                adjusted = _without_request_filters(info, rows)
+                expected = baseline.clone().view(batch_size, width, 2)
+                expected[rows] = base.view_as(expected)[rows]
+                eagle = eagle_utils._apply_joint_top_k_top_p(
+                    base, adjusted, width, None, renorm
+                )
+                with patch.object(dflash_utils, "_dflash_top_p_renorm_prob", renorm):
+                    dflash = dflash_utils.build_speculative_verify_target_probs(
+                        next_token_logits=base.log(),
+                        sampling_info=adjusted,
+                        draft_token_num=width,
+                        bs=batch_size,
+                    )
+                torch.testing.assert_close(eagle.view_as(expected), expected)
+                torch.testing.assert_close(dflash, expected)
+
     def test_verify_watermarks_on_rows_and_appends_their_tokens(self):
         watermark, twin = _watermarks()
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)

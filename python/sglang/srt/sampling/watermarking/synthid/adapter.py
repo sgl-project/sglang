@@ -321,9 +321,6 @@ class SynthIDSample(SampleWatermark):
 
 
 class SynthIDVerify(VerifyWatermark):
-    """``check_server_args`` requires rejection sampling, which allows only
-    topk=1 drafts, so each row's draft is a chain whatever its tree links hold."""
-
     def __init__(self, watermark: SynthIDWatermark, rows: SynthIDRows) -> None:
         self.watermark = watermark
         self.rows = rows
@@ -385,19 +382,24 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         )
     if cfg.speculative_algorithm is None:
         return
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if cfg.speculative_algorithm in ("EAGLE", "EAGLE3"):
+        if not cfg.speculative_use_rejection_sampling:
+            raise ValueError(
+                "--watermark-algorithm synthid with EAGLE or EAGLE3 requires "
+                "--speculative-use-rejection-sampling"
+            )
+    elif not algorithm.supports_watermark_block_verify():
         raise ValueError(
-            "--watermark-algorithm synthid supports speculative decoding only "
-            f"with EAGLE or EAGLE3, got {cfg.speculative_algorithm!r}"
+            f"--watermark-algorithm synthid does not support speculative algorithm {algorithm.name}"
         )
-    # Rejection sampling emits from the watermarked target distribution
-    # whatever the draft proposes, from whichever vocabulary.
-    if not cfg.speculative_use_rejection_sampling:
-        raise ValueError(
-            "--watermark-algorithm synthid with speculative decoding requires "
-            "--speculative-use-rejection-sampling"
-        )
-    if cfg.speculative_num_draft_tokens > MAX_CHAIN_WIDTH:
+    from sglang.srt.arg_groups.model_override_base import record_of
+    from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+
+    max_draft_tokens = max_speculative_num_draft_tokens(record_of(cfg))
+    if max_draft_tokens is None or max_draft_tokens > MAX_CHAIN_WIDTH:
         raise ValueError(
             "--watermark-algorithm synthid supports at most "
             f"{MAX_CHAIN_WIDTH} --speculative-num-draft-tokens"
