@@ -53,6 +53,42 @@ class FP4MXBlock16KVQuantizeUtil:
     """
 
     @staticmethod
+    def _quantize_with_exp(reshaped, scale_exp, bounds, values):
+        """Quantize blocks with a given per-block power-of-two scale exponent.
+
+        Args:
+            reshaped: Input tensor of shape [B, M*N/16, 16].
+            scale_exp: Per-block exponent of shape [B, M*N/16, 1]; the scale
+                applied to a block is ``2 ** scale_exp``.
+            bounds: E2M1 rounding midpoints.
+            values: E2M1 grid magnitudes.
+
+        Returns:
+            (fp4_vals, recon): unpacked FP4 nibble values of shape
+            [B, M*N/16, 16] and the dequantized values in the same shape,
+            computed with the same grid mapping ``batched_dequantize`` uses.
+        """
+        # Apply scaling
+        scaled = reshaped / torch.exp2(scale_exp)
+
+        # Quantize to FP4
+        sign_bits = (scaled < 0).to(torch.uint8) << 3
+        abs_vals = scaled.abs()
+
+        # Pure tensor version (CUDA Graph safe)
+        magnitude_bits = torch.sum(abs_vals.unsqueeze(-1) >= bounds, dim=-1)
+
+        # Combine sign and magnitude
+        fp4_vals = sign_bits + magnitude_bits.to(torch.uint8)
+
+        # Dequantized values, for per-block error measurement.
+        magnitude_idx = fp4_vals & 0x07
+        float_vals = values[magnitude_idx.long()]
+        float_vals = torch.where((fp4_vals & 0x08) != 0, -float_vals, float_vals)
+        recon = float_vals * torch.exp2(scale_exp)
+        return fp4_vals, recon
+
+    @staticmethod
     @torch.compile
     def batched_quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -70,24 +106,39 @@ class FP4MXBlock16KVQuantizeUtil:
         # Reshape to [B, M*N/16, 16] for block-wise quantization
         reshaped = tensor.view(b, m * n // 16, 16)
 
-        # Compute scale factors per block
+        # Compute scale factors per block. The scale must stay a power of two
+        # (the format stores a uint8 exponent), but the old rule always took
+        # the ceiling exponent, so a block whose largest value lands just above
+        # a grid multiple of 2**k got a grid twice as coarse as needed. Try
+        # both the ceiling exponent and the one below it and keep whichever
+        # gives the smaller per-block round-trip squared error. The coarser
+        # (ceiling) exponent never clips, while the finer one may clip the
+        # block max to 6, so the error comparison decides the trade-off per
+        # block; a still coarser exponent is always dominated by the ceiling
+        # one, and a still finer one never won on key-like tensors, so two
+        # candidates are enough.
         block_max = reshaped.abs().max(dim=-1, keepdim=True).values
-        scale_exp = torch.ceil(torch.log2(torch.clamp(block_max / E2M1_MAX, min=1e-10)))
-        scale_factors = (scale_exp + 127).squeeze(-1).to(torch.uint8)
+        scale_exp_hi = torch.ceil(
+            torch.log2(torch.clamp(block_max / E2M1_MAX, min=1e-10))
+        )
+        scale_exp_lo = scale_exp_hi - 1
 
-        # Apply scaling
-        scaled = reshaped / torch.exp2(scale_exp)
-
-        # Quantize to FP4
-        sign_bits = (scaled < 0).to(torch.uint8) << 3
-        abs_vals = scaled.abs()
-
-        # Pure tensor version (CUDA Graph safe)
         bounds = tensor.new_tensor(E2M1_BOUNDS, dtype=torch.float32)
-        magnitude_bits = torch.sum(abs_vals.unsqueeze(-1) >= bounds, dim=-1)
+        values = tensor.new_tensor(E2M1_VALUES[:8], dtype=torch.float32)
+        fp4_hi, recon_hi = FP4MXBlock16KVQuantizeUtil._quantize_with_exp(
+            reshaped, scale_exp_hi, bounds, values
+        )
+        fp4_lo, recon_lo = FP4MXBlock16KVQuantizeUtil._quantize_with_exp(
+            reshaped, scale_exp_lo, bounds, values
+        )
 
-        # Combine sign and magnitude
-        fp4_vals = sign_bits + magnitude_bits.to(torch.uint8)
+        err_hi = ((reshaped.float() - recon_hi) ** 2).sum(dim=-1, keepdim=True)
+        err_lo = ((reshaped.float() - recon_lo) ** 2).sum(dim=-1, keepdim=True)
+        use_lo = err_lo < err_hi
+
+        scale_exp = torch.where(use_lo, scale_exp_lo, scale_exp_hi)
+        fp4_vals = torch.where(use_lo, fp4_lo, fp4_hi)
+        scale_factors = (scale_exp + 127).squeeze(-1).to(torch.uint8)
 
         # Pack two FP4 values into one uint8
         fp4_reshaped = fp4_vals.view(b, m, n)
