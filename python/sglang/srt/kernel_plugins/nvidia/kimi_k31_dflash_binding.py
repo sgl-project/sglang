@@ -290,6 +290,15 @@ class DFlashBinding:
             greedy_mask=(sampling_info.top_ks <= 1).view(-1)[:bs],
         )
 
+    def finish_deferred_gather(
+        self, logits_output: LogitsProcessorOutput
+    ) -> Optional[torch.Tensor]:
+        lp = self._worker._target_logits_processor
+        layout = logits_output.next_token_logits_layout
+        if lp is not None and layout is not None and layout.kind == "vocab":
+            return lp.materialize_deferred_logits(logits_output)
+        return logits_output.next_token_logits
+
     def bind_verify(
         self, batch: ScheduleBatch, draft_tokens: torch.Tensor, positions: torch.Tensor
     ) -> Optional[RoundVerify]:

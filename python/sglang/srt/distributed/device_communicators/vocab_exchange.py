@@ -103,3 +103,32 @@ def row_all_to_all(
     if softcap:
         full = softcap * torch.tanh(full / softcap)
     return out.copy_(full)
+
+
+def gather_full_logits(
+    logits: torch.Tensor,
+    shard,
+    tp_group,
+    *,
+    softcap: Optional[float] = None,
+) -> torch.Tensor:
+    """The FP32 ``[rows, vocab_size]`` logits the stock verify builds: all-gather,
+    slice to the vocabulary, cast, and optional softcap."""
+    vocab_size = shard.vocab_size if hasattr(shard, "vocab_size") else int(shard)
+    softcap = softcap or None
+    tp, rows = tp_group.world_size, logits.shape[0]
+    if rows == 0:
+        return logits.new_empty((0, vocab_size), dtype=torch.float32)
+    # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
+    # memory, which the post-verify graph capture cannot record.
+    out = torch.empty(
+        (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
+    )
+    tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
+    if softcap is not None and out.is_cuda:
+        dst = torch.empty((rows, vocab_size), dtype=torch.float32, device=logits.device)
+        return gathered_softcap_logits(out, softcap, dst)
+    full = out.movedim(0, 1).reshape(rows, -1)[:, :vocab_size].float()
+    if softcap is not None:
+        full = softcap * torch.tanh(full / softcap)
+    return full

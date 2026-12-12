@@ -70,6 +70,7 @@ class DFlashSparseVerify:
             and isinstance(lm_head, VocabParallelEmbedding)
             and tp_size * lm_head.num_embeddings_per_partition
             == logits_processor.vocab_size
+            and logits_processor.valid_vocab_limit == logits_processor.vocab_size
         ):
             return None
         if get_parallel().tp_rank == 0:

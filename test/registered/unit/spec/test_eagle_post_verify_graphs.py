@@ -182,7 +182,7 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         batch,
-        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        SimpleNamespace(next_token_logits=logits, next_token_logits_layout=None),
         logits,
         batch.sampling_info,
         watermark=False,
@@ -355,7 +355,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
-                            next_token_logits_vocab_shard=None,
+                            next_token_logits_layout=None,
                         ),
                         can_run_cuda_graph=graphed,
                     )
@@ -789,7 +789,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             batch, verify_input, logits = _round(bs, generator, vocab=SAMPLED_VOCAB)
             batch = _sampled(batch, generator=generator)
             logits_output = SimpleNamespace(
-                next_token_logits=logits, next_token_logits_vocab_shard=None
+                next_token_logits=logits, next_token_logits_layout=None
             )
             # eager warm-ups, then the capture of each slot
             for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
