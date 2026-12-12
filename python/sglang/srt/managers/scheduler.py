@@ -2219,8 +2219,8 @@ class Scheduler(
                 (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
-                (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
-                (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
+                (AttachHiCacheStorageReqInput, self.handle_hicache_storage_change),
+                (DetachHiCacheStorageReqInput, self.handle_hicache_storage_change),
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
@@ -7013,24 +7013,44 @@ class Scheduler(
             mb is None or mb.is_empty() for mb in self.mbs
         )
 
-    def attach_hicache_storage_wrapped(
-        self, recv_req: AttachHiCacheStorageReqInput
-    ) -> AttachHiCacheStorageReqOutput:
-        if not self.enable_hierarchical_cache:
-            return AttachHiCacheStorageReqOutput(
-                success=False, message="Hierarchical cache is not enabled."
+    def handle_hicache_storage_change(
+        self,
+        recv_req: Union[AttachHiCacheStorageReqInput, DetachHiCacheStorageReqInput],
+    ):
+        """Defer PP storage changes until every stage has received the request."""
+        if self.pp_group.world_size > 1:
+            self.defer_pp_control(
+                recv_req, lambda: self._apply_hicache_storage_change(recv_req)
             )
+            return None
+        return self._apply_hicache_storage_change(recv_req)
 
-        if not self.is_fully_idle():
-            return AttachHiCacheStorageReqOutput(
+    def _apply_hicache_storage_change(self, recv_req):
+        attach = isinstance(recv_req, AttachHiCacheStorageReqInput)
+        response = (
+            AttachHiCacheStorageReqOutput if attach else DetachHiCacheStorageReqOutput
+        )
+        if not self.enable_hierarchical_cache:
+            return response(success=False, message="Hierarchical cache is not enabled.")
+
+        (idle,) = self._pp_flush_vote([self.is_fully_idle()], across_stages=True)
+        if not idle:
+            action = "attach" if attach else "detach"
+            return response(
                 success=False,
                 message=(
-                    "Reject attach: scheduler is not idle. "
+                    f"Reject {action}: scheduler is not idle. "
                     f"#queue-req={len(self.waiting_queue)} "
                     f"#running-req={len(self.running_batch.reqs)}"
                 ),
             )
+        if attach:
+            return self._attach_hicache_storage(recv_req)
+        return self._detach_hicache_storage()
 
+    def _attach_hicache_storage(
+        self, recv_req: AttachHiCacheStorageReqInput
+    ) -> AttachHiCacheStorageReqOutput:
         if not hasattr(self.tree_cache, "attach_storage_backend"):
             return AttachHiCacheStorageReqOutput(
                 success=False,
@@ -7069,24 +7089,7 @@ class Scheduler(
             )
         return AttachHiCacheStorageReqOutput(success=ok, message=msg)
 
-    def detach_hicache_storage_wrapped(
-        self, recv_req: DetachHiCacheStorageReqInput
-    ) -> DetachHiCacheStorageReqOutput:
-        if not self.enable_hierarchical_cache:
-            return DetachHiCacheStorageReqOutput(
-                success=False, message="Hierarchical cache is not enabled."
-            )
-
-        if not self.is_fully_idle():
-            return DetachHiCacheStorageReqOutput(
-                success=False,
-                message=(
-                    "Reject detach: scheduler is not idle. "
-                    f"#queue-req={len(self.waiting_queue)} "
-                    f"#running-req={len(self.running_batch.reqs)}"
-                ),
-            )
-
+    def _detach_hicache_storage(self) -> DetachHiCacheStorageReqOutput:
         if not hasattr(self.tree_cache, "detach_storage_backend"):
             return DetachHiCacheStorageReqOutput(
                 success=False,

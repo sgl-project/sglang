@@ -8,6 +8,7 @@ and the published instance stays as the launcher left it.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.managers.io_struct import (
@@ -35,15 +36,39 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
         scheduler.enable_hierarchical_cache = True
         scheduler.enable_hicache_storage = False
         scheduler.is_fully_idle = lambda: True
+        scheduler.pp_group = SimpleNamespace(is_first_rank=True, world_size=1)
+        scheduler.tp_group = SimpleNamespace(world_size=1)
         scheduler.tree_cache = SimpleNamespace(
             attach_storage_backend=lambda **kwargs: (True, "attached"),
             detach_storage_backend=lambda: (True, "detached"),
         )
         return scheduler
 
+    def test_pp_attach_waits_for_relay_and_rejects_a_busy_peer(self):
+        """PP0 must relay the request before it waits for an idle peer."""
+        scheduler = self._scheduler(hicache_storage_backend=None)
+        scheduler.pp_group = SimpleNamespace(is_first_rank=True, world_size=2)
+        scheduler.send_control_output = Mock()
+        scheduler._pp_flush_vote = Mock(return_value=[False])
+        scheduler.waiting_queue = []
+        scheduler.running_batch = SimpleNamespace(reqs=[])
+        req = AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+        result = scheduler.handle_hicache_storage_change(req)
+        self.assertIsNone(result)
+        self.assertFalse(scheduler.enable_hicache_storage)
+        scheduler._pp_flush_vote.assert_not_called()
+
+        scheduler._pp_run_deferred_controls()
+        output, answered = scheduler.send_control_output.call_args.args
+        self.assertIs(answered, req)
+        self.assertFalse(output.success)
+        self.assertIn("not idle", output.message)
+        self.assertFalse(scheduler.enable_hicache_storage)
+        self.assertIsNone(get_memory().hicache_storage_backend)
+
     def test_attach_reaches_the_namespace_readers(self):
         scheduler = self._scheduler(hicache_storage_backend=None)
-        out = scheduler.attach_hicache_storage_wrapped(
+        out = scheduler.handle_hicache_storage_change(
             AttachHiCacheStorageReqInput(
                 hicache_storage_backend="file",
                 hicache_write_policy="write_through",
@@ -63,7 +88,7 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
         scheduler = self._scheduler(hicache_storage_backend="file")
         scheduler.enable_hicache_storage = True
 
-        out = scheduler.detach_hicache_storage_wrapped(DetachHiCacheStorageReqInput())
+        out = scheduler.handle_hicache_storage_change(DetachHiCacheStorageReqInput())
 
         self.assertTrue(out.success)
         self.assertIsNone(get_memory().hicache_storage_backend)

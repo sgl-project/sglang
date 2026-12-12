@@ -504,9 +504,14 @@ class HiCacheController:
             )
         return 0, 1
 
-    def _create_sync_groups(self) -> List[torch.distributed.ProcessGroup]:
-        from sglang.srt.distributed.parallel_state import create_custom_parallel_group
+    @staticmethod
+    def _new_storage_group(ranks: list[int]) -> torch.distributed.ProcessGroup:
+        # Other DP replicas may reject the attach or already have this backend.
+        return torch.distributed.new_group(
+            ranks=ranks, backend="gloo", use_local_synchronization=True
+        )
 
+    def _create_sync_groups(self) -> List[torch.distributed.ProcessGroup]:
         groups: List[torch.distributed.ProcessGroup] = []
         seen_rank_sets = set()
 
@@ -524,11 +529,7 @@ class HiCacheController:
             if group_ranks in seen_rank_sets:
                 continue
             seen_rank_sets.add(group_ranks)
-            groups.append(
-                create_custom_parallel_group(
-                    group_ranks=list(group_ranks), backend="gloo"
-                )
-            )
+            groups.append(self._new_storage_group(list(group_ranks)))
         return groups
 
     def _destroy_sync_groups(
@@ -715,6 +716,8 @@ class HiCacheController:
 
         error = None
         try:
+            # The native hash extension can fail to build on just one host.
+            ensure_native_hash()
             if self.storage_config.unified_suffixes is not None:
                 for entry in self._unified_sidecar_entries():
                     if storage_backend == "file":
@@ -732,16 +735,16 @@ class HiCacheController:
         except Exception as exc:
             error = exc
 
-        # Creating the sync groups on retry is world-collective, even across
-        # DP replicas. A failed registration must roll back that same world.
+        # Before the prefetch workers start, their groups span exactly the
+        # ranks that need to commit or roll back this registration together.
         if self.prefetch_hits_sync_groups:
             failed = torch.tensor(
                 int(error is not None), dtype=torch.int32, device="cpu"
             )
-            torch.distributed.all_reduce(
+            self._all_reduce(
                 failed,
                 op=torch.distributed.ReduceOp.MAX,
-                group=get_parallel().world_group.cpu_group,
+                groups=self.prefetch_hits_sync_groups,
             )
             if failed.item() and error is None:
                 raise RuntimeError("Storage registration failed on another rank.")
@@ -808,10 +811,6 @@ class HiCacheController:
                 raise NotImplementedError(
                     "HiCache L3 with DCP requires a generic MLA page layout."
                 )
-        # Storage page keys come from the native hash extension;
-        # load it before creating the backend, so attach raises if it cannot build.
-        ensure_native_hash()
-
         # Defensive: a previous partial detach may have flipped `enable_storage` but
         # left background threads alive. Attaching on top of them is unsafe.
         try:

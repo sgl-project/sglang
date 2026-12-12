@@ -268,7 +268,7 @@ class TestRegistrationBurstOrder(CustomTestCase):
         backend = RecordingBackend(order)
         with (
             mock.patch.object(
-                controller, "_create_sync_groups", return_value=[object()]
+                controller, "_create_sync_groups", return_value=[mock.sentinel.replica]
             ),
             mock.patch.object(controller, "_destroy_sync_groups"),
             mock.patch(
@@ -278,7 +278,7 @@ class TestRegistrationBurstOrder(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "another rank"),
         ):
             _attach(controller, backend, order, host_pools=group.entries)
-        self.assertIs(vote.call_args.kwargs["group"], mock.sentinel.world)
+        self.assertIs(vote.call_args.kwargs["group"], mock.sentinel.replica)
         self.assertNotIn("threads", order)
         self.assertTrue(backend.closed)
         self.assertFalse(controller.enable_storage)

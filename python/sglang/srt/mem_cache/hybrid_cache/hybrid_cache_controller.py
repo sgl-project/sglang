@@ -552,13 +552,8 @@ class HybridCacheController(BaseHiCacheController):
             and torch.distributed.get_world_size(group=self.pp_group) > 1
         )
         if enable_pp_ticket and self.pp_prefetch_command_group is None:
-            from sglang.srt.distributed.parallel_state import (
-                create_custom_parallel_group,
-            )
-
-            self.pp_prefetch_command_group = create_custom_parallel_group(
-                group_ranks=torch.distributed.get_process_group_ranks(self.pp_group),
-                backend="gloo",
+            self.pp_prefetch_command_group = self._new_storage_group(
+                torch.distributed.get_process_group_ranks(self.pp_group)
             )
 
         try:
