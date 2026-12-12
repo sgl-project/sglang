@@ -2032,6 +2032,9 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv,
         )
 
+    def _get_unquantized_sparse_attention(self, query, key, sparse_indices, layout_query):
+        return torch_npu.npu_sparse_flash_attention
+
     def _forward_unquantized_sparse(
         self,
         *,
@@ -2062,7 +2065,10 @@ class AscendAttnBackend(AttentionBackend):
             topk_indices = topk_indices.unflatten(0, (batch_size, -1))
             actual_seq_qlen = bsnd_query_lengths
             layout_query = "BSND"
-        attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
+        sparse_attention = self._get_unquantized_sparse_attention(
+            q_nope, k_nope, topk_indices, layout_query
+        )
+        attn_out, _, _ = sparse_attention(
             query=q_nope,
             key=k_nope,
             value=k_nope,

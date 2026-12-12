@@ -1417,6 +1417,7 @@ class Envs:
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_SHARDED_GREEDY_VERIFY = EnvBool(False)
     SGLANG_NPU_DSA_VERIFY_BSND = EnvBool(False)
+    SGLANG_NPU_DSA_COALESCED_DMA = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
     SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)

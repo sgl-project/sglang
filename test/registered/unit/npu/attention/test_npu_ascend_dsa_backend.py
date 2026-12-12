@@ -19,6 +19,7 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 maybe_stub_npu()
 
 from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
+    ascend_backend as ascend_mod,
     ascend_dsa_backend as dsa_mod,
 )
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (  # noqa: E402
@@ -99,6 +100,53 @@ def _make_metadata(**overrides):
 
 def _indexer(metadata):
     return AscendDSAIndexerMetadata(attn_metadata=metadata)
+
+
+class TestSparseAttentionDispatch(CustomTestCase):
+    def test_bsnd_verify_dispatch(self):
+        backend = object.__new__(AscendDSAAttnBackend)
+        backend.qk_rope_head_dim = 0
+        query = torch.zeros((8, 5, 8, 512), dtype=torch.bfloat16)
+        key = torch.zeros((2, 128, 1, 512), dtype=torch.bfloat16)
+        indices = torch.zeros((8, 5, 1, 2051), dtype=torch.int32)
+        native, registered = MagicMock(), MagicMock()
+        attention = _module(
+            "sgl_kernel_npu.operators.attention", sparse_flash_attention=registered
+        )
+
+        with (
+            patch.object(dsa_mod, "is_npu_arch35", return_value=True),
+            patch.object(
+                ascend_mod.torch_npu, "npu_sparse_flash_attention", native, create=True
+            ),
+            patch.dict(sys.modules, {attention.__name__: attention}),
+        ):
+            for enabled, op_available, layout, kv, expected in (
+                (True, True, "BSND", key, registered),
+                (False, True, "BSND", key, native),
+                (True, False, "BSND", key, native),
+                (True, True, "TND", key, native),
+                (True, True, "BSND", key[:, :64], native),
+            ):
+                npu_ops = SimpleNamespace()
+                if op_available:
+                    npu_ops.sgl_sparse_flash_attention = object()
+                with (
+                    self.subTest(
+                        enabled=enabled,
+                        op_available=op_available,
+                        layout=layout,
+                        page=kv.shape[1],
+                    ),
+                    dsa_mod.envs.SGLANG_NPU_DSA_COALESCED_DMA.override(enabled),
+                    patch.object(torch.ops, "npu", npu_ops),
+                ):
+                    self.assertIs(
+                        backend._get_unquantized_sparse_attention(
+                            query, kv, indices, layout
+                        ),
+                        expected,
+                    )
 
 
 class TestGetTopkNpu(CustomTestCase):

@@ -117,6 +117,8 @@ class AscendDSAIndexerMetadata(BaseIndexerMetadata):
 class AscendDSAAttnBackend(AscendAttnBackend):
     """Add the KPool metadata required by Ascend attention for DSA models."""
 
+    _logged_coalesced_sfa = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
         # Physical page-table sizing still uses the existing host length mirror.
@@ -136,6 +138,34 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
+
+    def _get_unquantized_sparse_attention(self, query, key, sparse_indices, layout_query):
+        if (
+            layout_query == "BSND"
+            and envs.SGLANG_NPU_DSA_COALESCED_DMA.get()
+            and query.shape[1:] == (5, 8, 512)
+            and query.dtype == torch.bfloat16
+            and key.shape[1:] == (128, 1, 512)
+            and key.dtype == torch.bfloat16
+            and sparse_indices.shape[-1] == 2051
+            and self.qk_rope_head_dim == 0
+            and is_npu_arch35()
+            and hasattr(torch.ops.npu, "sgl_sparse_flash_attention")
+        ):
+            from sgl_kernel_npu.operators.attention import sparse_flash_attention
+
+            if not self._logged_coalesced_sfa:
+                logger.info(
+                    "DSA target verify uses sgl_kernel_npu sparse_flash_attention "
+                    "for query shape %s and KV page size %d",
+                    tuple(query.shape),
+                    key.shape[1],
+                )
+                self._logged_coalesced_sfa = True
+            return sparse_flash_attention
+        return super()._get_unquantized_sparse_attention(
+            query, key, sparse_indices, layout_query
+        )
 
     def _init_cuda_graph_metadata(
         self,
