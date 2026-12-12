@@ -28,6 +28,8 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    refresh_dspark_draft_block_metadata_inplace,
+    refresh_early_verify_metadata_inplace,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -2769,6 +2771,126 @@ class DeepseekV4AttnBackend(
         )
         return early
 
+    def _try_refresh_early_verify_metadata_inplace(
+        self,
+        *,
+        graph_key,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ) -> bool:
+        """Refresh captured c1+c2 early-verify metadata in place in one Triton launch."""
+        captured = self.cuda_graph_metadata_of_bucket_and_bs[
+            _GraphBucket.TARGET_VERIFY
+        ].get((graph_key, "early"))
+        if captured is None:
+            return False
+        pool = self.token_to_kv_pool
+        qo_len = self.speculative_num_draft_tokens
+        bs = int(seq_lens.numel())
+        rows = bs * qo_len
+        if not (
+            not self.has_c4
+            and not self.has_c128
+            and not self.trtllm_attn
+            and self.low_ratios == (1, 2)
+            and set(self.present_ratios) == {1, 2}
+            and get_parallel().attn_cp_size == 1
+            and self.page_size == 256
+            and pool.request_window is None
+            and pool.swa_req_ring_size is None
+            and pool.full_to_swa_index_mapping is not None
+            and 0 < bs <= 64
+            and 0 < qo_len <= 16
+            and 0 < rows <= 384
+            and out_cache_loc.numel() == rows
+            and self.req_to_token.is_cuda
+            and all(
+                t.is_cuda and t.is_contiguous()
+                for t in (seq_lens, req_pool_indices, out_cache_loc)
+            )
+        ):
+            return False
+
+        core = captured.core_attn_metadata
+        c1_idx = captured.c1_indexer_metadata
+        c2_idx = captured.c2_indexer_metadata
+        if core.swa_out_cache_loc is None or c1_idx is None or c2_idx is None:
+            return False
+        for idx, clamp in (
+            (c1_idx, core.c1_topk_lengths_clamp1),
+            (c2_idx, core.c2_topk_lengths_clamp1),
+        ):
+            if (
+                idx.rows_per_request != qo_len
+                or idx.deep_gemm_indices is not None
+                or idx.force_deep_gemm_metadata
+                or idx.compressed_seq_lens is not clamp
+            ):
+                return False
+
+        c1_dg, c2_dg = c1_idx.deep_gemm_metadata, c2_idx.deep_gemm_metadata
+        if (c1_dg is None) != (c2_dg is None):
+            return False
+        if c1_dg is not None and not (
+            get_platform().is_sm100
+            and c1_dg.dim() == 2
+            and c1_dg.shape[1] == 2
+            and c1_dg.shape == c2_dg.shape
+            and c1_idx.compressed_page_size in (32, 64, 128)
+            and c2_idx.compressed_page_size in (32, 64, 128)
+        ):
+            return False
+
+        c1_bpp = self.page_size // c1_idx.compressed_page_size
+        c2_bpp = (self.page_size // 2) // c2_idx.compressed_page_size
+        if not (
+            c1_bpp in (1, 2, 4)
+            and c2_bpp in (1, 2, 4)
+            and core.page_table.shape[0] == rows
+            and core.c1_sparse_page_indices.shape == core.c2_sparse_page_indices.shape
+        ):
+            return False
+
+        refresh_early_verify_metadata_inplace(
+            req_to_token=self.req_to_token,
+            full_to_swa_mapping=pool.full_to_swa_index_mapping,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+            raw_out_loc=core.raw_out_loc,
+            seq_lens_casual=core.seq_lens_casual,
+            positions_casual=core.positions_casual,
+            page_table=core.page_table,
+            swa_page_indices=core.swa_page_indices,
+            swa_topk_lengths=core.swa_topk_lengths,
+            swa_out_cache_loc=core.swa_out_cache_loc,
+            c1_out_loc=core.c1_out_loc,
+            c1_topk_lengths_clamp1=core.c1_topk_lengths_clamp1,
+            c1_sparse_topk_lengths=core.c1_sparse_topk_lengths,
+            c1_sparse_page_indices=core.c1_sparse_page_indices,
+            c2_out_loc=core.c2_out_loc,
+            c2_topk_lengths_clamp1=core.c2_topk_lengths_clamp1,
+            c2_sparse_topk_lengths=core.c2_sparse_topk_lengths,
+            c2_sparse_page_indices=core.c2_sparse_page_indices,
+            c1_index_page_table=c1_idx.page_table,
+            c2_index_page_table=c2_idx.page_table,
+            c1_deep_gemm_metadata=c1_dg,
+            c2_deep_gemm_metadata=c2_dg,
+            qo_len=qo_len,
+            page_size=self.page_size,
+            swa_window=SWA_WINDOW,
+            index_topk=self.index_topk,
+            c1_bpp=c1_bpp,
+            c2_bpp=c2_bpp,
+        )
+        c1_idx.nonpaged_plan = None
+        c2_idx.nonpaged_plan = None
+        captured.sparse_prefill_cache = None
+        self.tail_forward_metadata = None
+        self.forward_metadata = captured
+        return True
+
     def _install_early_verify_metadata(
         self, *, graph_key, raw_metadata: DSV4RawVerifyMetadata, out_cache_loc
     ) -> None:
@@ -2807,6 +2929,69 @@ class DeepseekV4AttnBackend(
             captured_swa_out_cache_loc.copy_(swa_out_cache_loc)
         captured.core_attn_metadata.swa_out_cache_loc = captured_swa_out_cache_loc
         self.forward_metadata = captured
+
+    def _try_refresh_dspark_draft_block_metadata_inplace(
+        self,
+        *,
+        bs: int,
+        block_size: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ) -> bool:
+        """Refresh captured DSpark draft-block metadata in place in one Triton launch."""
+        captured = self.cuda_graph_metadata_of_bucket_and_bs[
+            _GraphBucket.TARGET_VERIFY
+        ].get(bs)
+        if captured is None:
+            return False
+        pool = self.token_to_kv_pool
+        num_tokens_block = block_size * bs
+        core = captured.core_attn_metadata
+        if not (
+            not self.trtllm_attn
+            and not self.online_c128_mtp.enabled()
+            and not self.needs_cpu_seq_lens
+            and get_parallel().attn_cp_size == 1
+            and pool.request_window is None
+            and pool.swa_req_ring_size is None
+            and bs > 0
+            and block_size > 0
+            and out_cache_loc.dim() == 1
+            and out_cache_loc.shape[0] <= num_tokens_block
+            and self.req_to_token.is_cuda
+            and all(
+                t.is_cuda and t.is_contiguous()
+                for t in (seq_lens, req_pool_indices, out_cache_loc)
+            )
+            and (
+                captured.indexer_metadata,
+                captured.c1_indexer_metadata,
+                captured.c2_indexer_metadata,
+                captured.c4_compress_metadata,
+                captured.c128_compress_metadata,
+            )
+            == (None,) * 5
+            and core.page_table.shape == (num_tokens_block, 1)
+        ):
+            return False
+
+        self.online_c128_mtp.clear()
+        refresh_dspark_draft_block_metadata_inplace(
+            req_to_token=self.req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+            raw_out_loc=core.raw_out_loc,
+            seq_lens_casual=core.seq_lens_casual,
+            positions_casual=core.positions_casual,
+            page_table=core.page_table,
+            block_size=block_size,
+            page_size=self.page_size,
+        )
+        captured.sparse_prefill_cache = None
+        self.forward_metadata = captured
+        return True
 
     def _dspark_seq_lens_casual(
         self, *, seq_lens: torch.Tensor, block_size: int
@@ -2882,11 +3067,15 @@ class DeepseekV4AttnBackend(
                 req_pool_indices,
                 seq_lens,
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, bs - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, bs - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < bs
+                else out_cache_loc[:bs]
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -2898,11 +3087,23 @@ class DeepseekV4AttnBackend(
             block_size = self.speculative_num_draft_tokens - 1
             num_tokens_block = block_size * bs
             assert out_cache_loc is not None
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_block - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            if not in_capture and self._try_refresh_dspark_draft_block_metadata_inplace(
+                bs=bs,
+                block_size=block_size,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                out_cache_loc=out_cache_loc,
+            ):
+                return
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_block - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_block
+                else out_cache_loc[:num_tokens_block]
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -2946,11 +3147,15 @@ class DeepseekV4AttnBackend(
                 f"({num_tokens_v}), got {len(out_cache_loc)}; the decode graph "
                 "runner does not yet route token-keyed ragged captures."
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_v - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_v - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_v
+                else out_cache_loc
             )
             online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -2958,6 +3163,22 @@ class DeepseekV4AttnBackend(
                 seq_lens,
                 verify_bs=verify_bs,
             )
+            use_early_verify = self._uses_early_verify_metadata(
+                ragged_layout=ragged_layout
+            )
+            # Rebuild on capture so each variant warms up with fresh FlashMLA schedules.
+            if (
+                not in_capture
+                and use_early_verify
+                and not self.needs_cpu_seq_lens
+                and self._try_refresh_early_verify_metadata_inplace(
+                    graph_key=graph_key,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=seq_lens,
+                    out_cache_loc=out_cache_loc_padded,
+                )
+            ):
+                return
             temp_metadata = self.init_forward_metadata_target_verify(
                 max_seq_len=chosen_max_seq_len,
                 req_pool_indices=req_pool_indices,
@@ -2968,7 +3189,7 @@ class DeepseekV4AttnBackend(
                 online_c128_state_slot_offset=online_c128_state_slot_offset,
                 ragged_layout=ragged_layout,
             )
-            if self._uses_early_verify_metadata(ragged_layout=ragged_layout):
+            if use_early_verify:
                 self._install_early_verify_metadata(
                     graph_key=graph_key,
                     raw_metadata=temp_metadata,

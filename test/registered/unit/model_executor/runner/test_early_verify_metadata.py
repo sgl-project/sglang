@@ -104,8 +104,5 @@ def test_side_stream_work_is_visible_after_take():
         assert positions.tolist() == list(range(step, step + 6))
 
 
-# The DSv4 backend side: the captured early metadata is written in place.
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
