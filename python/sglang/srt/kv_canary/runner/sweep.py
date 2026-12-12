@@ -19,6 +19,9 @@ from sglang.srt.kv_canary.sweep_plan_builder import (
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+        RadixCacheWalkResult,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +30,11 @@ class SweepOrchestrator:
     """Checks the rows the radix cache holds, one chunk per sweep step, before
     the step's forward: a chunk is resolved and verified ahead of any read-done
     event the forward's runner publishes. A tree larger than one chunk takes
-    several sweep steps per pass."""
+    several sweep steps per pass, each walking only to the end of its chunk.
+
+    Coverage is best effort: a row that moves behind the cursor during a pass,
+    because rows before it left the cache (or the Rust tree core reordered a
+    node's children), waits for the next pass."""
 
     def __init__(
         self,
@@ -85,16 +92,16 @@ class SweepOrchestrator:
         if self._radix_cache is None:
             return
 
-        walk = walk_radix_cache_for_canary(radix_cache=self._radix_cache)
-        total = int(walk.slot_indices.shape[0])
-        # The tree may have shrunk below the cursor since the last step.
-        start = self._cursor if self._cursor < total else 0
-        end = min(start + self._chunk_rows, total)
-        num_rows = end - start
+        walk = self._walk_chunk(start_row=self._cursor)
+        if self._cursor > 0 and walk.slot_indices.shape[0] == 0:
+            # The tree shrank below the cursor since the last step.
+            self._cursor = 0
+            walk = self._walk_chunk(start_row=0)
+        num_rows = int(walk.slot_indices.shape[0])
         workspace = self._workspace
-        workspace.ids[:num_rows].copy_(walk.slot_indices[start:end])
-        workspace.positions[:num_rows].copy_(walk.positions[start:end])
-        workspace.prev_ids[:num_rows].copy_(walk.prev_slot_indices[start:end])
+        workspace.ids[:num_rows].copy_(walk.slot_indices)
+        workspace.positions[:num_rows].copy_(walk.positions)
+        workspace.prev_ids[:num_rows].copy_(walk.prev_slot_indices)
 
         for band_index, band in enumerate(self._bands):
             plan = workspace.plans[band_index]
@@ -114,10 +121,10 @@ class SweepOrchestrator:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
             )
 
-        self._cursor = end
+        self._cursor += num_rows
         self._pass_steps += 1
         self._pass_rows += num_rows
-        if end < total:
+        if not walk.reached_end:
             return
         self._sweep_passes += 1
         logger.info(
@@ -128,3 +135,10 @@ class SweepOrchestrator:
             outer_step_counter,
         )
         self._cursor = self._pass_steps = self._pass_rows = 0
+
+    def _walk_chunk(self, *, start_row: int) -> RadixCacheWalkResult:
+        return walk_radix_cache_for_canary(
+            radix_cache=self._radix_cache,
+            start_row=start_row,
+            max_rows=self._chunk_rows,
+        )
