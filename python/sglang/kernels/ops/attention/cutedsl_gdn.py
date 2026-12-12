@@ -36,7 +36,8 @@ def _select_tile_v(
     N: int,
     HV: int,
     V: int,
-    state_dtype: torch.dtype,
+    *,
+    is_16bit_state: bool,
     sm_major: Optional[int] = None,
 ) -> int:
     """Pick the largest valid tile_v whose grid launches at least TARGET_CTAS CTAs.
@@ -47,7 +48,7 @@ def _select_tile_v(
     capping FP32 at tile_v=16 (4 iters/warp) keeps 2x more CTAs active to hide
     HBM3 latency.
     """
-    if state_dtype in (torch.bfloat16, torch.float16):
+    if is_16bit_state:
         candidates = (64, 32, 16, 8)
     elif sm_major is not None and sm_major >= 10:
         candidates = (32, 16, 8, 4)
@@ -564,12 +565,9 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         dt_bias_flat.dtype,
         indices_flat.dtype,
     )
-    sm_major = (
-        None
-        if h0_source.dtype in (torch.bfloat16, torch.float16)
-        else _get_sm_major(h0_source.device)
-    )
-    tile_v = _select_tile_v(N, HV, V, h0_source.dtype, sm_major=sm_major)
+    is_16bit_state = h0_source.dtype in (torch.bfloat16, torch.float16)
+    sm_major = None if is_16bit_state else _get_sm_major(h0_source.device)
+    tile_v = _select_tile_v(N, HV, V, is_16bit_state=is_16bit_state, sm_major=sm_major)
     compiled_kernel = _get_compiled_kernel(
         N, H, HV, K, V, h0_source, tensor_dtypes, tile_v
     )

@@ -557,25 +557,28 @@ def test_cutedsl_decode_rejects_uncompiled_constants(kernel: str, override: dict
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
 @pytest.mark.parametrize(
-    ("N", "HV", "V", "state_dtype", "sm_major", "expected"),
+    ("N", "HV", "V", "is_16bit_state", "sm_major", "expected"),
     [
-        (1, 32, 128, torch.float32, 9, 4),
-        (1, 48, 128, torch.float32, 9, 8),
-        (4, 32, 128, torch.float32, 9, 16),
-        (8, 32, 128, torch.float32, 9, 16),
-        (8, 32, 128, torch.float32, 10, 32),
-        (1, 32, 128, torch.bfloat16, 9, 8),
-        (4, 32, 128, torch.bfloat16, 9, 16),
-        (8, 32, 128, torch.bfloat16, 9, 32),
-        (16, 32, 128, torch.bfloat16, 9, 64),
-        (8, 48, 128, torch.float16, 10, 64),
-        (1, 32, 16, torch.float32, 10, 4),
-        (1, 32, 16, torch.bfloat16, 10, 8),
+        (1, 32, 128, False, 9, 4),
+        (1, 48, 128, False, 9, 8),
+        (4, 32, 128, False, 9, 16),
+        (8, 32, 128, False, 9, 16),
+        (8, 32, 128, False, 10, 32),
+        (1, 32, 128, True, None, 8),
+        (4, 32, 128, True, None, 16),
+        (8, 32, 128, True, None, 32),
+        (16, 32, 128, True, None, 64),
+        (8, 48, 128, True, None, 64),
+        (1, 32, 16, False, 10, 4),
+        (1, 32, 16, True, None, 8),
     ],
 )
-def test_cutedsl_gdn_select_tile_v(N, HV, V, state_dtype, sm_major, expected):
+def test_cutedsl_gdn_select_tile_v(N, HV, V, is_16bit_state, sm_major, expected):
     assert (
-        cutedsl_gdn._select_tile_v(N, HV, V, state_dtype, sm_major=sm_major) == expected
+        cutedsl_gdn._select_tile_v(
+            N, HV, V, is_16bit_state=is_16bit_state, sm_major=sm_major
+        )
+        == expected
     )
 
 
