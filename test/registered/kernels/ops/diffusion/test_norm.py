@@ -267,6 +267,56 @@ def test_rmsnorm_tanh_residual_matches_native_bf16(shape):
     )
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+def test_rmsnorm_fusions_accept_modulation_chunk_views(batch):
+    # A [batch, 1, dim] chunk of a [batch, layers * 4 * dim] modulation output;
+    # with batch 1 its leading stride is unrelated to its row length.
+    dim, layers = 256, 3
+    x = torch.randn(batch, 17, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    modulation = torch.randn(
+        batch, layers * 4 * dim, device=DEVICE, dtype=torch.bfloat16
+    )
+    chunks = modulation.view(batch, layers, -1).transpose(0, 1).contiguous()[1]
+    scale, gate = chunks.unsqueeze(1).chunk(4, dim=2)[:2]
+
+    out = rmsnorm_scale(x, weight, scale, EPS)
+    assert out is not None
+    assert torch.equal(out, rmsnorm_scale(x, weight, scale.contiguous(), EPS))
+    out = rmsnorm_tanh_residual(x, gate, residual, weight, EPS)
+    assert out is not None
+    assert torch.equal(
+        out, rmsnorm_tanh_residual(x, gate.contiguous(), residual, weight, EPS)
+    )
+
+
+@pytest.mark.parametrize("shape", [(1, 1080, 3840), (2, 17, 256)])
+def test_rmsnorm_tanh_residual_scale_equals_separate_kernels(shape):
+    batch, _, dim = shape
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    gate = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale_weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    fused = rmsnorm_tanh_residual(
+        x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=scale
+    )
+    assert fused is not None
+    expected = rmsnorm_tanh_residual(x, gate, residual, weight, EPS)
+    assert torch.equal(fused[0], expected)
+    assert torch.equal(fused[1], rmsnorm_scale(expected, scale_weight, scale, EPS))
+    # a scale that does not match the gate's batch rows falls back
+    assert (
+        rmsnorm_tanh_residual(
+            x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=x
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("on_host", [True, False])
 def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
     # Host tensors and a hidden size past the kernel limit are both outside
