@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_disp
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUGeluAndMul,
+    NPUGroupedSwigluInt8Quant,
     NPUSitu,
     NPUSituMXFP8Quant,
     NPUSwiglu,
@@ -40,6 +41,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
 )
 from sglang.srt.hardware_backend.npu.utils import (
     get_grouped_matmul_swiglu_quant,
+    is_npu_arch22,
     is_npu_arch35,
 )
 from sglang.srt.runtime_context import get_parallel, process_model_config
@@ -215,8 +217,7 @@ class AscendRunnerCore(MoeRunnerCore):
             self.activation = None
             return
 
-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
-        # Leave the A5 MX and existing unclipped activation paths unchanged.
+        # A3 W4A8/W8A8 checkpoints can specify a SwiGLU clipping limit.
         swiglu_limit = (
             config.swiglu_limit
             if not is_npu_arch35()
@@ -275,13 +276,20 @@ class AscendRunnerCore(MoeRunnerCore):
                         beta=beta,
                         linear_beta=config.gemm1_clamp_limit,
                     )
+            elif (
+                swiglu_limit is not None
+                and envs.SGLANG_NPU_MOE_SWIGLU_INT8_FUSED.get()
+                and is_npu_arch22()
+                and process_model_config().hf_config.model_type == "deepseek_v41"
+            ):
+                self.activation = NPUGroupedSwigluInt8Quant(swiglu_limit)
             else:
                 self.activation = NPUSwigluDeepEPKernel(
                     need_quant=is_quant_kernel,
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
                     swiglu_limit=swiglu_limit,
-                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
+                    # DeepSeek V4.1 clips before SiLU. GLM and V4 clip after SiLU.
                     fused_limit=swiglu_limit is not None
                     and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
@@ -384,6 +392,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 self.activation,
                 (
                     NPUSwigluDeepEPKernel,
+                    NPUGroupedSwigluInt8Quant,
                     NPUSitu,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
