@@ -115,6 +115,18 @@ for _bk in ("torch", "cute_dsl", "helion"):
         )
     )
 del _bk
+# gfx950 TLX collectives; see "TLX kernel backend" in kernels/README.md. The TP all-reduce
+# (SGLANG_USE_TLX_ALLREDUCE) and the Muse Spark sequence-parallel prefill collectives.
+for _fn in ("all_reduce", "all_gather", "reduce_scatter", "all_to_all"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.tlx_{_fn}",
+            backend=KernelBackend.TLX,
+            target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn
 
 # DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
 for _fn in ("push_rows_to_peers", "push_cols_to_peers"):

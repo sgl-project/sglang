@@ -200,6 +200,15 @@ the header and the import edits listed here, and update its commit.
 | `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
 | `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
 | `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
+| `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py`; `one_stage` takes an optional `inp` read in place of the registered input, so `communication/tlx.py` reduces the caller's tensor without a copy |
+| `communication/tlx_allreduce_ipc.py` | `kernels/allreduce/_ipc.py` | `cd4203881` | none |
+| `attention/tlx_paged_attn_decode.py` | `kernels/paged_attn/gfx950_decode.py` | `6f4f919e0` | none |
+| `communication/tlx_collectives_all_reduce.py` | `kernels/collectives/all_reduce/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `HipIpcWorkspace`, `_check`, `_hip` from `communication/tlx_collectives_hip_ipc.py` |
+| `communication/tlx_collectives_all_gather.py` | `kernels/collectives/all_gather/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `pull` from `communication/tlx_collectives_pull.py` |
+| `communication/tlx_collectives_all_to_all.py` | `kernels/collectives/all_to_all/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `pull` from `communication/tlx_collectives_pull.py` |
+| `communication/tlx_collectives_reduce_scatter.py` | `kernels/collectives/reduce_scatter/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | its `all_reduce` helpers from `communication/tlx_collectives_all_reduce.py` |
+| `communication/tlx_collectives_pull.py` | `kernels/collectives/_pull.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | its `all_reduce` helpers from `communication/tlx_collectives_all_reduce.py` |
+| `communication/tlx_collectives_hip_ipc.py` | `kernels/collectives/_hip_ipc.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | none |
 
 `InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
 `_catalog.py`, whose op table SGLang does not use. Upstream's

@@ -1158,6 +1158,25 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
+    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
+    # Falls back to Triton without TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
+    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
+    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
+    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
+    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
+    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
+    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
+    # vendored tlx.ops collectives (kernels/ops/communication/tlx_collectives_*) instead of RCCL / aiter. Their symmetric
+    # workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that allocated): 160 fits the reduce-scatter
+    # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled reads are link-bound from about 8 MB per
+    # rank, where RCCL's all-gather is faster.
+    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
@@ -2694,6 +2713,13 @@ class Envs:
     # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
+    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
+    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
+    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
+    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
+    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
@@ -2717,6 +2743,10 @@ class Envs:
     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
     # one kernel merges them into the global top-k with the unary-logit transform.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
+    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
+    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
+    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
+    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
