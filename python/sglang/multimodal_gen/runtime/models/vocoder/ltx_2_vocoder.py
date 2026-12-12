@@ -712,11 +712,15 @@ class LTX2Vocoder(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             # Since float32 is not in the list, the code hits the "target dtype is not supported. Disabling autocast." branch, warns, and turns autocast off.
             # https://github.com/pytorch/pytorch/blob/d7245544ad8fe2816425bfac5d2312b6f6f37386/torch/amp/autocast_mode.py#L297-L305
             # https://github.com/pytorch/pytorch/blob/d7245544ad8fe2816425bfac5d2312b6f6f37386/torch/amp/autocast_mode.py#L248
+            # XPU autocast has the same limitation ("XPU Autocast only supports
+            # dtypes of torch.bfloat16, torch.float16"): it disables itself and the
+            # bf16 vocoder then gets fp32 input ("Input type (float) and bias type
+            # (c10::BFloat16) should be the same"), so treat it like CPU.
             autocast_ctx = (
                 torch.autocast(
                     device_type=hidden_states.device.type, dtype=torch.float32
                 )
-                if hidden_states.device.type != "cpu"
+                if hidden_states.device.type not in ("cpu", "xpu")
                 else temporary_module_fp32_dtype(self)
             )
             with autocast_ctx:

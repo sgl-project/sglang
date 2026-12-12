@@ -26,6 +26,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import Backend
+    from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
@@ -566,6 +567,35 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
+def _infer_diffusers_task_type(
+    model_path: str, revision: str | None = None
+) -> Optional["ModelTaskType"]:
+    """Infer the task type of an unregistered diffusers pipeline from the
+    ``_class_name`` in its model_index.json (e.g. ``CogVideoXPipeline`` -> T2V).
+
+    Without this every model with no native sglang config was served as T2I,
+    so /v1/videos rejected it ("This pipeline does not support VIDEO output;
+    supported task types: ['T2I']") even though DiffusersPipeline detects and
+    returns video frames at runtime. Uses the same indicators as
+    DiffusersPipeline._detect_pipeline_type.
+    """
+    from sglang.multimodal_gen.configs.task_type import ModelTaskType
+
+    try:
+        model_index = maybe_download_model_index(model_path, revision=revision)
+        class_name = str(model_index.get("_class_name", ""))
+    except Exception:
+        return None
+    name = class_name.lower()
+    if "imagetovideo" in name or "i2v" in name:
+        return ModelTaskType.I2V
+    if any(ind in name for ind in ("video", "animat", "cogvideo", "wan", "hunyuan")):
+        return ModelTaskType.T2V
+    if "img2img" in name or "imagetoimage" in name:
+        return ModelTaskType.I2I
+    return None
+
+
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
@@ -598,6 +628,18 @@ def _get_diffusers_model_info(
     # class is pickle-safe for multiprocessing spawn (fixes #21453).
     if model_path is not None:
         config_info = _get_config_info(model_path, model_id=model_id, revision=revision)
+        if config_info is None:
+            inferred_task_type = _infer_diffusers_task_type(
+                model_path, revision=revision
+            )
+            if inferred_task_type is not None:
+                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                    inferred_task_type, DiffusersGenericPipelineConfig
+                )
+                logger.info(
+                    "Inferred task_type=%s for diffusers backend from model_index.json",
+                    inferred_task_type.name,
+                )
         if config_info is not None:
             sampling_param_cls = config_info.sampling_param_cls
             native_task_type = config_info.pipeline_config_cls.task_type

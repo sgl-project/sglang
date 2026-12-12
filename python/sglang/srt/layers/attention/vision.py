@@ -1117,6 +1117,9 @@ class VisionIntelXPUAttention(nn.Module):
         return output
 
 
+# Head dims supported by sgl-kernel-xpu flash_attn_varlen_func (non-paged prefill).
+_XPU_VISION_ATTN_HEAD_DIMS = frozenset({64, 72, 80, 96, 128, 192, 256, 512})
+
 QKV_BACKEND_IMPL = {
     "triton_attn": VisionTritonAttention,
     "sdpa": VisionSdpaAttention,
@@ -1268,7 +1271,9 @@ class VisionAttention(nn.Module):
             backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
         else:
             _passed_backend = qkv_backend
-            qkv_backend = self._determine_attention_backend(_passed_backend)
+            qkv_backend = self._determine_attention_backend(
+                _passed_backend, head_size=self.head_size
+            )
             if _passed_backend is None and get_mm().mm_attention_backend is None:
                 print_info_once(
                     f"Multimodal attention backend not set. Use {qkv_backend}."
@@ -1423,7 +1428,9 @@ class VisionAttention(nn.Module):
         )
         return q_norm, k_norm
 
-    def _determine_attention_backend(self, passed_backend: Optional[str]) -> str:
+    def _determine_attention_backend(
+        self, passed_backend: Optional[str], head_size: Optional[int] = None
+    ) -> str:
         """Decide the multimodal attention backend string.
 
         Priority: server args override > constructor arg > platform default.
@@ -1470,7 +1477,12 @@ class VisionAttention(nn.Module):
         elif _is_cpu and _is_cpu_amx_available:
             backend = "amx_attn"
         elif _is_xpu:
-            backend = "xpu_attn"
+            # The sgl-kernel-xpu non-paged prefill kernel only covers a fixed set
+            # of head dims; others (e.g. Llama-4 vision, head_dim 88) need SDPA.
+            if head_size is None or head_size in _XPU_VISION_ATTN_HEAD_DIMS:
+                backend = "xpu_attn"
+            else:
+                backend = "sdpa"
         else:
             backend = "sdpa"
         if backend == "fa3" and get_platform().is_blackwell:
