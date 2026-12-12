@@ -486,6 +486,34 @@ def test_http_accepts_max_frame_interpolation_exp(http_client):
 
 
 @pytest.mark.parametrize("multipart", [False, True])
+def test_video_transports_forward_profiling_options(
+    http_client, monkeypatch, multipart
+):
+    """multipart form fields used to be dropped when building the request, so
+    profile=true silently produced no trace while the JSON path worked."""
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+    client, admitted, _ = http_client
+    payload = {
+        "prompt": "video",
+        "size": "64x64",
+        "profile": True,
+        "num_profiled_timesteps": 3,
+        "profile_all_stages": True,
+    }
+    if multipart:
+        form = {k: str(v).lower() for k, v in payload.items()}
+        response = client.post(
+            "/v1/videos", files={k: (None, v) for k, v in form.items()}
+        )
+    else:
+        response = client.post("/v1/videos", json=payload)
+    assert response.status_code == 200, response.text
+    assert admitted[-1].profile is True
+    assert admitted[-1].num_profiled_timesteps == 3
+    assert admitted[-1].profile_all_stages is True
+
+
+@pytest.mark.parametrize("multipart", [False, True])
 def test_unconditioned_request_on_image_conditioned_default(http_client, multipart):
     client, admitted, config = http_client
     config.task_type = Task.I2V

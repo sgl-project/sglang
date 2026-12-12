@@ -497,6 +497,9 @@ async def create_video(
     x264_preset: Optional[str] = Form(None),
     output_path: Optional[str] = Form(None),
     perf_dump_path: Optional[str] = Form(None),
+    profile: Optional[bool] = Form(None),
+    num_profiled_timesteps: Optional[int] = Form(None),
+    profile_all_stages: Optional[bool] = Form(None),
     extra_params: Optional[str] = Form(None),
     extra_body: Optional[str] = Form(None),
 ):
@@ -692,6 +695,13 @@ async def create_video(
                     output_quality=form_value("output_quality", output_quality),
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
+                    profile=form_value("profile", profile),
+                    num_profiled_timesteps=form_value(
+                        "num_profiled_timesteps", num_profiled_timesteps
+                    ),
+                    profile_all_stages=form_value(
+                        "profile_all_stages", profile_all_stages
+                    ),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
                     lora=form_value("lora", None),
                     **extra_request_fields,
