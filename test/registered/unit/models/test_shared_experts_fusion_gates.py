@@ -260,6 +260,24 @@ class TestGlm5NextGate(_FusionGateCase):
         )
         return quant
 
+    def test_hip_fusion_is_validated_at_tp2_tp4_and_tp8(self):
+        """On gfx950 the gate admits TP2, TP4 and TP8 for block-FP8 and Quark
+        MXFP4 experts alike, and refuses other TP sizes."""
+        formats = {
+            "block-fp8": (self._config(), self._fp8()),
+            "quark-mxfp4": (self._config(num_hidden_layers=45), self._quark()),
+        }
+        for name, (config, quant) in formats.items():
+            for tp_size in (1, 2, 4, 8, 16):
+                with self.subTest(format=name, tp_size=tp_size):
+                    reason = self._reason_on_gfx950(
+                        tp_size=tp_size, config=config, quant=quant
+                    )
+                    if tp_size in (2, 4, 8):
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn("TP2, TP4 and TP8", reason)
+
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
         tensors; all three projections must reach the appended physical slot."""
