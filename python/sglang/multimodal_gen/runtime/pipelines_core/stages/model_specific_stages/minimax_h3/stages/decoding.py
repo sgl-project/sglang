@@ -9,9 +9,7 @@ from contextlib import contextmanager, nullcontext
 import torch
 
 from sglang.multimodal_gen import envs as diffusion_envs
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    quality_allows,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_group_coordinator,
@@ -381,6 +379,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
         audio_latent: torch.Tensor,
         server_args: ServerArgs,
     ) -> dict:
+        quality = getattr(self, "_audio_decode_quality", "exact")
         with self.use_declared_component(
             component_name="audio_vae",
             module=self.audio_vae,
@@ -389,10 +388,17 @@ class MiniMaxH3DecodingStage(DecodingStage):
             self.audio_vae = audio_vae
             if audio_vae.training:
                 audio_vae.eval()
-            return self._run_audio_vae(audio_vae, audio_latent, server_args)
+            return self._run_audio_vae(
+                audio_vae, audio_latent, server_args, quality=quality
+            )
 
     def _run_audio_vae(
-        self, audio_vae, audio_latent: torch.Tensor, server_args: ServerArgs
+        self,
+        audio_vae,
+        audio_latent: torch.Tensor,
+        server_args: ServerArgs,
+        *,
+        quality: str = "exact",
     ) -> dict:
         audio_arch_config = server_args.pipeline_config.audio_vae_config.arch_config
         audio_decode_latent = _reverse_normalize_latents(
@@ -416,7 +422,11 @@ class MiniMaxH3DecodingStage(DecodingStage):
             if audio_latent.is_cuda
             else nullcontext()
         )
-        with _deterministic_audio_decode_context(), autocast_context:
+        with (
+            _deterministic_audio_decode_context(),
+            autocast_context,
+            use_vae_fast_path(audio_vae, quality_allows(quality, "lossless")),
+        ):
             audio_decode = self._get_vae_decode_fn(
                 audio_vae,
                 server_args,
@@ -515,6 +525,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
         audio_latent.record_stream(stream)
         device = torch.cuda.current_device()
         inference = torch.is_inference_mode_enabled()
+        quality = getattr(self, "_audio_decode_quality", "exact")
 
         def run():
             with (
@@ -523,7 +534,9 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 torch.inference_mode(inference),
                 torch.no_grad(),
             ):
-                payload = self._run_audio_vae(audio_vae, audio_latent, server_args)
+                payload = self._run_audio_vae(
+                    audio_vae, audio_latent, server_args, quality=quality
+                )
                 waveform = finish(payload["waveform"], payload["sample_rate"])
                 return payload, waveform, waveform[0].cpu()
 
@@ -688,16 +701,23 @@ class MiniMaxH3DecodingStage(DecodingStage):
         # receives it after the video decode.
         overlap_audio = self._overlaps_audio_decode(server_args)
         owner_audio, owner_exception, audio_job = None, None, None
-        if overlap_audio:
-            audio_job = self._start_owner_audio(
-                audio_latent,
-                server_args,
-                finish_audio,
-            )
-        else:
-            owner_audio, owner_exception = self._decode_owner_audio(
-                audio_latent, server_args
-            )
+        self._audio_decode_quality = (
+            getattr(getattr(batch, "sampling_params", None), "quality", "exact")
+            or "exact"
+        )
+        try:
+            if overlap_audio:
+                audio_job = self._start_owner_audio(
+                    audio_latent,
+                    server_args,
+                    finish_audio,
+                )
+            else:
+                owner_audio, owner_exception = self._decode_owner_audio(
+                    audio_latent, server_args
+                )
+        finally:
+            self._audio_decode_quality = "exact"
         output_audio_waveform = None
         streamed_output_path = None
         encoder_audio = None
