@@ -145,6 +145,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
     join_in_graph_metadata_prep,
 )
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -2277,6 +2280,8 @@ class DeepseekV4AttnBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         tail_core = tail_metadata.core_attn_metadata
         self.forward_metadata = tail_metadata
         if self.token_to_kv_pool.request_window is not None:
