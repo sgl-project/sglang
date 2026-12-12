@@ -129,6 +129,10 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
     trtllm_padded_heads,
 )
+from sglang.srt.layers.attention.verify_mask import (
+    VerifyMask,
+    maybe_create_verify_mask,
+)
 from sglang.srt.layers.communication.shard_q_exchange import get_shard_q_exchange
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import (
@@ -946,6 +950,9 @@ class DeepseekSparseAttnBackend(
         # the model runner knows which owned route the model takes.
         self.dcp_gathered_prefill_crossover = 0.0
         self.max_kv_len = self.req_to_token_pool.row_width
+        self.is_draft_runner = model_runner.is_draft_worker
+        self.skip_prefill = skip_prefill
+        self._verify_mask: Optional[VerifyMask] = self._unread_verify_mask(max_bs=0)
         # Translates the ids `req_to_token` holds into the physical ids the
         # page tables carry (`_read_v2p`); identity on a static pool.
         self.runner_ids = model_runner.runner_ids
@@ -2368,10 +2375,26 @@ class DeepseekSparseAttnBackend(
             ),
             "page_table": page_table,
         }
+        self._verify_mask = self._unread_verify_mask(max_bs=max_bs)
 
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+
+    def _unread_verify_mask(self, max_bs: int) -> Optional[VerifyMask]:
+        return maybe_create_verify_mask(
+            max_bs=max_bs,
+            num_draft_tokens=max_speculative_num_draft_tokens(),
+            max_kv_len=self.max_kv_len,
+            device=self.device,
+            is_draft_runner=self.is_draft_runner,
+            skip_prefill=self.skip_prefill,
+            is_read=False,
+        )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
