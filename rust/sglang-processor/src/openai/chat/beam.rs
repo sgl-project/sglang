@@ -41,47 +41,7 @@ pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice
     }
 }
 
-pub(super) fn request_tools(
-    raw: &Map<String, Value>,
-    beam_choice: &BeamToolChoice,
-) -> Result<bool, Unsupported> {
-    if raw
-        .get("parallel_tool_calls")
-        .is_some_and(|p| !p.is_boolean())
-    {
-        return Err(Unsupported("tool_choice"));
-    }
-    let tools = match raw.get("tools") {
-        None | Some(Value::Null) => {
-            validate_tool_choice(beam_choice, None)?;
-            return Ok(false);
-        }
-        Some(Value::Array(tools)) => tools,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("defer_loading").is_none_or(Value::is_null)
-            && function
-                .get("strict")
-                .is_none_or(|s| s.is_boolean() || s.is_null())
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || function["parameters"].is_object());
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name.to_owned());
-    }
-    validate_tool_choice(beam_choice, Some(&names))?;
-    Ok(!tools.is_empty() && !matches!(beam_choice, BeamToolChoice::None))
-}
-
-fn validate_tool_choice(
+pub(super) fn validate_tool_choice(
     choice: &BeamToolChoice,
     tool_names: Option<&[String]>,
 ) -> Result<(), Unsupported> {

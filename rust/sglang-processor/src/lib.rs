@@ -24,6 +24,9 @@ mod parser;
 mod py;
 #[cfg(feature = "render")]
 mod render;
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+#[path = "render/models/schema_types.rs"]
+pub(crate) mod schema_types;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod think;
 #[cfg(feature = "tokenizer")]
@@ -31,10 +34,10 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
-#[cfg(any(feature = "parser", feature = "openai"))]
-pub use beam_format::apply_continuation_opener;
 #[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
 pub use beam_format::preserved_stop_token_ids;
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::{apply_continuation_opener, validate_beam_response_template};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -60,6 +63,8 @@ pub use render::{
     TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+pub use schema_types::{is_valid_tool_schema, prepare_tool_schema};
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::ReasoningOptions;
 #[cfg(feature = "tokenizer")]
