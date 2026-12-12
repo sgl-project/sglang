@@ -10,6 +10,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.utils.device import async_d2h
 
 logger = logging.getLogger(__name__)
 
@@ -212,8 +213,24 @@ class EagleDraftInput(SpecInput):
     # DP attention synchronizes the bit across ranks before the worker runs.
     cuda_graph_compatible: bool = True
 
+    # Prefill-only: pinned CPU mirror populated asynchronously on forward_stream
+    # so disagg prefill avoids blocking `.to("cpu")` in result processing.
+    disagg_cpu: Optional["EagleDraftInput"] = None
+
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_DRAFT)
+
+    def copy_disagg_to_cpu(self) -> None:
+        self.disagg_cpu = EagleDraftInput(
+            hidden_states=async_d2h(self.hidden_states),
+            topk_p=async_d2h(self.topk_p),
+            topk_index=async_d2h(self.topk_index),
+            dsa_topk_indices=(
+                async_d2h(self.dsa_topk_indices)
+                if self.dsa_topk_indices is not None
+                else None
+            ),
+        )
 
     def pad_batch(
         self,
