@@ -3412,6 +3412,28 @@ class Scheduler(
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
         )
+        tp_worker = getattr(self, "tp_worker", None)
+        attn_backend = (
+            tp_worker.model_runner.attn_backend if tp_worker is not None else None
+        )
+        self.fused_accept_backend = (
+            attn_backend if getattr(attn_backend, "uses_fused_accept", False) else None
+        )
+        if (
+            self.fused_accept_backend is not None
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            self.request_retirer.before_retract_backup = (
+                self._flush_before_retract_backup
+            )
+
+    def _flush_before_retract_backup(self, req: Req) -> None:
+        if req.kv.req_pool_idx is None or not req.kv.holds_mamba:
+            return
+        row = torch.tensor([req.kv.req_pool_idx], dtype=torch.int64, device=self.device)
+        if get_schedule().runs_ahead_of_forwards:
+            self.device_module.current_stream().wait_stream(self.forward_stream)
+        self.fused_accept_backend.flush_fused_accept_requests(row)
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
@@ -5967,6 +5989,13 @@ class Scheduler(
         if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            if self.request_retirer.before_retract_backup is not None and any(
+                req.inflight_steps > 0 for req in batch.reqs
+            ):
+                # Settle in-flight verify results on CPU before flushing and
+                # backing up recurrent state so KV length matches GPU state.
+                batch.batch_is_full = False
+                return None
             if self.decode_offload_manager is not None:
                 # Pending offload copies may still read the device KV that retraction frees.
                 self.decode_offload_manager.drain_before_retraction()

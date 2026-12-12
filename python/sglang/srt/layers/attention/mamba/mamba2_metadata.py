@@ -116,6 +116,8 @@ class ForwardMetadata:
     # KDA FlashInfer verify without fused accept: the [N, T] flat scratch
     # slots, built once per forward.
     verify_state_indices: Optional[torch.Tensor] = None
+    # KDA Triton fused-accept verify: (flat_init_indices, write_rows) built once per forward.
+    fused_accept_triton_indices: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # GDN FlashInfer verify on request-unit scratch: every layer's committed and
     # scratch slots in the arena view, built once per forward.
     arena_verify_indices: Optional["ArenaVerifyIndices"] = None

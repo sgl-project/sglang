@@ -207,6 +207,211 @@ class TestFusedAcceptGraphRows(CustomTestCase):
         expected = r.rows[:_REQUESTS, None].to(torch.int32) * steps + step
         self.assertTrue(torch.equal(captured[:_REQUESTS], expected))
 
+    def test_triton_indices_padding_and_graph_rebuild(self):
+        state_pool = _static_pool().mamba_pool
+        r = _FusedAcceptRound(state_pool, torch.tensor([13, 14, 15]), _REQUESTS)
+        r.kda.accept_count[r.rows[:_REQUESTS]] = torch.tensor(
+            [0, 2, 1], dtype=torch.int32
+        )
+        static_rows = torch.zeros(len(r.rows), dtype=torch.int64)
+        static_slots = torch.tensor([13, -1, 15, 0], dtype=torch.int64)
+        r.kda.forward_metadata = ForwardMetadata(
+            query_start_loc=r.query_start_loc,
+            mamba_cache_indices=static_slots,
+            request_rows=static_rows,
+        )
+
+        def build():
+            r.kda.init_forward_metadata_in_graph(None)
+            return r.kda._fused_accept_triton_indices(
+                cache_indices=static_slots,
+                query_start_loc=r.query_start_loc,
+                intermediate_state_cache=r.layer(0).intermediate_ssm,
+            )
+
+        w_init, w_write = build()
+        self.assertTrue((w_init < 0).all() and (w_write < 0).all())
+        static_rows.copy_(r.rows)
+        init, write = build()
+        steps = r.layer(0).intermediate_ssm.shape[1]
+        # Row 0 (idx 3) and slot -1 (idx 1) must both map to -1.
+        self.assertEqual(write.tolist(), [1, -1, 3, -1])
+        self.assertEqual(init.tolist(), [1 * steps + 0, -1, 3 * steps + 1, -1])
+
+
+class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
+    def test_pd_stage_and_retraction_flush_with_translation(self):
+        pool = _static_pool()
+        state_pool = pool.mamba_pool
+        kda = object.__new__(KDAAttnBackend)
+        kda.state_pool = state_pool
+        kda.req_to_token_pool = pool
+        kda.accept_count = torch.full(
+            (pool.req_to_token.shape[0],), 2, dtype=torch.int32
+        )
+        # Non-identity virtual-to-physical mapping (virtual v -> physical v + 5).
+        kda._translate_mamba_indices = lambda idx: torch.where(idx >= 0, idx + 5, idx)
+        rows = torch.tensor([1, 2], dtype=torch.int64)
+        pool.req_index_to_mamba_index_mapping[rows] = torch.tensor(
+            [2, 4], dtype=torch.int32
+        )
+        spec = state_pool.get_speculative_mamba2_params_all_layers()
+        spec.temporal.zero_()
+        spec.intermediate_ssm.fill_(-99.0)
+        for layer_idx in range(spec.temporal.shape[0]):
+            spec.temporal[layer_idx, 7] = float(10 + layer_idx)
+            spec.temporal[layer_idx, 9] = float(20 + layer_idx)
+
+        kda.stage_fused_accept_requests(rows)
+        self.assertEqual(kda.accept_count[rows].tolist(), [0, 0])
+        self.assertEqual(int(kda.accept_count[3]), 2)  # unrelated row untouched
+        for layer_idx in range(spec.temporal.shape[0]):
+            self.assertTrue(
+                torch.all(
+                    spec.intermediate_ssm[layer_idx, 1, 0] == float(10 + layer_idx)
+                )
+            )
+            self.assertTrue(
+                torch.all(
+                    spec.intermediate_ssm[layer_idx, 2, 0] == float(20 + layer_idx)
+                )
+            )
+            self.assertTrue(torch.all(spec.intermediate_ssm[layer_idx, 3, 0] == -99.0))
+
+        # Simulate decode progress in intermediate_ssm (step 2 for row 1, step 1 for row 2)
+        # while temporal stays stale; retraction flush must materialize accepted step.
+        kda.accept_count[rows] = torch.tensor([2, 1], dtype=torch.int32)
+        for layer_idx in range(spec.temporal.shape[0]):
+            spec.intermediate_ssm[layer_idx, 1, 2] = float(110 + layer_idx)
+            spec.intermediate_ssm[layer_idx, 2, 1] = float(220 + layer_idx)
+        kda.flush_fused_accept_requests(rows[:1])
+        for layer_idx in range(spec.temporal.shape[0]):
+            self.assertTrue(
+                torch.all(spec.temporal[layer_idx, 7] == float(110 + layer_idx))
+            )
+            self.assertTrue(
+                torch.all(spec.temporal[layer_idx, 9] == float(20 + layer_idx))
+            )
+
+    def test_capability_matrix_and_scratch_capacity(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+
+        kda_mod = "sglang.srt.layers.attention.linear.kda_backend"
+
+        def check(backend, **overrides):
+            spec = SimpleNamespace(
+                speculative_algorithm=overrides.get("spec_alg", "NEXTN"),
+                speculative_eagle_topk=overrides.get("topk", 1),
+                speculative_adaptive=overrides.get("adaptive", False),
+            )
+            mem = SimpleNamespace(disable_radix_cache=overrides.get("no_radix", True))
+            exc = SimpleNamespace(
+                mamba=SimpleNamespace(
+                    enable_linear_replayssm_spec=overrides.get("replayssm", False)
+                ),
+                kernel=SimpleNamespace(
+                    enable_nvidia_megakernel=overrides.get("megakernel", False)
+                ),
+            )
+            sched = SimpleNamespace(enable_mixed_chunk=overrides.get("mixed", False))
+            disagg = SimpleNamespace(
+                disaggregation_mode=overrides.get("mode", "decode"),
+                disaggregation_decode_enable_offload_kvcache=overrides.get(
+                    "offload", False
+                ),
+                enable_pd_role_switch=overrides.get("role_switch", False),
+            )
+            with (
+                patch(f"{kda_mod}.get_spec", return_value=spec),
+                patch(f"{kda_mod}.get_memory", return_value=mem),
+                patch(f"{kda_mod}.get_exec", return_value=exc),
+                patch(f"{kda_mod}.get_schedule", return_value=sched),
+                patch(f"{kda_mod}.get_disagg", return_value=disagg),
+            ):
+                return KDAAttnBackend._can_fuse_accept_state(backend)
+
+        triton = LinearAttnKernelBackend.TRITON
+        fi = LinearAttnKernelBackend.FLASHINFER
+        cases = [
+            (triton, {"mode": "null"}, True),
+            (triton, {"mode": "decode"}, True),
+            (fi, {"mode": "decode"}, True),
+            (triton, {"mode": "prefill"}, False),
+            (triton, {"mode": "decode", "offload": True}, False),
+            (triton, {"mode": "decode", "role_switch": True}, False),
+            (triton, {"topk": 2}, False),
+            (triton, {"adaptive": True}, False),
+            (fi, {"adaptive": True}, False),
+            (triton, {"no_radix": False}, False),
+            (triton, {"replayssm": True}, False),
+            (triton, {"megakernel": True}, False),
+            (triton, {"mixed": True}, False),
+            (triton, {"spec_alg": None}, False),
+        ]
+        for backend, overrides, expected in cases:
+            with self.subTest(backend=backend, overrides=overrides):
+                self.assertEqual(check(backend, **overrides), expected)
+
+        # Scratch capacity & non-speculative pool fallback.
+        from sglang.srt.mem_cache.memory_pool import MambaPool
+
+        pool = _static_pool()
+        kda = object.__new__(KDAAttnBackend)
+        kda.state_pool = pool.mamba_pool
+        kda.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.empty((_REQUESTS + 1, 1))
+        )
+        self.assertEqual(kda._fused_accept_row_capacity(), _REQUESTS + 1)
+
+        kda.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.empty((_REQUESTS + 5, 1))
+        )
+        with patch(
+            f"{kda_mod}.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="decode"),
+        ):
+            self.assertIsNone(kda._fused_accept_row_capacity())
+
+        kda.state_pool = SimpleNamespace(
+            verify_scratch_by_request_unit=False,
+            mamba_cache=MambaPool.State(conv=[], temporal=torch.empty(0)),
+        )
+        self.assertIsNone(kda._fused_accept_row_capacity())
+
+    def test_overlap_retraction_defers_while_verify_inflight(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.scheduler import Scheduler
+
+        req = SimpleNamespace(
+            inflight_steps=1,
+            beam_group=None,
+            next_output_finishes_by_length=lambda: False,
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            batch_is_full=True,
+            batch_size=lambda: len(batch.reqs),
+            filter_batch=lambda reqs_to_exclude=None: None,
+            is_empty=lambda: len(batch.reqs) == 0,
+            check_decode_mem=lambda: False,
+        )
+        sched = object.__new__(Scheduler)
+        sched.enable_skip_finishing_decode = False
+        sched.uocr_runtime = None
+        sched.decode_offload_manager = None
+        sched.forward_ct = 1
+        sched.request_retirer = SimpleNamespace(
+            before_retract_backup=lambda r: None,
+        )
+        with patch("sglang.srt.managers.scheduler.retract_decode") as retract_mock:
+            out = sched.update_running_batch(batch)
+        self.assertIsNone(out)
+        self.assertFalse(batch.batch_is_full)
+        retract_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4369,6 +4369,21 @@ class SchedulerDisaggregationDecodeMixin:
                             lifecycle.admit(row_ids)
                     else:
                         lifecycle.admit(row_ids)
+                fused_accept_backend = getattr(self, "fused_accept_backend", None)
+                if fused_accept_backend is not None:
+                    if get_schedule().runs_ahead_of_forwards:
+                        self.forward_stream.wait_stream(self.schedule_stream)
+                        with self.forward_stream_ctx:
+                            fused_accept_backend.stage_fused_accept_requests(
+                                new_prebuilt_batch.req_pool_indices
+                            )
+                        new_prebuilt_batch.req_pool_indices.record_stream(
+                            self.forward_stream
+                        )
+                    else:
+                        fused_accept_backend.stage_fused_accept_requests(
+                            new_prebuilt_batch.req_pool_indices
+                        )
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:
@@ -4380,8 +4395,12 @@ class SchedulerDisaggregationDecodeMixin:
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+            decode_batch = self.update_running_batch(running_batch)
+            ret = (
+                decode_batch
+                if decode_batch is not None and not decode_batch.is_empty()
+                else None
+            )
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:

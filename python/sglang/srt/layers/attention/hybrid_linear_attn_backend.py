@@ -1942,6 +1942,16 @@ class HybridLinearAttnBackend(AttentionBackend):
     ) -> ForwardStateSlots:
         return self.linear_attn_backend.forward_state_slots(num_requests, track_ids)
 
+    @property
+    def uses_fused_accept(self) -> bool:
+        return self.linear_attn_backend.accept_count is not None
+
+    def stage_fused_accept_requests(self, req_pool_indices: torch.Tensor) -> None:
+        self.linear_attn_backend.stage_fused_accept_requests(req_pool_indices)
+
+    def flush_fused_accept_requests(self, req_pool_indices: torch.Tensor) -> None:
+        self.linear_attn_backend.flush_fused_accept_requests(req_pool_indices)
+
     def update_mamba_state_after_mtp_verify(
         self,
         last_correct_step_indices: torch.Tensor,
@@ -2072,10 +2082,11 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
-        # KDA fused-accept: the next verify seeds itself in-kernel from the
-        # accepted checkpoint step (recurrent_kda's num_accepted_tokens), so the
-        # SSM state never round-trips through `temporal` and only the conv
-        # windows still need the accept rollback. Recording this round's
+        # KDA fused-accept: the next verify seeds itself directly from the
+        # accepted checkpoint step in `intermediate_ssm` (flashinfer
+        # recurrent_kda's num_accepted_tokens or triton's flat zero-copy view),
+        # so the SSM state never round-trips through `temporal` and only the
+        # conv windows still need the accept rollback. Recording this round's
         # accepted-draft count is what selects that seed next round; chain
         # layout only (see above), so the count is last_correct_step_indices.
         # It exists only where KDAAttnBackend found the contract satisfied,
@@ -2191,7 +2202,7 @@ class HybridLinearAttnBackend(AttentionBackend):
     ):
         if dst is None or src is None or step_indices_raw.numel() == 0:
             return
-        if dst.is_cuda and src.is_cuda:
+        if (dst.is_cuda or dst.is_xpu) and (src.is_cuda or src.is_xpu):
             fused_mamba_state_scatter_with_mask(
                 dst,
                 src,

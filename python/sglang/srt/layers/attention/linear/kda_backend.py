@@ -17,7 +17,10 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+    MambaAttnBackendBase,
+)
 from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillGraphMetadata,
     KDAPrefillTrackRows,
@@ -62,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_platform,
+    get_schedule,
     get_spec,
     mamba_cache_chunk_size,
 )
@@ -660,53 +664,114 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 model_runner.device,
             )
         )
-        # Fused-accept spec path (flashinfer recurrent_kda): the next verify
-        # seeds itself in-kernel from the accepted checkpoint slot
-        # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
+        # Fused-accept spec path (flashinfer recurrent_kda / triton chain verify):
+        # the next verify seeds itself from the accepted checkpoint slot in
+        # `intermediate_ssm`, so the per-round SSM commit scatter is skipped.
         # accept_count holds last round's zero-based accepted-draft count, keyed
         # as the scratch is: by request unit where the pool keeps verify scratch
-        # in request entries, by request-table row otherwise. Extend stages
-        # fresh requests with 0 (read step 0). Its presence is the signal that
-        # switches the post-verify commit to conv-only.
-        if self._can_fuse_accept_state(verify_backend):
-            if self.state_pool.verify_scratch_by_request_unit:
-                self.accept_count = self.state_pool.accept_count
-                assert self.accept_count is not None
-            else:
-                self.accept_count = torch.zeros(
-                    self.req_to_token_pool.size + 1,
-                    dtype=torch.int32,
-                    device=model_runner.device,
+        # in request entries, by request-table row otherwise. Extend / PD
+        # admission stages fresh requests with 0 (read step 0). Its presence is
+        # the signal that switches the post-verify commit to conv-only.
+        if (
+            type(self) is KDAAttnBackend
+            and self._can_fuse_accept_state(verify_backend)
+            and not self.is_draft_worker
+            and not (
+                verify_backend.is_triton()
+                and (
+                    self._hip_chain_verify_fn is not None
+                    or self._fused_chain_verify_fn is not None
                 )
+            )
+        ):
+            if (
+                self.state_pool is not None
+                and self.state_pool.verify_scratch_by_request_unit
+            ):
+                if (
+                    verify_backend.is_flashinfer()
+                    and get_disagg().disaggregation_mode == "null"
+                ):
+                    self.accept_count = self.state_pool.accept_count
+                    assert self.accept_count is not None
+            else:
+                req_row_cap = self._fused_accept_row_capacity()
+                if req_row_cap is not None:
+                    self.accept_count = torch.zeros(
+                        req_row_cap,
+                        dtype=torch.int32,
+                        device=model_runner.device,
+                    )
+
+    def _fused_accept_row_capacity(self) -> Optional[int]:
+        """Return the request-table row capacity when the allocated speculative
+        SSM scratch can back fused-accept request-row addressing and zero-copy
+        flat views, or None to fall back to the ordinary commit scatter."""
+        if (
+            self.state_pool is None
+            or self.state_pool.verify_scratch_by_request_unit
+            or not isinstance(self.state_pool.mamba_cache, MambaPool.SpeculativeState)
+        ):
+            return None
+        spec = self.state_pool.get_speculative_mamba2_params_all_layers()
+        ssm = spec.intermediate_ssm
+        if (
+            ssm is None
+            or ssm.ndim != 6
+            or ssm.shape[0] == 0
+            or ssm.shape[2] == 0
+            or ssm.dtype != spec.temporal.dtype
+            or not ssm[0].is_contiguous()
+        ):
+            return None
+        req_row_cap = self.req_to_token_pool.req_to_token.shape[0]
+        if ssm.shape[1] < req_row_cap:
+            if get_disagg().disaggregation_mode == "decode":
+                rank0_log(
+                    "KDA fused-accept disabled on PD decode: verify scratch rows "
+                    f"({ssm.shape[1]}) < request table rows ({req_row_cap})."
+                )
+            return None
+        return req_row_cap
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
         """Whether the verify kernel can seed itself from the accepted checkpoint.
 
-        The seed comes from recurrent_kda's ``num_accepted_tokens``, which makes
-        the previous round's accepted state addressable in-kernel so the SSM
-        state never has to round-trip through the committed pool (`temporal`).
-        Hence the keying on the verify backend -- the one that selects the
-        target_verify kernel -- and not on decode, which is set separately.
-
-        `temporal` then goes stale between verifies, which is what the remaining
-        conditions rule out: each is a reader of the committed state that the
-        skipped scatter would starve. Falling short of the contract falls back to
-        the commit scatter rather than raising -- this is a capability, not a
-        mode. Every condition reads its namespace bag rather than the record:
-        these are fields resolution decides, so the record would answer with
-        what the operator typed instead of what was decided.
+        Between initial prefill / PD decode admission and request retirement,
+        every target op that consumes committed SSM state must either read the
+        accepted scratch checkpoint or materialize it first. `temporal` goes
+        stale between verifies, so every condition below rules out readers or
+        state-ownership paths incompatible with that contract. Falling short
+        falls back to the ordinary commit scatter rather than raising.
         """
-        if not verify_backend.is_flashinfer():
-            return False  # only recurrent_kda takes num_accepted_tokens
-        if get_spec().speculative_algorithm is None:
+        if not (verify_backend.is_flashinfer() or verify_backend.is_triton()):
+            return False  # only flashinfer/triton verify support fused-accept
+        spec = get_spec()
+        if spec.speculative_algorithm is None:
             return False  # no verify round, and no intermediate scratch
+        if spec.speculative_eagle_topk not in (None, 1):
+            return False  # chain layout only
+        if spec.speculative_adaptive:
+            return False  # adaptive tiers swap backends & checkpoint widths
         if not get_memory().disable_radix_cache:
             return False  # mamba radix tracking snapshots `temporal`
         if get_exec().mamba.enable_linear_replayssm_spec:
             return False  # the ring already owns the verify-round commitment
-        if get_disagg().disaggregation_mode != "null":
-            return False  # the PD hand-off transfers `temporal`
+        if get_exec().kernel.enable_nvidia_megakernel:
+            return False  # megakernel hybrid verify rejects fused-accept
+        if get_schedule().enable_mixed_chunk:
+            return False  # mixed chunk extend reads `temporal` for running reqs
+        disagg = get_disagg()
+        if disagg.enable_pd_role_switch:
+            return False  # decode-to-prefill role switch may transfer `temporal`
+        if disagg.disaggregation_mode not in ("null", "decode"):
+            return False  # prefill must populate `temporal` for PD hand-off
+        if (
+            disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_decode_enable_offload_kvcache
+        ):
+            return False  # decode KV offload reads `temporal`
         return True
 
     def _fused_accept_indices(
@@ -742,6 +807,78 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    def _fused_accept_triton_indices(
+        self,
+        *,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_state_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Request-row-indexed flat initial-state and write-row indices for Triton
+        fused-accept verify, hoisted onto shared forward metadata (built at layer 0)."""
+        metadata = self.forward_metadata
+        if metadata.fused_accept_triton_indices is None:
+            batch_size = query_start_loc.shape[0] - 1
+            assert metadata.request_rows is not None, "fused-accept needs request rows"
+            request_rows = metadata.request_rows[:batch_size]
+            slots = cache_indices[:batch_size]
+            scratch_steps = intermediate_state_cache.shape[1]
+            valid = (request_rows > 0) & (slots >= 0)
+            write_rows = torch.where(valid, request_rows.to(torch.int32), -1)
+            step = self.accept_count.index_select(
+                0, write_rows.clamp_min(0).to(torch.int64)
+            ).clamp_(0, scratch_steps - 1)
+            init_indices = torch.where(valid, write_rows * scratch_steps + step, -1)
+            metadata.fused_accept_triton_indices = (
+                init_indices.contiguous(),
+                write_rows.contiguous(),
+            )
+        return metadata.fused_accept_triton_indices
+
+    def _transfer_fused_accept_states(
+        self, req_pool_indices: torch.Tensor, *, to_scratch: bool
+    ) -> None:
+        """Transfer SSM states between `temporal` and `intermediate_ssm` for PD
+        decode admission (`to_scratch=True`) or retraction backup (`to_scratch=False`)."""
+        if req_pool_indices.numel() == 0:
+            return
+        spec = self.state_pool.get_speculative_mamba2_params_all_layers()
+        rows = req_pool_indices.to(torch.int64)
+        slots = self._translate_mamba_indices(
+            self.req_to_token_pool.get_mamba_indices(rows)
+        ).to(torch.int64)
+        valid = (rows > 0) & (slots >= 0)
+        safe_rows = torch.where(valid, rows, 0)
+        if to_scratch:
+            steps = torch.where(valid, 0, -1).to(torch.int32)
+            HybridLinearAttnBackend._scatter_speculative_state_with_mask(
+                dst=spec.intermediate_ssm[:, :, 0],
+                src=spec.temporal.unsqueeze(2),
+                dst_indices_raw=rows.to(torch.int32),
+                step_indices_raw=steps,
+                src_indices_raw=slots.to(torch.int32),
+            )
+            self.accept_count.index_fill_(0, safe_rows, 0)
+        else:
+            scratch_steps = spec.intermediate_ssm.shape[2]
+            accepted_step = self.accept_count.index_select(0, safe_rows).clamp_(
+                0, scratch_steps - 1
+            )
+            steps = torch.where(valid, accepted_step, -1).to(torch.int32)
+            HybridLinearAttnBackend._scatter_speculative_state_with_mask(
+                dst=spec.temporal,
+                src=spec.intermediate_ssm,
+                dst_indices_raw=slots.to(torch.int32),
+                step_indices_raw=steps,
+                src_indices_raw=rows.to(torch.int32),
+            )
+
+    def stage_fused_accept_requests(self, req_pool_indices: torch.Tensor) -> None:
+        self._transfer_fused_accept_states(req_pool_indices, to_scratch=True)
+
+    def flush_fused_accept_requests(self, req_pool_indices: torch.Tensor) -> None:
+        self._transfer_fused_accept_states(req_pool_indices, to_scratch=False)
 
     @cached_property
     def _prefill_graph_min_engine_seqs(self):
@@ -799,6 +936,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         draft_token_num: int,
     ) -> dict:
         """The per-forward indices FlashInfer verify takes from the backend."""
+        if not isinstance(self.kernel_dispatcher.verify_kernel, FlashInferKDAKernel):
+            return {}
         if self.accept_count is not None:
             state_indices, num_accepted = self._fused_accept_indices(
                 cache_indices=cache_indices,
@@ -810,16 +949,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "fused_accept_state_indices": state_indices,
                 "fused_accept_num_accepted": num_accepted,
             }
-        if isinstance(self.kernel_dispatcher.verify_kernel, FlashInferKDAKernel):
-            return {
-                "verify_state_indices": self._verify_state_indices(
-                    scratch_rows=scratch_rows,
-                    query_start_loc=query_start_loc,
-                    intermediate_state_cache=intermediate_state_cache,
-                    draft_token_num=draft_token_num,
-                )
-            }
-        return {}
+        return {
+            "verify_state_indices": self._verify_state_indices(
+                scratch_rows=scratch_rows,
+                query_start_loc=query_start_loc,
+                intermediate_state_cache=intermediate_state_cache,
+                draft_token_num=draft_token_num,
+            )
+        }
 
     def _fused_accept_rows(self, metadata) -> torch.Tensor:
         """The scratch rows fused accept keys on: request units (padding at
@@ -843,6 +980,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices = None
             metadata.fused_accept_num_accepted = None
             metadata.verify_state_indices = None
+            metadata.fused_accept_triton_indices = None
 
     def _stage_fused_accept(
         self,
@@ -856,10 +994,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         scratch row and reset its accepted-draft count to 0, so the first
         verify reads step 0. Padded entries land on row 0, which no request
         holds."""
-        rows = torch.where(cache_indices >= 0, scratch_rows.to(torch.int64), 0)
-        slots = cache_indices.to(torch.int64)
+        valid = cache_indices >= 0
+        rows = torch.where(valid, scratch_rows.to(torch.int64), 0)
+        slots = torch.where(valid, cache_indices.to(torch.int64), 0)
         intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-        self.accept_count[rows] = 0
+        self.accept_count.index_fill_(0, rows, 0)
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -873,7 +1012,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 )
                 is not None
             )
-            # Fused-accept staging (flashinfer verify) writes per extend.
+            # Fused-accept staging writes per extend.
             and self.accept_count is None
         )
 
@@ -1778,6 +1917,34 @@ class KDAAttnBackend(MambaAttnBackendBase):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
 
+        verify_ssm_states = ssm_states
+        verify_cache_indices = cache_indices
+        verify_intermediate_indices = intermediate_state_indices
+        if (
+            self.accept_count is not None
+            and self.kernel_dispatcher.verify_backend.is_triton()
+        ):
+            assert retrieve_parent_token is None, (
+                "Triton KDA fused-accept requires chain verification (topk == 1)"
+            )
+            assert draft_token_num <= intermediate_state_cache.shape[1], (
+                f"draft_token_num ({draft_token_num}) exceeds scratch width "
+                f"({intermediate_state_cache.shape[1]})"
+            )
+            # The Triton verify kernel loads each request's initial state tile
+            # into registers before writing intermediate_state_cache, so a flat
+            # zero-copy view seeds the next round with no post-verify SSM scatter.
+            verify_ssm_states = intermediate_state_cache.view(
+                -1, *intermediate_state_cache.shape[2:]
+            )
+            verify_cache_indices, verify_intermediate_indices = (
+                self._fused_accept_triton_indices(
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_state_cache=intermediate_state_cache,
+                )
+            )
+
         core_attn_out = self.kernel_dispatcher.target_verify(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
@@ -1786,11 +1953,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             v=v,
             a=a,
             b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
+            ssm_states=verify_ssm_states,
+            cache_indices=verify_cache_indices,
             query_start_loc=query_start_loc,
             intermediate_states_buffer=intermediate_state_cache,
-            intermediate_state_indices=intermediate_state_indices,
+            intermediate_state_indices=verify_intermediate_indices,
             cache_steps=draft_token_num,
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=layer.lower_bound,
