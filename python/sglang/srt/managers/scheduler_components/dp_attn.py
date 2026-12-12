@@ -486,6 +486,8 @@ def _local_prefill_cuda_graph_vote(
         # decode->extend conversion eligibility; needs the captured-graph
         # prefill runner, not the eager fallback.
         and isinstance(prefill_graph_runner, PrefillCudaGraphRunner)
+        # Use the runner's cached phase-policy veto in the DP minimum vote.
+        and prefill_graph_runner.allow_decode_to_extend
         and spec_algorithm.is_none()
         and not local_batch.return_logprob
         # Grammar FSMs advance through the decode result path only.

@@ -2362,6 +2362,9 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # SM90 shifted Mega-mHC; CP prefill and decode/speculative verification.
+    SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL = EnvBool(False)
+    SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

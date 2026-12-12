@@ -647,8 +647,8 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            # The target's fused all-reduce + mHC post at each stage boundary; the
-            # draft's numerics only move acceptance, greedy verify decides outputs.
+            # CUDA draft stages share the target's shifted-pre boundary contract.
+            # FinalRead materializes the final FFN before the draft head collapse.
             boundary_mhc_fusions=True,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
@@ -719,7 +719,6 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
         )
 
 
