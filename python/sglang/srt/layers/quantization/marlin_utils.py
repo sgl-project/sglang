@@ -331,6 +331,16 @@ def check_moe_marlin_supports_layer(
     )
 
 
+def check_awq_moe_marlin_supports_layer(layer: FusedMoE, group_size: int) -> bool:
+    # Padding the intermediate size cannot align the down projection's output.
+    return layer.hidden_size % 128 == 0 and check_moe_marlin_supports_layer(
+        layer,
+        group_size,
+        allow_tile_padding=group_size > 0 and layer.moe_runner_config.is_gated,
+        auto_only=True,
+    )
+
+
 def marlin_make_workspace(
     device: torch.device, max_blocks_per_sm: int = 1
 ) -> torch.Tensor:

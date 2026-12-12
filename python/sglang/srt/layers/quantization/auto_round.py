@@ -446,8 +446,8 @@ class AutoRoundConfig(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.marlin_utils import (
+            check_awq_moe_marlin_supports_layer,
             check_marlin_supported,
-            check_moe_marlin_supports_layer,
         )
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
         from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -497,8 +497,8 @@ class AutoRoundConfig(QuantizationConfig):
             )
 
             if isinstance(layer, FusedMoE):
-                use_marlin = use_marlin and check_moe_marlin_supports_layer(
-                    layer, group_size, auto_only=True
+                use_marlin = use_marlin and check_awq_moe_marlin_supports_layer(
+                    layer, group_size
                 )
         else:
             use_marlin = False

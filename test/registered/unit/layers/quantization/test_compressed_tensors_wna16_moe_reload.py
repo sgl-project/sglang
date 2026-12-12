@@ -160,6 +160,23 @@ class TestWNA16MoEMarlinReload(CustomTestCase):
             return out
         return out[0] if isinstance(out, tuple) else out.hidden_states
 
+    def test_single_group_gate_up_scales(self):
+        from sglang.srt.layers.quantization.marlin_utils import marlin_permute_scales
+
+        with self._runtime():
+            layer = torch.nn.Module()
+            layer.moe_tp_size = 1
+            config = CompressedTensorsConfig.from_config(QUANT_CONFIG)
+            scheme = config.get_moe_scheme(
+                layer, layer_name="model.layers.0.mlp.experts"
+            )
+            scheme.create_weights(layer, 1, GROUP_SIZE, 256, torch.float16)
+            scales = torch.arange(512, dtype=torch.float16).reshape(1, 512)
+            layer.w13_weight_scale[0].copy_(scales)
+            scheme.process_weights_after_loading(layer)
+            expected = marlin_permute_scales(scales, GROUP_SIZE, 512, GROUP_SIZE)
+            torch.testing.assert_close(layer.w13_weight_scale[0], expected)
+
     def test_refit_reproduces_a_fresh_load(self):
         """Without restore the checkpoint shards do not fit the Marlin layout; without finalize the kernel reads raw shards."""
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
