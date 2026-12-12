@@ -17,6 +17,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     CompletionStreamResponse,
     ErrorResponse,
     SglExt,
+    SpecTokensDetails,
     convert_json_schema_to_str,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
@@ -59,6 +60,30 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
     def _request_id_prefix(self) -> str:
         return "cmpl-"
+
+    @staticmethod
+    def _expected_choice_count(
+        adapted_request: GenerateReqInput, request: CompletionRequest
+    ) -> int:
+        if getattr(adapted_request, "batch_size", None) is not None:
+            return adapted_request.batch_size * getattr(
+                adapted_request, "parallel_sample_num", 1
+            )
+        if adapted_request.text is not None:
+            num_prompts = (
+                len(adapted_request.text)
+                if isinstance(adapted_request.text, list)
+                else 1
+            )
+        elif (
+            isinstance(adapted_request.input_ids, list)
+            and adapted_request.input_ids
+            and isinstance(adapted_request.input_ids[0], list)
+        ):
+            num_prompts = len(adapted_request.input_ids)
+        else:
+            num_prompts = 1
+        return num_prompts * request.n
 
     def _validate_request(self, request: CompletionRequest) -> str | None:
         """Validate that the input is valid."""
@@ -247,6 +272,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         spec_tokens_details = {}
 
         stream_started = False
+        expected_choices = self._expected_choice_count(adapted_request, request)
         try:
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
@@ -273,9 +299,11 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     "cached_tokens_details", None
                 )
                 if request.return_spec_tokens_details:
-                    spec_tokens_details[index] = spec_tokens_details_from_meta_info(
-                        content["meta_info"]
-                    )
+                    details = spec_tokens_details_from_meta_info(content["meta_info"])
+                    if details is not None:
+                        spec_tokens_details[index] = details
+                    else:
+                        spec_tokens_details.setdefault(index, None)
 
                 finish_reason = content["meta_info"].get("finish_reason", None)
                 finish_reason_type = finish_reason["type"] if finish_reason else None
@@ -442,16 +470,23 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     )
 
             sglext_spec_tokens_details = None
-            if request.return_spec_tokens_details and spec_tokens_details:
-                spec_details = [
-                    spec_tokens_details[index]
-                    for index in sorted(spec_tokens_details)
-                    if spec_tokens_details[index] is not None
-                ]
-                if spec_details:
-                    sglext_spec_tokens_details = (
-                        spec_details if request.n > 1 else spec_details[0]
+            if request.return_spec_tokens_details and any(
+                detail is not None for detail in spec_tokens_details.values()
+            ):
+                if getattr(adapted_request, "batch_size", None) is not None:
+                    expected_choices = self._expected_choice_count(
+                        adapted_request, request
                     )
+                num_choices = max(max(spec_tokens_details) + 1, expected_choices)
+                if num_choices > 1:
+                    sglext_spec_tokens_details = [
+                        spec_tokens_details[index]
+                        if spec_tokens_details.get(index) is not None
+                        else SpecTokensDetails()
+                        for index in range(num_choices)
+                    ]
+                else:
+                    sglext_spec_tokens_details = spec_tokens_details[0]
 
             if any(
                 obj is not None
@@ -551,18 +586,19 @@ class OpenAIServingCompletion(OpenAIServingBase):
         cached_tokens_details = process_cached_tokens_details_from_ret(
             first_ret, request
         )
-        spec_details = [
-            detail
-            for detail in (
-                process_spec_tokens_details_from_ret(item, request) for item in ret
-            )
-            if detail is not None
+        raw_spec_details = [
+            process_spec_tokens_details_from_ret(item, request) for item in ret
         ]
-        spec_tokens_details = (
-            spec_details
-            if request.n > 1
-            else (spec_details[0] if spec_details else None)
-        )
+        if any(detail is not None for detail in raw_spec_details):
+            if request.n > 1 or len(ret) > 1:
+                spec_tokens_details = [
+                    detail if detail is not None else SpecTokensDetails()
+                    for detail in raw_spec_details
+                ]
+            else:
+                spec_tokens_details = raw_spec_details[0]
+        else:
+            spec_tokens_details = None
         response_sglext = None
         if routed_experts or cached_tokens_details or spec_tokens_details:
             response_sglext = SglExt(

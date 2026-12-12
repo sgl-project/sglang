@@ -12,11 +12,14 @@ import json
 import unittest
 from http import HTTPStatus
 from typing import Optional
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import Request
 
-from sglang.srt.entrypoints.openai.protocol import CompletionRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    CompletionRequest,
+    SpecTokensDetails,
+)
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import get_context, publish, reset_context
@@ -46,6 +49,22 @@ def _spec_result(index):
             "spec_verify_ct": 1,
             "spec_correct_drafts_histogram": [0, 1],
             "spec_cap_lens_histogram": [index, 1],
+        },
+        "index": index,
+    }
+
+
+def _plain_result(index):
+    return {
+        "text": f"choice-{index}",
+        "meta_info": {
+            "id": "cmpl-spec-test",
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "cached_tokens": 0,
+            "cached_tokens_details": {"device": 2},
+            "finish_reason": {"type": "stop"},
+            "weight_version": "default",
         },
         "index": index,
     }
@@ -458,12 +477,98 @@ class ServingCompletionTestCase(unittest.TestCase):
         )
         self.assertIsNone(disabled_response.sglext)
 
+        # Batched prompts (strings or token IDs) with n=1 return one entry per choice.
+        for prompt in (["Hello", "World"], [[1, 2], [3, 4]]):
+            with self.subTest(batched_prompt=prompt):
+                batch_req = single_req.model_copy(update={"prompt": prompt})
+                batch_resp = self.sc._build_completion_response(
+                    batch_req, ret, 1234567890
+                )
+                batch_details = batch_resp.sglext.spec_tokens_details
+                self.assertIsInstance(batch_details, list)
+                self.assertEqual(
+                    [item.spec_cap_length for item in batch_details], [1.0, 2.0]
+                )
+                self.assertEqual(
+                    [item.spec_cap_lens_histogram for item in batch_details],
+                    [[0, 1], [1, 1]],
+                )
+
+        # Single-element prompt list still produces one choice -> single object.
+        single_list_resp = self.sc._build_completion_response(
+            single_req.model_copy(update={"prompt": ["Hello"]}), ret[:1], 1234567890
+        )
+        self.assertIsInstance(
+            single_list_resp.sglext.spec_tokens_details, SpecTokensDetails
+        )
+        self.assertEqual(
+            single_list_resp.sglext.spec_tokens_details.spec_cap_length, 1.0
+        )
+
+        # Partial spec stats keep choice.index alignment with zero-verify entries,
+        # and all-plain responses omit spec_tokens_details (None, not []).
+        batch_req = single_req.model_copy(update={"prompt": ["Hello", "World"]})
+        for multi_req in (batch_req, req):
+            for case, items, expected in (
+                (
+                    "choice0_missing",
+                    [_plain_result(0), _spec_result(1)],
+                    (SpecTokensDetails(), 2.0),
+                ),
+                (
+                    "choice1_missing",
+                    [_spec_result(0), _plain_result(1)],
+                    (1.0, SpecTokensDetails()),
+                ),
+            ):
+                with self.subTest(case=case, prompt=multi_req.prompt, n=multi_req.n):
+                    partial_details = self.sc._build_completion_response(
+                        multi_req, items, 1234567890
+                    ).sglext.spec_tokens_details
+                    self.assertIsInstance(partial_details, list)
+                    self.assertEqual(len(partial_details), 2)
+                    for idx, exp in enumerate(expected):
+                        if isinstance(exp, SpecTokensDetails):
+                            self.assertEqual(partial_details[idx], exp)
+                        else:
+                            self.assertEqual(partial_details[idx].spec_verify_ct, 1)
+                            self.assertEqual(partial_details[idx].spec_cap_length, exp)
+
+            with self.subTest(empty=True, prompt=multi_req.prompt, n=multi_req.n):
+                empty_resp = self.sc._build_completion_response(
+                    multi_req.model_copy(update={"return_cached_tokens_details": True}),
+                    [_plain_result(0), _plain_result(1)],
+                    1234567890,
+                )
+                self.assertIsNotNone(empty_resp.sglext)
+                self.assertIsNone(empty_resp.sglext.spec_tokens_details)
+
     def test_streaming_parallel_sampling_orders_spec_details_by_choice(self):
+        async def run_stream(request, mock_gen):
+            self.sc.tokenizer_manager.generate_request = mock_gen
+            adapted_request, _ = self.sc._convert_to_internal_request(request)
+            chunks = [
+                chunk
+                async for chunk in self.sc._generate_completion_stream(
+                    adapted_request, request, self.fastapi_request
+                )
+            ]
+            parsed = [
+                json.loads(chunk[len("data: ") :])
+                for chunk in chunks
+                if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]"
+            ]
+            return next(chunk["sglext"] for chunk in parsed if "sglext" in chunk)
+
+        def collect_sglext(request, mock_gen):
+            return get_or_create_event_loop().run_until_complete(
+                run_stream(request, mock_gen)
+            )
+
         async def mock_generate(*args, **kwargs):
             for index in (1, 0):
                 yield _spec_result(index)
 
-        self.sc.tokenizer_manager.generate_request = mock_generate
         req = CompletionRequest(
             model="x",
             prompt="Hello world",
@@ -472,50 +577,141 @@ class ServingCompletionTestCase(unittest.TestCase):
             stream=True,
             return_spec_tokens_details=True,
         )
-        adapted_request, _ = self.sc._convert_to_internal_request(req)
+        batch_req = req.model_copy(update={"prompt": ["Hello", "World"], "n": 1})
+        token_batch_req = batch_req.model_copy(update={"prompt": [[1, 2], [3, 4]]})
 
-        async def run_stream(request):
-            return [
-                chunk
-                async for chunk in self.sc._generate_completion_stream(
-                    adapted_request, request, self.fastapi_request
+        for multi_req in (req, batch_req):
+            with self.subTest(ordered=True, prompt=multi_req.prompt, n=multi_req.n):
+                details = collect_sglext(multi_req, mock_generate)[
+                    "spec_tokens_details"
+                ]
+                self.assertEqual(
+                    [item["spec_cap_length"] for item in details], [1.0, 2.0]
                 )
-            ]
-
-        chunks = get_or_create_event_loop().run_until_complete(run_stream(req))
-        parsed = [
-            json.loads(chunk[len("data: ") :])
-            for chunk in chunks
-            if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]"
-        ]
-        details = next(chunk["sglext"] for chunk in parsed if "sglext" in chunk)[
-            "spec_tokens_details"
-        ]
-        self.assertEqual([item["spec_cap_length"] for item in details], [1.0, 2.0])
-        self.assertEqual(
-            [item["spec_cap_lens_histogram"] for item in details],
-            [[0, 1], [1, 1]],
-        )
+                self.assertEqual(
+                    [item["spec_cap_lens_histogram"] for item in details],
+                    [[0, 1], [1, 1]],
+                )
 
         async def mock_single_generate(*args, **kwargs):
-            async for content in mock_generate():
-                if content["index"] == 0:
-                    yield content
+            yield _spec_result(0)
 
-        self.sc.tokenizer_manager.generate_request = mock_single_generate
-        single_req = req.model_copy(update={"n": 1})
-        single_chunks = get_or_create_event_loop().run_until_complete(
-            run_stream(single_req)
+        for single_prompt in ("Hello world", ["Hello"]):
+            with self.subTest(single_prompt=single_prompt):
+                single_req = req.model_copy(update={"prompt": single_prompt, "n": 1})
+                single_details = collect_sglext(single_req, mock_single_generate)[
+                    "spec_tokens_details"
+                ]
+                self.assertIsInstance(single_details, dict)
+                self.assertEqual(single_details["spec_cap_length"], 1.0)
+
+        # Partial stats, absent choices, and subsequent plain chunks keep alignment.
+        zero_entry = SpecTokensDetails().model_dump()
+
+        def make_stream(*items):
+            async def _gen(*args, **kwargs):
+                for item in items:
+                    yield item
+
+            return _gen
+
+        stream_cases = (
+            ("choice0_missing", (_spec_result(1), _plain_result(0)), (zero_entry, 2.0)),
+            ("choice1_missing", (_plain_result(1), _spec_result(0)), (1.0, zero_entry)),
+            ("choice0_absent", (_spec_result(1),), (zero_entry, 2.0)),
+            ("choice1_absent", (_spec_result(0),), (1.0, zero_entry)),
+            (
+                "later_plain_preserves_spec",
+                (_spec_result(0), _plain_result(0), _spec_result(1)),
+                (1.0, 2.0),
+            ),
         )
-        single_parsed = [
-            json.loads(chunk[len("data: ") :])
-            for chunk in single_chunks
-            if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]"
-        ]
-        single_details = next(
-            chunk["sglext"] for chunk in single_parsed if "sglext" in chunk
-        )["spec_tokens_details"]
-        self.assertIsInstance(single_details, dict)
+        for multi_req in (batch_req, token_batch_req, req):
+            for case, items, expected in stream_cases:
+                with self.subTest(case=case, prompt=multi_req.prompt, n=multi_req.n):
+                    details = collect_sglext(multi_req, make_stream(*items))[
+                        "spec_tokens_details"
+                    ]
+                    self.assertIsInstance(details, list)
+                    self.assertEqual(len(details), 2)
+                    for idx, exp in enumerate(expected):
+                        if isinstance(exp, dict):
+                            self.assertEqual(details[idx], exp)
+                        else:
+                            self.assertEqual(details[idx]["spec_verify_ct"], 1)
+                            self.assertEqual(details[idx]["spec_cap_length"], exp)
+
+        # All-plain multi-choice stream omits spec_tokens_details.
+        all_plain = make_stream(_plain_result(0), _plain_result(1))
+        for empty_req in (
+            batch_req.model_copy(update={"return_cached_tokens_details": True}),
+            req.model_copy(update={"return_cached_tokens_details": True}),
+        ):
+            with self.subTest(
+                empty_stream=True, prompt=empty_req.prompt, n=empty_req.n
+            ):
+                self.assertNotIn(
+                    "spec_tokens_details", collect_sglext(empty_req, all_plain)
+                )
+
+        # Normalized choice count covers template prompt folding, n>1 expansion,
+        # and released single-prompt input_ids.
+        def make_norm_stream(*, normalize: bool, release_input_ids: bool = False):
+            async def _gen(adapted_req, raw_req):
+                if normalize:
+                    adapted_req.normalize_batch_and_arguments()
+                if release_input_ids:
+                    adapted_req.input_ids = None
+                yield _spec_result(0)
+
+            return _gen
+
+        qwen_base = batch_req.model_copy(
+            update={"prompt": ["def foo():", "def bar():"], "max_tokens": 16}
+        )
+        for suffix, normalize, expected_len in (
+            ("return 1", False, None),
+            ("return 1", True, None),
+            ("", True, 2),
+        ):
+            with (
+                self.subTest(
+                    case="qwen_coder_suffix", suffix=suffix, normalize=normalize
+                ),
+                patch.object(
+                    self.template_manager, "completion_template_name", "qwen_coder"
+                ),
+                patch(
+                    "sglang.srt.parser.code_completion_parser.completion_template_name",
+                    "qwen_coder",
+                ),
+            ):
+                details = collect_sglext(
+                    qwen_base.model_copy(update={"suffix": suffix}),
+                    make_norm_stream(normalize=normalize),
+                )["spec_tokens_details"]
+                if expected_len is None:
+                    self.assertIsInstance(details, dict)
+                    self.assertEqual(details["spec_cap_length"], 1.0)
+                else:
+                    self.assertIsInstance(details, list)
+                    self.assertEqual(len(details), expected_len)
+
+        with self.subTest(case="normalized_batch_n2_no_double_count"):
+            details = collect_sglext(
+                batch_req.model_copy(update={"n": 2}),
+                make_norm_stream(normalize=True),
+            )["spec_tokens_details"]
+            self.assertIsInstance(details, list)
+            self.assertEqual(len(details), 4)
+
+        with self.subTest(case="normalized_single_input_ids_released"):
+            details = collect_sglext(
+                batch_req.model_copy(update={"prompt": [1, 2, 3]}),
+                make_norm_stream(normalize=True, release_input_ids=True),
+            )["spec_tokens_details"]
+            self.assertIsInstance(details, dict)
+            self.assertEqual(details["spec_cap_length"], 1.0)
 
     def test_streaming_cached_tokens_details_emits_sglext(self):
         """Test that streaming completion responses emit cached token details in sglext."""
