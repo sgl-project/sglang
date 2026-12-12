@@ -1230,6 +1230,31 @@ class Req(ReqDllmMixin):
             return 0
         return self.external_cache_hit_length or 0
 
+    def is_bidir_state_prefill(self) -> bool:
+        """A prefill-only request whose whole prompt is its state block. It
+        returns no tokens, logprobs, or hidden-state outputs, so a fully
+        cached state leaves it nothing to compute."""
+        return (
+            self.bidir_prefix_len > 0
+            and self.bidir_prefix_len == len(self.origin_input_ids)
+            and not self.output_ids
+            and self.is_prefill_only
+            and not self.return_logprob
+            and not self.return_hidden_states
+            and not self.return_pooled_hidden_states
+            and self.token_indices_to_pool is None
+            and not self.return_routed_experts
+            and not self.return_indexer_topk
+            and not self.return_sampling_mask
+            and self.session is None
+            and self.beam_group is None
+            and self.grammar is None
+            and self.grammar_key is None
+            and self.input_embeds is None
+            and self.positional_embed_overrides is None
+            and not self.is_dllm()
+        )
+
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
@@ -1780,3 +1805,7 @@ class Req(ReqDllmMixin):
             f"{self.grammar=}, "
             f"{self.sampling_params=})"
         )
+
+
+def is_bidir_state_prefill(req: Any) -> bool:
+    return isinstance(req, Req) and req.is_bidir_state_prefill()
