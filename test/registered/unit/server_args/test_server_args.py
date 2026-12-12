@@ -2069,12 +2069,14 @@ class TestMxfp8KVCacheCompatibility(CustomTestCase):
 
 
 class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
-    """mxfp4_ds_mla: ROCm DCP1 Kimi-K3.1 BF16 latent512/RoPE64 on Triton DSA."""
+    """mxfp4_ds_mla: ROCm Kimi-K3.1 BF16 latent512/RoPE64 on Triton DSA."""
 
     @staticmethod
     def _resolve(
         *,
         is_hip=True,
+        is_gfx95=True,
+        preshuffle=True,
         arch="KimiK31ForConditionalGeneration",
         index_topk=2048,
         index_kpool=1,
@@ -2089,6 +2091,7 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
             attention_backend="dsa",
             dsa_prefill_backend="triton",
             dsa_decode_backend="triton",
+            page_size=64,
         )
         args = ServerArgs(model_path="dummy", **(defaults | overrides))
         hf = SimpleNamespace(
@@ -2100,11 +2103,20 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
         )
-        with override_platform(is_hip=is_hip):
+        with (
+            override_platform(is_hip=is_hip, is_gfx95=is_gfx95),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.aiter_can_use_preshuffle_paged_mqa",
+                return_value=preshuffle,
+            ),
+        ):
             handle_mxfp4_ds_mla_kv_cache_compatibility(args)
 
     def test_requires_bf16_kimi_k31_on_rocm(self):
         self._resolve()
+        self._resolve(is_gfx95=False)
+        self._resolve(arch="KimiK3LinearForCausalLM")
+        self._resolve(tp_size=2, dcp_size=2)
         self._resolve(is_hip=False, kv_cache_dtype="auto")
         for pattern, overrides in (
             ("requires ROCm", {"is_hip": False}),
@@ -2128,9 +2140,24 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
 
     def test_rejects_context_parallelism_and_incompatible_backends(self):
         for pattern, overrides in (
-            ("requires DCP1", {"dcp_size": 2}),
-            ("requires DCP1", {"attn_cp_size": 2}),
-            ("requires DCP1", {"enable_prefill_cp": True}),
+            ("requires a gfx950 GPU", {"is_gfx95": False, "tp_size": 2, "dcp_size": 2}),
+            ("power-of-two", {"tp_size": 3, "dcp_size": 3}),
+            ("paged preshuffled KV", {"tp_size": 2, "dcp_size": 2, "page_size": 1}),
+            ("paged preshuffled KV", {"tp_size": 2, "dcp_size": 2, "page_size": 48}),
+            (
+                "paged preshuffled KV",
+                {"tp_size": 2, "dcp_size": 2, "preshuffle": False},
+            ),
+            (
+                "KimiK31ForConditionalGeneration",
+                {"tp_size": 2, "dcp_size": 2, "arch": "KimiLinearForCausalLM"},
+            ),
+            (
+                "KimiK31ForConditionalGeneration",
+                {"tp_size": 2, "dcp_size": 2, "arch": "KimiK3LinearForCausalLM"},
+            ),
+            ("prefill context parallelism", {"attn_cp_size": 2}),
+            ("prefill context parallelism", {"enable_prefill_cp": True}),
             ("DSA attention backend", {"attention_backend": "triton"}),
             ("--dsa-prefill-backend", {"dsa_prefill_backend": "aiter"}),
             ("--dsa-decode-backend", {"dsa_decode_backend": "aiter"}),

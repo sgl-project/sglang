@@ -413,13 +413,13 @@ def _keys_reference(q, keys, idx, sm_scale):
     return out, lse
 
 
-def _mxfp4_rows_case(seed, device, row_stride=400):
+def _mxfp4_rows_case(seed, device, row_stride=400, n=96):
     torch.manual_seed(seed)
-    pages = torch.full((96, 1, row_stride), 0xFF, dtype=torch.uint8, device=device)
+    pages = torch.full((n, 1, row_stride), 0xFF, dtype=torch.uint8, device=device)
     rows = pages[..., :400]
-    codes = torch.randint(16, (96, 512), device=device)
-    exponents = torch.randint(-3, 1, (96, 16), device=device)
-    rope = torch.randn(96, 64, device=device, dtype=torch.bfloat16)
+    codes = torch.randint(16, (n, 512), device=device)
+    exponents = torch.randint(-3, 1, (n, 16), device=device)
+    rope = torch.randn(n, 64, device=device, dtype=torch.bfloat16)
     rows[:, 0, :256] = codes[:, ::2] | (codes[:, 1::2] << 4)
     rows[:, 0, 256:272] = exponents + 127
     rows[:, 0, 272:] = rope.view(torch.uint8)
@@ -581,6 +581,63 @@ def test_mxfp4_writer_overwrites_nonfinite_slot():
     assert torch.all(cache[5:, 0, 272:] == 0)
 
 
+@pytest.mark.parametrize("dcp_rank", range(4))
+def test_mxfp4_writer_dcp_owner_rows(dcp_rank):
+    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
+
+    dcp_world_size, cap = 4, 8
+    device = _DEVICE
+    # Every residue, local-row-0 padding (0..3), and the last widened slot.
+    loc = torch.tensor(
+        [0, 1, 2, 3, 4, 7, 9, 14, dcp_world_size * cap - 1],
+        dtype=torch.int64,
+        device=device,
+    )
+    torch.manual_seed(41)
+    k_nope = torch.randn((loc.numel(), 1, 512), dtype=torch.bfloat16, device=device)
+    k_rope = torch.randn((loc.numel(), 1, 64), dtype=torch.bfloat16, device=device)
+    k_nope[:dcp_world_size] = float("nan")
+    owned = (loc % dcp_world_size == dcp_rank) & (loc // dcp_world_size > 0)
+    # Nonpadding rows owned by other ranks must also be ignored without asserting.
+    k_nope[(loc // dcp_world_size > 0) & ~owned] = float("nan")
+    cache = torch.full((cap, 1, 400), 0xA5, dtype=torch.uint8, device=device)
+    expected = cache.clone()
+    set_mla_kv_buffer_mxfp4(
+        expected,
+        loc[owned] // dcp_world_size,
+        k_nope[owned],
+        k_rope[owned],
+    )
+    set_mla_kv_buffer_mxfp4(
+        cache,
+        loc,
+        k_nope,
+        k_rope,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+    )
+    assert torch.equal(cache, expected)
+
+
+def test_mxfp4_writer_dcp_rejects_invalid_rank():
+    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
+
+    cache = torch.zeros((4, 1, 400), dtype=torch.uint8, device=_DEVICE)
+    loc = torch.tensor([1], dtype=torch.int64, device=_DEVICE)
+    k_nope = torch.zeros((1, 1, 512), dtype=torch.bfloat16, device=_DEVICE)
+    k_rope = torch.zeros((1, 1, 64), dtype=torch.bfloat16, device=_DEVICE)
+    for bad_world, bad_rank in ((4, -1), (4, 4), (0, 0)):
+        with pytest.raises(ValueError, match="dcp_rank"):
+            set_mla_kv_buffer_mxfp4(
+                cache,
+                loc,
+                k_nope,
+                k_rope,
+                dcp_world_size=bad_world,
+                dcp_rank=bad_rank,
+            )
+
+
 def _decode_reference(qn, qr, idx, kd, sm, mxfp8_q=True):
     """FP32 attention using the production MXFP8 Q quantizer and dequantized KV."""
     R, H, _ = qn.shape
@@ -710,12 +767,16 @@ def test_sparse_mla_gfx950_reads_rows_past_2gib(splits):
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
-def test_dcp_partial_reads_the_indexer_local_slots():
+@pytest.mark.parametrize("kv_format", ["fp8", "mxfp4"])
+def test_dcp_partial_reads_the_indexer_local_slots(kv_format):
     """Sharded index-K hands the backend this rank's compact slots and their counts
     (dcp_local_topk); localizing them again reads other requests' KV. DCP8 decode
     attends with the group's 96 gathered heads on the gfx950 split-K kernel."""
-    kv, kd = _scaled_fp8_ds_mla_kv(_N, seed=0)
-    kv = kv.view(torch.float8_e4m3fn)
+    if kv_format == "fp8":
+        kv, kd = _scaled_fp8_ds_mla_kv(_N, seed=0)
+        kv = kv.view(torch.float8_e4m3fn)
+    else:
+        kv, kd = _mxfp4_rows_case(0, _DEVICE, n=_N)
     lens = [256, 0, 1, 255]  # this rank's share of a 2048 top-k under DCP8
     R, H = len(lens) + 2, 96  # two graph-padding rows select nothing
     qkv = torch.randn(R, H, _DV + _DR, device=_DEVICE).bfloat16()
@@ -728,16 +789,18 @@ def test_dcp_partial_reads_the_indexer_local_slots():
     backend = SimpleNamespace(
         _triton_sparse_mla_workspaces={},
         attn_dcp_size=8,
+        dsa_kv_cache_store_mxfp4=(kv_format == "mxfp4"),
         forward_metadata=SimpleNamespace(dcp_topk_length=lengths),
     )
     layer = SimpleNamespace(scaling=sm, v_head_dim=_DV)
     o, lse = dsa_backend_hip.forward_triton_dcp_partial(backend, qn, qr, kv, idx, layer)
     # the slots past each row's count hold -1, so the reference reads only its keys
     o_ref, lse_ref = _decode_reference(
-        qn, qr, idx, kd, sm, mxfp8_q=dsa_backend_hip._is_gfx95
+        qn, qr, idx, kd, sm, mxfp8_q=(kv_format == "fp8")
     )
     finite = torch.isfinite(lse_ref)
     assert torch.equal(torch.isfinite(lse), finite)
+    assert torch.isneginf(lse[~finite]).all()
     torch.testing.assert_close(lse[finite], lse_ref[finite], rtol=0, atol=1e-3)
     torch.testing.assert_close(o.float(), o_ref, rtol=0, atol=3e-2)
 
