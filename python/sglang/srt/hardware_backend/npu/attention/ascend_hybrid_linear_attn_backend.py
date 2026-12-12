@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional, Union
 
 import torch
@@ -8,6 +9,14 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+try:
+    from sgl_kernel_npu.operators.attention.gdn import (
+        fused_gdn_commit as _sgl_fused_gdn_commit,
+    )
+except ImportError:
+    _sgl_fused_gdn_commit = None
+
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -174,47 +183,75 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         if seq_lens_cpu is None:
             num_padding = 0
         else:
-            num_padding = torch.count_nonzero(
-                seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+            num_padding = int(
+                torch.count_nonzero(
+                    seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                )
             )
         # Make sure forward metadata is correctly handled for padding reqs
-        req_pool_indices[bs - num_padding :] = 0
+        if num_padding > 0:
+            req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = 0
+        if num_padding > 0:
+            mamba_indices[bs - num_padding :] = 0
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
         track_buf = None
         if mamba_track_indices is not None:
             track_buf = mamba_track_indices
+        capturing = in_capture or torch.npu.is_current_stream_capturing()
+        qsl_cache = getattr(self, "_qsl_last_state", None)
+        if qsl_cache is None:
+            qsl_cache = {}
+            self._qsl_last_state = qsl_cache
         if forward_mode.is_decode_or_idle():
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
-                )
-            else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    bs - num_padding
-                )
+            st_key = ("decode", num_padding)
+            if capturing or qsl_cache.get(bs) != st_key:
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[
+                            : bs - num_padding
+                        ]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        bs - num_padding
+                    )
+                qsl_cache[bs] = st_key
         elif forward_mode.is_target_verify():
-            ssm_state_indices = torch.arange(
-                bs * spec_info.draft_token_num,
-                dtype=torch.int32,
-                device=mamba_indices.device,
-            )
-            self.state_indices_list_gdn[bs - 1].copy_(ssm_state_indices)
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+            # state_indices_list_gdn[bs - 1] is constant arange(bs * draft_token_num),
+            # initialized once during capture; only refresh if draft_token_num changes.
+            gdn_key = (bs, spec_info.draft_token_num)
+            gdn_inited = getattr(self, "_gdn_idx_inited", None)
+            if gdn_inited is None:
+                gdn_inited = set()
+                self._gdn_idx_inited = gdn_inited
+            if capturing or gdn_key not in gdn_inited:
+                ssm_state_indices = torch.arange(
+                    bs * spec_info.draft_token_num,
+                    dtype=torch.int32,
+                    device=mamba_indices.device,
                 )
-            else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    (bs - num_padding) * spec_info.draft_token_num
-                )
+                self.state_indices_list_gdn[bs - 1].copy_(ssm_state_indices)
+                gdn_inited.add(gdn_key)
+            st_key = ("verify", num_padding, spec_info.draft_token_num)
+            if capturing or qsl_cache.get(bs) != st_key:
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[
+                            : bs - num_padding
+                        ]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        (bs - num_padding) * spec_info.draft_token_num
+                    )
+                qsl_cache[bs] = st_key
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
@@ -302,37 +339,94 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         )
         last_steps = last_correct_step_indices.to(torch.int64)  # [N]
 
-        h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
-
-        move_intermediate_cache(
-            ssm_states,
-            intermediate_state_cache,
-            dst_indices_tensor,
-            src_indices_tensor,
-            last_steps,
-            h_block_size=h_block_size,
-        )
-
         draft_token_num = intermediate_state_cache.shape[2]
-        if mamba_track_indices is not None:
-            assert mamba_steps_to_track is not None
-            mamba_track_indices = mamba_track_indices.to(torch.int64)
-            mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+        ws = getattr(self.linear_attn_backend, "_fused_verify_ws", None)
+        if (
+            getattr(
+                getattr(self.linear_attn_backend, "forward_metadata", None),
+                "fused_verify_active",
+                False,
+            )
+            and _sgl_fused_gdn_commit is not None
+            and ws is not None
+            and getattr(ws, "rec_k_all", None) is not None
+        ):
+            track_slots_i64 = None
+            track_steps_i64 = None
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+                track_slots_i64 = mamba_track_indices
+                track_steps_i64 = mamba_steps_to_track
+
+            if not getattr(self, "_logged_fused_gdn_commit_backend", False):
+                self._logged_fused_gdn_commit_backend = True
+                tl_disabled = (
+                    envs.SGLANG_NPU_DISABLE_TILELANG.get()
+                    or envs.SGLANG_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG.get()
+                    or os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
+                    or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0")
+                    == "1"
+                )
+                logger.info(
+                    "AscendHybridLinearAttnBackend: fused_gdn_commit active "
+                    "(tilelang_enabled=%s, layers=%d, bs=%d, k_ver=%d, track=%s)",
+                    not tl_disabled,
+                    ssm_states.shape[0],
+                    dst_indices_tensor.shape[0],
+                    ws.rec_k_all.shape[2],
+                    track_slots_i64 is not None,
+                )
+            _sgl_fused_gdn_commit(
+                ssm_states,
+                ws.rec_k_all,
+                ws.rec_v_all,
+                ws.rec_g_all,
+                dst_indices_tensor,
+                last_steps,
+                track_slots=track_slots_i64,
+                track_steps=track_steps_i64,
+            )
+            if mamba_track_indices is not None:
+                track_mask = mamba_steps_to_track >= 0
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+        else:
+            h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
 
             move_intermediate_cache(
                 ssm_states,
                 intermediate_state_cache,
-                mamba_track_indices,
+                dst_indices_tensor,
                 src_indices_tensor,
-                mamba_steps_to_track,
+                last_steps,
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
-            # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+
+                move_intermediate_cache(
+                    ssm_states,
+                    intermediate_state_cache,
+                    mamba_track_indices,
+                    src_indices_tensor,
+                    mamba_steps_to_track,
+                    h_block_size=h_block_size,
+                )
+
+                track_mask = mamba_steps_to_track >= 0
+                # Track conv state from the verify-time window before rolling back
+                # the working slot; NPU does not keep per-step conv intermediates.
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(

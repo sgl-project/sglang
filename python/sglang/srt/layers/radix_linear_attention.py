@@ -85,6 +85,28 @@ class RadixLinearAttention(nn.Module):
             self.conv_weights = weight.view(weight.size(0), weight.size(2))
         else:
             self.conv_weights = weight.squeeze() if weight.dim() > 2 else weight
+        w_t = getattr(self, "_conv_weights_t", None)
+        if w_t is not None:
+            cw = self.conv_weights
+            if (
+                cw.ndim == 2
+                and w_t.shape == (cw.shape[1], cw.shape[0])
+                and w_t.dtype == cw.dtype
+                and w_t.device == cw.device
+            ):
+                with torch.no_grad():
+                    w_t.copy_(cw.transpose(0, 1))
+                self._conv_weights_t_key = (
+                    cw.data_ptr(),
+                    cw._version,
+                    cw.shape,
+                    cw.stride(),
+                    cw.dtype,
+                    cw.device,
+                )
+            else:
+                self._conv_weights_t = None
+                self._conv_weights_t_key = None
 
     def forward(
         self,
@@ -95,7 +117,8 @@ class RadixLinearAttention(nn.Module):
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
-            is_in_prefill_graph_scope()
+            isinstance(mixed_qkv, torch.Tensor)
+            and is_in_prefill_graph_scope()
             and is_extend
             and (
                 is_in_full_prefill_graph()
@@ -130,7 +153,11 @@ class RadixLinearAttention(nn.Module):
             if should_trim_padded_extend
             else None
         )
-        if real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]:
+        if (
+            isinstance(mixed_qkv, torch.Tensor)
+            and real_num_tokens is not None
+            and real_num_tokens < mixed_qkv.shape[0]
+        ):
             # DP synchronization may append physical rows beyond the logical varlen
             # layout; compute its real prefix, then restore the downstream shape.
             output = torch.empty(
