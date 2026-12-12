@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+import zlib
 from array import array
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -1811,11 +1812,55 @@ class HybridCacheController(BaseHiCacheController):
             extra_info=_storage_read_extra(operation),
         )
 
+    def _pp_ticket_span_agreed(self, operation) -> bool:
+        """Whether every rank holds the same span for this PP ticket.
+
+        Each attention TP/CP rank of PP stage 0 submits its own tickets, so the
+        ranks reducing one hit query can disagree on where the span starts or
+        how many pages it has. The hit reduce below sizes its tensor by the span
+        and reads the restorable pages positionally, so a mismatch must be found
+        first with a fixed-shape collective: MIN over (pages, -pages, digest,
+        -digest) gives every rank the same min and max of each."""
+        pages = len(operation.token_ids) // self.page_size
+        # A ticket's span is a RadixKey; iterating a bigram key yields token
+        # pairs, so the start is fingerprinted from its raw token ids.
+        head = operation.token_ids.raw_token_ids()[: self.page_size].tobytes()
+        digest = zlib.crc32(head, zlib.crc32(str(operation.last_hash).encode()))
+        span = torch.tensor([pages, -pages, digest, -digest], dtype=torch.int64)
+        self._all_reduce(
+            span, torch.distributed.ReduceOp.MIN, self.prefetch_hits_sync_groups
+        )
+        low_pages, neg_high_pages, low_digest, neg_high_digest = span.tolist()
+        if low_pages == -neg_high_pages and low_digest == -neg_high_digest:
+            return True
+        logger.warning(
+            "PP HiCache ticket span differs across ranks for req=%s "
+            "(local pages=%d digest=%d; pages %d..%d, digest %d..%d); "
+            "treating the prefetch as a miss on every rank.",
+            operation.request_id,
+            pages,
+            digest,
+            low_pages,
+            -neg_high_pages,
+            low_digest,
+            -neg_high_digest,
+        )
+        return False
+
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
         """One MIN collective for the folded hit count and every host pool's
         own boundary, named windows included (`_host_pool_schema`), so
         per-pool beliefs stay rank-identical. A pool omitted by any rank
         heals from the folded cut without learning presence."""
+        if getattr(
+            operation, "is_pp_broadcast", False
+        ) is True and not self._pp_ticket_span_agreed(operation):
+            # Every rank saw the same reduced span, so all of them skip the hit
+            # reduce and restore nothing; the request recomputes the span.
+            _finish_op_trace(operation)
+            operation.query_pool_hit_pages = {}
+            _build_kv_event_metadata(operation, 0)
+            return 0
         if any(
             transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
             for transfer in operation.pool_transfers or []
@@ -1823,8 +1868,9 @@ class HybridCacheController(BaseHiCacheController):
             # A trailing state can exist at 512 and 1024 but not at 768. Taking
             # MIN of each rank's longest hit would choose a missing checkpoint,
             # so reduce one restorable flag per prefix length instead. Use the
-            # request span (identical on every rank) for the collective shape,
-            # including when one rank skipped its query due to cancellation.
+            # request span for the collective shape (PP tickets agree on it
+            # first, see `_pp_ticket_span_agreed`), including when one rank
+            # skipped its query due to cancellation.
             hits = [0] * (len(operation.token_ids) // self.page_size + 1)
             hits[0] = 1
             if storage_hit_count > 0:

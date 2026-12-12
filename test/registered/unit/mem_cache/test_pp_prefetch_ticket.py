@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
@@ -118,6 +119,108 @@ class TestPrefetchAckSchema(unittest.TestCase):
         self.assertEqual(reduced[0], reduced[1])
 
 
+class _TwoRankMin:
+    """A MIN all-reduce between two simulated ranks, one per thread."""
+
+    def __init__(self):
+        self.barrier = threading.Barrier(2, timeout=10)
+        self.slots = [None, None]
+
+    def reduce(self, rank, tensor):
+        self.slots[rank] = tensor.clone()
+        self.barrier.wait()
+        tensor.copy_(torch.minimum(self.slots[0], self.slots[1]))
+        self.barrier.wait()
+
+
+class TestPPTicketSpanAgreement(unittest.TestCase):
+    """BUG REGRESSION. Each attention TP/CP rank of PP stage 0 submits its own
+    PP tickets, so the ranks reducing one hit query can hold spans that differ
+    in length or start. The restorable-page reduce is sized by the span, so a
+    page of difference made gloo abort every rank ("Received data size doesn't
+    match expected size"), and a shifted start would restore different tokens
+    on each rank."""
+
+    def _run(self, token_ids_by_rank, pp_broadcast=True, is_bigram=False):
+        group = _TwoRankMin()
+        results, calls, verdicts = [None, None], [0, 0], [None, None]
+        kda = PoolTransfer(
+            PoolName.MAMBA, keys=["kda"], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+
+        def rank(index):
+            c = HybridCacheController.__new__(HybridCacheController)
+            c.page_size = 4
+            c.prefetch_hits_sync_groups = ["cp", "pp"]
+            c._host_pool_schemas = [(c.prefetch_hits_sync_groups, _SCHEMA)]
+
+            def all_reduce(tensor, op, groups):
+                calls[index] += 1
+                group.reduce(index, tensor)
+
+            c._all_reduce = all_reduce
+            # A ticket's span is the RadixKey that submit_prefetch built.
+            key = RadixKey(array("q", token_ids_by_rank[index]), is_bigram=is_bigram)
+            pages = len(key) // 4
+            operation = SimpleNamespace(
+                request_id="r",
+                token_ids=key,
+                last_hash="h",
+                pool_transfers=[kda],
+                pool_storage_result=SimpleNamespace(
+                    restorable_prefix_pages=list(range(1, pages + 1))
+                ),
+                query_pool_hit_pages={PoolName.KV: pages},
+                kv_event_metadata_builder=None,
+            )
+            if pp_broadcast:
+                operation.is_pp_broadcast = True
+            results[index] = c._sync_prefetch_hit_query(operation, pages * 4)
+            verdicts[index] = operation.query_pool_hit_pages
+
+        threads = [threading.Thread(target=rank, args=(i,)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        return results, calls, verdicts
+
+    def test_agreed_span_restores_the_hit(self):
+        results, calls, verdicts = self._run([range(16), range(16)])
+        self.assertEqual(results, [16, 16])
+        self.assertEqual(calls, [2, 2])
+        self.assertEqual(verdicts, [{str(PoolName.KV): 4}] * 2)
+
+    def test_span_one_page_longer_on_one_rank_is_a_miss_everywhere(self):
+        # bj11 K3.1 PP4 x CP2: one rank's ticket spanned 26 pages, its peer's 27.
+        with self.assertLogs(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller", "WARNING"
+        ):
+            results, calls, verdicts = self._run([range(4, 20), range(20)])
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(calls, [1, 1])
+        self.assertEqual(verdicts, [{}, {}])
+
+    def test_spans_of_equal_length_but_shifted_start_are_a_miss(self):
+        results, calls, _ = self._run([range(4, 20), range(16)])
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(calls, [1, 1])
+
+    def test_bigram_ticket_span_is_compared_by_raw_tokens(self):
+        # EAGLE keeps is_bigram on the ticket key; iterating it yields pairs.
+        results, calls, _ = self._run([range(17), range(17)], is_bigram=True)
+        self.assertEqual(results, [16, 16])
+        self.assertEqual(calls, [2, 2])
+        results, calls, _ = self._run([range(1, 18), range(17)], is_bigram=True)
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(calls, [1, 1])
+
+    def test_non_ticket_operation_reduces_once(self):
+        results, calls, _ = self._run([range(16), range(16)], pp_broadcast=False)
+        self.assertEqual(results, [16, 16])
+        self.assertEqual(calls, [1, 1])
+
+
 class TestPPPrefetchTicket(CustomTestCase):
     def setUp(self):
         self.c = c = HybridCacheController.__new__(HybridCacheController)
@@ -157,6 +260,9 @@ class TestPPPrefetchTicket(CustomTestCase):
         c.page_get_func = c._page_get_zero_copy
         c._storage_hit_query = Mock(side_effect=self.query_hits)
         c._all_reduce = Mock()
+        # These tests count and read the hit reduce; the span agreement that
+        # precedes it is covered by TestPPTicketSpanAgreement.
+        c._pp_ticket_span_agreed = Mock(return_value=True)
         c._host_pool_schemas = []
         c._all_gather_object = Mock(side_effect=lambda obj, group: [obj])
         ranks = {"pp": [0, 2, 4, 6], "tp": [0, 1], "command": [0, 2, 4, 6]}
