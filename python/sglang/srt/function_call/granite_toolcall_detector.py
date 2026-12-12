@@ -147,7 +147,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 return int(raw)
             except Exception:
                 logger.warning(
-                    f"Parsed value '{raw}' of parameter '{name}' is not an integer in tool "
+                    f"Parameter '{name}' (len={len(raw)}) is not an integer in tool "
                     f"'{func_name}', degenerating to string."
                 )
                 return raw
@@ -161,7 +161,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 return number
             except Exception:
                 logger.warning(
-                    f"Parsed value '{raw}' of parameter '{name}' is not a float in tool "
+                    f"Parameter '{name}' (len={len(raw)}) is not a float in tool "
                     f"'{func_name}', degenerating to string."
                 )
                 return raw
@@ -170,7 +170,9 @@ class GraniteToolCallDetector(BaseFormatDetector):
             lowered = raw.lower()
             if lowered not in ("true", "false"):
                 logger.warning(
-                    f"Parsed value '{lowered}' of parameter '{name}' is not a boolean (`true` or `false`) in tool '{func_name}', degenerating to false."
+                    f"Parameter '{name}' (len={len(lowered)}) is not a boolean "
+                    f"(`true` or `false`) in tool '{func_name}', "
+                    f"degenerating to false."
                 )
             return lowered == "true"
 
@@ -179,14 +181,17 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 return json.loads(raw)
             except Exception:
                 logger.warning(
-                    f"Parsed value '{raw}' of parameter '{name}' cannot be parsed with json.loads in tool "
-                    f"'{func_name}', will try other methods to parse it."
+                    f"Parameter '{name}' (len={len(raw)}) cannot be parsed with "
+                    f"json.loads in tool '{func_name}', will try other methods "
+                    f"to parse it."
                 )
         try:
             return safe_literal_eval(raw)
         except Exception:
             logger.warning(
-                f"Parsed value '{raw}' of parameter '{name}' cannot be converted via Python `ast.literal_eval()` in tool '{func_name}', degenerating to string."
+                f"Parameter '{name}' (len={len(raw)}) cannot be converted via "
+                f"Python `ast.literal_eval()` in tool '{func_name}', "
+                f"degenerating to string."
             )
             return raw
 
