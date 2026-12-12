@@ -21,7 +21,7 @@ export const config = {
   },
   curl: "curl http://{{CURL_HOST}}:{{CURL_PORT}}/v1/chat/completions \\\n-H 'Content-Type: application/json' \\\n-d '{ \"model\": \"{{MODEL_NAME}}\", \"messages\": [{\"role\":\"user\",\"content\":\"Hello\"}], \"chat_template_kwargs\": {\"reasoning\": false} }'",
   benchmarkCommands: {
-    speed: "python3 -m sglang.benchmark.serving \\\n  --backend sglang \\\n  --host {{CURL_HOST}} --port {{CURL_PORT}} \\\n  --model {{MODEL_NAME}} \\\n  --dataset-name {{DATASET}} \\\n  --random-input-len {{ISL}} --random-output-len {{OSL}} \\\n  --random-range-ratio 1 --tokenize-prompt \\\n  --num-prompts {{NUM_PROMPTS}} --max-concurrency {{MAX_CONCURRENCY}} \\\n  --temperature 0 --warmup-requests 4 --seed 42 --flush-cache",
+    speed: "python3 -m sglang.benchmark.server_traffic \\\n  --backend sglang \\\n  --host {{CURL_HOST}} --port {{CURL_PORT}} \\\n  --model {{MODEL_NAME}} \\\n  --dataset-name {{DATASET}} \\\n  --random-input-len {{ISL}} --random-output-len {{OSL}} \\\n  --random-range-ratio 1 --tokenize-prompt \\\n  --num-prompts {{NUM_PROMPTS}} --max-concurrency {{MAX_CONCURRENCY}} \\\n  --temperature 0 --warmup-requests 4 --seed 42 --flush-cache",
     numPromptsByConc: { "1": 16, "16": 64, "64": 256 },
   },
   latencyPercentile: "P50",
