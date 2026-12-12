@@ -38,7 +38,8 @@ class TestNpuPDTopLogprobs(PDDisaggregationServerBase):
         "4096",
         "--max-running-requests",
         "8",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--disable-prefill-cuda-graph",
         "--disaggregation-max-top-logprobs-num",
         "256",
     ]
