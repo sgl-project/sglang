@@ -706,7 +706,7 @@ def _video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
     return t, h, w
 
 
-def _can_split_video(item: MultimodalDataItem) -> bool:
+def _can_group_video(item: MultimodalDataItem) -> bool:
     if (
         not item.is_video()
         or item.precomputed_embeddings is not None
@@ -723,7 +723,7 @@ def _can_split_video(item: MultimodalDataItem) -> bool:
     span_tokens = {end - start + 1 for start, end in item.offsets}
     # One placeholder run per temporal patch, all of one size.
     return (
-        t > 1
+        t >= 1
         and len(item.offsets) == t
         and len(span_tokens) == 1
         and (h * w) % span_tokens.pop() == 0
@@ -765,30 +765,37 @@ def _plan_frame_groups(
         return None
     chunk_start = req_info.extend_prefix_len
     chunk_end = chunk_start + req_info.extend_seq_len
-    batch_clips = (
+    eligible = [_can_group_video(item) for item in items]
+    split = [ok and len(item.offsets) > 1 for item, ok in zip(items, eligible)]
+    if not any(split):
+        return None
+
+    clip_runs = {}
+    if (
         len(items) > 1
         and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
-    )
-    split = []
-    clip_runs = {}
-    run_start = 0
-    for i, item in enumerate(items):
-        eligible = _can_split_video(item)
-        split.append(eligible)
-        if (
-            batch_clips
-            and eligible
-            and item.offsets[0][0] >= chunk_start
-            and item.offsets[-1][1] < chunk_end
-        ):
-            # Keep a lone clip on the frame-sharded path for DP encoders.
+    ):
+        single_shard = (
+            not get_mm().mm_enable_dp_encoder or get_parallel().attn_tp_size == 1
+        )
+        run_start = 0
+        for i, (item, ok) in enumerate(zip(items, eligible)):
+            if (
+                not ok
+                or item.offsets[0][0] < chunk_start
+                or item.offsets[-1][1] >= chunk_end
+            ):
+                run_start = i + 1
+                continue
             if i > run_start:
+                # A complete one-patch clip can join its neighbors. Exclude
+                # packed clips from the separate whole-video cache lookup.
+                split[i - 1] = split[i] = True
                 clip_runs[run_start] = i + 1
-        else:
-            run_start = i + 1
-    if not any(split):
-        return None
+            elif split[i] and single_shard:
+                # Return the tower output directly when no sharding is needed.
+                clip_runs[i] = i + 1
     return _FrameGroupRequest(
         req_idx=req_info.req_idx,
         owner_rid=owner_rid,

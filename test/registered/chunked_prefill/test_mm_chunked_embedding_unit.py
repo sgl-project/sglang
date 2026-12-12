@@ -705,13 +705,17 @@ def test_complete_clips_share_one_eager_call_in_a_video_chunk(partial_last):
     assert sum(model.call_rows) == (9 if partial_last else 10) * GROUP_ROWS
 
 
-def test_complete_clip_pack_keeps_hot_entries_and_returns_tower_storage():
+@pytest.mark.parametrize("groups", [(2, 2, 2, 2, 2), (2, 1, 2)])
+def test_complete_clip_pack_keeps_hot_entries_and_returns_tower_storage(groups):
     mm_schedule.init_mm_embedding_cache(512)
     hot = _make_video(seed=42, groups=2)
     entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
     assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
     model = _FrameGroupModel()
-    videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(5)]
+    videos = [
+        _make_video(seed=i, start=12 * i, groups=count)
+        for i, count in enumerate(groups)
+    ]
     with (
         mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
         mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
@@ -719,13 +723,14 @@ def test_complete_clip_pack_keeps_hot_entries_and_returns_tower_storage():
     ):
         actual = _run_video_chunk(model.get_video_feature, videos, 0, 60)
 
-    assert model.call_items == [5]
+    assert model.call_items == [len(groups)]
     assert mm_schedule.embedding_cache.get_single(hot.cache_key) is not None
     assert actual.data_ptr() == model.last_output.data_ptr()
     _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 60)])
 
 
-def test_single_complete_clip_keeps_frame_shards_with_future_clip():
+@pytest.mark.parametrize("tp", [1, 2])
+def test_single_complete_clip_uses_available_encoder_shards_with_future_clip(tp):
     mm_schedule.init_mm_embedding_cache(0)
     model = _FrameGroupModel()
     videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(2)]
@@ -734,11 +739,13 @@ def test_single_complete_clip_keeps_frame_shards_with_future_clip():
         mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
         mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
         get_mm().override(mm_enable_dp_encoder=True),
-        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
+        get_parallel().override(tp_size=tp, attn_tp_size=tp, moe_tp_size=tp),
     ):
         actual = _run_video_chunk(model.get_video_feature, videos, 0, 12)
 
-    assert model.call_items == [2]
+    assert model.call_items == [tp]
+    if tp == 1:
+        assert actual.data_ptr() == model.last_output.data_ptr()
     _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
 
 
