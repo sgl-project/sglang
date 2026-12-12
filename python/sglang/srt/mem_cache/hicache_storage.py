@@ -1554,7 +1554,13 @@ class HiCacheFile(HiCacheStorage):
             for filename in os.listdir(self.file_path):
                 file_path = os.path.join(self.file_path, filename)
                 if os.path.isfile(file_path):
-                    os.remove(file_path)
+                    try:
+                        os.remove(file_path)
+                    except FileNotFoundError:
+                        # A concurrent clear (e.g. another TP rank clearing
+                        # the shared directory after the same weight update)
+                        # already removed it; the entry is gone either way.
+                        pass
             self._evictor.clear()
             if self.metadata_cache is not None:
                 self.metadata_cache.clear()

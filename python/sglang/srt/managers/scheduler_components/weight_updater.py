@@ -167,15 +167,82 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Flush the cache the old weights produced. A flush refused because
         requests are still running or queued fails the update call."""
-        if recv_req.flush_cache and not self.flush_cache(
-            empty_cache=recv_req.torch_empty_cache
-        ):
-            return False, (
-                "Weights were updated, but the cache was not flushed because "
-                "requests are still running or queued. Retract or finish them, "
-                "then call /flush_cache."
-            )
+        if recv_req.flush_cache:
+            if not self.flush_cache(empty_cache=recv_req.torch_empty_cache):
+                return False, (
+                    "Weights were updated, but the cache was not flushed because "
+                    "requests are still running or queued. Retract or finish "
+                    "them, then call /flush_cache."
+                )
+            return self._clear_storage_after_weight_update(success, message)
         return success, message
+
+    def _clear_storage_after_weight_update(
+        self, success: bool, message: str
+    ) -> Tuple[bool, str]:
+        """Drop the storage tier too.
+
+        flush_cache only resets the tree and the host tier, and a storage key
+        carries no weight version, so without this a later prefetch serves KV
+        computed with the previous weights — silently wrong output for as long
+        as the entries live.
+
+        Failure behavior: a storage backend that is attached but cannot be
+        cleared fails the update call instead of leaving the stale KV behind
+        silently — the weights are already loaded, so the message says so and
+        points at the remediation (POST /hicache/storage-backend/clear, then
+        /flush_cache). Nothing here raises: a wedged backend must not take the
+        scheduler down with it. A backend that is not attached, or a cache
+        with no storage tier, is a no-op.
+        """
+        scheduler = self.scheduler
+        if scheduler is None:
+            return success, message
+        if not (
+            getattr(scheduler, "enable_hierarchical_cache", False)
+            or getattr(scheduler, "enable_lmcache", False)
+        ):
+            return success, message
+        tree_cache = getattr(scheduler, "tree_cache", None)
+        clear_storage = getattr(tree_cache, "clear_storage_backend", None)
+        if tree_cache is None or not callable(clear_storage):
+            return success, message
+        if not self._storage_backend_attached(tree_cache):
+            return success, message
+        try:
+            cleared = clear_storage()
+        except Exception:
+            logger.exception(
+                "Could not clear the HiCache storage backend after a weight "
+                "update; it may still serve KV computed with the previous "
+                "weights."
+            )
+            cleared = False
+        if cleared:
+            return success, message
+        storage_message = (
+            "Weights were updated, but the HiCache storage backend could not "
+            "be cleared, so it may still serve KV computed with the previous "
+            "weights. Clear it with POST /hicache/storage-backend/clear and "
+            "then call /flush_cache, or restart the server."
+        )
+        if success:
+            return False, storage_message
+        # The update already failed for another reason (e.g. a draft runner);
+        # keep that reason and note the storage problem alongside it.
+        return False, f"{message} {storage_message}"
+
+    @staticmethod
+    def _storage_backend_attached(tree_cache: Any) -> bool:
+        """True when a storage backend is serving KV that could go stale.
+
+        The unified cache reports this through enable_storage (set by attach,
+        cleared by detach); the LMCache-backed cache has no storage controller
+        and reports through its connector instead.
+        """
+        if getattr(tree_cache, "enable_storage", False):
+            return True
+        return getattr(tree_cache, "lmcache_connector", None) is not None
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)

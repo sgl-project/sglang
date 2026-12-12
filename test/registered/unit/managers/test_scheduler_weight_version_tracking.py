@@ -341,6 +341,10 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                     new_version
                 ),
                 wait_for_launched_forward=lambda: None,
+                # A flush after the update also drops L3, which these cases
+                # leave off.
+                enable_hierarchical_cache=False,
+                enable_lmcache=False,
             ),
         )
 
