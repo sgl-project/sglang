@@ -1209,7 +1209,10 @@ class DeepseekV2MoE(nn.Module):
                 )
         else:
             return self.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
+                hidden_states,
+                forward_batch,
+                input_ids_global=input_ids_global,
+                use_vision_topk=use_vision_topk,
             )
 
     def _forward_routed_prequant(
@@ -1682,6 +1685,7 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
+        use_vision_topk: bool = False,
     ) -> torch.Tensor:
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
@@ -1711,16 +1715,28 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if use_vision_topk:
+                if (
+                    input_ids_global is not None
+                    and input_ids_global.shape[0] != router_logits.shape[0]
+                ):
+                    raise ValueError(
+                        "vision topk requires input_ids_global rows to match "
+                        f"router_logits rows; got {input_ids_global.shape[0]} "
+                        f"vs {router_logits.shape[0]}"
+                    )
+                topk_output = vision_topk(self, router_logits, input_ids_global)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
+                )
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                    **topk_kwargs,
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
@@ -2123,15 +2139,35 @@ class DeepseekV2MoE(nn.Module):
         if getattr(self, "is_hash", False):
             topk_kwargs["input_ids"] = state.forward_batch.input_ids
 
+        use_vision_topk = (
+            getattr(self.gate, "e_score_correction_bias_vl", None) is not None
+            and not getattr(self, "is_hash", False)
+        )
+        if use_vision_topk and _is_hip:
+            use_vision_topk = _hip_moe.batch_has_images(state.forward_batch)
+
         if router_logits is not None:
             with get_global_expert_distribution_recorder().with_current_layer(
                 self.layer_id
             ):
-                state.topk_output = self.topk(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    **topk_kwargs,
-                )
+                if use_vision_topk:
+                    input_ids = state.forward_batch.input_ids
+                    if (
+                        input_ids is not None
+                        and input_ids.shape[0] != router_logits.shape[0]
+                    ):
+                        raise ValueError(
+                            "vision topk requires forward_batch.input_ids rows "
+                            "to match router_logits rows; got "
+                            f"{input_ids.shape[0]} vs {router_logits.shape[0]}"
+                        )
+                    state.topk_output = vision_topk(self, router_logits, input_ids)
+                else:
+                    state.topk_output = self.topk(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        **topk_kwargs,
+                    )
         else:
             state.topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
