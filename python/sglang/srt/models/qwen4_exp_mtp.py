@@ -3,7 +3,7 @@
 import copy
 import logging
 from contextlib import ExitStack
-from typing import Optional
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -12,6 +12,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.hyperconnection import prepare_hc_weights
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
@@ -224,6 +225,19 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             logits_output, hc_hidden_states, forward_batch
         )
         return logits_output
+
+    def post_load_weights(self, loaded_params: Optional[set[str]] = None) -> None:
+        prepare_hc_weights(self, refresh_only=True, loaded_params=loaded_params)
+
+    def prepare_serving_weights(self) -> None:
+        prepare_hc_weights(self, refresh_only=False)
+
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
+    ):
+        loaded_params = super().load_weights(weights, is_mtp=is_mtp)
+        self.post_load_weights(loaded_params=loaded_params)
+        return loaded_params
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 _MAX_ROWS = 32
@@ -10,17 +12,43 @@ def pad_lowrank(lowrank: int) -> int:
     return (lowrank + _KPAD_ALIGN - 1) // _KPAD_ALIGN * _KPAD_ALIGN
 
 
-def permute_pad_up_weight(w_up: torch.Tensor, hc_count: int) -> torch.Tensor:
+def permute_pad_up_weight(
+    w_up: torch.Tensor,
+    hc_count: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Interleave and zero-pad ``[HC * H, R]`` into ``[H * HC, pad_lowrank(R)]``.
+
+    When ``out`` is provided with matching shape, dtype, device, and contiguous
+    layout, refreshes it in place so its ``data_ptr()`` stays stable for
+    captured CUDA graphs.
+    """
     k, lowrank = w_up.shape
     hidden_size = k // hc_count
-    padded = torch.zeros(
-        (k, pad_lowrank(lowrank)), dtype=w_up.dtype, device=w_up.device
+    kpad = pad_lowrank(lowrank)
+    can_reuse_out = (
+        out is not None
+        and out.shape == (k, kpad)
+        and out.dtype == w_up.dtype
+        and out.device == w_up.device
+        and out.is_contiguous()
+        and (not out.is_inference() or torch.is_inference_mode_enabled())
     )
-    padded[:, :lowrank] = w_up.detach()
-    src = torch.arange(k, device=w_up.device)
-    perm = torch.empty(k, dtype=torch.long, device=w_up.device)
-    perm[(src % hidden_size) * hc_count + (src // hidden_size)] = src
-    return padded[perm].contiguous()
+    dst = (
+        out
+        if can_reuse_out
+        else torch.empty((k, kpad), dtype=w_up.dtype, device=w_up.device)
+    )
+    interleaved = (
+        w_up.detach()
+        .view(hc_count, hidden_size, lowrank)
+        .transpose(0, 1)
+        .reshape(k, lowrank)
+    )
+    dst[:, :lowrank].copy_(interleaved)
+    if lowrank < kpad:
+        dst[:, lowrank:].zero_()
+    return dst
 
 
 _scratch_cache = {}

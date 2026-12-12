@@ -13,6 +13,87 @@ from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
 
+_FLASHINFER_GVR2_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
+_FLASHINFER_GVR2_SUPPORTED_K = frozenset({512})
+_UNINITIALIZED = object()
+_flashinfer_gvr2_topk_fn = _UNINITIALIZED
+_flashinfer_gvr2_check_fn = None
+_device_capability_cache: dict[int, tuple[int, int]] = {}
+
+
+def _get_cuda_device_capability(device: torch.device) -> Optional[tuple[int, int]]:
+    dev_idx = (
+        (device.index if device.index is not None else torch.cuda.current_device())
+        if device.type == "cuda"
+        else None
+    )
+    if dev_idx is not None and dev_idx in _device_capability_cache:
+        return _device_capability_cache[dev_idx]
+    try:
+        cc = torch.cuda.get_device_capability(
+            dev_idx if dev_idx is not None else device
+        )
+    except Exception:
+        return None
+    if dev_idx is not None:
+        _device_capability_cache[dev_idx] = cc
+    return cc
+
+
+def _get_flashinfer_gvr2_topk():
+    """Lazily import FlashInfer's self-sampling GVR V2 varlen top-K entrypoint."""
+    global _flashinfer_gvr2_topk_fn, _flashinfer_gvr2_check_fn
+    if _flashinfer_gvr2_topk_fn is _UNINITIALIZED:
+        try:
+            from flashinfer.topk_varlen import topk_varlen as _fi_topk_varlen
+
+            _flashinfer_gvr2_topk_fn = getattr(_fi_topk_varlen, "top_k_varlen", None)
+            _flashinfer_gvr2_check_fn = getattr(
+                _fi_topk_varlen, "_gvr2_top_k_varlen_check", None
+            )
+        except Exception:
+            _flashinfer_gvr2_topk_fn = _flashinfer_gvr2_check_fn = None
+    return _flashinfer_gvr2_topk_fn, _flashinfer_gvr2_check_fn
+
+
+def can_use_flashinfer_gvr2_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> bool:
+    """Return whether FlashInfer ``top_k_varlen(..., backend='gvr_2')`` can run."""
+    if (
+        _is_npu
+        or is_hip()
+        or not logits.is_cuda
+        or is_batch_invariant_mode_enabled()
+        or logits.dtype != torch.float32
+        or topk not in _FLASHINFER_GVR2_SUPPORTED_K
+        or logits.ndim != 2
+        or logits.shape[0] <= 0
+        or logits.shape[1] <= 0
+        or logits.stride(1) != 1
+        or lengths.ndim != 1
+        or lengths.shape[0] != logits.shape[0]
+        or lengths.dtype != torch.int32
+        or lengths.device != logits.device
+        or not lengths.is_contiguous()
+        or (logits.shape[0] > 1 and logits.stride(0) < logits.shape[1])
+    ):
+        return False
+    npad = logits.stride(0) if logits.shape[0] > 1 else logits.shape[1]
+    if (
+        npad % 4 != 0
+        or (logits.data_ptr() & 15) != 0
+        or _get_cuda_device_capability(logits.device) not in _FLASHINFER_GVR2_CCS
+    ):
+        return False
+    topk_fn, check_fn = _get_flashinfer_gvr2_topk()
+    if topk_fn is None or check_fn is None:
+        return False
+    try:
+        return bool(check_fn(logits, lengths, topk, compress_ratio=1, backend="gvr_2"))
+    except Exception:
+        return False
+
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
     """FP32-average complete key groups shaped ``[groups, ratio, kv_heads, dim]``."""
@@ -95,6 +176,42 @@ def qsa_fast_topk(
                 logits[row, start : start + length], width
             ).indices.to(torch.int32)
     return output
+
+
+def qsa_fast_topk_zero_start(
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Zero-based row top-K for QSA decode and relative prefill (gvr_2 on Blackwell)."""
+    if logits.shape[0] == 0 or logits.shape[1] == 0:
+        return torch.full(
+            (logits.shape[0], topk), -1, dtype=torch.int32, device=logits.device
+        )
+    lengths_i32 = lengths.to(device=logits.device, dtype=torch.int32).contiguous()
+    if not _is_npu and logits.is_cuda:
+        if is_batch_invariant_mode_enabled() and not is_hip():
+            from flashinfer import TopKTieBreak, top_k_ragged_transform
+
+            zeros = torch.zeros_like(lengths_i32)
+            return top_k_ragged_transform(
+                logits,
+                zeros,
+                lengths_i32,
+                topk,
+                deterministic=True,
+                tie_break=TopKTieBreak.SMALL,
+                dsa_graph_safe=True,
+                row_starts=zeros,
+            )
+        if can_use_flashinfer_gvr2_topk(logits, lengths_i32, topk):
+            topk_fn, _ = _get_flashinfer_gvr2_topk()
+            return topk_fn(
+                logits, lengths_i32, topk, compress_ratio=1, backend="gvr_2"
+            )[0]
+        if topk == 512:
+            from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+            return fast_topk(logits, lengths_i32, topk=512, row_starts=None)
+    return qsa_fast_topk(logits, torch.zeros_like(lengths_i32), lengths_i32, topk=topk)
 
 
 def torch_expand_qsa_block_indices(
@@ -234,13 +351,28 @@ def triton_expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CUDA fast path for fast_topk_v2 output (valid blocks precede -1 padding)."""
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
-    output = torch.empty(
-        (rows, final_topk), dtype=torch.int32, device=block_indices.device
-    )
+    if out is not None:
+        if (
+            out.shape != (rows, final_topk)
+            or out.dtype != torch.int32
+            or out.device != block_indices.device
+            or out.stride(1) != 1
+            or (rows > 1 and out.stride(0) < final_topk)
+        ):
+            raise ValueError(
+                f"invalid expand_qsa_block_indices out buffer: "
+                f"shape={tuple(out.shape)} dtype={out.dtype} stride={out.stride()}"
+            )
+        output = out
+    else:
+        output = torch.empty(
+            (rows, final_topk), dtype=torch.int32, device=block_indices.device
+        )
     if rows == 0:
         return output
     _expand_qsa_block_indices_kernel[(rows,)](
@@ -260,7 +392,7 @@ def triton_expand_qsa_block_indices(
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["table_stride", "total_blocks"])
 def _gather_qsa_compressed_keys_kernel(
     compressed,
     output,
@@ -337,6 +469,7 @@ def expand_qsa_block_indices(
     sequence_lengths: torch.Tensor,
     compress_ratio: int,
     token_topk: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Expand compressed blocks with platform kernels or the Torch fallback."""
 
@@ -354,13 +487,17 @@ def expand_qsa_block_indices(
 
         # The package wrapper owns the model contract and its internal dispatch.
         # Unsupported metadata must not silently enter the generic reference.
-        return expand_blocks(
+        result = expand_blocks(
             block_indices,
             query_positions,
             sequence_lengths,
             compress_ratio,
             token_topk,
         )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
     if block_indices.is_cuda:
         # The Triton kernel loads positions/lengths as scalars, so any integer
         # dtype works; skip the int64 conversion copies.
@@ -370,14 +507,19 @@ def expand_qsa_block_indices(
             sequence_lengths.to(device=block_indices.device).contiguous(),
             compress_ratio,
             token_topk,
+            out=out,
         )
-    return torch_expand_qsa_block_indices(
+    result = torch_expand_qsa_block_indices(
         block_indices,
         query_positions,
         sequence_lengths,
         compress_ratio,
         token_topk,
     )
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
 
 
 def qsa_sparse_attention(
@@ -435,11 +577,13 @@ def qsa_sparse_attention_reference(
 
 __all__ = [
     "average_pool_qsa_keys",
+    "can_use_flashinfer_gvr2_topk",
     "expand_qsa_block_indices",
     "gather_qsa_compressed_keys",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",
     "qsa_fast_topk",
+    "qsa_fast_topk_zero_start",
     "qsa_sparse_attention",
     "qsa_sparse_attention_reference",
 ]

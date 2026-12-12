@@ -458,6 +458,9 @@ def load_model_with_memory_saver(
                 model_config=model_config,
                 device_config=device_config,
             )
+            prepare_serving = getattr(model, "prepare_serving_weights", None)
+            if prepare_serving is not None:
+                prepare_serving()
         if hasattr(loader, "remote_instance_transfer_engine_weight_info"):
             remote_instance_weight_info = (
                 loader.remote_instance_transfer_engine_weight_info

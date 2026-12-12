@@ -3657,6 +3657,11 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
             torch.musa.empty_cache()
 
 
+class SameNodeProbeError(RuntimeError):
+    """Raised on all ranks in a process group when in_the_same_node_as fails to
+    create its shared-memory probe on source_rank."""
+
+
 def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
     """
     This is a collective operation that returns if each rank is in the same node
@@ -3680,26 +3685,44 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
 
     magic_message = b"magic_message"
     shm = None
+    shm_closed = False
+    shm_unlinked = False
 
     try:
-        with contextlib.suppress(OSError):
-            if rank == source_rank:
-                # create a shared memory segment
+        if rank == source_rank:
+            # Create the shared memory segment before broadcasting; on failure
+            # broadcast the error so every rank exits together instead of hanging.
+            name = None
+            probe_error: Optional[str] = None
+            try:
                 shm = shared_memory.SharedMemory(
                     create=True, size=128, name=make_shm_name("nodecheck")
                 )
                 shm.buf[: len(magic_message)] = magic_message
-                torch.distributed.broadcast_object_list(
-                    [shm.name], src=ranks[source_rank], group=pg
+                name = shm.name
+            except Exception as e:
+                probe_error = f"{type(e).__name__}: {e}"
+            torch.distributed.broadcast_object_list(
+                [name, probe_error], src=ranks[source_rank], group=pg
+            )
+            if probe_error is not None or name is None:
+                raise SameNodeProbeError(
+                    f"in_the_same_node_as failed on source_rank {source_rank}: "
+                    f"{probe_error or 'missing shared memory name'}"
                 )
-                is_in_the_same_node[rank] = 1
-            else:
-                # try to open the shared memory segment
-                recv = [None]
-                torch.distributed.broadcast_object_list(
-                    recv, src=ranks[source_rank], group=pg
+            is_in_the_same_node[rank] = 1
+        else:
+            recv = [None, None]
+            torch.distributed.broadcast_object_list(
+                recv, src=ranks[source_rank], group=pg
+            )
+            name, probe_error = recv
+            if probe_error is not None or name is None:
+                raise SameNodeProbeError(
+                    f"in_the_same_node_as failed on source_rank {source_rank}: "
+                    f"{probe_error or 'missing shared memory name'}"
                 )
-                name = recv[0]
+            try:
                 # fix to https://stackoverflow.com/q/62748654/9191338
                 # Python incorrectly tracks shared memory even if it is not
                 # created by the process. The following patch is a workaround.
@@ -3710,19 +3733,31 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
                     shm = shared_memory.SharedMemory(name=name)
                 if shm.buf[: len(magic_message)] == magic_message:
                     is_in_the_same_node[rank] = 1
-    except Exception as e:
-        logger.error("Error ignored in is_in_the_same_node: %s", e)
-    finally:
+            except OSError:
+                pass
+            except Exception as e:
+                logger.error("Error ignored in is_in_the_same_node: %s", e)
+
         if shm:
-            shm.close()
+            shm_closed = True
+            with contextlib.suppress(Exception):
+                shm.close()
 
-    torch.distributed.barrier(group=pg)
+        torch.distributed.barrier(group=pg)
 
-    # clean up the shared memory segment
-    with contextlib.suppress(OSError):
+        # clean up the shared memory segment
         if rank == source_rank and shm:
-            shm.unlink()
-    torch.distributed.all_reduce(is_in_the_same_node, group=pg)
+            shm_unlinked = True
+            with contextlib.suppress(Exception):
+                shm.unlink()
+        torch.distributed.all_reduce(is_in_the_same_node, group=pg)
+    finally:
+        if shm and not shm_closed:
+            with contextlib.suppress(Exception):
+                shm.close()
+        if rank == source_rank and shm and not shm_unlinked:
+            with contextlib.suppress(Exception):
+                shm.unlink()
 
     return [x == 1 for x in is_in_the_same_node.tolist()]
 
