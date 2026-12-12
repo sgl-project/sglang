@@ -1021,39 +1021,34 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    if "://" in hf_folder:
-        missing_files = sorted(files_to_validate.difference(hf_weights_files))
-        unlisted_files: List[str] = []
-    else:
-        listed_files = {os.path.abspath(f) for f in hf_weights_files}
-        missing_files = []
-        unlisted_files = []
-        for f in sorted(files_to_validate):
-            if not os.path.isfile(f):
-                missing_files.append(f)
-            elif os.path.abspath(f) not in listed_files:
-                unlisted_files.append(f)
-    if missing_files:
-        raise RuntimeError(
-            f"{index_file} references {len(missing_files)} shard file(s) missing "
-            f"from {hf_folder} (incomplete download?): "
-            f"{[os.path.basename(f) for f in missing_files]}"
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    missing_from_listing = sorted(
+        f for f in files_to_validate if norm(f) not in listed_files
+    )
+    if missing_from_listing:
+        missing_files = (
+            missing_from_listing
+            if is_uri
+            else [f for f in missing_from_listing if not os.path.isfile(f)]
         )
-    if unlisted_files:
+        if missing_files:
+            raise RuntimeError(
+                f"{index_file} references {len(missing_files)} shard file(s) missing "
+                f"from {hf_folder} (incomplete download?): "
+                f"{[os.path.basename(f) for f in missing_files]}"
+            )
         raise RuntimeError(
-            f"{index_file} references {len(unlisted_files)} shard file(s) that pass "
-            f"os.path.isfile() but are missing from the directory listing of "
+            f"{index_file} references {len(missing_from_listing)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
             f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
-            f"{[os.path.basename(f) for f in unlisted_files]}"
+            f"{[os.path.basename(f) for f in missing_from_listing]}"
         )
     # Filter out any fields that are not found in the index file.
-    if "://" in hf_folder:
-        hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
-    else:
-        indexed_files = {os.path.abspath(f) for f in weight_files_in_index}
-        hf_weights_files = [
-            f for f in hf_weights_files if os.path.abspath(f) in indexed_files
-        ]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 
