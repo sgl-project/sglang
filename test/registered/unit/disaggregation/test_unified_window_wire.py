@@ -367,6 +367,7 @@ class TestStateEntryAgreement(CustomTestCase):
             return SimpleNamespace(
                 attn_tp_size=1,
                 pp_size=1,
+                pp_rank=0,
                 kv_args=SimpleNamespace(
                     state_types=state_types,
                     state_wire_keys=["fmt"] * len(state_types),
@@ -396,6 +397,53 @@ class TestStateEntryAgreement(CustomTestCase):
                     )
         check(decode(["kv_canary"]), with_labels)
         check(decode([]), stateless)
+
+    def test_canary_labels_need_the_stage_a_decode_rank_pairs_with(self):
+        """Stages that register different entries send one wire per stage, and
+        the entry check passes a stage that registered none. The stage a decode
+        rank receives from must hold the decode's own label entries: one with
+        no labels, or with labels of another format, is refused."""
+        decode = SimpleNamespace(
+            attn_tp_size=1,
+            pp_size=2,
+            pp_rank=1,
+            kv_args=SimpleNamespace(
+                state_types=["swa", "kv_canary"],
+                state_wire_keys=[None, "fmt.partial"],
+                state_window_tails=[None, None],
+            ),
+        )
+        info = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=2,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        # Stage 0 registers one more entry, so the stages differ.
+        stage0 = [["swa", None], ["kv_canary", "fmt.partial"], ["c128_state", None]]
+        check = CommonKVManager._check_prefill_canary_labels
+        for stage1, error in (
+            (None, "registers no canary labels"),
+            ([["swa", None]], "registers no canary labels"),
+            ([["swa", None], ["kv_canary", "fmt.all"]], "registers canary labels"),
+        ):
+            with self.subTest(stage1=stage1):
+                with _refused(self, error):
+                    check(
+                        decode, dataclasses.replace(info, state_wires=[stage0, stage1])
+                    )
+        with _refused(self, "registers no canary labels"):
+            check(decode, dataclasses.replace(info, state_wires=[stage0]))
+        check(
+            decode,
+            dataclasses.replace(
+                info,
+                state_wires=[stage0, [["swa", None], ["kv_canary", "fmt.partial"]]],
+            ),
+        )
 
     def test_ranks_of_one_stage_must_agree(self):
         server = CommonKVBootstrapServer("127.0.0.1", 0)
