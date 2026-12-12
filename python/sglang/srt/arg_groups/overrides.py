@@ -336,6 +336,26 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
+@_register_for("ZayaForCausalLM")
+def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
+    from sglang.srt.configs.zaya import ZayaConfig
+    from sglang.srt.runtime_context import attn_dp_enabled_of
+
+    cfg = resolving_view(server_args)
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "ZayaForCausalLM does not support data-parallel attention "
+            "(--enable-dp-attention). Disable DP attention or use tensor parallelism."
+        )
+    zaya_use_eda = hf_config.zaya_use_eda if isinstance(hf_config, ZayaConfig) else True
+    if cfg.pp_size > 1 and zaya_use_eda:
+        raise ValueError(
+            "ZayaForCausalLM with EDA routing (zaya_use_eda=True) does not "
+            "support pipeline parallelism (--pp-size > 1)."
+        )
+    return {}
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch or "Step3p7ForConditionalGeneration" in arch

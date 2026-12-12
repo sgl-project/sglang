@@ -1641,6 +1641,12 @@
                       "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
                       "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
                     ]
+                  },
+                  {
+                    "group": "Zyphra",
+                    "pages": [
+                      "cookbook/autoregressive/Zyphra/Zaya1.5"
+                    ]
                   }
                 ]
               },
