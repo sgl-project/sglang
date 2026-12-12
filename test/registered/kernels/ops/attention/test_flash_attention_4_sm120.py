@@ -2408,3 +2408,83 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+def test_sm120_hd256_decode_splits_without_reported_memory_bus(monkeypatch):
+    """Use the generic split heuristic when the device reports no memory bus.
+
+    Some integrated devices (the RTX Spark N1X under WSL, for one) report
+    memory_bus_width=0. The fitted cost model then saw zero bandwidth: one KV
+    group with more than four KV tiles raised ZeroDivisionError, and larger
+    batches never split.
+    """
+    from sglang.kernels.ops.attention.fa4_sm120 import runtime
+
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    no_bus = runtime._DecodeHardware(
+        num_sms=num_sms,
+        memory_channels=1,
+        peak_memory_gbps=0.0,
+        core_clock_ghz=1.0,
+        is_integrated=True,
+    )
+    assert not no_bus.has_memory_model
+    monkeypatch.setattr(runtime, "_get_decode_hardware", lambda device: no_bus)
+    heuristic_calls = []
+
+    def generic_heuristic(total_mblocks, num_sms, num_n_blocks, max_splits):
+        heuristic_calls.append((total_mblocks, num_n_blocks))
+        return 4
+
+    assert (
+        Sm120ForwardHost.select_num_splits(
+            requested_num_splits=0,
+            head_dim=256,
+            head_dim_v=256,
+            paged_kv=True,
+            max_seqlen_q=1,
+            has_compact_q_groups=True,
+            element_size=2,
+            packed_q_rows=6,
+            tile_m=16,
+            tile_n=64,
+            total_mblocks=1,
+            num_sms=num_sms,
+            num_n_blocks=8,
+            device=torch.device("cuda"),
+            fake_mode=False,
+            generic_heuristic=generic_heuristic,
+        )
+        == 4
+    )
+    assert heuristic_calls == [(1, 8)]
+
+    # The same shape end to end: one sequence, one KV head, eight KV tiles.
+    sm120_forward_host.clear_launch_plans()
+    torch.manual_seed(56761)
+    num_q_heads, head_dim, page_size, num_pages = 6, 256, 64, 8
+    q = torch.randn(1, num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        num_pages, page_size, 1, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(num_pages, device="cuda", dtype=torch.int32).view(
+        1, num_pages
+    )
+    seqlen = num_pages * page_size
+    out = flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=torch.full((1,), seqlen, device="cuda", dtype=torch.int32),
+        cu_seqlens_q=torch.arange(2, device="cuda", dtype=torch.int32),
+        max_seqlen_q=1,
+        max_seqlen_k=seqlen,
+        causal=True,
+        num_splits=0,
+    )
+    reference, _ = _attention_reference(
+        q, k_cache.flatten(0, 1), v_cache.flatten(0, 1), causal=True
+    )
+    _assert_attention_close(out, reference)
