@@ -930,9 +930,6 @@ class ToolChoice(BaseModel):
 ReasoningEffortTier = Literal[
     "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"
 ]
-# The typed /v1/responses stream events validate against OpenAI's narrower
-# ``Reasoning.effort``; echoing a tier outside this set kills the stream.
-ECHOABLE_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
 
 
 def _alias_off_effort(effort: Any) -> Any:
@@ -2627,12 +2624,7 @@ class ResponsesResponse(BaseModel):
             max_output_tokens=request.max_output_tokens,
             previous_response_id=request.previous_response_id,  # TODO(v): ensure this is propagated if retrieved from store
             reasoning={
-                "effort": (
-                    request.reasoning.effort
-                    if request.reasoning
-                    and request.reasoning.effort in ECHOABLE_REASONING_EFFORTS
-                    else None
-                ),
+                "effort": request.reasoning.effort if request.reasoning else None,
                 "summary": None,  # unused
             },
             store=request.store,
