@@ -22,7 +22,9 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
+from sglang.srt.platforms.musa import MusaSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
 from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.srt.utils.device import is_sail
@@ -221,6 +223,48 @@ class TestFlashInferAvailability(CustomTestCase):
                 self.assertTrue(device.is_flashinfer_available())
                 device.set_cuda_arch()
                 self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
+
+
+class TestSglKernelSupport(CustomTestCase):
+    class OutOfTreePlatform(SRTPlatform):
+        _enum = PlatformEnum.OOT
+
+    class SglKernelPlatform(OutOfTreePlatform):
+        capabilities = PlatformCapabilities(supports_sgl_kernel=True)
+
+    def test_out_of_tree_platform_must_declare_support(self):
+        from sglang.srt.utils import device
+
+        cases = (
+            (self.OutOfTreePlatform(), False),
+            (self.SglKernelPlatform(), True),
+        )
+        for platform, expected in cases:
+            with (
+                self.subTest(platform=type(platform).__name__),
+                patch.object(device, "current_platform", platform),
+            ):
+                self.assertEqual(device.is_sgl_kernel_supported(), expected)
+
+    def test_in_tree_platforms_that_import_sgl_kernel_declare_support(self):
+        # Invariance: every in-tree platform passing the activation or
+        # layernorm sgl_kernel import gates declares the capability, so the
+        # gates behave exactly as before this change.
+        for platform in (
+            CudaSRTPlatform(),
+            RocmSRTPlatform(),
+            XpuSRTPlatform(),
+            MusaSRTPlatform(),
+            SailSRTPlatform(),
+        ):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertTrue(platform.capabilities.supports_sgl_kernel)
+
+    def test_default_capability_is_conservative(self):
+        self.assertFalse(PlatformCapabilities().supports_sgl_kernel)
+        for platform in (CpuSRTPlatform(), NPUSRTPlatform(), MpsSRTPlatform()):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertFalse(platform.capabilities.supports_sgl_kernel)
 
 
 class TestNpuDeviceMixin(CustomTestCase):

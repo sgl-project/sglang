@@ -587,6 +587,11 @@ field defaults to the conservative answer.
       <td>Allows SGLang to consider FlashInfer available when the package is installed (import check) and enabled. (`SGLANG_IS_FLASHINFER_AVAILABLE=1`)</td>
     </tr>
     <tr>
+      <td><code>supports_sgl_kernel</code></td>
+      <td><code>False</code></td>
+      <td>Declares the installed <code>sgl_kernel</code> build compatible with this platform, so core imports it in the generic activation and layernorm layers. When False, those layers skip the import and use their native fallbacks.</td>
+    </tr>
+    <tr>
       <td><code>prefill_only_noop_kv_pool</code></td>
       <td><code>False</code></td>
       <td><code>--prefill-only-disable-kv-cache</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>

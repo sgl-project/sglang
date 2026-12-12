@@ -72,6 +72,7 @@ __all__ = [
     "use_intel_amx_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",
+    "is_sgl_kernel_supported",
     "is_nvidia_cublas_version_ge_12_9",
     "empty_device_cache",
     "get_available_gpu_memory",
@@ -414,6 +415,16 @@ def xpu_has_xmx_support():
         # currently only PVC/LNL/BMG supports F64, so we only support these now
         return torch.xpu.get_device_properties().has_fp64
     return False
+
+
+def is_sgl_kernel_supported() -> bool:
+    """Whether the platform declares the installed sgl_kernel build compatible.
+
+    Read at import time by the generic activation/layernorm layers; when
+    False they skip the sgl_kernel import and use native fallbacks. Not
+    cached, so tests can patch the platform.
+    """
+    return current_platform.capabilities.supports_sgl_kernel
 
 
 @lru_cache(maxsize=1)
