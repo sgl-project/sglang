@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_minimax_sparse_index_dtype,
 )
 from sglang.srt.mem_cache.page_interleave import compute_page_shard_scratch_bytes
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -2188,26 +2189,41 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return self._to_config(sizes)
 
 
-def create_memory_pool_configurator(
+def _in_tree_pool_configurator_cls(
     kvc: KVCacheConfigurator,
-) -> MemoryPoolConfigurator:
+) -> type[MemoryPoolConfigurator]:
     if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
         if kvc.model_config.mla_layer_ids:
             from sglang.srt.mem_cache.ernie55_memory_pool import (
                 Ernie5_5PoolConfigurator,
             )
 
-            return Ernie5_5PoolConfigurator(kvc)
+            return Ernie5_5PoolConfigurator
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
                 DSV4NPUPoolConfigurator,
             )
 
-            return DSV4NPUPoolConfigurator(kvc)
-        return DSV4PoolConfigurator(kvc)
+            return DSV4NPUPoolConfigurator
+        return DSV4PoolConfigurator
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
-            return SWARequestCapPoolConfigurator(kvc)
-        return HybridSWAPoolConfigurator(kvc)
+            return SWARequestCapPoolConfigurator
+        return HybridSWAPoolConfigurator
     # Future: MambaPoolConfigurator
-    return DefaultPoolConfigurator(kvc)
+    return DefaultPoolConfigurator
+
+
+def create_memory_pool_configurator(
+    kvc: KVCacheConfigurator,
+) -> MemoryPoolConfigurator:
+    default = _in_tree_pool_configurator_cls(kvc)
+    cls = current_platform.get_pool_configurator_cls(kvc, default=default)
+    if cls is None:
+        return default(kvc)
+    if not (isinstance(cls, type) and issubclass(cls, MemoryPoolConfigurator)):
+        raise TypeError(
+            f"{type(current_platform).__name__}.get_pool_configurator_cls() returned "
+            f"{cls!r}; expected a MemoryPoolConfigurator subclass"
+        )
+    return cls(kvc)
