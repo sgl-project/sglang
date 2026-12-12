@@ -55,6 +55,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
+    CorrectorDraftSampler,
     TransformerCorrector,
 )
 from sglang.srt.speculative.dspark_components.dspark_observability import (
@@ -84,6 +85,7 @@ class DFlashRuntime(Protocol):
 
     bindings: ClassVar[frozenset[str]]
     guards: ClassVar[Mapping[str, Any]]
+    draft_graph_tail_hook: Optional[Callable[..., None]]
 
     def __init__(self, binding: DFlashBinding, built: Any) -> None:
         """End of the worker's ``__init__``, before the KV pools are sized."""
@@ -137,6 +139,11 @@ BINDINGS: dict[str, WorkerMember] = {
     "corrector_context": WorkerMember(
         "corrector_context", (CorrectorContext, type(None))
     ),
+    # the corrector's draft sampler (set by init_cuda_graphs before the runtime's
+    # draft_sampler): a runtime may give it another implementation of its scores
+    "corrector_sampler": WorkerMember(
+        "_corrector_sampler", (CorrectorDraftSampler, type(None))
+    ),
     # set by init_attention_backends
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
     # the stock round's helpers
@@ -165,6 +172,8 @@ BINDINGS: dict[str, WorkerMember] = {
         "_update_target_mamba_state_after_verify", Callable
     ),
 }
+# The corrector's state; a runtime that binds both serves corrector drafts.
+CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
 
 
 # ---- Round: what a runtime reads of one decode round.
@@ -230,6 +239,10 @@ class DFlashBinding:
             raise RuntimeError(f"{FLAG}: the DFLASH binding has no name {unknown}")
         self._worker = worker
         self._names = names
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._names
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
@@ -460,9 +473,12 @@ def bind_dflash_runtime(
 
     runtime_cls = pkgutil.resolve_name(path)
     binding = DFlashBinding(worker, frozenset(runtime_cls.bindings))
-    # A runtime's round proposes with its own head and never fills the corrector's
-    # window, so it serves a corrector draft only when it says so.
-    unmet = DFlashGuard({"corrector": False, **runtime_cls.guards}).unmet(worker)
+    # A runtime that does not bind the corrector's state never fills its window, so
+    # it serves no corrector draft.
+    defaults = {}
+    if not CORRECTOR_BINDINGS <= binding.names:
+        defaults["corrector"] = False
+    unmet = DFlashGuard({**defaults, **runtime_cls.guards}).unmet(worker)
     if unmet:
         if tp0:
             logger.warning(
