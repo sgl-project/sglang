@@ -1,11 +1,13 @@
 """Unit tests for sglang.srt.layers.moe.token_dispatcher.ascend_ops."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.layers.moe.token_dispatcher import ascend_ops as disp
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
@@ -14,8 +16,10 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _AllGatherState,
     _AllToAllVState,
     _MC2State,
+    _MegaMoEState,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -467,6 +471,284 @@ class TestDispatchLowLatency(CustomTestCase):
         ):
             d._dispatch_low_latency(hs, torch.zeros(3, 2), torch.zeros(3, 2))
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 3)
+
+
+class TestMegaMoEStateContract(CustomTestCase):
+    def _fused_dispatcher(self):
+        d = _dispatcher(ep_size=4, _fused_decode_capacity=8, _fused_buffer_capacity=8)
+        d.moe_ascend_ops_config = AscendOpsConfig(decode="fused_op")
+        return d
+
+    def test_valid_topk_ids_flag_is_consumed_once(self):
+        d = self._fused_dispatcher()
+        hs = torch.zeros(4, _HIDDEN)
+        ids = torch.zeros(4, 2, dtype=torch.int32)
+        weights = torch.ones(4, 2)
+        with get_forward().scoped(npu_moe_valid_topk_ids=True):
+            first = d._dispatch_fused_op(hs, weights, ids, is_prefill=False)
+            second = d._dispatch_fused_op(hs, weights, ids, is_prefill=False)
+        self.assertTrue(first.forward_state.valid_topk_ids)
+        self.assertFalse(second.forward_state.valid_topk_ids)
+        self.assertEqual(first.forward_state.ep_size, 4)
+
+    def test_valid_topk_ids_defaults_false(self):
+        d = self._fused_dispatcher()
+        out = d._dispatch_fused_op(
+            torch.zeros(4, _HIDDEN),
+            torch.ones(4, 2),
+            torch.zeros(4, 2, dtype=torch.int32),
+            is_prefill=False,
+        )
+        self.assertFalse(out.forward_state.valid_topk_ids)
+
+
+class _OpRecorder(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.ops.append(func)
+        return func(*args, **(kwargs or {}))
+
+
+class TestMegaMoEFastPrepare(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.hardware_backend.npu.moe import mega_moe as mega_mod
+
+        self.mega_mod = mega_mod
+        mega_mod._ROW_INDICES.clear()
+        mega_mod._DUMMY_IDS.clear()
+
+    def _run_layers(
+        self,
+        *,
+        rows=6,
+        capacity=96,
+        topk=2,
+        num_experts=8,
+        ep_size=4,
+        num_non_padded=4,
+        valid_topk_ids=True,
+        layers=1,
+        env=None,
+        impl_env=None,
+    ):
+        hidden = _HIDDEN
+        local_experts = num_experts // ep_size
+        inter = 4
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUW8A8Int8MoEMethod,
+        )
+
+        layer = SimpleNamespace(
+            w2_kernel=object.__new__(NPUW8A8Int8MoEMethod),
+            _mega_moe_w13_weights=[
+                torch.zeros(hidden, 2 * inter, dtype=torch.int8)
+                for _ in range(local_experts)
+            ],
+            w13_weight_scale=torch.ones(local_experts, 2 * inter, dtype=torch.uint64),
+            _mega_moe_w2_weights=[
+                torch.zeros(inter, hidden, dtype=torch.int8)
+                for _ in range(local_experts)
+            ],
+            w2_weight_scale=torch.ones(local_experts, hidden, dtype=torch.uint64),
+        )
+        config = SimpleNamespace(
+            layer=layer,
+            num_experts=num_experts,
+            activation="silu",
+            gemm1_clamp_limit=None,
+            gemm1_alpha=None,
+            swiglu_limit=10.0,
+        )
+        gen = torch.Generator().manual_seed(7)
+        x = torch.randn(rows, hidden, generator=gen).bfloat16()
+        ids = torch.stack(
+            [
+                torch.randperm(num_experts, generator=gen)[:topk].to(torch.int32)
+                for _ in range(rows)
+            ]
+        )
+        weights = torch.softmax(torch.randn(rows, topk, generator=gen), dim=-1)
+        if num_non_padded is not None and num_non_padded < rows:
+            weights[num_non_padded:] = 0
+        count = (
+            None
+            if num_non_padded is None
+            else torch.tensor(num_non_padded, dtype=torch.int32)
+        )
+        forward_batch = SimpleNamespace(num_token_non_padded=count)
+        fake_op = MagicMock(
+            side_effect=lambda **kw: (
+                torch.zeros_like(kw["x"]),
+                torch.zeros(local_experts, dtype=torch.int32),
+            )
+        )
+        fake_op.__module__ = "sgl_kernel_npu.operators.moe.mega_moe"
+
+        state = _MegaMoEState(
+            group="ep",
+            topk_ids=ids,
+            topk_weights=weights,
+            buffer_capacity=capacity,
+            valid_topk_ids=valid_topk_ids,
+            ep_size=ep_size,
+        )
+        recorder = _OpRecorder()
+        merged_env = {"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1", **(env or {})}
+        if impl_env is not None:
+            merged_env["SGL_MEGA_MOE_ARCH22_IMPL"] = impl_env
+        with (
+            patch.dict(os.environ, merged_env, clear=False),
+            patch.object(self.mega_mod, "_mega_moe_ops", return_value=(fake_op, None)),
+            patch.object(self.mega_mod, "_get_symm_buffer", return_value=object()),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(self.mega_mod, "has_forward_context", return_value=True),
+            patch.object(
+                self.mega_mod,
+                "get_forward_context",
+                return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
+            ),
+            patch.object(
+                self.mega_mod,
+                "get_forward",
+                return_value=SimpleNamespace(forward_batch=forward_batch),
+            ),
+            patch.object(
+                self.mega_mod.torch.ops,
+                "npu",
+                SimpleNamespace(sgl_mega_moe=1),
+                create=True,
+            ),
+            recorder,
+        ):
+            if impl_env is None:
+                os.environ.pop("SGL_MEGA_MOE_ARCH22_IMPL", None)
+            outputs = [
+                self.mega_mod.run_mega_moe(x, config, state) for _ in range(layers)
+            ]
+        return fake_op, recorder, outputs
+
+    @staticmethod
+    def _op_names(recorder):
+        return [str(op) for op in recorder.ops]
+
+    def test_compact_index_drops_capacity_pad_and_shares_mask(self):
+        fake_op, recorder, outputs = self._run_layers(layers=3, num_non_padded=4)
+        self.assertEqual(len(outputs), 3)
+        self.assertEqual(fake_op.call_count, 3)
+        masks = []
+        for call in fake_op.call_args_list:
+            kw = call.kwargs
+            self.assertEqual(tuple(kw["x"].shape), (6, _HIDDEN))
+            self.assertEqual(tuple(kw["topk_ids"].shape), (6, 2))
+            self.assertEqual(tuple(kw["topk_weights"].shape), (6, 2))
+            self.assertEqual(kw["x_active_mask"].dtype, torch.int8)
+            self.assertEqual(kw["x_active_mask"].tolist(), [1, 1, 1, 1, 0, 0])
+            masks.append(kw["x_active_mask"])
+        self.assertIs(masks[0], masks[1])
+        self.assertIs(masks[1], masks[2])
+
+        names = self._op_names(recorder)
+        for forbidden in (
+            "aten.pad",
+            "aten.cat",
+            "aten.where",
+            "aten.all",
+            "aten.any",
+            "aten.masked_fill",
+        ):
+            self.assertFalse(
+                any(forbidden in n for n in names),
+                f"unexpected {forbidden} in fast prepare: {names}",
+            )
+        self.assertLessEqual(
+            sum("aten.arange" in n for n in names),
+            1,
+            f"row indices must be cached across layers: {names}",
+        )
+        lt_count = sum("aten.lt" in n for n in names)
+        self.assertEqual(lt_count, 1, f"mask must be built once, got: {names}")
+
+    def test_no_padding_when_count_is_none(self):
+        fake_op, recorder, _ = self._run_layers(num_non_padded=None)
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (6, _HIDDEN))
+        self.assertIsNone(kw["x_active_mask"])
+        names = self._op_names(recorder)
+        for forbidden in ("aten.pad", "aten.cat", "aten.where", "aten.lt"):
+            self.assertFalse(any(forbidden in n for n in names), names)
+
+    def test_legacy_capacity_keeps_padding(self):
+        fake_op, recorder, _ = self._run_layers(
+            rows=6, capacity=1024, topk=8, num_experts=288, ep_size=16, num_non_padded=4
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (1024, _HIDDEN))
+        self.assertEqual(tuple(kw["topk_ids"].shape), (1024, 8))
+        self.assertEqual(kw["topk_ids"][6].tolist(), list(range(8)))
+        self.assertEqual(kw["topk_ids"][0].tolist()[0] >= 0, True)
+        self.assertEqual(kw["x_active_mask"].shape, (1024,))
+        self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
+        self.assertEqual(int(kw["x_active_mask"][4:].sum()), 0)
+        names = self._op_names(recorder)
+        for forbidden in ("aten.where", "aten.all", "aten.any"):
+            self.assertFalse(any(forbidden in n for n in names), names)
+
+    def test_fallback_when_env_disabled(self):
+        fake_op, recorder, _ = self._run_layers(
+            env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": "0"}
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        names = self._op_names(recorder)
+        self.assertTrue(any("aten.where" in n for n in names), names)
+
+    def test_fallback_when_topk_ids_not_validated(self):
+        fake_op, recorder, _ = self._run_layers(
+            valid_topk_ids=False, env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1"}
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertTrue(any("aten.where" in n for n in self._op_names(recorder)))
+
+    def test_fallback_when_provider_selected(self):
+        fake_op, recorder, _ = self._run_layers(
+            env={"SGLANG_NPU_MEGA_MOE_FAST_PREP": "1"},
+            impl_env="cann_ops_transformer",
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertTrue(any("aten.where" in n for n in self._op_names(recorder)))
+
+    def test_is_arch22_ascendc_active(self):
+        fn = SimpleNamespace(__module__="sgl_kernel_npu.operators.moe.mega_moe")
+        with (
+            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
+            patch.object(
+                self.mega_mod.torch.ops, "npu", SimpleNamespace(), create=True
+            ),
+        ):
+            self.assertFalse(self.mega_mod._is_arch22_ascendc_active(fn))
+        with (
+            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
+            patch.object(
+                self.mega_mod.torch.ops,
+                "npu",
+                SimpleNamespace(sgl_mega_moe=1),
+                create=True,
+            ),
+        ):
+            self.assertTrue(self.mega_mod._is_arch22_ascendc_active(fn))
+            self.assertFalse(
+                self.mega_mod._is_arch22_ascendc_active(
+                    SimpleNamespace(__module__="cann_ops_transformer.ops")
+                )
+            )
 
 
 if __name__ == "__main__":

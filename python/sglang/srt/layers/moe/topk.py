@@ -995,6 +995,12 @@ class TopK(BaseFusedOp):
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
         dynamic_expert_bias: Optional[torch.Tensor] = None,
     ) -> TopKOutput:
+        # Built-in NPU gates and select_experts keep valid, distinct expert ids on
+        # every row (padded rows only get zero weights); custom routers may not.
+        get_forward().set(
+            "npu_moe_valid_topk_ids",
+            self.topk_config.custom_routing_function is None,
+        )
         num_token_non_padded, expert_location_dispatch_info = (
             self._resolve_routing_inputs(
                 num_token_non_padded, expert_location_dispatch_info

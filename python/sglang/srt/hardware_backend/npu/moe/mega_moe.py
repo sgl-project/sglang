@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
+from sglang.srt.runtime_context import get_buffer, get_forward, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -19,6 +25,9 @@ if TYPE_CHECKING:
 
 
 _BUFFER_NAME = "ascend_ops_mega_moe"
+_MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
+_ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
+_DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 
 def _mega_moe_ops():
@@ -249,6 +258,144 @@ def _prepare_inputs(x, ids, weights, capacity, is_arch35):
     return x.contiguous(), ids, weights, None if is_arch35 else active.to(torch.int8)
 
 
+def _resolve_num_token_non_padded() -> Optional[torch.Tensor]:
+    if not has_forward_context():
+        return None
+    get_bound = get_forward_context().moe_num_token_non_padded
+    return get_bound() if get_bound is not None else None
+
+
+def _is_arch22_ascendc_active(mega_moe_fn) -> bool:
+    if not getattr(mega_moe_fn, "__module__", "").startswith("sgl_kernel_npu"):
+        return False
+    choice = os.environ.get("SGL_MEGA_MOE_ARCH22_IMPL", "ascendc").strip().lower()
+    if choice not in ("ascendc", "auto", "1"):
+        return False
+    return hasattr(torch.ops.npu, "sgl_mega_moe")
+
+
+def _can_fast_prepare(
+    x: torch.Tensor,
+    state: _MegaMoEState,
+    config: MoeRunnerConfig,
+    is_arch35: bool,
+    quantized: bool,
+    int4: bool,
+    mega_moe_fn,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> bool:
+    if (
+        not envs.SGLANG_NPU_MEGA_MOE_FAST_PREP.get()
+        or is_arch35
+        or not quantized
+        or not state.valid_topk_ids
+        or state.ep_size < 2
+        or not _is_arch22_ascendc_active(mega_moe_fn)
+    ):
+        return False
+    ids, weights = state.topk_ids, state.topk_weights
+    if x.dim() != 2 or ids.dim() != 2 or weights.dim() != 2:
+        return False
+    rows = x.shape[0]
+    if not (0 < rows <= state.buffer_capacity):
+        return False
+    if ids.shape[0] != rows or weights.shape[0] != rows:
+        return False
+    if ids.shape[1] != weights.shape[1] or not (0 < ids.shape[1] <= config.num_experts):
+        return False
+    if num_token_non_padded is not None and (
+        num_token_non_padded.device != x.device or num_token_non_padded.numel() != 1
+    ):
+        return False
+    return True
+
+
+def _supports_compact_index_rows(
+    state: _MegaMoEState, num_experts: int, topk: int, int4: bool
+) -> bool:
+    # Mirrors SupportsA3CompactIndexShape(batched=False) in mega_moe_tiling_a2a3.h.
+    # Without CompactIndex, A3 legacy peermem offsets derive from local M, so M
+    # must stay padded to capacity to keep every EP rank's window layout identical.
+    return (
+        not int4
+        and state.ep_size <= 16
+        and 0 < num_experts <= 1024
+        and 0 < topk <= 8
+        and state.buffer_capacity * topk <= 4096
+    )
+
+
+def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
+    key = (device, rows)
+    index = _ROW_INDICES.get(key)
+    if index is None:
+        index = torch.arange(rows, dtype=torch.int32, device=device)
+        _ROW_INDICES[key] = index
+    return index
+
+
+def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
+    key = (device, topk)
+    ids = _DUMMY_IDS.get(key)
+    if ids is None:
+        ids = torch.arange(topk, dtype=torch.int32, device=device)
+        _DUMMY_IDS[key] = ids
+    return ids
+
+
+def _get_active_mask(rows: int, num_token_non_padded: torch.Tensor) -> torch.Tensor:
+    # Computed once per ForwardBatch: during full-graph capture the comparison
+    # reads the static count buffer, so replay refreshes the shared mask while
+    # every MegaMoE layer reuses the same tensor with zero per-layer mask ops.
+    forward_batch = get_forward().forward_batch
+    key = (rows, num_token_non_padded.data_ptr())
+    if forward_batch is not None:
+        cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
+        if cache is not None and key in cache:
+            return cache[key]
+    mask = (_row_indices(rows, num_token_non_padded.device) < num_token_non_padded).to(
+        torch.int8
+    )
+    if forward_batch is not None:
+        cache = getattr(forward_batch, _MASK_CACHE_ATTR, None)
+        if cache is None:
+            cache = {}
+            setattr(forward_batch, _MASK_CACHE_ATTR, cache)
+        cache[key] = mask
+    return mask
+
+
+def _prepare_inputs_fast(
+    x: torch.Tensor,
+    state: _MegaMoEState,
+    num_experts: int,
+    int4: bool,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    rows = x.shape[0]
+    topk = state.topk_ids.shape[1]
+    ids = state.topk_ids.to(torch.int32).contiguous()
+    weights = state.topk_weights.float().contiguous()
+
+    if not _supports_compact_index_rows(state, num_experts, topk, int4) and (
+        rows < state.buffer_capacity
+    ):
+        pad = state.buffer_capacity - rows
+        x = F.pad(x, (0, 0, 0, pad))
+        ids = torch.cat((ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0)
+        weights = F.pad(weights, (0, 0, 0, pad))
+        mask_rows = state.buffer_capacity
+    else:
+        mask_rows = rows
+
+    mask = (
+        None
+        if num_token_non_padded is None
+        else _get_active_mask(mask_rows, num_token_non_padded)
+    )
+    return x.contiguous(), ids, weights, mask
+
+
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
@@ -271,6 +418,8 @@ def run_mega_moe(
     is_arch35 = is_npu_arch35()
     rows = x.shape[0]
     weight_types = {}
+    quantized = False
+    int4 = False
     if is_arch35 and isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)):
         quant_mode, quant_dtype = 4, torch.float8_e4m3fn
         w13, s13, b13 = _arch35_expert_args(layer, "w13")
@@ -294,13 +443,28 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    x, ids, weights, mask = _prepare_inputs(
+    num_token_non_padded = _resolve_num_token_non_padded()
+    if _can_fast_prepare(
         x,
-        state.topk_ids,
-        state.topk_weights,
-        state.buffer_capacity,
+        state,
+        config,
         is_arch35,
-    )
+        quantized,
+        int4,
+        mega_moe,
+        num_token_non_padded,
+    ):
+        x, ids, weights, mask = _prepare_inputs_fast(
+            x, state, config.num_experts, int4, num_token_non_padded
+        )
+    else:
+        x, ids, weights, mask = _prepare_inputs(
+            x,
+            state.topk_ids,
+            state.topk_weights,
+            state.buffer_capacity,
+            is_arch35,
+        )
     output, _ = mega_moe(
         x=x,
         topk_ids=ids,
