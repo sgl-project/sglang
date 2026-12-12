@@ -1,9 +1,9 @@
 //! Beam-1.0 Harmony/XML channel format and XML parameter coercion
 //! (`parser/beam.py`, `parser/response_template.py`, `function_call/beam_detector.py`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::py::{python_float, python_json, python_json_reencode};
 
@@ -66,6 +66,16 @@ const ANNOTATION_KEYS: &[&str] = &[
     "$schema",
     "$id",
 ];
+const OBJECT_KEYS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "$defs",
+    "definitions",
+];
+const TEXT_ALLOWED_KEYS: &[&str] = &["type", "nullable", "enum", "const", "anyOf", "oneOf"];
+const STRING_REGEX_KEYS: &[&str] = &["type", "format", "pattern", "minLength", "maxLength"];
 const JSON_TYPE_ORDER: &[&str] = &[
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
@@ -163,7 +173,174 @@ pub(crate) fn closer_prefix_at_eof(text: &str, closers: &[&str]) -> Option<usize
     None
 }
 
-pub(crate) fn parse_xml_parameters(body: &str) -> Vec<(String, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonScan {
+    Complete(usize),
+    Incomplete,
+    Literal,
+}
+
+fn advance_json_value(text: &str, start: usize, limit: usize) -> JsonScan {
+    let bytes = &text.as_bytes()[..limit];
+    let mut i = start;
+    while i < limit && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= limit {
+        return JsonScan::Incomplete;
+    }
+    if !matches!(bytes[i], b'"' | b'[' | b'{') {
+        return JsonScan::Literal;
+    }
+    scan_json_balanced(bytes, i)
+}
+
+fn scan_json_balanced(bytes: &[u8], mut i: usize) -> JsonScan {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+                if depth == 0 {
+                    return JsonScan::Complete(i + 1);
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return JsonScan::Complete(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    JsonScan::Incomplete
+}
+
+fn find_xml_tag_end(body: &str, search_from: usize, limit: usize) -> Option<usize> {
+    let slice = &body[search_from..limit];
+    let close_match = slice.find(PARAM_CLOSE).map(|r| search_from + r);
+    let follow_match = slice.find(PARAM_FOLLOW).map(|r| search_from + r);
+    match (close_match, follow_match) {
+        (Some(c), Some(f)) if f < c => Some(f + 1),
+        (Some(c), _) => Some(c + PARAM_CLOSE.len()),
+        (None, Some(f)) => Some(f + 1),
+        (None, None) => None,
+    }
+}
+
+fn closer_inside_xml_content(body: &str, end: usize, json_keys: Option<&HashSet<String>>) -> bool {
+    let mut pos = 0;
+    while pos < end {
+        let Some(rel) = body[pos..end].find(PARAM_OPEN_PREFIX) else {
+            return longest_literal_prefix_hold(&body[pos..end], &[PARAM_OPEN_PREFIX]) > 0;
+        };
+        let open_pos = pos + rel;
+        let key_start = open_pos + PARAM_OPEN_PREFIX.len();
+        let Some(key_rel) = body[key_start..end].find('"') else {
+            return true;
+        };
+        let key_end = key_start + key_rel;
+        if key_end == key_start {
+            pos = open_pos + 1;
+            continue;
+        }
+        let after_quote = &body[key_end..end];
+        if !after_quote.starts_with(PARAM_OPEN_SUFFIX) {
+            if PARAM_OPEN_SUFFIX.starts_with(after_quote) {
+                return true;
+            }
+            pos = open_pos + 1;
+            continue;
+        }
+        let key = &body[key_start..key_end];
+        let val_start = key_end + PARAM_OPEN_SUFFIX.len();
+        let search_from = if json_keys.is_some_and(|keys| keys.contains(key)) {
+            match advance_json_value(body, val_start, end) {
+                JsonScan::Incomplete => return true,
+                JsonScan::Complete(json_end) => json_end,
+                JsonScan::Literal => val_start,
+            }
+        } else {
+            val_start
+        };
+        let Some(tag_end) = find_xml_tag_end(body, search_from, end) else {
+            return false;
+        };
+        pos = tag_end;
+    }
+    false
+}
+
+pub(crate) fn find_beam_tool_closer(
+    body: &str,
+    constrained: bool,
+    json_keys: Option<&HashSet<String>>,
+) -> Option<(usize, usize)> {
+    if !constrained {
+        return find_earliest_literal(body, TOOL_CLOSES);
+    }
+    let mut offset = 0;
+    while let Some((rel, len)) = find_earliest_literal(&body[offset..], TOOL_CLOSES) {
+        let pos = offset + rel;
+        if !closer_inside_xml_content(body, pos, json_keys) {
+            return Some((pos, len));
+        }
+        offset = pos + body[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+pub fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
+    let mut out = HashMap::new();
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        let Some(name) = func.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(params) = func.get("parameters").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+        let held = strict || matches!(strict_xml_arguments(params), Ok(Some(_)));
+        if !held {
+            continue;
+        }
+        let Some(props) = params.get("properties").and_then(Value::as_object) else {
+            continue;
+        };
+        let keys: HashSet<String> = props
+            .iter()
+            .filter_map(|(key, prop_schema)| {
+                let resolved = resolve_property_schema(prop_schema, params);
+                let types = schema_types(&resolved);
+                (!types.is_empty() && !types.iter().any(|t| t == "string")).then(|| key.clone())
+            })
+            .collect();
+        if !keys.is_empty() {
+            out.insert(name.to_owned(), keys);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_xml_parameters_with_json_keys(
+    body: &str,
+    json_keys: Option<&HashSet<String>>,
+) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     let mut pos = 0;
     while let Some(rel) = body[pos..].find(PARAM_OPEN_PREFIX) {
@@ -179,7 +356,15 @@ pub(crate) fn parse_xml_parameters(body: &str) -> Vec<(String, String)> {
         }
         let key = &body[key_start..key_end];
         let val_start = key_end + PARAM_OPEN_SUFFIX.len();
-        let Some((val_end, next_pos)) = find_param_value_end(body, val_start) else {
+        let search_from = if json_keys.is_some_and(|keys| keys.contains(key)) {
+            match advance_json_value(body, val_start, body.len()) {
+                JsonScan::Complete(json_end) => json_end,
+                JsonScan::Incomplete | JsonScan::Literal => val_start,
+            }
+        } else {
+            val_start
+        };
+        let Some((val_end, next_pos)) = find_param_value_end(body, search_from) else {
             pos = open_pos + 1;
             continue;
         };
@@ -675,6 +860,571 @@ pub(crate) fn coerce_xml_value(raw: &str, types: &[String]) -> String {
     python_json(&Value::String(raw.to_owned()), false)
 }
 
+pub(crate) fn st_const(value: &str) -> Value {
+    json!({"type": "const_string", "value": value})
+}
+
+pub(crate) fn st_one_of(mut elements: Vec<Value>) -> Value {
+    if elements.len() == 1 {
+        elements.pop().expect("single element")
+    } else {
+        json!({"type": "or", "elements": elements})
+    }
+}
+
+pub(crate) fn st_sequence(elements: Vec<Value>) -> Value {
+    json!({"type": "sequence", "elements": elements})
+}
+
+pub(crate) fn st_optional(content: Value) -> Value {
+    json!({"type": "optional", "content": content})
+}
+
+pub(crate) fn st_tag(begin: String, content: Value, ends: Vec<String>) -> Value {
+    json!({"type": "tag", "begin": begin, "content": content, "end": ends})
+}
+
+fn beam_param_excludes() -> Vec<String> {
+    vec![
+        TOOL_CLOSES[0].to_owned(),
+        TOOL_CLOSES[1].to_owned(),
+        PARAM_FOLLOW.to_owned(),
+        PARAM_CLOSE.to_owned(),
+    ]
+}
+
+pub(crate) fn st_any_text(excludes: Vec<String>) -> Value {
+    if excludes.is_empty() {
+        json!({"type": "any_text"})
+    } else {
+        json!({"type": "any_text", "excludes": excludes})
+    }
+}
+
+pub(crate) fn st_json_schema(schema: Value) -> Value {
+    json!({"type": "json_schema", "json_schema": schema})
+}
+
+fn beam_any_text() -> Value {
+    st_any_text(beam_param_excludes())
+}
+
+fn beam_param_ends(last: bool) -> Vec<String> {
+    if last {
+        vec![PARAM_CLOSE.to_owned()]
+    } else {
+        vec![
+            format!("{PARAM_CLOSE}{PARAM_OPEN_PREFIX}"),
+            format!("{PARAM_CLOSE}\n{PARAM_OPEN_PREFIX}"),
+            PARAM_FOLLOW.to_owned(),
+        ]
+    }
+}
+
+fn beam_wrap_arguments(body: Value, optional: bool) -> Value {
+    let wrapped = st_sequence(vec![
+        json!({"type": "regex", "pattern": "\\n?"}),
+        st_const(PARAM_OPEN_PREFIX),
+        body,
+    ]);
+    if optional {
+        st_optional(wrapped)
+    } else {
+        wrapped
+    }
+}
+
+pub(crate) fn beam_any_parameters() -> Value {
+    let param = |last: bool| {
+        st_tag(
+            String::new(),
+            st_sequence(vec![
+                json!({"type": "regex", "pattern": "[^\"]+"}),
+                st_const(PARAM_OPEN_SUFFIX),
+                beam_any_text(),
+            ]),
+            beam_param_ends(last),
+        )
+    };
+    let more = json!({"type": "star", "content": param(false)});
+    beam_wrap_arguments(st_sequence(vec![more, param(true)]), true)
+}
+
+fn string_choices(schema: &Value) -> Option<Vec<String>> {
+    let Value::Object(map) = schema else {
+        return None;
+    };
+    if let Some(c) = map.get("const") {
+        return c.as_str().map(|s| vec![s.to_owned()]);
+    }
+    let Value::Array(items) = map.get("enum")? else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn valid_xml_param_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('"') {
+        return false;
+    }
+    let sample = format!("{PARAM_OPEN_PREFIX}{key}{PARAM_OPEN_SUFFIX}0{PARAM_CLOSE}");
+    if TOOL_CLOSES.iter().any(|closer| sample.contains(closer)) {
+        return false;
+    }
+    let parsed = parse_xml_parameters_with_json_keys(&sample, None);
+    parsed.len() == 1 && parsed[0].0 == key
+}
+
+fn string_format_regex(format: &str) -> Option<&'static str> {
+    match format {
+        "date" => Some(r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"),
+        "time" => Some(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60)(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        ),
+        "date-time" => Some(
+            r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60)(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        ),
+        "email" => Some(
+            r"[A-Za-z0-9_!#$%&'*+/=?^`{|}~-]+(?:\.[A-Za-z0-9_!#$%&'*+/=?^`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9])*",
+        ),
+        "hostname" => {
+            Some(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
+        }
+        "ipv4" => Some(
+            r"(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])",
+        ),
+        "uuid" => Some(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"),
+        "uri" => Some(
+            r"[A-Za-z][A-Za-z+.-]*:(?://(?:(?:[A-Za-z0-9_.~!$&'()*+,;=:-]|%[0-9A-Fa-f]{2})*@)?(?:[A-Za-z0-9_.~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*(?::[0-9]*)?(?:/(?:[A-Za-z0-9_.~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*|/?(?:(?:[A-Za-z0-9_.~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+(?:/(?:[A-Za-z0-9_.~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*)?)(?:\?(?:[A-Za-z0-9_.~!$&'()*+,;=:@/?-]|%[0-9A-Fa-f]{2})*)?(?:#(?:[A-Za-z0-9_.~!$&'()*+,;=:@/?-]|%[0-9A-Fa-f]{2})*)?",
+        ),
+        _ => None,
+    }
+}
+
+fn parse_regex_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
+}
+
+fn decode_regex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<Result<char, char>> {
+    let esc = chars.next()?;
+    match esc {
+        'n' => Some(Ok('\n')),
+        'r' => Some(Ok('\r')),
+        't' => Some(Ok('\t')),
+        'f' => Some(Ok('\x0c')),
+        'v' => Some(Ok('\x0b')),
+        'a' => Some(Ok('\x07')),
+        'b' => Some(Ok('\x08')),
+        'x' => parse_regex_hex_escape(chars, 2).map(Ok),
+        'u' => parse_regex_hex_escape(chars, 4).map(Ok),
+        'U' => parse_regex_hex_escape(chars, 8).map(Ok),
+        's' | 'S' | 'd' | 'D' | 'w' | 'W' => Some(Err(esc)),
+        other => Some(Ok(other)),
+    }
+}
+
+fn char_class_may_write_beam_exclude(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let negated = chars.next_if_eq(&'^').is_some();
+    let mut has_lt = false;
+    let mut has_nl = false;
+    let mut first = true;
+    let mut prev: Option<char> = None;
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        if c == ']' && !first {
+            closed = true;
+            break;
+        }
+        first = false;
+        if c == '-' && prev.is_some() && chars.peek().is_some_and(|&next| next != ']') {
+            let start = prev.take().unwrap();
+            let end = match chars.next() {
+                Some('\\') => match decode_regex_escape(chars) {
+                    Some(Ok(e)) => e,
+                    _ => return true,
+                },
+                Some(e) => e,
+                None => return true,
+            };
+            has_lt |= (start..=end).contains(&'<');
+            has_nl |= (start..=end).contains(&'\n');
+            continue;
+        }
+        match c {
+            '\\' => match decode_regex_escape(chars) {
+                Some(Ok(decoded)) => {
+                    has_lt |= decoded == '<';
+                    has_nl |= decoded == '\n';
+                    prev = Some(decoded);
+                }
+                Some(Err('s')) => {
+                    has_nl = true;
+                    prev = None;
+                }
+                Some(Err('S')) => {
+                    has_lt = true;
+                    prev = None;
+                }
+                Some(Err('D' | 'W')) => {
+                    has_lt = true;
+                    has_nl = true;
+                    prev = None;
+                }
+                Some(Err(_)) => prev = None,
+                None => return true,
+            },
+            other => {
+                has_lt |= other == '<';
+                has_nl |= other == '\n';
+                prev = Some(other);
+            }
+        }
+    }
+    if !closed {
+        return true;
+    }
+    if negated {
+        !(has_lt && has_nl)
+    } else {
+        has_lt || has_nl
+    }
+}
+
+fn group_enables_ignorecase(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    if chars.next_if_eq(&'?').is_none() {
+        return false;
+    }
+    let mut negating = false;
+    let mut enables_i = false;
+    while let Some(&c) = chars.peek() {
+        if c == '-' {
+            negating = true;
+            chars.next();
+        } else if matches!(c, 'a' | 'i' | 'L' | 'm' | 's' | 'u' | 'x' | 'R' | 'U') {
+            if c == 'i' && !negating {
+                enables_i = true;
+            }
+            chars.next();
+        } else if c == ':' || c == ')' {
+            chars.next();
+            return enables_i;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+fn regex_may_write_beam_exclude(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' | '\n' | '.' => return true,
+            '\\' => match decode_regex_escape(&mut chars) {
+                Some(Ok('<' | '\n')) => return true,
+                Some(Err('s' | 'S' | 'D' | 'W')) => return true,
+                Some(Ok(_) | Err(_)) => {}
+                None => return true,
+            },
+            '[' if char_class_may_write_beam_exclude(&mut chars) => return true,
+            '(' if group_enables_ignorecase(&mut chars) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strict_string_regex(map: &Map<String, Value>, types: &[String]) -> Option<Value> {
+    if map
+        .keys()
+        .any(|k| !ANNOTATION_KEYS.contains(&k.as_str()) && !STRING_REGEX_KEYS.contains(&k.as_str()))
+    {
+        return None;
+    }
+    if types.len() != 1 || types[0] != "string" {
+        return None;
+    }
+    let pattern = if let Some(fmt) = map.get("format") {
+        string_format_regex(fmt.as_str()?)?
+    } else {
+        map.get("pattern")?.as_str()?
+    };
+    if regex_may_write_beam_exclude(pattern) || regex::Regex::new(pattern).is_err() {
+        return None;
+    }
+    Some(json!({"type": "regex", "pattern": pattern}))
+}
+
+fn strict_enum_choices(resolved: &Value, types: &[String], has_branches: bool) -> Option<Value> {
+    let choices = string_choices(resolved)?;
+    if has_branches || types.iter().any(|t| t != "string") {
+        return None;
+    }
+    let safe = choices.iter().all(|choice| {
+        let sample = format!("{PARAM_OPEN_PREFIX}k{PARAM_OPEN_SUFFIX}{choice}{PARAM_CLOSE}");
+        !TOOL_CLOSES.iter().any(|c| sample.contains(c))
+            && parse_xml_parameters_with_json_keys(&sample, None)
+                == vec![("k".to_owned(), choice.clone())]
+    });
+    safe.then(|| st_one_of(choices.iter().map(|c| st_const(c)).collect()))
+}
+
+fn strict_text_param_value(resolved: &Value, depth: usize) -> Option<Value> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    if resolved == &Value::Bool(true) {
+        return Some(beam_any_text());
+    }
+    let Value::Object(map) = resolved else {
+        return None;
+    };
+    let types = schema_types(resolved);
+    if map.contains_key("format") || map.contains_key("pattern") {
+        return strict_string_regex(map, &types);
+    }
+    if map
+        .keys()
+        .any(|k| !ANNOTATION_KEYS.contains(&k.as_str()) && !TEXT_ALLOWED_KEYS.contains(&k.as_str()))
+    {
+        return None;
+    }
+    let has_branches = ["anyOf", "oneOf"].iter().any(|kw| {
+        map.get(*kw)
+            .and_then(Value::as_array)
+            .is_some_and(|b| !b.is_empty())
+    });
+    if map.contains_key("enum") || map.contains_key("const") {
+        return strict_enum_choices(resolved, &types, has_branches);
+    }
+    let any_text = beam_any_text();
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = map.get(kw) {
+            for branch in branches {
+                if strict_text_param_value(branch, depth + 1) != Some(any_text.clone()) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(any_text)
+}
+
+fn strict_param_value(schema: &Value, root: &Value) -> Option<Value> {
+    if schema == &Value::Bool(false) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let resolved = resolve_schema_rec(schema, root, &mut seen, 0)?;
+    let types = schema_types(&resolved);
+    if !types.is_empty() && !types.iter().any(|t| t == "string") {
+        let Value::Object(mut obj) = resolved else {
+            return None;
+        };
+        let mut json_schema = if obj.get("nullable") == Some(&Value::Bool(true)) {
+            let mut wrap = Map::new();
+            wrap.insert(
+                "anyOf".to_owned(),
+                Value::Array(vec![Value::Object(obj), json!({"type": "null"})]),
+            );
+            wrap
+        } else {
+            std::mem::take(&mut obj)
+        };
+        if let Value::Object(root_map) = root {
+            for def_key in ["$defs", "definitions"] {
+                if let Some(defs) = root_map.get(def_key) {
+                    json_schema
+                        .entry(def_key.to_owned())
+                        .or_insert_with(|| defs.clone());
+                }
+            }
+        }
+        return Some(st_json_schema(Value::Object(json_schema)));
+    }
+    strict_text_param_value(&resolved, 0)
+}
+
+fn extract_required_keys(map: &Map<String, Value>) -> Option<Vec<String>> {
+    match map.get("required") {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+type ParamTagList = Vec<(String, Value)>;
+
+fn build_param_tags(
+    keys: &[String],
+    properties: &Map<String, Value>,
+    parameters: &Value,
+) -> Result<Option<(ParamTagList, ParamTagList)>, String> {
+    let mut more_tags = Vec::with_capacity(keys.len());
+    let mut final_tags = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !valid_xml_param_key(key) {
+            return Err(format!(
+                "parameter name {key:?} cannot be encoded in tool calls"
+            ));
+        }
+        let val_format = match properties.get(key) {
+            Some(prop_schema) => match strict_param_value(prop_schema, parameters) {
+                Some(fmt) => fmt,
+                None => return Ok(None),
+            },
+            None => beam_any_text(),
+        };
+        let begin = format!("{key}{PARAM_OPEN_SUFFIX}");
+        more_tags.push((
+            key.clone(),
+            st_tag(begin.clone(), val_format.clone(), beam_param_ends(false)),
+        ));
+        final_tags.push((
+            key.clone(),
+            st_tag(begin, val_format, beam_param_ends(true)),
+        ));
+    }
+    Ok(Some((more_tags, final_tags)))
+}
+
+fn build_last_param(before: &[Value], finals: &[Value], start: usize, stop: usize) -> Value {
+    if stop - start == 1 {
+        return finals[start].clone();
+    }
+    let mid = (start + stop) / 2;
+    let mut right = before[start..mid].to_vec();
+    right.push(build_last_param(before, finals, mid, stop));
+    st_one_of(vec![
+        build_last_param(before, finals, start, mid),
+        st_sequence(right),
+    ])
+}
+
+fn build_ordered_params(
+    order: &[String],
+    more_tags: &[(String, Value)],
+    final_tags: &[(String, Value)],
+    req_set: &HashSet<&str>,
+) -> Value {
+    let lookup = |tags: &[(String, Value)], k: &str| {
+        tags.iter()
+            .find(|(name, _)| name == k)
+            .expect("key present")
+            .1
+            .clone()
+    };
+    let before: Vec<Value> = order
+        .iter()
+        .map(|k| {
+            let tag = lookup(more_tags, k);
+            if req_set.contains(k.as_str()) {
+                tag
+            } else {
+                st_optional(tag)
+            }
+        })
+        .collect();
+    let finals: Vec<Value> = order.iter().map(|k| lookup(final_tags, k)).collect();
+    let first = order
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| req_set.contains(k.as_str()))
+        .map(|(i, _)| i)
+        .max()
+        .unwrap_or(0);
+    let mut elems = before[..first].to_vec();
+    elems.push(build_last_param(&before, &finals, first, order.len()));
+    st_sequence(elems)
+}
+
+fn build_strict_param_orders(
+    keys: &[String],
+    required: &[String],
+    more_tags: &[(String, Value)],
+    final_tags: &[(String, Value)],
+) -> Value {
+    let req_set: HashSet<&str> = required.iter().map(String::as_str).collect();
+    let mut sorted_keys = keys.to_vec();
+    sorted_keys.sort();
+    let mut orders = vec![build_ordered_params(keys, more_tags, final_tags, &req_set)];
+    if sorted_keys != keys {
+        orders.push(build_ordered_params(
+            &sorted_keys,
+            more_tags,
+            final_tags,
+            &req_set,
+        ));
+    }
+    beam_wrap_arguments(st_one_of(orders), required.is_empty())
+}
+
+pub(crate) fn strict_xml_arguments(parameters: &Value) -> Result<Option<Value>, String> {
+    let Value::Object(map) = parameters else {
+        return Ok(None);
+    };
+    if map
+        .keys()
+        .any(|k| !ANNOTATION_KEYS.contains(&k.as_str()) && !OBJECT_KEYS.contains(&k.as_str()))
+    {
+        return Ok(None);
+    }
+    let Some(props_val) = map.get("properties") else {
+        return Ok(match map.get("additionalProperties") {
+            Some(Value::Bool(false)) => Some(st_const("")),
+            None | Some(Value::Bool(true)) => Some(beam_any_parameters()),
+            Some(Value::Object(m)) if m.is_empty() => Some(beam_any_parameters()),
+            _ => None,
+        });
+    };
+    let Value::Object(properties) = props_val else {
+        return Ok(None);
+    };
+    if matches!(map.get("additionalProperties"), Some(v) if v != &Value::Bool(false)) {
+        return Ok(None);
+    }
+    let Some(required) = extract_required_keys(map) else {
+        return Ok(None);
+    };
+    let mut keys: Vec<String> = properties.keys().cloned().collect();
+    for req in &required {
+        if !properties.contains_key(req) {
+            keys.push(req.clone());
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Some(st_const("")));
+    }
+    let Some((more_tags, final_tags)) = build_param_tags(&keys, properties, parameters)? else {
+        return Ok(None);
+    };
+    Ok(Some(build_strict_param_orders(
+        &keys,
+        &required,
+        &more_tags,
+        &final_tags,
+    )))
+}
+
 fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
     if !continuation.is_empty() && prompt.ends_with(START_ANCHOR) {
         continuation.insert_str(0, CONTENT_OPEN);
@@ -692,6 +1442,15 @@ enum RawRegionState {
 struct RawRegionScan {
     state: RawRegionState,
     tail: String,
+}
+
+/// Where a constrained JSON-schema grammar begins in a Beam response
+/// (`parser/response_template.py:GRAMMAR_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeamGrammarStart {
+    FromStart,
+    AfterReasoning,
+    AtAnswer,
 }
 
 fn advance_outside(slice: &str) -> Option<(usize, RawRegionState)> {
@@ -720,7 +1479,32 @@ fn advance_outside(slice: &str) -> Option<(usize, RawRegionState)> {
     }
 }
 
-fn scan_beam_regions(prefix: &str, output: &str) -> RawRegionScan {
+fn advance_region_state(
+    state: &RawRegionState,
+    slice: &str,
+    json_keys: &HashMap<String, HashSet<String>>,
+    constrained: bool,
+) -> Option<(usize, RawRegionState)> {
+    match state {
+        RawRegionState::Outside => advance_outside(slice),
+        RawRegionState::InThinking => find_earliest_literal(slice, THINK_CLOSES)
+            .map(|(p, len)| (p + len, RawRegionState::Outside)),
+        RawRegionState::InContent => find_earliest_literal(slice, CONTENT_CLOSES)
+            .map(|(p, len)| (p + len, RawRegionState::Outside)),
+        RawRegionState::InToolCall { tool_name } => {
+            let keys = constrained.then(|| json_keys.get(tool_name)).flatten();
+            find_beam_tool_closer(slice, constrained, keys)
+                .map(|(p, len)| (p + len, RawRegionState::Outside))
+        }
+    }
+}
+
+fn scan_beam_regions(
+    prefix: &str,
+    output: &str,
+    json_keys: &HashMap<String, HashSet<String>>,
+    constrained: bool,
+) -> RawRegionScan {
     let tail = beam_assistant_tail(prefix);
     let mut text = String::with_capacity(tail.len() + output.len());
     text.push_str(tail);
@@ -728,17 +1512,9 @@ fn scan_beam_regions(prefix: &str, output: &str) -> RawRegionScan {
     let mut pos = 0usize;
     let mut state = RawRegionState::Outside;
     while pos < text.len() {
-        let slice = &text[pos..];
-        let step = match &state {
-            RawRegionState::Outside => advance_outside(slice),
-            RawRegionState::InThinking => find_earliest_literal(slice, THINK_CLOSES)
-                .map(|(p, len)| (p + len, RawRegionState::Outside)),
-            RawRegionState::InContent => find_earliest_literal(slice, CONTENT_CLOSES)
-                .map(|(p, len)| (p + len, RawRegionState::Outside)),
-            RawRegionState::InToolCall { .. } => find_earliest_literal(slice, TOOL_CLOSES)
-                .map(|(p, len)| (p + len, RawRegionState::Outside)),
-        };
-        let Some((advance, next_state)) = step else {
+        let Some((advance, next_state)) =
+            advance_region_state(&state, &text[pos..], json_keys, constrained)
+        else {
             break;
         };
         pos += advance;
@@ -765,8 +1541,12 @@ pub(crate) fn beam_assistant_tail(prefix: &str) -> &str {
     }
 }
 
-pub(crate) fn beam_prefix_region_state(prefix: &str) -> BeamPrefixState {
-    let scan = scan_beam_regions(prefix, "");
+pub(crate) fn beam_prefix_region_state_with_keys(
+    prefix: &str,
+    json_keys: &HashMap<String, HashSet<String>>,
+    constrained: bool,
+) -> BeamPrefixState {
+    let scan = scan_beam_regions(prefix, "", json_keys, constrained);
     match scan.state {
         RawRegionState::InContent => BeamPrefixState::InContent,
         RawRegionState::InThinking => BeamPrefixState::InThinking,

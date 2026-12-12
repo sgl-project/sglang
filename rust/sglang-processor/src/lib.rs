@@ -31,10 +31,10 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
-#[cfg(any(feature = "parser", feature = "openai"))]
-pub use beam_format::apply_continuation_opener;
 #[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
 pub use beam_format::preserved_stop_token_ids;
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::{BeamGrammarStart, apply_continuation_opener, beam_json_param_keys};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -61,7 +61,7 @@ pub use render::{
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{BeamReasoningOptions, ReasoningOptions};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]

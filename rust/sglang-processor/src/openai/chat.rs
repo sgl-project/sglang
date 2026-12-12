@@ -24,7 +24,10 @@ use super::wire::{
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
-use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
+use crate::think::{
+    BeamReasoningOptions, ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector,
+    think_config,
+};
 
 use crate::tool_call::{
     ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
@@ -675,6 +678,7 @@ pub fn lower_chat_with_prompt(
                 rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
+                beam: BeamReasoningOptions::default(),
             },
         });
     let history_tool_calls = request
@@ -1280,13 +1284,17 @@ impl ChatResponder {
         let (reasoning_config, tools) = self.parsing.text_parsers();
         let mut text = item.text.clone();
         let mut reasoning = String::new();
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
-            (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
+            let mut detector = ThinkDetector::new(config.think, &config.options);
+            (reasoning, text) = detector.parse(&text);
+            answer_opened = detector.answer_opened();
         }
         let mut calls = Vec::new();
-        if let Some((parser, tools)) = tools
+        if !answer_opened
+            && let Some((parser, tools)) = tools
             && let Some(detector) =
-                tool_detector_with_prefix(parser, tools, &self.beam_prompt_prefix)
+                tool_detector_with_prefix(parser, tools, false, &self.beam_prompt_prefix)
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1408,6 +1416,7 @@ impl ChatResponder {
             }
         };
         let mut remaining_logprobs = logprobs;
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
             let detector = self
                 .detectors
@@ -1419,6 +1428,7 @@ impl ChatResponder {
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            answer_opened = detector.answer_opened();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1430,12 +1440,12 @@ impl ChatResponder {
                 ));
             }
         }
-        if let Some(tools) = tools {
+        if let Some(tools) = tools.filter(|_| !answer_opened) {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
             let prefix = self.beam_prompt_prefix.as_str();
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector_with_prefix(&tools.0, &tools.1, prefix)
+                tool_detector_with_prefix(&tools.0, &tools.1, false, prefix)
                     .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
