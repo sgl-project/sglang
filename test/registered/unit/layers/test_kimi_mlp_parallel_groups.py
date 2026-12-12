@@ -58,6 +58,7 @@ def build_shared_experts(*, ep_a2a=True, width=16, shared=1, quant_config=None):
         is_mooncake=lambda: False,
         is_ascend_fuseep=lambda: False,
         is_mori=lambda: False,
+        is_ep_a2a=lambda: ep_a2a,
     )
     config = SimpleNamespace(
         hidden_size=width,

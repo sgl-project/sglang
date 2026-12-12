@@ -1,7 +1,8 @@
 """DWDP for Kimi-K3 dense projections (``--dense-dwdp-size N``).
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
-gathered into a rotating slot by copy-engine peer pulls before it runs.
+gathered into a rotating slot by copy-engine peer pulls before it runs. Without attention
+DP only the replicated shared experts are sharded; with N = TP size only SP passes gather.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.communication.dense_dwdp.layout import (
     UnitLayout,
     shard_group_layout,
+    tp_replica_group_layout,
 )
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
@@ -30,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
+# Pure TP: the FFN waits for the next gather only from this many rows. Measured on
+# GB300 K3.1: just above the largest prefill CUDA graph bucket (8192).
+_PURE_TP_WAIT_MIN_TOKENS = 8193
 
 _ONLINE_UPDATE_ERROR = (
     "Online weight updates are not supported with --dense-dwdp-size: the sharded "
@@ -68,6 +73,8 @@ class DwdpWeights:
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
+        # (unit, TP in-proj, TP out-proj) whose weights become shard views at build.
+        self._tp_views: list = []
 
     @property
     def is_bound(self) -> bool:
@@ -194,7 +201,16 @@ class DwdpWeights:
             if on_bind is not None:
                 on_bind(committed_labels)
 
-    def bind_pair(self, layer_idx: int, *, owner, in_proj, out_proj) -> None:
+    def bind_pair(
+        self,
+        layer_idx: int,
+        *,
+        owner,
+        in_proj,
+        out_proj,
+        tp_in_proj=None,
+        tp_out_proj=None,
+    ) -> None:
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
             if isinstance(proj, LinearBase) and not isinstance(
@@ -205,6 +221,9 @@ class DwdpWeights:
                     f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
                 )
             blocks = self._proj_blocks(proj, kind)
+            if blocks is not None and kind == "row" and tp_in_proj is not None:
+                # TP views need the out-proj's columns cut N ways (its TP slice).
+                blocks = 0 if proj.weight.shape[1] % self._group_size == 0 else None
             if blocks is None:
                 raise ValueError(
                     f"DWDP {self.name}: layer {layer_idx} {kind} projection "
@@ -212,6 +231,16 @@ class DwdpWeights:
                 )
             entries.append((kind, proj, blocks))
         self._bind_entries(layer_idx, owner=owner, entries=entries)
+        if tp_in_proj is not None:
+            if tp_in_proj.tp_group is None or get_group_rank_size(
+                tp_in_proj.tp_group
+            ) != (self._group_rank, self._group_size):
+                raise ValueError(
+                    f"DWDP {self.name}: TP views need the DWDP group to be the TP group"
+                )
+            self._tp_views.append(
+                (self._unit_index[layer_idx], tp_in_proj, tp_out_proj)
+            )
 
     def _bind_entries(
         self,
@@ -247,7 +276,16 @@ class DwdpWeights:
             w = proj.weight
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
-            w.data = store.param_view(u, idx)
+            if w.is_meta:
+                # A meta tensor cannot take device data; swap in a parameter over the view.
+                slot_w = torch.nn.Parameter(
+                    store.param_view(u, idx), requires_grad=False
+                )
+                slot_w.__dict__.update(w.__dict__)
+                proj.weight = slot_w
+                w = slot_w
+            else:
+                w.data = store.param_view(u, idx)
             if kind == "col":
                 in_rank, _ = get_group_rank_size(proj.tp_group)
                 if isinstance(proj, MergedColumnParallelLinear):
@@ -303,6 +341,17 @@ class DwdpWeights:
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
+        for u, tp_in, tp_out in self._tp_views:
+            for proj, view in zip((tp_in, tp_out), self._store.tp_views(u)):
+                w = proj.weight
+                if tuple(w.shape) != tuple(view.shape) or w.dtype != view.dtype:
+                    raise ValueError(
+                        f"DWDP {self.name}: layer {self.layers[u]} TP weight "
+                        f"{tuple(w.shape)} {w.dtype} vs shard view {tuple(view.shape)}"
+                    )
+                shard_w = torch.nn.Parameter(view, requires_grad=False)
+                shard_w.__dict__.update(w.__dict__)
+                proj.weight = shard_w
         self._prefetch = SlotPrefetcher(
             self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
         )
@@ -363,6 +412,9 @@ class DwdpWeights:
     def wait_issued(self) -> None:
         self._prefetch.wait_issued()
 
+    def drop_issued(self) -> None:
+        self._prefetch.drop_issued()
+
 
 class DenseDwdp:
     """The DWDP weight families of one Kimi-K3 model, and its per-layer hooks."""
@@ -376,12 +428,28 @@ class DenseDwdp:
         mla_layers: Sequence[int] = (),
         latent_layers: Sequence[int] = (),
         dummy_load: bool,
+        tp_only: bool = False,
     ):
         par = get_parallel()
         tp_group = par.tp_group
-        group_members, my_group, group_rank = shard_group_layout(
-            list(tp_group.ranks), par.attn_tp_size, group_size, tp_group.rank_in_group
-        )
+        self.tp_only = tp_only
+        self.tp_split = tp_only and group_size == tp_group.world_size
+        if tp_only:
+            if kda_layers or mla_layers or latent_layers or not shared_expert_layers:
+                raise ValueError(
+                    "Pure-TP DWDP shards the replicated shared experts only"
+                )
+            group_members, my_group, group_rank = tp_replica_group_layout(
+                list(tp_group.ranks), group_size, tp_group.rank_in_group
+            )
+        else:
+            group_members, my_group, group_rank = shard_group_layout(
+                list(tp_group.ranks),
+                par.attn_tp_size,
+                group_size,
+                tp_group.rank_in_group,
+            )
+        self._wait_min_tokens = _PURE_TP_WAIT_MIN_TOKENS if tp_only else 0
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
         groups = [dist.new_group(m, backend="gloo") for m in group_members]
         common = dict(
@@ -436,11 +504,18 @@ class DenseDwdp:
     def needs_layer_hook(self, layer_idx: int) -> bool:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)
 
+    def waits_for_issued(self, num_tokens: int) -> bool:
+        """Whether the FFN waits for the gathers this layer's start issued."""
+        return num_tokens >= self._wait_min_tokens
+
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
     @eager_on_graph
     def on_layer_start(self, layer_idx: int) -> None:
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
+                if self.tp_only:
+                    # An unwaited gather is still waited for by its own layer's start.
+                    w.drop_issued()
                 w.on_layer_start(layer_idx)
 
     # Releases attention-phase slots and keeps gather NVLink traffic off the MoE all-to-all.

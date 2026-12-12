@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -309,7 +310,21 @@ def handle_dense_dwdp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
+    if cfg.attn_dp_size <= 1:
+        # Pure TP: the KDA projections are TP-sharded, so only the shared experts,
+        # replicated on every rank of an EP all-to-all MoE, are sharded.
+        shared_tp = cfg.shared_experts_tp_size
+        if shared_tp is None and cfg.enable_shared_experts_attn_tp:
+            shared_tp = attn_tp_size
+        ep_a2a = MoeA2ABackend(cfg.moe_a2a_backend).is_ep_a2a()
+        if not ep_a2a or shared_tp not in (None, 1):
+            raise ValueError(
+                f"--dense-dwdp-size ({size}) without attention DP shards only replicated "
+                "shared experts: it needs an EP all-to-all MoE backend (got "
+                f"{cfg.moe_a2a_backend!r}) and --shared-experts-tp-size 1 (got "
+                f"{shared_tp})."
+            )
+    elif cfg.attn_dp_size % size != 0:
         raise ValueError(
             f"--dense-dwdp-size ({size}) needs attention DP and must divide the "
             f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
