@@ -109,6 +109,18 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_time")
         self.assertEqual(json.loads(result.calls[0].parameters), {"timezone": "UTC"})
 
+    def test_json_arguments_can_contain_param_key_tag(self):
+        """A literal tag inside a JSON string is part of the argument value."""
+        arguments = {"city": "find <param_key> in file"}
+        for text in (
+            _json_call("get_weather", arguments),
+            _raw_call("get_weather" + json.dumps(arguments)),
+        ):
+            with self.subTest(text=text):
+                result = Xing4_0Detector().detect_and_parse(text, self.tools)
+                self.assertEqual([call.name for call in result.calls], ["get_weather"])
+                self.assertEqual(json.loads(result.calls[0].parameters), arguments)
+
     def test_text_without_tool_call_is_returned_unchanged(self):
         result = Xing4_0Detector().detect_and_parse("hello", self.tools)
 
@@ -252,6 +264,16 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
             [(call.tool_index, call.name, call.parameters) for call in chunked_calls],
             [(call.tool_index, call.name, call.parameters) for call in plain_calls],
         )
+
+    def test_literal_param_key_in_streamed_json(self):
+        arguments = {"city": "find <param_key> in file"}
+        text = _json_call("get_weather", arguments)
+
+        content, calls = _stream(text, self.tools, chunked=True)
+
+        self.assertEqual(content, "")
+        self.assertEqual([call.name for call in calls], ["get_weather"])
+        self.assertEqual(json.loads(calls[0].parameters), arguments)
 
     def test_partial_start_token_is_buffered(self):
         detector = Xing4_0Detector()
