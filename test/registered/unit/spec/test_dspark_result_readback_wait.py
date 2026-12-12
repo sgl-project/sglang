@@ -93,6 +93,7 @@ class TestResultReadbackWait(CustomTestCase):
         worker._runtime = runtime
         worker._hosts_draft = True
         worker._draft_is_moe = False
+        worker._compact_attention_dp = False
         worker._simulated_num_correct_drafts = None
         worker._verify_epilogue = None
         worker._draft_context = nullcontext
@@ -144,6 +145,7 @@ class TestResultReadbackWait(CustomTestCase):
             spec_info=DFlashDraftInputV2.create_idle_input(device="cpu"),
             forward_mode=ForwardMode.IDLE if idle else ForwardMode.DECODE,
             is_extend_in_batch=False,
+            global_num_tokens=None,
             seq_lens=lens,
             seq_lens_cpu=lens,
             req_pool_indices=torch.tensor([1, 2]),

@@ -588,6 +588,7 @@ class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
         worker.device = "cpu"
         worker._prepare_inputs_once = prepare_once
         worker._draft_is_moe = False
+        worker._compact_attention_dp = False
         worker.verify_num_draft_tokens = 3
         worker._block_pos_offsets = torch.arange(3)
         worker.model_runner = SimpleNamespace()
