@@ -1004,6 +1004,7 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -1052,6 +1053,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
+    # Whether prompt construction left generation inside an open <think> block.
+    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
@@ -1218,9 +1221,12 @@ class ChatCompletionRequest(PDRoutingFields):
             raise ValueError(f"{info.field_name} must not be a boolean")
         return value
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_inputs(cls, values: Dict):
+    def normalize_reasoning_inputs(cls, values, handler):
+        if not isinstance(values, dict):
+            return handler(values)
+        values = values.copy()
         r = values.get("reasoning")
         thinking = None
 
@@ -1261,10 +1267,15 @@ class ChatCompletionRequest(PDRoutingFields):
         elif isinstance(thinking_config, dict) and thinking is None:
             thinking = True
 
+        enable_thinking_from_effort = False
         if thinking is not None:
-            ctk = values.get("chat_template_kwargs")
-            if not isinstance(ctk, dict):
-                ctk = {}
+            supplied_kwargs = values.get("chat_template_kwargs")
+            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
+            enable_thinking_from_effort = (
+                "enable_thinking" not in ctk
+                and effort is not None
+                and thinking_type is None
+            )
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
@@ -1272,7 +1283,9 @@ class ChatCompletionRequest(PDRoutingFields):
             ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
@@ -2154,6 +2167,8 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
@@ -2226,16 +2241,15 @@ class ResponsesRequest(PDRoutingFields):
         "repetition_penalty": 1.0,
     }
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_to_thinking(cls, values):
+    def normalize_reasoning_to_thinking(cls, values, handler):
         """Turn reasoning.effort == "none" into a thinking toggle, as
         ChatCompletionRequest does. Both keys are set: families differ
         ("thinking" for deepseek/kimi, "enable_thinking" for qwen3/glm)."""
         if not isinstance(values, dict):
-            return values
-        # mode="before", so reasoning is still raw: a dict from JSON, or a
-        # built param object when constructed in Python.
+            return handler(values)
+        # Inspect the raw dict or the parameter object used by Python callers.
         r = values.get("reasoning")
         effort = None
         if isinstance(r, dict):
@@ -2243,16 +2257,21 @@ class ResponsesRequest(PDRoutingFields):
         elif isinstance(r, ResponseReasoningParam):
             effort = r.effort
 
+        enable_thinking_from_effort = False
         if effort == "none":
+            values = values.copy()
             existing = values.get("chat_template_kwargs")
             existing = existing if isinstance(existing, dict) else {}
+            enable_thinking_from_effort = "enable_thinking" not in existing
             # existing last: an explicit caller value wins.
             values["chat_template_kwargs"] = {
                 "thinking": False,
                 "enable_thinking": False,
                 **existing,
             }
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod

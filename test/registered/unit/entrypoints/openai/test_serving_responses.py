@@ -1316,6 +1316,42 @@ class OutputItemsTestCase(CustomTestCase):
                         "low",
                     )
 
+    def test_qwen4_thinking_and_error_store(self):
+        srv, act = self.serving, Mock(return_value="p")
+        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
+        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
+        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        tok = Mock(chat_template="t", apply_chat_template=act)
+        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
+        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
+        asyncio.run(srv._make_request(r, None, tok))
+        eff = act.call_args.kwargs["reasoning_effort"]
+        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
+        asyncio.run(srv._make_request(r, None, tok))
+        req, ls = self._function_tool_request(), srv.response_store
+        req.stream, req.store, rid = True, True, req.request_id
+        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
+        evs = event_payloads(StreamFixture(srv, req).run([c]))
+        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
+        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
+        ls[rid] = lv
+        StreamFixture(srv, req).run([c])
+        for inp, out in (("first", "A"), ("second", "B")):
+            rr = ResponsesRequest(request_id="rep", model="m", input=inp, stream=True)
+            srv._store_history(rr, [])
+            StreamFixture(srv, rr).run([engine_chunk(out, finish=True)])
+        fup = ResponsesRequest(model="m", previous_response_id="rep", input="next")
+        h = [m["content"] for m in srv._construct_input_messages(fup)]
+        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
+        req._inline_reasoning_open = True
+        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
+        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
+        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
+        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
+        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
+        self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
+
 
 STORE_DISABLED_MESSAGE = (
     "Response store is disabled. Stateful Responses require "

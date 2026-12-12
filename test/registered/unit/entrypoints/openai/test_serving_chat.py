@@ -4713,6 +4713,46 @@ class ServingChatTestCase(CustomTestCase):
 
     # --- poolside_v1 (Laguna-XS.2) regression tests ---
 
+    def test_qwen4_serving_contracts(self):
+        sa = ServerArgs(model_path="dummy", trust_request_chat_template=True)
+        sa.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        reset_context(), publish(sa, role="tokenizer")
+        tm, tpl, act = self.tm, self.template_manager, Mock(return_value=[1, 3])
+        tm.server_args.tool_call_parser = tm.server_args.reasoning_parser = "qwen4"
+        tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+        ns = {"chat_template": None, "bos_token_id": None, "apply_chat_template": act}
+        ns["convert_tokens_to_ids"] = lambda _, t: tids.get(t)
+        tm.tokenizer, tpl.chat_template_name = type("Qwen4Tokenizer", (), ns)(), None
+        chat, msg = OpenAIServingChat(tm, tpl), [{"role": "user", "content": "hi"}]
+        nat, tpl.chat_template_name = chat.supports_native_reasoning_history(), "chatml"
+        named, tpl.chat_template_name = chat.supports_native_reasoning_history(), None
+        for b in (True, False):
+            kw = {"enable_thinking": b, "reasoning_effort": "off" if b else "high"}
+            r = ChatCompletionRequest(model="m", messages=msg, chat_template_kwargs=kw)
+            self.assertRaises(ValueError, chat._convert_to_internal_request, r)
+        p = {"model": "m", "messages": msg, "reasoning_effort": "none"}
+        p["chat_template_kwargs"] = {"enable_thinking": True}
+        chat._convert_to_internal_request(ChatCompletionRequest.model_validate(p))
+        p["chat_template_kwargs"] = {"chat_template": "x"}
+        err = chat._validate_request(ChatCompletionRequest.model_validate(p))
+        ts = [Tool(type="function", function=Function(name="f", parameters={}))]
+        cut = "<tool_call>\n<function=f>\n<parameter=a>\nx"
+        q, call = cut + "</think>ok", cut + "\n</parameter>\n</function>\n</tool_call>"
+        out, c = [], [1, 3, 4]
+        cs = ((q, 2, [1, 3], None), (call, 2, c, None))
+        for t, mid, pids, st in (*cs, (cut, 9, c, [9]), (cut, 2, c, [9])):
+            rq = ChatCompletionRequest(model="m", messages=msg, tools=ts)
+            rq.separate_reasoning, rq.input_ids, rq.stop_token_ids = False, pids, st
+            m = {"id": "r", "prompt_tokens": 1, "completion_tokens": 1}
+            m.update(finish_reason={"type": "stop", "matched": mid}, weight_version="0")
+            out.append(chat._build_chat_response(rq, [{"text": t, "meta_info": m}], 0))
+        mm = MessageProcessingResult("", [1], ["x"], None, None, [], [])
+        got = (nat, named, act.call_args.kwargs["reasoning_effort"], "Qwen4" in err)
+        got += (out[0].choices[0].message.content, out[1].choices[0].finish_reason)
+        got += (out[2].choices[0].finish_reason, out[3].status_code)
+        self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
+        self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
+
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
     """Test _process_tool_calls with tool_choice='required' uses model-specific parser."""
