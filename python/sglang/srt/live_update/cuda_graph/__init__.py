@@ -54,6 +54,14 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
 - Set ``RegionSwap(..., preserve_internal_pdl=True)`` only for a trusted launcher with matching
   producer/consumer synchronization. This reproduces its verified internal kernel dependencies,
   never promotes an external edge, and does not prove the kernels synchronize correctly.
+- A newly consumed dynamic value (e.g. route IDs) must already be live at the **region** boundary.
+  Record its producer's output as an input when capturing the original graph. Never bind samples
+  or assume a dead intermediate is still available. For temporary storage, ``scratch_bytes=N``
+  gives each site its own ``scratch=`` uint8 vector of N bytes (multiple of 256). Use views only:
+  no allocations, escapes or cross-replay state. The canary tries two different initial fills and
+  binds offsets and remaining argument bytes. It does not prove arbitrary kernels stay in bounds.
+  Budget N times the site count per live generation, including rollback generations. See
+  ``test_cuda_graph_marlin.py``. With zero bytes the original out-only API is unchanged.
 - Pass the verified swap to ``GraphStep.decide(region_swaps=[swap], plan=plan)``. If REINSTANTIATE,
   ``step.rebuild(op_impls={"relu_rope": fused})`` replaces the chains on cloned templates, with full
   dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.

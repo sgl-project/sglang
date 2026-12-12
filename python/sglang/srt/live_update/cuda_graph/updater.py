@@ -11,6 +11,7 @@ Run on the thread that launches graphs, between two forwards, on an idle engine.
 from __future__ import annotations
 
 import collections
+import itertools
 import logging
 import time
 import weakref
@@ -81,6 +82,7 @@ class _Installed:
     # executable was made from, since later in-place patches of the live template do not reach it.
     torch_copy: object = None
     old_sites: list = field(default_factory=list)
+    old_scratch: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -92,6 +94,7 @@ class GraphReceipt:
     scan_ms: float = 0.0
     apply_ms: float = 0.0
     removed_waits: int = 0
+    scratch_bytes: int = 0
     retired: bool = False  # made permanent: what only its undo needed is freed, and it cannot be undone
     _patched: list = field(default_factory=list, repr=False)
     _installs: list = field(default_factory=list, repr=False)
@@ -108,6 +111,7 @@ class GraphReceipt:
             scan_ms=round(self.scan_ms, 1),
             apply_ms=round(self.apply_ms, 1),
             **({"removed_waits": self.removed_waits} if self.removed_waits else {}),
+            **({"scratch_bytes": self.scratch_bytes} if self.scratch_bytes else {}),
         )
 
 
@@ -169,6 +173,33 @@ class CudaGraphUpdater:
             compact=compact,
         )
 
+    @staticmethod
+    def _bind_scratch(pairs, swap: RegionSwap, workspaces) -> list[OpSite]:
+        """Pairs are grouped by graph. Allocate once per graph, before capture."""
+        bound = []
+        for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
+            sites = [s for _, s in group]
+            if entry not in workspaces:
+                workspaces[entry] = entry.scratch.copy()
+            buffers = workspaces[entry]
+            if not swap.scratch_bytes:
+                buffers.pop(swap.region, None)
+                bound.extend(sites)
+                continue
+            device = sites[0].args[0].device_index
+            if any(s.args[0].device_index != device for s in sites):
+                raise GraphUpdateRefused("region scratch requires a single device")
+            slab = torch.empty(
+                (len(sites), swap.scratch_bytes),
+                dtype=torch.uint8,
+                device=f"cuda:{device}",
+            )
+            buffers[swap.region] = slab
+            bound.extend(
+                s.with_scratch(row) for s, row in zip(sites, slab, strict=True)
+            )
+        return bound
+
     def _relaunch_ops(
         self,
         gp: GraphPlan,
@@ -177,10 +208,11 @@ class CudaGraphUpdater:
     ) -> tuple[
         list,
         dict[int, list[tuple[OpSite, list[CapturedNode], bool]]],
+        dict[GraphEntry, dict[str, torch.Tensor]],
     ]:
         """Re-run the op or region launchers across recorded sites in throwaway captures."""
         if not gp.op_swaps and not gp.region_swaps:
-            return [], {}
+            return [], {}, {}
         if gp.region_swaps and (
             gp.action is not GraphAction.REINSTANTIATE
             or gp.swaps
@@ -194,6 +226,7 @@ class CudaGraphUpdater:
         impls = op_impls or {}
         keep_graphs: list = []
         per_entry: dict[int, list[tuple[OpSite, list[CapturedNode], bool]]] = {}
+        workspaces: dict[GraphEntry, dict[str, torch.Tensor]] = {}
         for swap in (*gp.op_swaps, *gp.region_swaps):
             region = isinstance(swap, RegionSwap)
             stage = not region and swap.stage_launches is not None
@@ -255,16 +288,21 @@ class CudaGraphUpdater:
                     raise GraphUpdateRefused(f"stage {name}: {reason}")
             if not pairs:
                 continue
+            sites = (
+                self._bind_scratch(pairs, swap, workspaces)
+                if region
+                else [s for _, s in pairs]
+            )
             tmp_gs, chains = capture_op_params(
                 impls[name],
-                [s for _, s in pairs],
+                sites,
                 warmup=not region and not stage and not swap.collective_verified,
                 allow_collective=not region and swap.collective_verified,
                 strict_stage=stage,
                 preserve_internal_pdl=region and swap.preserve_internal_pdl,
             )
             keep_graphs.extend(tmp_gs)
-            for (e, site), chain in zip(pairs, chains, strict=True):
+            for (e, site), bound, chain in zip(pairs, sites, chains, strict=True):
                 if stage:
                     try:
                         after = stage_launch(site, chain)
@@ -276,7 +314,7 @@ class CudaGraphUpdater:
                         )
                 if (
                     region
-                    and region_launch(site, chain)
+                    and region_launch(bound, chain)
                     != swap.verified[site.region_signature]
                 ):
                     raise GraphUpdateRefused(
@@ -285,7 +323,7 @@ class CudaGraphUpdater:
                 per_entry.setdefault(id(e), []).append(
                     (site, chain, not region and swap.pdl_safe)
                 )
-        return keep_graphs, per_entry
+        return keep_graphs, per_entry, workspaces
 
     @staticmethod
     def _op_edits_match_topology(
@@ -314,7 +352,13 @@ class CudaGraphUpdater:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         entries = self.registry.entries()
-        tmp_graphs, relaunch = self._relaunch_ops(gp, entries, op_impls)
+        tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
+        receipt.scratch_bytes = sum(
+            buf.numel()
+            for entry, buffers in workspaces.items()
+            for name, buf in buffers.items()
+            if entry.scratch.get(name) is not buf
+        )
         hits = [
             (e, ks)
             for e in entries
@@ -461,6 +505,8 @@ class CudaGraphUpdater:
                                 site_overrides[id(site)] = tuple(new_work_nodes)
                             receipt.nodes += len(chain)
                         self._install(e, work, receipt, site_overrides=site_overrides)
+                        if e in workspaces:
+                            e.scratch = workspaces[e]
                     except Exception:
                         driver.destroy_graph(work)
                         raise
@@ -511,6 +557,7 @@ class CudaGraphUpdater:
                 driver.destroy_graph(e.template)
                 e.template = rec.old_template
                 e.sites = rec.old_sites
+                e.scratch = rec.old_scratch
         failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
@@ -751,7 +798,9 @@ class CudaGraphUpdater:
         )
         previous = self.registry.install(e, new_exec)
         receipt._installs.append(
-            _Installed(e, e.template, previous, new_exec, torch_copy, old_sites)
+            _Installed(
+                e, e.template, previous, new_exec, torch_copy, old_sites, e.scratch
+            )
         )
         e.template, e.sites = template, sites
         receipt.installed += 1

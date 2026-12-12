@@ -7,12 +7,15 @@ Optional real SANA-Video case: set SGLANG_REGION_ROPE_DIR to a directory contain
 import os
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
 import torch  # noqa: E402
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
 
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
@@ -48,6 +51,24 @@ def _fused(x, *, out):
 def _split(x, *, out):
     torch.neg(x, out=out[0])
     out[0].neg_().abs_()
+
+
+@triton.jit
+def _unary(src, dst, NEGATE: tl.constexpr):
+    i = tl.arange(0, 64)
+    x = tl.load(src + i)
+    if NEGATE:
+        tl.store(dst + i, -x)
+    else:
+        tl.store(dst + i, tl.abs(x))
+
+
+def _workspace_abs(x, *, out, scratch, offset=0):
+    # Explicit arguments avoid the unspecified byte in PyTorch's empty neg
+    # functor. Scratch regions intentionally compare even opaque argument bytes.
+    tmp = scratch.narrow(0, offset, x.nbytes).view(x.dtype)
+    _unary[(1,)](x, tmp, True)
+    _unary[(1,)](tmp, out[0], False)
 
 
 def _graph(x):
@@ -99,6 +120,98 @@ class TestRegionSwap(unittest.TestCase):
         self.step.undo()
         check(3)
         self.assertIs(e.sites[0], original)
+
+    def _scratch_canary(self):
+        _workspace_abs(
+            self.x,
+            out=(torch.empty_like(self.x),),
+            scratch=torch.empty(512, device="cuda", dtype=torch.uint8),
+        )
+        swap = verify_region_swap(
+            RegionSwap(region="abs", scratch_bytes=512),
+            _reference,
+            _workspace_abs,
+            [(self.x,)],
+        )
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        return swap
+
+    def test_private_scratch_lifetime(self):
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            a = _reference(self.x)
+            b = _reference(self.x + 1)
+            z = a + b
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        swap = self._scratch_canary()
+
+        def install():
+            gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+            self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+            receipt = self.step.rebuild(op_impls={"abs": _workspace_abs})
+            self.assertEqual(receipt.scratch_bytes, 1024)
+            return weakref.ref(entry.scratch["abs"])
+
+        def check():
+            self.x.normal_()
+            g.replay()
+            self.assertTrue(torch.equal(z, self.x.abs() + (self.x + 1).abs()))
+            buf = entry.scratch["abs"][:, :256].view(torch.float32)
+            self.assertTrue(torch.equal(buf[0], -self.x))
+            self.assertTrue(torch.equal(buf[1], -(self.x + 1)))
+
+        first = install()
+        check()
+        second = install()
+        self.assertIsNot(first(), second())
+        check()
+        self.step.undo()
+        self.assertIsNone(second())
+        self.assertIs(entry.scratch["abs"], first())
+        self.step.retire()
+        check()
+        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        self.step.rebuild(op_impls={"abs": _fused})
+        self.assertFalse(entry.scratch)
+        self.assertIsNotNone(first())
+        self.step.retire()
+        self.assertIsNone(first())
+        last = install()
+        self.step.retire()
+        other = torch.cuda.Stream()
+        with torch.cuda.stream(other):
+            g.replay()
+        g.reset()
+        other.synchronize()
+        self.assertIsNone(last())
+
+    def test_scratch_rejects_bad_launchers_and_rebinding(self):
+        def verify(fn):
+            return verify_region_swap(
+                RegionSwap(region="abs", scratch_bytes=512), _reference, fn, [(self.x,)]
+            )
+
+        def dirty(x, *, out, scratch):
+            torch.abs(x, out=out[0])
+            out[0].add_(scratch[:256].view(x.dtype))
+
+        def alloc(x, *, out, scratch):
+            torch.abs(x.clone(), out=out[0])
+
+        def shifted(x, *, out, scratch):
+            _workspace_abs(x, out=out, scratch=scratch, offset=256)
+
+        self.assertTrue(verify(dirty).mismatches)
+        self.assertTrue(verify(alloc).mismatches)
+        g, _, z = _graph(self.x)
+        self.step.decide(plan=PLAN, region_swaps=[self._scratch_canary()])
+        with self.assertRaisesRegex(GraphUpdateRefused, "differs from verified"):
+            self.step.rebuild(op_impls={"abs": shifted})
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.scratch)
+        self.assertEqual(entry.installed, 0)
+        g.replay()
+        self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
 
     def test_failed_second_install_restores_first_graph(self):
         graphs = [_graph(self.x) for _ in range(2)]

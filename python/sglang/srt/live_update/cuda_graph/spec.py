@@ -288,8 +288,20 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # A verified host schedule change keeps all kernels, arguments and adjacent
     # dependencies. Only the nonconsecutive edges missing in the new trace go.
     schedule_only: bool = False
+    # Per-site, private, uninitialized uint8 workspace. Zero keeps the original
+    # out-only contract. Never share storage across sites or live generations.
+    scratch_bytes: int = 0
+
+    def scratch_error(self) -> Optional[str]:
+        if self.scratch_bytes < 0 or self.scratch_bytes % 256:
+            return "region scratch size must be a nonnegative multiple of 256"
+        if self.scratch_bytes and self.schedule_only:
+            return "schedule edits cannot use scratch"
+        return None
 
     def refusal(self, signatures: Sequence[str]) -> Optional[str]:
+        if reason := self.scratch_error():
+            return reason
         if self.mismatches:
             return "canary failed: " + ", ".join(self.mismatches)
         if not signatures:
@@ -302,6 +314,13 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "wrong region verification mode"
         if any(sig not in self.verified for sig in signatures):
             return "not all recorded I/O signatures passed the canary"
+        for s in signatures:
+            fingerprint = self.verified[s]
+            if self.scratch_bytes or fingerprint.startswith("scratch:"):
+                if not self.scratch_bytes or not fingerprint.startswith(
+                    f"scratch:{self.scratch_bytes}:"
+                ):
+                    return "region scratch size differs from canary"
         if self.schedule_only and any(
             not self.verified[s].startswith("schedule:") or self.verified[s] == s
             for s in signatures

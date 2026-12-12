@@ -7,6 +7,7 @@ a KernelSwap needs: equal configurations at every probed shape mark the launcher
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
@@ -512,6 +513,9 @@ def capture_op_params(
 def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
     """Bind the canary to local functions, dimensions and tensor argument positions, not addresses."""
     slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    scratch = site.kwargs.get("scratch")
+    if scratch is not None:
+        start, end = scratch.ptr, scratch.ptr + scratch.shape[0]
     launch = []
     for node in chain:
         p = node.params
@@ -528,7 +532,9 @@ def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
                     p.blockDimY,
                     p.blockDimZ,
                     p.sharedMemBytes,
-                    node.args_buf.bindings(slots),
+                    node.args_buf.bindings(slots)
+                    if scratch is None
+                    else node.args_buf.normalized(slots, scratch=(start, end)),
                     driver.pdl_signature(node.incoming_pdl)
                     if node.incoming_pdl is not None
                     else None,
@@ -536,12 +542,19 @@ def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
             )
         else:
             dst = slots.get(int(p.dst))
-            if dst is None or dst < len(site.args):
+            if scratch is not None and start <= int(p.dst) < end:
+                if p.height != 1 or int(p.dst) + p.width * p.elementSize > end:
+                    raise GraphUpdateRefused("memset outside region scratch")
+                dst = ("scratch", int(p.dst) - start)
+            elif dst is None or dst < len(site.args):
                 raise GraphUpdateRefused("region memset must target an output")
             launch.append(
                 ("memset", dst, p.elementSize, p.width, p.height, p.pitch, p.value)
             )
-    return repr(launch)
+    if scratch is None:
+        return repr(launch)
+    digest = hashlib.sha256(repr(launch).encode()).hexdigest()
+    return f"scratch:{scratch.shape[0]}:{digest}"
 
 
 def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -558,7 +571,12 @@ def verify_schedule_swap(
     Use preloaded trusted launchers with immutable inputs, no communication
     and no persistent side effects. Return all variable intermediates too.
     """
-    if not samples or swap.covered_kernel_paths or swap.preserve_internal_pdl:
+    if (
+        not samples
+        or swap.covered_kernel_paths
+        or swap.preserve_internal_pdl
+        or swap.scratch_bytes
+    ):
         raise GraphUpdateRefused("schedule verification needs local host-only samples")
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
         raise GraphUpdateRefused("schedule verification requires a single rank")
@@ -658,7 +676,11 @@ def verify_region_swap(
     Only ``mutable_inputs`` may change, and their final bytes must match the eager reference.
     ``unordered_rows`` names one index output followed by any outputs that must undergo the
     same per-row permutation. All other outputs remain byte-exact. Ties with different IDs fail.
+    With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
+    tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
     """
+    if reason := swap.scratch_error():
+        raise GraphUpdateRefused(reason)
     if swap.schedule_only:
         raise GraphUpdateRefused("use verify_schedule_swap for schedule changes")
     verified, bad = {}, []
@@ -687,13 +709,12 @@ def verify_region_swap(
             if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
                 raise ValueError("reference modified inputs")
             canonical = _canonical_rows(want, unordered_rows)
-            for dst, src in zip(outputs, want):
-                dst.reshape(-1).view(torch.uint8).copy_(
-                    src.reshape(-1).view(torch.uint8).bitwise_not()
+            scratch = None
+            if swap.scratch_bytes:
+                scratch = torch.empty(
+                    swap.scratch_bytes, dtype=torch.uint8, device=args[0].device
                 )
-            if unordered_rows:
-                # A complement can turn -1 into 0, both valid in an unordered row.
-                outputs[unordered_rows[0]].fill_(-2)
+                site = site.with_scratch(scratch)
             tmp, (chain,) = capture_op_params(
                 new_fn,
                 [site],
@@ -707,17 +728,29 @@ def verify_region_swap(
             del tmp
             executable = driver.instantiate(raw)
             try:
-                driver.launch(executable, torch.cuda.current_stream().cuda_stream)
-                torch.cuda.synchronize()
-                actual = _canonical_rows(outputs, unordered_rows)
-                if not all(_same_bytes(a, b) for a, b in zip(actual, canonical)):
-                    raise ValueError("region output mismatch")
-                for j, t in enumerate(args):
-                    if j in mutable_inputs:
-                        if not _same_bytes(t, ref_args[j]):
-                            raise ValueError("region state mismatch")
-                    elif not _same_bytes(t, sample[j]):
-                        raise ValueError("region modified inputs")
+                for poison in (0xFF, 0x55) if scratch is not None else (None,):
+                    if scratch is not None:
+                        scratch.fill_(poison)
+                        for j in mutable_inputs:
+                            args[j].copy_(sample[j])
+                    for dst, src in zip(outputs, want):
+                        dst.reshape(-1).view(torch.uint8).copy_(
+                            src.reshape(-1).view(torch.uint8).bitwise_not()
+                        )
+                    if unordered_rows:
+                        # A complement can turn -1 into 0, both valid in an unordered row.
+                        outputs[unordered_rows[0]].fill_(-2)
+                    driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+                    torch.cuda.synchronize()
+                    actual = _canonical_rows(outputs, unordered_rows)
+                    if not all(_same_bytes(a, b) for a, b in zip(actual, canonical)):
+                        raise ValueError("region output mismatch")
+                    for j, t in enumerate(args):
+                        if j in mutable_inputs:
+                            if not _same_bytes(t, ref_args[j]):
+                                raise ValueError("region state mismatch")
+                        elif not _same_bytes(t, sample[j]):
+                            raise ValueError("region modified inputs")
             finally:
                 driver.destroy_exec(executable)
             if verified.setdefault(site.region_signature, fingerprint) != fingerprint:

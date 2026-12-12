@@ -181,7 +181,9 @@ class OwnedArgs:
             result.append(raw if slot is None else slot)
         return tuple(result)
 
-    def bindings(self, slots: dict[int, int]) -> tuple:
+    def bindings(
+        self, slots: dict[int, int], *, scratch: tuple[int, int] = (0, 0)
+    ) -> tuple:
         """Positions of directly embedded tensor pointers, including pointers inside by-value structs.
 
         This is a consistency check for trusted out launchers, not inference of a kernel's read/write set.
@@ -193,11 +195,15 @@ class OwnedArgs:
                 value = int.from_bytes(raw[j : j + 8], "little")
                 if value in slots:
                     matches.append((i, j, slots[value]))
+                elif scratch[0] <= value < scratch[1]:
+                    matches.append((i, j, ("scratch", value - scratch[0])))
         return tuple(matches)
 
-    def normalized(self, slots: dict[int, int]) -> tuple:
+    def normalized(
+        self, slots: dict[int, int], *, scratch: tuple[int, int] = (0, 0)
+    ) -> tuple:
         """Keep scalar and opaque argument bytes, masking only known tensor addresses."""
-        bindings = self.bindings(slots)
+        bindings = self.bindings(slots, scratch=scratch)
         raw = [bytearray(b.raw) for b in self._bufs]
         for i, offset, _ in bindings:
             raw[i][offset : offset + 8] = bytes(8)

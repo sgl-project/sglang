@@ -123,6 +123,10 @@ class OpSite:
         """Entry node of this site's chain."""
         return self.nodes[0]
 
+    def with_scratch(self, buf: torch.Tensor) -> OpSite:
+        """Transient launcher arguments only. The graph generation owns the slab."""
+        return replace(self, kwargs={**self.kwargs, "scratch": _freeze_value(buf)})
+
 
 def stage_signature(site: OpSite, k: driver.KernelNode, args: driver.OwnedArgs) -> str:
     """Identify one local specialization without relying on the kernel's symbol alone.
@@ -260,6 +264,8 @@ class GraphEntry:
     # Recorded op sites mapped to their exact CUgraphNode handles inside ``template``.
     sites: list[OpSite] = field(default_factory=list)
     record_errors: dict[str, str] = field(default_factory=dict)
+    # One slab per updated region; its sites occupy disjoint slices.
+    scratch: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -561,9 +567,14 @@ class GraphRegistry:
         previous, entry.installed = entry.installed, graph_exec
         if "replay" not in g.__dict__:
             # The closures hold the entry, which holds the graph weakly: no reference cycle through the graph.
-            g.replay = lambda: driver.launch(
-                entry.installed, torch.cuda.current_stream().cuda_stream
-            )
+            def replay():
+                stream = torch.cuda.current_stream()
+                for buf in entry.scratch.values():
+                    # A reset or GC can follow an asynchronous replay on another stream.
+                    buf.record_stream(stream)
+                driver.launch(entry.installed, stream.cuda_stream)
+
+            g.replay = replay
             g.raw_cuda_graph_exec = lambda: entry.installed
             g.reset = functools.partial(self._reset, entry)
         return previous
@@ -582,6 +593,7 @@ class GraphRegistry:
         installed = self.uninstall(entry)
         if installed:
             driver.destroy_exec(installed)
+        entry.scratch = {}
         if entry.dormant is not None:
             driver.destroy_graph(entry.dormant)
             entry.dormant = None

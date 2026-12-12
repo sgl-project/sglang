@@ -157,6 +157,33 @@ class TestCudaGraphPlan(CustomTestCase):
                 self.assertIs(gp.action, GraphAction.RECAPTURE)
                 self.assertFalse(gp.region_swaps)
 
+    def test_region_scratch_budget_is_part_of_verification(self):
+        swap = RegionSwap(
+            region="moe",
+            covered_functions=("f.py::f",),
+            verified={"small": "scratch:512:one", "large": "scratch:512:two"},
+            scratch_bytes=512,
+        )
+
+        def decide(**changes):
+            return plan_graph_update(
+                plan=_function_plan(Stage.GRAPHS),
+                inventory=GraphInventory(region_signatures={"moe": ("small", "large")}),
+                region_swaps=[msgspec.structs.replace(swap, **changes)],
+            )
+
+        plan = decide()
+        self.assertIs(plan.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(plan), type=GraphPlan), plan
+        )
+        for size in (0, -256, 257, 256, 1024):
+            self.assertIs(decide(scratch_bytes=size).action, GraphAction.RECAPTURE)
+        self.assertIs(
+            decide(verified={"small": "scratch:512:one", "large": "two"}).action,
+            GraphAction.RECAPTURE,
+        )
+
     def test_regions_fail_closed(self):
         inv = GraphInventory(region_signatures={"rk": ("a", "b")})
         swap = RegionSwap(
