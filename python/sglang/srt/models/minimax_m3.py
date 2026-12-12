@@ -657,7 +657,11 @@ class MiniMaxM3MoE(nn.Module):
             if y_sf is not None:
                 output = deepgemm_mxfp8_linear_input(output, y_sf)
             return output, residual
-        return self._add_shared(output, shared, fork_shared), None
+        return self._add_shared(output, shared, fork_shared, forward_batch), None
+
+    # SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: the next layer's input norm, when it
+    # can add the shared expert's output in its own launch (set by the model).
+    _shared_defer_norm = None
 
     def _build_combine_epilogue(
         self,
@@ -729,10 +733,21 @@ class MiniMaxM3MoE(nn.Module):
         output: torch.Tensor,
         shared: Optional[torch.Tensor],
         forked: bool,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if forked:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
-        return output + shared if shared is not None else output
+        if shared is None:
+            return output
+        norm = self._shared_defer_norm
+        if (
+            norm is not None
+            and forward_batch is not None
+            and norm.defer_shared(output, shared, forward_batch)
+        ):
+            # The norm reads both and stores bf16(output + shared) + residual.
+            return output
+        return output + shared
 
     def _forward_trtllm_decode(
         self,
@@ -1671,6 +1686,28 @@ class MiniMaxM3Attention(nn.Module):
     ):
         fused_out = None
         if self._fused_qkv_index is not None:
+            if getattr(hidden_states, "is_norm_mxfp8_output", False):
+                # The input norm already wrote this GEMM's MXFP8 input
+                # (SGLANG_MINIMAX_M3_DEP_NORM_MXFP8).
+                from sglang.srt.models.minimax_common.nvidia import qkv_fused
+
+                if qkv_fused.enabled():
+                    # One GEMM whose epilogue is the rest of the front
+                    # (SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE).
+                    fused = qkv_fused.try_run(
+                        self, hidden_states, positions, forward_batch
+                    )
+                    if fused is not None:
+                        q, idx_q = fused
+                        rows = q.shape[0]
+                        # K, V and index-K are in the cache; nothing reads these.
+                        kv = q.new_empty((rows, self.kv_size), dtype=torch.bfloat16)
+                        idx_k = q.new_empty(
+                            (rows, self.idx_head_dim), dtype=torch.bfloat16
+                        )
+                        inner_state = (q, kv, kv, idx_q, idx_k, None, forward_batch)
+                        return None, forward_batch, inner_state
+                hidden_states = hidden_states.linear_input()
             fused_out = self.fused_qkv_index_proj(hidden_states)
             qkv = fused_out[:, : self._fused_main_size]
 
@@ -1698,17 +1735,35 @@ class MiniMaxM3Attention(nn.Module):
                         (num_tokens, self.num_idx_heads, self.idx_head_dim),
                         dtype=torch.float8_e4m3fn,
                     )
-                    minimax_qknorm_rope_grouped_fp8(
-                        fused_out,
-                        groups,
-                        self.rotary_emb.cos_sin_cache,
-                        positions,
-                        self.q_norm.variance_epsilon,
-                        fp8_a=fp8_q,
-                        group_a=_QKNORM_GROUP_MAIN_Q,
-                        fp8_b=fp8_idx_q,
-                        group_b=_QKNORM_GROUP_INDEX_Q,
-                    )
+                    # One launch also stores K, V and index-K
+                    # (SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE); else the stock norm.
+                    stored = False
+                    if _is_cuda and envs.SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE.get():
+                        from sglang.srt.models.minimax_common.nvidia import (
+                            qknorm_store,
+                        )
+
+                        stored = qknorm_store.try_run(
+                            self,
+                            fused_out,
+                            groups,
+                            positions,
+                            forward_batch,
+                            fp8_q,
+                            fp8_idx_q,
+                        )
+                    if not stored:
+                        minimax_qknorm_rope_grouped_fp8(
+                            fused_out,
+                            groups,
+                            self.rotary_emb.cos_sin_cache,
+                            positions,
+                            self.q_norm.variance_epsilon,
+                            fp8_a=fp8_q,
+                            group_a=_QKNORM_GROUP_MAIN_Q,
+                            fp8_b=fp8_idx_q,
+                            group_b=_QKNORM_GROUP_INDEX_Q,
+                        )
                 else:
                     from sglang.kernels.ops.attention.minimax_qknorm_rope import (
                         minimax_qknorm_rope_grouped,
@@ -1814,6 +1869,11 @@ class MiniMaxM3Attention(nn.Module):
             if idx_v is not None:
                 idx_v = idx_v.reshape(idx_v.shape[0], 1, self.idx_head_dim)
             extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
+            precached = forward_batch.minimax_m3_precached_sparse_layers
+            if _is_cuda and precached is not None and self.attn.layer_id in precached:
+                # The merged store kernel or the fused QKV epilogue already wrote
+                # K, V and index-K; the tensors here may be placeholders.
+                extra["save_kv_cache"] = False
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
             )
@@ -1934,11 +1994,26 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
 
         self.use_gemma_norm = getattr(config, "use_gemma_norm", False)
+        # SGLANG_MINIMAX_M3_DEP_NORM_MXFP8: the input norm writes the QKV GEMM's
+        # MXFP8 input for the batches forward() arms it for.
+        self._dep_norm_mxfp8 = False
         if self.use_gemma_norm:
-            self.input_layernorm = GemmaRMSNorm(
+            input_norm_cls = post_norm_cls = GemmaRMSNorm
+            if _is_cuda and envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.get():
+                from sglang.srt.models.minimax_common.nvidia import norm_mxfp8
+
+                if norm_mxfp8.dep_applies():
+                    # SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW: the layer's
+                    # other norms run one row per CTA at 1-128 rows.
+                    if envs.SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW.get():
+                        input_norm_cls = post_norm_cls = norm_mxfp8.DepWideNorm
+                    if self.self_attn.is_sparse_attention_layer:
+                        input_norm_cls = norm_mxfp8.DepInputNorm
+                        self._dep_norm_mxfp8 = True
+            self.input_layernorm = input_norm_cls(
                 config.hidden_size, eps=config.rms_norm_eps
             )
-            self.post_attention_layernorm = GemmaRMSNorm(
+            self.post_attention_layernorm = post_norm_cls(
                 config.hidden_size, eps=config.rms_norm_eps
             )
         else:
@@ -2082,12 +2157,25 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 kwargs["quant_format"] = self._norm_quant.attn_quant_format(
                     positions.shape[-1]
                 )
-            hidden_states = self.attn_boundary.prepare(
-                hidden_states,
-                forward_batch,
-                capture_gathered=captured_last_layer_outputs,
-                **kwargs,
-            )
+            mode = forward_batch.forward_mode
+            arm = self._dep_norm_mxfp8 and (mode.is_decode() or mode.is_target_verify())
+            if arm:
+                self.input_layernorm.arm(self)
+            try:
+                hidden_states = self.attn_boundary.prepare(
+                    hidden_states,
+                    forward_batch,
+                    capture_gathered=captured_last_layer_outputs,
+                    **kwargs,
+                )
+            finally:
+                if arm:
+                    self.input_layernorm.arm(None)
+            if self._dep_norm_mxfp8 and self.input_layernorm._deferred is not None:
+                raise RuntimeError(
+                    "MiniMax-M3 DEP norm: the input norm did not run on the previous "
+                    "MoE output; unset SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED"
+                )
 
         if _input_rows(hidden_states) != 0:
             hidden_states = self.self_attn(
@@ -2190,6 +2278,20 @@ class MiniMaxM3Model(nn.Module):
                 layer.bind_next_for_mega_moe(self.norm, None)
 
         self.layers_to_capture = []
+        if _is_cuda and envs.SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED.get():
+            # A MegaMoE block whose output goes straight to the next layer's
+            # MXFP8-writing input norm leaves its shared-expert add to that norm.
+            for i in range(self.start_layer, self.end_layer - 1):
+                mlp = getattr(self.layers[i], "mlp", None)
+                following = self.layers[i + 1]
+                if (
+                    isinstance(mlp, MiniMaxM3MoE)
+                    and getattr(following, "_dep_norm_mxfp8", False)
+                    and get_moe_a2a_backend().is_megamoe()
+                ):
+                    object.__setattr__(
+                        mlp, "_shared_defer_norm", following.input_layernorm
+                    )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
