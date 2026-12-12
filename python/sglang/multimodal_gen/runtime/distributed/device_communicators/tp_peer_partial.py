@@ -11,6 +11,10 @@ Two slots alternate per call. A rank rewrites a slot two calls later, queued
 behind its wait for the peer's next publish, and the peer issues that publish
 in stream order after the kernel that read the slot.
 
+On PCIe pairs without NVLink, each rank instead overlaps row-chunked GEMMs on
+the compute stream with copy-engine P2P pushes into the peer's local receive
+slot, so the epilogue kernel reads both partials from local HBM.
+
 A model opts a row-parallel layer in with ``row_parallel_deferred`` and hands
 the result to an epilogue kernel that takes a ``PartialSum`` (its input loaded
 through ``load_partial_sum``); every other case gets the all-reduced tensor.
@@ -36,8 +40,13 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
 
 logger = logging.getLogger(__name__)
+
+# Floor per PCIe push chunk: smaller slices can trigger cuBLAS split-K kernels
+# and alter BF16 accumulation order, hurting precision and bitwise parity.
+_PUSH_CHUNK_BYTES = 20 << 20
 
 
 def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
@@ -133,13 +142,20 @@ def _peer_signal_delivered(memops, group, rank: int) -> bool:
 class TpPeerPartials:
     def __init__(self):
         self.group = None
+        self.cpu_group = None
         self.rank = None
         self.memops = None
+        # non-None on PCIe pairs: push chunks to the peer over the copy engine
+        self.copy_stream = None
         # written by the peer: calls whose partial it has finished
         self.flag = None
         self.peer_flag = None
-        # dtype -> (mine, theirs), each [2, numel]
+        # dtype -> (shared, peer, push_mine); push_mine is absent or smaller after OOM
         self.buffers = {}
+        # smallest two-slot push allocation in bytes that OOM'd on either rank
+        self.push_oom_bytes = float("inf")
+        # True when the active/previous call signals peer_flag on copy_stream
+        self.pushed = False
         self.calls = 0
         self.failed = False
         self.inited = False
@@ -150,12 +166,18 @@ class TpPeerPartials:
     def init(self, tp_group) -> None:
         import ctypes
 
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            NonNvmlCudaPlatform,
+            device_id_to_physical_device_id,
+        )
+
         group = tp_group.device_group
         if dist.get_world_size(group=group) != 2:
             raise _Unsupported("requires a two-rank TP group")
         self.rank = dist.get_rank(group=group)
         dev = torch.cuda.current_device()
-        peer_dev = _member_devices(group, dev)[1 - self.rank]
+        devices = _member_devices(group, dev)
+        peer_dev = devices[1 - self.rank]
         reachable = torch.cuda.can_device_access_peer(dev, peer_dev)
         memops_error = None
         try:
@@ -181,10 +203,30 @@ class TpPeerPartials:
                 "a stream write into the peer's memory never arrived (peer access "
                 "is reported but not delivered, e.g. PCIe across CPU sockets)"
             )
+        # Pull mode is verified above; keep it if NVML is absent
+        # (NonNvmlCudaPlatform.is_full_nvlink returns False) or topology lookup
+        # fails. Vote before _open_peer so a one-rank import failure reaches
+        # ready()'s vote without cross-pairing, and both ranks agree on push.
+        want_push = False
+        if not isinstance(current_platform, NonNvmlCudaPlatform):
+            try:
+                want_push = not current_platform.is_full_nvlink(
+                    sorted(device_id_to_physical_device_id(d) for d in devices)
+                )
+            except Exception as e:
+                logger.info(
+                    "TP peer partials topology lookup unavailable (%s); keeping pull mode",
+                    e,
+                )
+        push = torch.tensor([int(want_push)], dtype=torch.int32, device="cuda")
+        dist.all_reduce(push, op=dist.ReduceOp.MIN, group=group)
         self.memops = memops
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
+        self.cpu_group = tp_group.cpu_group
+        if push.item():
+            self.copy_stream = torch.cuda.Stream()
         self.inited = True
 
     def ready(self, tp_group) -> bool:
@@ -219,32 +261,72 @@ class TpPeerPartials:
 
     def next_slot(
         self, numel: int, dtype: torch.dtype
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """This call's flat (mine, theirs) staging views of `numel` elements.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """This call's flat (mine, theirs, peer_recv) staging views of numel
+        elements; peer_recv is set only for PCIe push calls.
 
         Growing the buffers is a group collective, so both ranks must reach a
         new size at the same call.
         """
-        pair = self.buffers.get(dtype)
-        if pair is None or pair[0].shape[1] < numel:
-            # queued kernels may still read the old mappings
+        shared, peer, mine = self.buffers.get(dtype, (None, None, None))
+        if shared is None or shared.shape[1] < numel:
+            # queued kernels and copy-engine pushes may still read the old mappings
             torch.cuda.synchronize()
             self.buffers.pop(dtype, None)
-            del pair
-            mine = ipc_shareable_zeros(2, numel, dtype=dtype)
-            pair = self.buffers[dtype] = (
-                mine,
-                _open_peer(mine, self.group, self.rank),
-            )
+            shared = peer = mine = None
+            shared = ipc_shareable_zeros(2, numel, dtype=dtype)
+            peer = _open_peer(shared, self.group, self.rank)
+            self.buffers[dtype] = (shared, peer, None)
+        # Push needs a local staging buffer beyond the shared pull buffers; on
+        # OOM, cap push_oom_bytes so only >= push_bytes falls back to pull.
+        if (
+            self.copy_stream is not None
+            and (mine is None or mine.shape[1] < numel)
+            and (push_bytes := 2 * numel * shared.element_size()) < self.push_oom_bytes
+        ):
+            if mine is not None:
+                # Drain prior copy-engine reads and free old mine before regrowing.
+                torch.cuda.synchronize()
+                self.buffers[dtype] = (shared, peer, None)
+                mine = None
+            try:
+                mine = torch.empty(2, numel, dtype=dtype, device="cuda")
+            except RuntimeError as e:
+                if not is_out_of_memory_error(e):
+                    raise
+                logger.warning(
+                    "TP peer partials push staging OOM (%s); "
+                    "using pull buffers for >= %d bytes",
+                    e,
+                    push_bytes,
+                )
+            # Agree over the CPU group to avoid a CUDA alloc right after OOM so
+            # both ranks choose push or pull identically on every call.
+            agreed = torch.tensor([int(mine is not None)], dtype=torch.int32)
+            dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
+            if not agreed.item():
+                mine = None
+                self.push_oom_bytes = push_bytes
+                torch.cuda.empty_cache()
+            self.buffers[dtype] = (shared, peer, mine)
         self.calls += 1
         slot = self.calls & 1
-        return pair[0][slot, :numel], pair[1][slot, :numel]
+        if mine is not None and mine.shape[1] >= numel:
+            self.pushed = True
+            return mine[slot, :numel], shared[slot, :numel], peer[slot, :numel]
+        if self.pushed:
+            # Drain the previous push's peer_flag write before main publishes.
+            torch.cuda.current_stream().wait_event(self.copy_stream.record_event())
+            self.pushed = False
+        return shared[slot, :numel], peer[slot, :numel], None
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
         the peer's is. Neither takes an SM."""
         stream = torch.cuda.current_stream()
-        self.memops.write(stream, self.peer_flag, self.calls)
+        self.memops.write(
+            self.copy_stream if self.pushed else stream, self.peer_flag, self.calls
+        )
         self.memops.wait(stream, self.flag, self.calls)
 
 
@@ -265,13 +347,31 @@ def staged_partials(
         layer.tp_size != 2
         or not layer.reduce_results
         or not layer.supports_partial_into(hidden)
+        or like.numel() == 0
         or not TP_PEER_PARTIALS.ready(layer.tp_group)
     ):
         return None
     dim = like.shape[-1]
-    mine, theirs = TP_PEER_PARTIALS.next_slot(like.numel(), like.dtype)
+    mine, theirs, peer_recv = TP_PEER_PARTIALS.next_slot(like.numel(), like.dtype)
     mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
-    layer.partial_into(hidden, mine)
+    if peer_recv is None:
+        layer.partial_into(hidden, mine)
+    else:
+        # Posted copy-engine writes outrun non-posted SM peer reads over PCIe
+        # and overlap with the next GEMM chunk, leaving epilogue reads local.
+        peer_recv = peer_recv.view(-1, dim)
+        rows = hidden.reshape(-1, hidden.shape[-1])
+        total_rows = rows.shape[0]
+        chunks = max(1, like.nbytes // _PUSH_CHUNK_BYTES)
+        step = (total_rows + chunks - 1) // chunks
+        main = torch.cuda.current_stream()
+        copy_stream = TP_PEER_PARTIALS.copy_stream
+        for start in range(0, total_rows, step):
+            end = min(start + step, total_rows)
+            layer.partial_into(rows[start:end], mine[start:end])
+            copy_stream.wait_event(main.record_event())
+            with torch.cuda.stream(copy_stream):
+                peer_recv[start:end].copy_(mine[start:end], non_blocking=True)
     TP_PEER_PARTIALS.publish_and_wait()
     return mine, theirs
 

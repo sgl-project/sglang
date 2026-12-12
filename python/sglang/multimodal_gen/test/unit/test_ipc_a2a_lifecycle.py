@@ -1,4 +1,6 @@
-from unittest.mock import MagicMock, patch
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -14,10 +16,15 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     IpcA2AMultiState,
     _PipelinePool,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+    TpPeerPartials,
+    staged_partials,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 _IPC = "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a"
 _MULTI = f"{_IPC}_multi"
+_TP = "sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial"
 
 # ipc_a2a_ready() only sets up the transport on CUDA. Elsewhere the platform may
 # lack is_full_nvlink and torch may lack the accelerator allocator-settings API.
@@ -212,3 +219,240 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         _PipelinePool(state, torch.bfloat16, 8, 8, 2)
     # flags, timeout flag, staging, pipeline receive/output boxes and counters
     assert [any(t is s for s in shareable) for t in exported] == [True] * 7
+
+
+@pytest.mark.parametrize(
+    "visible,nvlink,peer_push",
+    [
+        ("3,1", False, True),
+        ("3,1", False, False),
+        ("3,1", True, True),
+        ("MIG-0,MIG-1", False, True),
+        ("3,1", None, True),
+    ],
+)
+def test_tp_peer_partials_push_mode_follows_nvlink_topology(
+    monkeypatch, visible, nvlink, peer_push
+):
+    from sglang.multimodal_gen.runtime.platforms.cuda import NonNvmlCudaPlatform
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    state = TpPeerPartials()
+    device_group, cpu_group = object(), object()
+    shareable, reduces = [], []
+
+    def shareable_zeros(*shape, dtype):
+        shareable.append(torch.zeros(*shape, dtype=dtype))
+        return shareable[-1]
+
+    def open_peer(t, group, rank):
+        assert len(reduces) == 2 and any(t is s for s in shareable)
+        return torch.zeros_like(t)
+
+    def all_reduce(tensor, op=None, group=None):
+        assert op == torch.distributed.ReduceOp.MIN
+        reduces.append((group, int(tensor.item())))
+        if len(reduces) == 2 and not peer_push:
+            tensor.zero_()
+
+    topology = MagicMock(return_value=nvlink)
+    platform = (
+        NonNvmlCudaPlatform()
+        if nvlink is None
+        else SimpleNamespace(is_full_nvlink=topology)
+    )
+    with (
+        patch(f"{_TP}.dist.get_world_size", return_value=2),
+        patch(f"{_TP}.dist.get_rank", return_value=0),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
+        patch(f"{_TP}.torch.cuda.current_device", return_value=0),
+        patch(f"{_TP}._member_devices", return_value=[0, 1]),
+        patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_TP}._StreamMemOps"),
+        patch(
+            f"{_TP}.torch.tensor",
+            side_effect=lambda v, dtype=None, device=None: torch.as_tensor(
+                v, dtype=dtype
+            ),
+        ),
+        patch("ctypes.CDLL"),
+        patch(f"{_TP}._peer_signal_delivered", return_value=True),
+        patch(f"{_TP}.current_platform", platform),
+        patch(f"{_TP}.ipc_shareable_zeros", side_effect=shareable_zeros),
+        patch(f"{_TP}._open_peer", side_effect=open_peer),
+        patch(
+            f"{_TP}.torch.empty",
+            side_effect=lambda *s, dtype, device: torch.zeros(*s, dtype=dtype),
+        ),
+        patch(f"{_TP}.torch.cuda.synchronize"),
+        patch(f"{_TP}.torch.cuda.Stream") as stream_cls,
+    ):
+        state.init(SimpleNamespace(device_group=device_group, cpu_group=cpu_group))
+        _, _, peer_recv = state.next_slot(8, torch.bfloat16)
+
+    want_push = visible == "3,1" and nvlink is False
+    push = want_push and peer_push
+    expected = [(device_group, 1), (device_group, int(want_push))]
+    assert reduces == expected + [(cpu_group, 1)] * push
+    assert topology.call_args_list == [call([1, 3])] * (
+        visible == "3,1" and nvlink is not None
+    )
+    assert (state.copy_stream is not None) is push and (peer_recv is not None) is push
+    assert stream_cls.call_count == int(push) and len(shareable) == 2
+
+
+def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
+    from sglang.multimodal_gen.runtime.platforms import cuda as cuda_platform
+
+    uuids = ("GPU-0", "GPU-11aa", "GPU-11bb", "GPU-3c")
+    nvml = SimpleNamespace(
+        nvmlInit=MagicMock(),
+        nvmlShutdown=MagicMock(),
+        nvmlDeviceGetCount=MagicMock(return_value=len(uuids)),
+        nvmlDeviceGetHandleByIndex=lambda i: i,
+        nvmlDeviceGetUUID=lambda i: uuids[i],
+    )
+    resolve = cuda_platform.device_id_to_physical_device_id
+    with patch.object(cuda_platform, "pynvml", nvml):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-3c,GPU-11a")
+        assert [resolve(0), resolve(1)] == [3, 1]
+        for bad in ("MIG-0", "GPU-11"):
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", bad)
+            with pytest.raises(ValueError):
+                resolve(0)
+        nvml.nvmlDeviceGetCount.side_effect = RuntimeError("nvml failed")
+        with pytest.raises(RuntimeError, match="nvml failed"):
+            resolve(0)
+    assert nvml.nvmlInit.call_count == nvml.nvmlShutdown.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "alloc_error,peer_oom",
+    [
+        (torch.AcceleratorError("CUDA error: out of memory"), False),
+        (None, True),
+        (RuntimeError("illegal memory access"), False),
+    ],
+)
+def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
+    state = TpPeerPartials()
+    copy_stream = state.copy_stream = MagicMock()
+    state.cpu_group = object()
+
+    def all_reduce(tensor, op=None, group=None):
+        assert tensor.device.type == "cpu" and group is state.cpu_group
+        assert op == torch.distributed.ReduceOp.MIN
+        if peer_oom:
+            tensor.zero_()
+
+    def fake_empty(*shape, dtype, device):
+        if alloc_error is not None:
+            raise alloc_error
+        return torch.zeros(*shape, dtype=dtype)
+
+    with (
+        patch(f"{_TP}.torch.cuda.synchronize") as sync,
+        patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
+        patch(f"{_TP}.torch.cuda.current_stream"),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce) as reduce_mock,
+        patch(
+            f"{_TP}.ipc_shareable_zeros",
+            side_effect=lambda *s, dtype: torch.zeros(*s, dtype=dtype),
+        ) as shareable,
+        patch(f"{_TP}._open_peer", side_effect=lambda t, g, r: torch.zeros_like(t)),
+        patch(f"{_TP}.torch.empty", side_effect=fake_empty) as empty_mock,
+    ):
+        if type(alloc_error) is RuntimeError:
+            with pytest.raises(RuntimeError, match="illegal memory access"):
+                state.next_slot(8, torch.bfloat16)
+            return
+        # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
+        assert state.next_slot(8, torch.bfloat16)[2] is None
+        assert state.copy_stream is copy_stream and state.push_oom_bytes == 32
+        assert state.buffers[torch.bfloat16][2] is None
+
+        # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
+        alloc_error, peer_oom = None, False
+        assert state.next_slot(4, torch.bfloat16)[2] is not None
+        mine4 = state.buffers[torch.bfloat16][2]
+        assert mine4.shape == (2, 4) and shareable.call_count == 1
+        assert state.next_slot(8, torch.bfloat16)[2] is None
+        assert state.buffers[torch.bfloat16][2] is mine4
+
+        # Medium (6) syncs before growing mine; larger (12) drops mine on regrowth.
+        assert state.next_slot(6, torch.bfloat16)[2] is not None
+        assert state.buffers[torch.bfloat16][2].shape == (2, 6)
+        assert sync.call_count == 2 and shareable.call_count == 1
+        assert state.next_slot(12, torch.bfloat16)[2] is None
+        assert state.buffers[torch.bfloat16][2] is None
+        assert empty_mock.call_count == reduce_mock.call_count == 3
+    empty_cache.assert_called_once()
+
+
+def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
+    dim, push_rows, shared_rows = 4, 11, 12
+    state = TpPeerPartials()
+    state.flag, state.peer_flag = object(), object()
+    state.memops, state.copy_stream = MagicMock(), MagicMock(name="copy")
+    state.push_oom_bytes = 2 * shared_rows * dim * 2
+    recv_buf = torch.full((2, shared_rows * dim), -1.0, dtype=torch.bfloat16)
+    peer_recv_buf = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    mine_buf = torch.zeros(2, push_rows * dim, dtype=torch.bfloat16)
+    state.buffers[torch.bfloat16] = (recv_buf, peer_recv_buf, mine_buf)
+    chunks: list[int] = []
+    layer = SimpleNamespace(
+        tp_size=2,
+        reduce_results=True,
+        tp_group=None,
+        supports_partial_into=lambda _: True,
+        partial_into=lambda rows, out: (chunks.append(rows.shape[0]), out.copy_(rows)),
+    )
+    main = MagicMock(name="main")
+    main_ev = main.record_event.return_value
+    copy_ev = state.copy_stream.record_event.return_value
+
+    with (
+        patch(f"{_TP}.TP_PEER_PARTIALS", state),
+        patch(f"{_TP}._PUSH_CHUNK_BYTES", 24),
+        patch.object(state, "ready", return_value=True),
+        patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
+        patch(
+            f"{_TP}.torch.cuda.stream", side_effect=lambda _: nullcontext()
+        ) as stream_ctx,
+    ):
+        empty = torch.empty(0, dim, dtype=torch.bfloat16)
+        assert staged_partials(layer, empty, empty) is None and state.calls == 0
+
+        cases = (
+            (2, [2], True, False),
+            (11, [4, 4, 3], True, False),
+            (12, [12], False, True),
+            (12, [12], False, False),
+            (2, [2], True, False),
+        )
+        for seq, (nrows, want_chunks, pushed, handoff) in enumerate(cases, 1):
+            chunks.clear()
+            for m in (state.memops, state.copy_stream, main, stream_ctx):
+                m.reset_mock()
+            x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
+            mine, theirs = staged_partials(layer, x, x)
+            slot = seq & 1
+            assert chunks == want_chunks and torch.equal(mine, x)
+            if pushed:
+                assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
+                assert theirs.data_ptr() == recv_buf[slot].data_ptr()
+            else:
+                assert (mine.data_ptr(), theirs.data_ptr()) == (
+                    recv_buf[slot].data_ptr(),
+                    peer_recv_buf[slot].data_ptr(),
+                )
+            n = len(want_chunks) if pushed else 0
+            assert state.copy_stream.wait_event.call_args_list == [call(main_ev)] * n
+            assert main.record_event.call_count == n
+            assert stream_ctx.call_args_list == [call(state.copy_stream)] * n
+            assert main.wait_event.call_args_list == [call(copy_ev)] * handoff
+            assert state.copy_stream.record_event.call_count == handoff
+            state.memops.write.assert_called_once_with(
+                state.copy_stream if pushed else main, state.peer_flag, seq
+            )
+            state.memops.wait.assert_called_once_with(main, state.flag, seq)
