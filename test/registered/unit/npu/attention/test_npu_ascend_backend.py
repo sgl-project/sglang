@@ -457,14 +457,16 @@ class TestGetSwaMask(CustomTestCase):
         mask = self.builder.get_swa_mask(seq_lens, s2=30, left_context=5)
         row0 = mask[0, 0]
         self.assertTrue(row0[0].item())
-        self.assertTrue(row0[4].item())
+        self.assertTrue(row0[3].item())
+        self.assertFalse(row0[4].item())
         self.assertFalse(row0[5].item())
         self.assertFalse(row0[9].item())
         self.assertTrue(row0[10].item())
         self.assertTrue(row0[29].item())
         row1 = mask[1, 0]
         self.assertTrue(row1[0].item())
-        self.assertTrue(row1[14].item())
+        self.assertTrue(row1[13].item())
+        self.assertFalse(row1[14].item())
         self.assertFalse(row1[15].item())
         self.assertFalse(row1[19].item())
         self.assertTrue(row1[20].item())
