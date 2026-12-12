@@ -692,6 +692,12 @@ class MultimodalInputs:
     mrope_position_delta_repeated_cache: Optional[torch.Tensor] = None
     mrope_position_delta_device_cache: Optional[torch.Tensor] = None
 
+    # Added to every decode position of this request. Set it when the prompt's
+    # positions skip values, so decode continues after the last prompt
+    # position instead of at seq_len. The 1D counterpart of
+    # mrope_position_delta.
+    position_offset: int = 0
+
     # Moss-VL related
     vision_position_ids: Optional[torch.Tensor] = None
     media_nums_per_sample: Optional[List[int]] = None

@@ -1307,6 +1307,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
             if ret.positions is None and not ret.input_ids_from_graph:
                 ret.positions = clamp_position(batch.seq_lens)
+                if ret.forward_mode.is_decode():
+                    ret._add_position_offsets()
         else:
             if isinstance(extend_seq_lens, list):
                 # Main path: H2D from host lists; populate *_cpu mirrors.
@@ -1667,6 +1669,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
         mrope_positions = mm_input.mrope_position_delta_repeated_cache + seq_len
         return mrope_positions
+
+    def _add_position_offsets(self):
+        """Shift decode positions by each request's ``position_offset``."""
+        offsets = [
+            mm_input.position_offset if mm_input is not None else 0
+            for mm_input in self.mm_inputs or ()
+        ]
+        if any(offsets):
+            self.positions = self.positions + torch.tensor(
+                offsets, dtype=self.positions.dtype
+            ).to(self.positions.device, non_blocking=True)
 
     def _compute_mrope_positions(self, model_runner: ModelRunner, batch: ScheduleBatch):
         # mrope_positions shape: [3, total_seq_len]
