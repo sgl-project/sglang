@@ -2839,26 +2839,26 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
+            args = self.kv_mgr.kv_args
             for i, indices in enumerate(state_indices):
-                if indices is None:
+                if indices is None or len(indices) == 0:
                     continue
-                if (
-                    self.kv_mgr.kv_shard_size > 1
-                    and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
-                ):
-                    # Both workers receive logical indexer pages but only send
-                    # pages owned by this rank.
+                state_type = args.state_types[i]
+                item_bytes = sum(args.state_item_lens[i])
+                if state_type == StateType.DSA_TAIL:
+                    # The descriptor names two live segments of one ring row.
+                    _, _, first, _, second, ring_size = indices
+                    num_indices = first + second
+                    item_bytes //= ring_size
+                elif self.kv_mgr.kv_shard_size > 1 and state_type == StateType.DSA:
+                    # Workers receive logical pages but only send their own shard.
                     num_indices = np.count_nonzero(
                         np.asarray(indices) % self.kv_mgr.kv_shard_size
                         == self.kv_mgr.kv_shard_rank
                     )
                 else:
                     num_indices = len(indices)
-                # Components differ in item size (e.g. a request-addressed tail row
-                # vs page-addressed state), so size each by its own item lengths.
-                self._transfer_state_bytes += int(num_indices) * sum(
-                    self.kv_mgr.kv_args.state_item_lens[i]
-                )
+                self._transfer_state_bytes += int(num_indices) * item_bytes
 
     def _prepare_send_indices(
         self,
