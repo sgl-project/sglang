@@ -3,6 +3,8 @@ import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+from sglang.srt.environ import envs
+from sglang.srt.managers.mm_cache_proof import MM_PAGE_PROOF_NAMESPACE, MediaCacheProof
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -182,6 +184,71 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
                         self.assertIs(value, snapshot[key], f"{req.rid}.{key}")
 
 
+class TestInBatchPrefixMatching(CustomTestCase):
+    def test_only_full_prefixes_defer_within_the_same_namespace(self):
+        planner = _make_planner("lpm")
+        reqs = [
+            _make_req("short", "", [1, 2]),
+            _make_req("leader", "", [1, 2, 3, 5]),
+            _make_req("other", "", [1, 2, 4]),
+            _make_req("salted", "", [1, 2, 3], cache_salt="salt"),
+            _make_req("adapter", "", [1, 2, 3], extra_key="adapter"),
+            _make_req("follower", "", [1, 2]),
+        ]
+        reqs[-1].output_ids.append(3)
+        spf = _make_planner("shortest-prefill-first")
+        threshold = (
+            "sglang.srt.managers.schedule_policies.planner."
+            "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD"
+        )
+        with patch(threshold, 3):
+            self.assertEqual(planner._compute_prefix_matches(reqs), {"follower"})
+            self.assertEqual(
+                spf._compute_prefix_matches(reqs[1:], spf.ranker.match_plan.leader_key),
+                {"leader"},
+            )
+            with envs.SGLANG_RADIX_FORCE_MISS.override(True):
+                self.assertEqual(planner._compute_prefix_matches(reqs), set())
+        with patch(threshold, 0):
+            self.assertEqual(
+                planner._compute_prefix_matches(reqs),
+                {r.rid for r in reqs},
+            )
+
+    def test_media_prefixes_require_a_full_page_and_matching_identity(self):
+        """Identical model tokens cannot stand in for a complete media cache proof."""
+        planner = _make_planner(
+            "lpm", tree_cache=RadixCache.create_simulated(page_size=8)
+        )
+        reqs = []
+        for rid, length, identity in (
+            ("short", 5, 101),
+            ("leader", 8, 101),
+            ("other-image", 8, 102),
+            ("follower", 8, 101),
+        ):
+            req = _make_req(rid, "", [1] * length)
+            req.cache_salt = MM_PAGE_PROOF_NAMESPACE + "tenant"
+            req.mm_cache_proof = MediaCacheProof(((0, (11, 12, 13, 14, identity)),))
+            reqs.append(req)
+        reqs.extend(
+            [
+                _make_req("text-leader", "", [9, 9, 9, 1]),
+                _make_req("text-follower", "", [9, 9, 9, 2]),
+            ]
+        )
+        with patch(
+            "sglang.srt.managers.schedule_policies.planner."
+            "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+            3,
+        ):
+            self.assertEqual(
+                planner._compute_prefix_matches(reqs),
+                {"follower", "text-follower"},
+            )
+        self.assertEqual(list(reqs[1].origin_input_ids), [1] * 8)
+
+
 class TestSchedulePolicyMediaIdentity(CustomTestCase):
     def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
         planner = _make_planner("lpm")
@@ -207,6 +274,17 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
             [req.rid for req in planner.calc_priority(waiting)],
             ["first", "different-image", "other-tenant", "duplicate"],
         )
+
+        # Media starting after the compared prefix must not prevent sharing it.
+        with patch(
+            "sglang.srt.managers.schedule_policies.planner."
+            "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+            4,
+        ):
+            self.assertEqual(
+                planner._compute_prefix_matches(waiting),
+                {"duplicate", "different-image"},
+            )
 
 
 class TestHrrn(CustomTestCase):
