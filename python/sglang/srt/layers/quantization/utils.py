@@ -109,6 +109,9 @@ def is_layer_skipped(
     ignored_layers: List[str],
     fused_mapping: Mapping[str, List[str]] = MappingProxyType({}),
 ) -> bool:
+    if any(_module_path_match(ignored, prefix) for ignored in ignored_layers):
+        return True
+
     # prefix: model.layers.0.self_attn.q_proj
     # proj_name: q_proj
     proj_name = prefix.split(".")[-1]
@@ -145,9 +148,8 @@ def is_layer_skipped(
                     "to have the same precision."
                 )
     else:
-        is_skipped = any(
-            _module_path_match(ignored, prefix) for ignored in ignored_layers
-        )
+        # Direct matches against ignored_layers were handled by the early return above.
+        is_skipped = False
         if "gate_up_proj" in prefix:
             prefix_gate = prefix.replace("gate_up_proj", "gate_proj")
             prefix_up = prefix.replace("gate_up_proj", "up_proj")

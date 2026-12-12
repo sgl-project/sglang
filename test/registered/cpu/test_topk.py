@@ -258,6 +258,7 @@ class TestTopK(CustomTestCase):
             self._run_single_test(123, 64, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 256, 4, renormalize, torch.bfloat16)
             self._run_single_test(123, 160, 6, renormalize, torch.bfloat16)
+            self._run_single_test(123, 288, 8, renormalize, torch.bfloat16)
             self._run_single_test(123, 2560, 8, renormalize, torch.bfloat16)
 
     def test_topk_softmax_mixed_input_dtypes(self):
@@ -391,7 +392,7 @@ class TestCustomTopK(CustomTestCase):
         """Biased scores must select experts while returned weights stay unbiased."""
         for num_tokens, num_experts, topk, with_bias, renormalize in itertools.product(
             [1, 17, 128],
-            [16, 128, 256, 384, 512],
+            [16, 128, 256, 288, 384, 512],
             [1, 2, 4, 8],
             [False, True],
             [False, True],
