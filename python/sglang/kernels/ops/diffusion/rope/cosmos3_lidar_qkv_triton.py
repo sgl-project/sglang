@@ -24,7 +24,7 @@ Numerical contract (NVIDIA CUDA, FP32, ``head_dim in {16, 32, 64}``):
   ``(cos, sin)`` tables matching ``theta.cos()`` / ``theta.sin()``.
 - Output satisfies ``torch.equal`` against the eager chain across finite values
   as well as ``NaN``, ``Inf``, ``0.0``, ``-0.0``, and subnormals, verified on
-  first sight behind ``BitExactFusionGate`` (``per_signature=True``).
+  first sight behind per-signature ``BitExactFusionGate`` instances.
 """
 
 from __future__ import annotations

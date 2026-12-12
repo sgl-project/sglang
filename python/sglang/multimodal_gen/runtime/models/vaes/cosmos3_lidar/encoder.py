@@ -200,6 +200,14 @@ class LidarTransformerEncoder(nn.Module):
             _ChannelsFirst(),
         )
 
+    def release_workspaces(self) -> None:
+        self._coord_pyramid.clear()
+
+    def _apply(self, fn, recurse=True):
+        # Component offload moves the module with .to(); drop the cached pyramid too.
+        self._coord_pyramid.clear()
+        return super()._apply(fn, recurse=recurse)
+
     def forward_stream(
         self,
         x: torch.Tensor,

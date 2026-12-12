@@ -14,11 +14,17 @@ from sglang.kernels.ops.diffusion import (
     cosmos3_lidar_qknorm_rope_pad,
 )
 from sglang.kernels.ops.diffusion.common import fast_launch
+from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.decoder import (
+    LidarTransformerDecoder,
+)
+from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.encoder import (
+    LidarTransformerEncoder,
+)
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.layers import (
-    _LIDAR_QKV_GATE,
     LidarAxialRoPE,
     LidarCoordPyramid,
     LidarNeighborhoodAttention,
+    _lidar_qkv_gate,
     _scaled_unit_qk,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -33,9 +39,11 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def fresh_gate(monkeypatch):
-    monkeypatch.setattr(_LIDAR_QKV_GATE, "disabled", False)
-    monkeypatch.setattr(_LIDAR_QKV_GATE, "verified", False)
-    monkeypatch.setattr(_LIDAR_QKV_GATE, "verified_sigs", set())
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.layers._LIDAR_QKV_GATES",
+        {},
+    )
+    yield
 
 
 def _eager_qkv_ref(
@@ -180,14 +188,15 @@ def test_lidar_neighborhood_attention_wiring_and_gate(fresh_gate, dim, heads, ci
     coords = torch.randn(1, 2, 6, 16, device=device, dtype=torch.float32) * math.pi
     pad = attn.kernel_size[1] // 2 if circular else 0
 
-    with patch.object(_LIDAR_QKV_GATE, "disabled", True):
+    sig = (heads, dim // heads, pad > 0, False, torch.float32)
+    gate = _lidar_qkv_gate(sig)
+    with patch.object(gate, "disabled", True):
         eager_qkv = attn._prepare_qkv(x, coords, pad)
         eager_out = attn(x, coords)
 
     fused_qkv = attn._prepare_qkv(x, coords, pad)
-    sig = (heads, dim // heads, pad > 0, torch.float32)
-    assert _LIDAR_QKV_GATE.is_verified(sig)
-    assert not _LIDAR_QKV_GATE.disabled
+    assert gate.verified
+    assert not gate.disabled
     for actual, expected in zip(fused_qkv, eager_qkv, strict=True):
         assert torch.equal(actual, expected)
 
@@ -196,7 +205,7 @@ def test_lidar_neighborhood_attention_wiring_and_gate(fresh_gate, dim, heads, ci
 
 
 @torch.inference_mode()
-def test_gate_capture_skip_mismatch_fallback_and_cpu_isolation(monkeypatch, fresh_gate):
+def test_gate_bounded_probe_oom_isolation_and_rocm_skip(monkeypatch, fresh_gate):
     torch.manual_seed(1)
     device = torch.device("cuda")
     attn = (
@@ -211,18 +220,37 @@ def test_gate_capture_skip_mismatch_fallback_and_cpu_isolation(monkeypatch, fres
         .to(device)
         .eval()
     )
-    x = torch.randn(2, 6, 16, 128, device=device, dtype=torch.float32)
+    attn_l1 = (
+        LidarNeighborhoodAttention(
+            dim=256,
+            num_heads=4,
+            kernel_size=(3, 7),
+            dilation=(1, 1),
+            max_harmonics=(8, 32),
+            circular=True,
+        )
+        .to(device)
+        .eval()
+    )
+    x = torch.randn(4, 6, 16, 128, device=device, dtype=torch.float32)
+    x_l1 = torch.randn(2, 6, 16, 256, device=device, dtype=torch.float32)
     coords = torch.randn(1, 2, 6, 16, device=device, dtype=torch.float32)
     pad = 3
-    sig = (4, 32, True, torch.float32)
+    sig_l0 = (4, 32, True, False, torch.float32)
+    sig_l1 = (4, 64, True, False, torch.float32)
+    gate_l0 = _lidar_qkv_gate(sig_l0)
+    gate_l1 = _lidar_qkv_gate(sig_l1)
+
+    with patch.object(gate_l0, "disabled", True):
+        expected = attn._prepare_qkv(x, coords, pad)
+    with patch.object(gate_l1, "disabled", True):
+        expected_l1 = attn_l1._prepare_qkv(x_l1, coords, pad)
 
     # Unverified signature during graph capture stays on eager without disabling.
-    with patch.object(_LIDAR_QKV_GATE, "disabled", True):
-        expected = attn._prepare_qkv(x, coords, pad)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     during_capture = attn._prepare_qkv(x, coords, pad)
-    assert not _LIDAR_QKV_GATE.is_verified(sig)
-    assert not _LIDAR_QKV_GATE.disabled
+    assert not gate_l0.verified
+    assert not gate_l0.disabled
     for a, b in zip(during_capture, expected, strict=True):
         assert torch.equal(a, b)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -237,19 +265,96 @@ def test_gate_capture_skip_mismatch_fallback_and_cpu_isolation(monkeypatch, fres
         circular=True,
     ).eval()
     attn_cpu._prepare_qkv(x.cpu(), coords.cpu(), pad)
-    assert not _LIDAR_QKV_GATE.disabled
-    assert not _LIDAR_QKV_GATE.is_verified(sig)
+    assert not gate_l0.disabled
+    assert not gate_l0.verified
 
-    # Forced mismatch disables the gate and still returns the exact eager output.
+    # ROCm short-circuits before importing/calling rope.cos_sin or populating cache.
+    attn.rope.release_workspaces()
+    monkeypatch.setattr(torch.version, "hip", "6.3.0")
+    with patch.object(
+        attn.rope,
+        "cos_sin",
+        side_effect=AssertionError("cos_sin must not run on ROCm"),
+    ):
+        rocm_out = attn._prepare_qkv(x, coords, pad)
+    assert attn.rope._cos_sin_cache is None
+    assert not gate_l0.verified
+    for a, b in zip(rocm_out, expected, strict=True):
+        assert torch.equal(a, b)
+    monkeypatch.setattr(torch.version, "hip", None)
+
+    # First-sight verification runs eager only on a bounded 1-row slice, not the full chunk.
     from sglang.kernels.ops import diffusion as diffusion_ops
 
-    bad_out = tuple(t + 1.0 for t in expected)
-    with patch.object(
-        diffusion_ops, "cosmos3_lidar_qknorm_rope_pad", return_value=bad_out
+    eager_shapes = []
+    fused_shapes = []
+    orig_eager = attn._eager_qkv_prep
+    orig_fused = diffusion_ops.cosmos3_lidar_qknorm_rope_pad
+
+    def record_eager(qkv, c, p):
+        eager_shapes.append(tuple(qkv.shape[:2]))
+        return orig_eager(qkv, c, p)
+
+    def record_fused(qkv, *args, **kwargs):
+        fused_shapes.append(tuple(qkv.shape[:2]))
+        return orig_fused(qkv, *args, **kwargs)
+
+    with (
+        patch.object(attn, "_eager_qkv_prep", side_effect=record_eager),
+        patch.object(
+            diffusion_ops,
+            "cosmos3_lidar_qknorm_rope_pad",
+            side_effect=record_fused,
+        ),
     ):
-        recovered = attn._prepare_qkv(x, coords, pad)
-    assert _LIDAR_QKV_GATE.disabled
-    for a, b in zip(recovered, expected, strict=True):
+        first_out = attn._prepare_qkv(x, coords, pad)
+    assert gate_l0.verified
+    assert eager_shapes == [(1, 1)]
+    assert fused_shapes == [(1, 1), (4, 6)]
+    for a, b in zip(first_out, expected, strict=True):
+        assert torch.equal(a, b)
+
+    # Transient OOM propagates without disabling the verified gate or other signatures.
+    with patch.object(
+        diffusion_ops,
+        "cosmos3_lidar_qknorm_rope_pad",
+        side_effect=torch.OutOfMemoryError("simulated OOM"),
+    ):
+        with pytest.raises(torch.OutOfMemoryError):
+            attn._prepare_qkv(x, coords, pad)
+    assert gate_l0.verified
+    assert not gate_l0.disabled
+
+    # Forced mismatch on level 1 fails on the 1-row probe, disables only sig_l1,
+    # and keeps the verified sig_l0 gate active.
+    mismatch_shapes = []
+
+    def bad_fused(qkv, *args, **kwargs):
+        mismatch_shapes.append(tuple(qkv.shape[:2]))
+        q, k, v = orig_fused(qkv, *args, **kwargs)
+        return q + 1.0, k + 1.0, v + 1.0
+
+    with patch.object(
+        diffusion_ops,
+        "cosmos3_lidar_qknorm_rope_pad",
+        side_effect=bad_fused,
+    ):
+        recovered = attn_l1._prepare_qkv(x_l1, coords, pad)
+    assert mismatch_shapes == [(1, 1)]
+    assert gate_l1.disabled
+    assert gate_l0.verified
+    assert not gate_l0.disabled
+    for a, b in zip(recovered, expected_l1, strict=True):
+        assert torch.equal(a, b)
+
+    # Level 0 still runs the fused path after level 1 was disabled.
+    with patch.object(
+        attn,
+        "_eager_qkv_prep",
+        side_effect=AssertionError("verified sig_l0 should stay fused"),
+    ):
+        still_fused = attn._prepare_qkv(x, coords, pad)
+    for a, b in zip(still_fused, expected, strict=True):
         assert torch.equal(a, b)
 
 
@@ -322,6 +427,60 @@ def test_rope_cos_sin_and_coord_pyramid_caches(monkeypatch):
         assert torch.equal(
             lv3[0], F.avg_pool2d(full_coords, kernel_size=(2, 2), stride=(2, 2))
         )
+
+
+@pytest.mark.parametrize(
+    "module_cls",
+    [LidarTransformerEncoder, LidarTransformerDecoder],
+    ids=["encoder", "decoder"],
+)
+def test_offload_and_memory_release_drop_lidar_caches(module_cls):
+    """Offload and sleep must drop LiDAR RoPE tables and coord pyramids from the GPU."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+        _release_device_state,
+    )
+
+    network = {
+        "resolution": [16, 64],
+        "patch_size": [2, 2],
+        "depths": [1, 1, 1],
+        "num_heads": [4, 4, 4],
+        "window_size": [3, 7],
+        "base_channels": 64,
+        "z_dim": 4,
+        "in_channels": 3,
+        "bottleneck_3d": True,
+        "bottleneck_3d_rope": True,
+        "bottleneck_3d_max_t": 4,
+    }
+    # Built outside inference_mode, like the model buffers, so both caches fill.
+    module = module_cls(network).cuda().eval()
+    coords = torch.randn(1, 2, 16, 64, device="cuda", dtype=torch.float32)
+    ropes = [m for m in module.modules() if isinstance(m, LidarAxialRoPE)]
+    assert ropes
+
+    def fill_caches():
+        with torch.inference_mode():
+            levels = module._coord_pyramid.levels(coords)
+            for rope in ropes:
+                rope.cos_sin(levels[-1])
+        assert module._coord_pyramid._cache is not None
+        assert all(rope._cos_sin_cache is not None for rope in ropes)
+
+    def caches_empty():
+        return module._coord_pyramid._cache is None and all(
+            rope._cos_sin_cache is None for rope in ropes
+        )
+
+    # Sleep (release_memory_occupation) runs every submodule's release hooks.
+    fill_caches()
+    _release_device_state(module)
+    assert caches_empty()
+
+    # Component offload moves the whole module with .to("cpu").
+    fill_caches()
+    module.to("cpu")
+    assert caches_empty()
 
 
 @torch.inference_mode()

@@ -18,11 +18,24 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
-_LIDAR_QKV_GATE = BitExactFusionGate(
-    "Cosmos3 LiDAR QK-norm + AxialRoPE + circular pad",
-    per_signature=True,
-)
+# (heads, head_dim, padded, per-batch coords, dtype); each one is verified and
+# disabled on its own.
+_LidarQkvSig = tuple[int, int, bool, bool, torch.dtype]
+_LIDAR_QKV_GATES: dict[_LidarQkvSig, BitExactFusionGate] = {}
 _FUSED_LIDAR_HEAD_DIMS = (16, 32, 64)
+# Allocation failures depend on the chunk size, not on the kernel, so they
+# propagate without disabling a signature.
+_TRANSIENT_ERRORS = (torch.OutOfMemoryError, MemoryError)
+
+
+def _lidar_qkv_gate(sig: _LidarQkvSig) -> BitExactFusionGate:
+    gate = _LIDAR_QKV_GATES.get(sig)
+    if gate is None:
+        gate = BitExactFusionGate(
+            f"Cosmos3 LiDAR QK-norm + AxialRoPE + circular pad {sig}"
+        )
+        _LIDAR_QKV_GATES[sig] = gate
+    return gate
 
 
 _SDPA_MAX_BATCH = 65535
@@ -99,6 +112,9 @@ class LidarCoordPyramid:
         self._num_levels = num_levels
         self._cache: tuple | None = None
 
+    def clear(self) -> None:
+        self._cache = None
+
     def levels(self, coords: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if self._num_levels <= 0:
             return ()
@@ -149,6 +165,14 @@ class LidarAxialRoPE(nn.Module):
         self.register_buffer("freqs_h", freqs_h.view(quarter, num_heads).T.contiguous())
         self.register_buffer("freqs_w", freqs_w.view(quarter, num_heads).T.contiguous())
         self._cos_sin_cache: tuple | None = None
+
+    def release_workspaces(self) -> None:
+        self._cos_sin_cache = None
+
+    def _apply(self, fn, recurse=True):
+        # Component offload moves the module with .to(); drop the cached tables too.
+        self._cos_sin_cache = None
+        return super()._apply(fn, recurse=recurse)
 
     @staticmethod
     def _setup(dim: int, max_harmonics: int) -> torch.Tensor:
@@ -265,6 +289,74 @@ class LidarNeighborhoodAttention(nn.Module):
             v = F.pad(v, (0, 0, 0, 0, pad, pad), mode="circular")
         return q, k, v
 
+    def _verify_fused_qkv_probe(
+        self,
+        gate: BitExactFusionGate,
+        qkv: torch.Tensor,
+        coords: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        pad: int,
+        fused_op,
+    ) -> bool:
+        """Verify on a 1-row slice; False when the slice disabled this signature."""
+        # Two batches exercise a per-batch (cos, sin) stride; shared coords need one.
+        b_probe = 1 if coords.shape[0] == 1 else min(qkv.shape[0], 2)
+        if qkv.shape[0] <= b_probe and qkv.shape[1] == 1:
+            return True  # already probe-sized: the full call verifies itself
+        # Each row is normalized on its own, so the slice runs the same arithmetic
+        # without holding full-size fused and eager outputs together.
+        qkv_probe = qkv[:b_probe, :1].contiguous()
+        coords_probe = coords[:b_probe, :, :1, :]
+        cos_b = 1 if cos.shape[0] == 1 else b_probe
+        cos_probe = cos[:cos_b, :1].contiguous()
+        sin_probe = sin[:cos_b, :1].contiguous()
+        gate.run(
+            lambda: fused_op(
+                qkv_probe,
+                self.scale,
+                cos_probe,
+                sin_probe,
+                eps=self.eps,
+                pad=pad,
+            ),
+            lambda: self._eager_qkv_prep(qkv_probe, coords_probe, pad),
+            equal=tensors_equal,
+            logger=logger,
+            reraise=_TRANSIENT_ERRORS,
+        )
+        return gate.verified
+
+    def _fused_qkv_prep(
+        self, qkv: torch.Tensor, coords: torch.Tensor, pad: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        gate = _lidar_qkv_gate(
+            (self.num_heads, self.head_dim, pad > 0, coords.shape[0] > 1, qkv.dtype)
+        )
+        if not gate.can_attempt_once():
+            return None
+        from sglang.kernels.ops.diffusion import (
+            can_use_cosmos3_lidar_qknorm_rope_pad,
+            cosmos3_lidar_qknorm_rope_pad,
+        )
+
+        cos, sin = self.rope.cos_sin(coords)
+        if not can_use_cosmos3_lidar_qknorm_rope_pad(qkv, self.scale, cos, sin, pad):
+            return None
+        if not gate.verified and not self._verify_fused_qkv_probe(
+            gate, qkv, coords, cos, sin, pad, cosmos3_lidar_qknorm_rope_pad
+        ):
+            return None
+        return gate.run(
+            lambda: cosmos3_lidar_qknorm_rope_pad(
+                qkv, self.scale, cos, sin, eps=self.eps, pad=pad
+            ),
+            lambda: self._eager_qkv_prep(qkv, coords, pad),
+            equal=tensors_equal,
+            logger=logger,
+            reraise=_TRANSIENT_ERRORS,
+        )
+
     def _prepare_qkv(
         self, x: torch.Tensor, coords: torch.Tensor, pad: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -272,29 +364,16 @@ class LidarNeighborhoodAttention(nn.Module):
         qkv = self.qkv_proj(self.norm(x)).view(
             batch, height, width, 3, self.num_heads, self.head_dim
         )
-        sig = (self.num_heads, self.head_dim, pad > 0, qkv.dtype)
+        # The HIP check runs before cos_sin so ROCm never builds or caches the tables.
         if (
             qkv.is_cuda
+            and torch.version.hip is None
             and qkv.dtype is torch.float32
             and self.head_dim in _FUSED_LIDAR_HEAD_DIMS
-            and _LIDAR_QKV_GATE.can_attempt(sig)
         ):
-            from sglang.kernels.ops.diffusion import (
-                can_use_cosmos3_lidar_qknorm_rope_pad,
-                cosmos3_lidar_qknorm_rope_pad,
-            )
-
-            cos, sin = self.rope.cos_sin(coords)
-            if can_use_cosmos3_lidar_qknorm_rope_pad(qkv, self.scale, cos, sin, pad):
-                return _LIDAR_QKV_GATE.run(
-                    lambda: cosmos3_lidar_qknorm_rope_pad(
-                        qkv, self.scale, cos, sin, eps=self.eps, pad=pad
-                    ),
-                    lambda: self._eager_qkv_prep(qkv, coords, pad),
-                    sig=sig,
-                    equal=tensors_equal,
-                    logger=logger,
-                )
+            fused = self._fused_qkv_prep(qkv, coords, pad)
+            if fused is not None:
+                return fused
         return self._eager_qkv_prep(qkv, coords, pad)
 
     def forward(self, x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:

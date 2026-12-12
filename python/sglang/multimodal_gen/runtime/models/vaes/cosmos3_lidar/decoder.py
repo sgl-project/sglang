@@ -190,6 +190,14 @@ class LidarTransformerDecoder(nn.Module):
             _DepthToPixels(patch, out_channels),
         )
 
+    def release_workspaces(self) -> None:
+        self._coord_pyramid.clear()
+
+    def _apply(self, fn, recurse=True):
+        # Component offload moves the module with .to(); drop the cached pyramid too.
+        self._coord_pyramid.clear()
+        return super()._apply(fn, recurse=recurse)
+
     def forward_stream(
         self,
         z: torch.Tensor,
