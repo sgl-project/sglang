@@ -371,12 +371,12 @@ Overall accuracy: 0.527
 
 ### 5.2 Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
+We use SGLang's built-in `server_traffic` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
 
 #### 5.2.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model openbmb/MiniCPM-V-4.6 \
   --dataset-name random \
@@ -430,7 +430,7 @@ Max ITL (ms):                            5.79
 #### 5.2.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model openbmb/MiniCPM-V-4.6 \
   --dataset-name random \
@@ -483,12 +483,12 @@ Max ITL (ms):                            448.40
 
 ### 5.3 Vision Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
+We use SGLang's built-in `server_traffic` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
 
 #### 5.3.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -547,7 +547,7 @@ Max ITL (ms):                            2.89
 #### 5.3.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \

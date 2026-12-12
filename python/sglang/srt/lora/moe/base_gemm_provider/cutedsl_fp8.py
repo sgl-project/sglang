@@ -18,7 +18,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     RowBuffers,
-    prepare_buffer,
+    stage_buffers,
 )
 from sglang.srt.lora.moe.base_gemm_provider.contiguous_row_domain import (
     ContiguousRowDomainProvider,
@@ -34,6 +34,7 @@ from sglang.srt.lora.moe.quant_info import (
     MoeLoraFp8QuantInfo,
     admit_k_tiles,
 )
+from sglang.srt.lora.workspace import MoeStageGroup, MoeStageSpec
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -49,17 +50,6 @@ class _CuteDslFp8Mixin(CuteDslTileMixin):
     _PER_TOKEN = False
     # The contiguous fill finishes the pair map on the way.
     _fill_finalizes_map = True
-
-    @staticmethod
-    def _prepare_input_rows(workspace, shape, device):
-        """FP8 gate/up rows at the front of the ``base:down`` slab: the fill writes
-        them, gate/up reads them last, then down overwrites them on the same stream."""
-        if workspace is None:
-            return torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
-        output = workspace.tensor(
-            "base:down", shape, dtype=torch.bfloat16, device=device
-        )
-        return output.view(torch.float8_e4m3fn).flatten()[: output.numel()].view(shape)
 
     def _bind_weights(self, quant_info: MoeLoraFp8QuantInfo) -> None:
         self._sf_w13 = quant_info.w13_scale.contiguous()
@@ -85,6 +75,33 @@ class _CuteDslFp8Mixin(CuteDslTileMixin):
             config=config,
         )
 
+    def _input_specs(
+        self, prefix: str, lead: tuple[int, ...]
+    ) -> tuple[MoeStageSpec, ...]:
+        k, inter = self.quant_info.hidden_size, self.quant_info.intermediate_size
+
+        def spec(group, name, shape, dtype):
+            return MoeStageSpec(
+                group=group, name=f"{prefix}:{name}", shape=shape, dtype=dtype
+            )
+
+        return (
+            spec(MoeStageGroup.INPUT, "rows_fp8", (*lead, k), torch.float8_e4m3fn),
+            spec(
+                MoeStageGroup.INPUT,
+                "sf_rows",
+                self._row_scale_shape(lead, k),
+                torch.float32,
+            ),
+            spec(MoeStageGroup.ACT, "act_fp8", (*lead, inter), torch.float8_e4m3fn),
+            spec(
+                MoeStageGroup.ACT,
+                "act_scale",
+                self._row_scale_shape(lead, inter),
+                torch.float32,
+            ),
+        )
+
     def _input_buffers(
         self,
         workspace: LoraWorkspace | None,
@@ -93,22 +110,10 @@ class _CuteDslFp8Mixin(CuteDslTileMixin):
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, RowBuffers]:
         """The fill writes input scales. Activation or down writes the down input."""
-        k, inter = hidden_states.size(1), self.quant_info.intermediate_size
-        device = hidden_states.device
-
-        def _buf(name, shape, dtype):
-            return prepare_buffer(
-                workspace, f"{prefix}:{name}", shape, dtype=dtype, device=device
-            )
-
-        rows = self._prepare_input_rows(workspace, (*lead, k), device)
-        return rows, dict(
-            sf_rows=_buf("sf_rows", self._row_scale_shape(lead, k), torch.float32),
-            act_fp8=_buf("act_fp8", (*lead, inter), torch.float8_e4m3fn),
-            act_scale=_buf(
-                "act_scale", self._row_scale_shape(lead, inter), torch.float32
-            ),
+        rows, sf_rows, act_fp8, act_scale = stage_buffers(
+            workspace, self._input_specs(prefix, lead), hidden_states.device
         )
+        return rows, dict(sf_rows=sf_rows, act_fp8=act_fp8, act_scale=act_scale)
 
     def _fill_masked(
         self, hidden_states, topk_ids, top_k, masked_m, pair_to_row, rows, buffers
@@ -228,6 +233,7 @@ class CuteDslFp8MaskedProvider(_CuteDslFp8Mixin, MaskedRowDomainProvider):
     contract = MoeBaseProviderContract(
         key="cutedsl_fp8_masked", quant_info_cls=MoeLoraFp8QuantInfo
     )
+    routes_beside_base = True
 
     _ROW_MODE = "masked"
     _row_state_cls = CuteDslFp8MaskedRowState
@@ -312,6 +318,8 @@ class CuteDslFp8ChannelMaskedProvider(
     contract = MoeBaseProviderContract(
         key="cutedsl_fp8_channel_masked", quant_info_cls=MoeLoraFp8ChannelQuantInfo
     )
+    # Not measured with per-channel scales: do not inherit the block provider's opt-in.
+    routes_beside_base = False
 
     # Per-row scales: the pair-row quantizer, not the block-128 masked override.
     _down_operands = _CuteDslFp8Mixin._down_operands

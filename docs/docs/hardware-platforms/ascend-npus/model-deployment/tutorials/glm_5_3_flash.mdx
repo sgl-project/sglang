@@ -594,7 +594,7 @@ When serving multimodal input, the benchmark uses the multimodal image dataset:
 
 MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name image \
     --backend sglang-oai-chat \
     --model "${MODEL_PATH}" \

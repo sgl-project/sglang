@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from sglang.benchmark.one_batch import (
+from sglang.benchmark.model_batch import (
     _init_process_global_configs,
     load_model,
     prepare_extend_inputs_for_correctness_test,

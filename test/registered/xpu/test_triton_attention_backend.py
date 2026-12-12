@@ -10,7 +10,7 @@ from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE,
     CustomTestCase,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_xpu_ci(
@@ -45,7 +45,7 @@ def triton_attention_benchmark(extra_args=None, mem_fraction_static="0.84"):
             full_args = common_args + (extra_args or [])
 
             model = test_func(self)
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model,
                 256,
                 float("inf"),
