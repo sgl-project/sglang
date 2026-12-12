@@ -1009,9 +1009,10 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Fail fast if the index references shard files that are not on disk (e.g. an
-    # incomplete or interrupted download). For subfolder-scoped loads, only
-    # validate the indexed shards that match the requested source patterns.
+    # Fail fast if the index references shard files missing from the directory
+    # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
+    # metadata where stat and readdir disagree). For subfolder-scoped loads,
+    # only validate the indexed shards that match the requested source patterns.
     if allow_patterns is None:
         files_to_validate = weight_files_in_index
     else:
@@ -1021,18 +1022,34 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    if "://" in hf_folder:
-        missing_files = sorted(files_to_validate.difference(hf_weights_files))
-    else:
-        missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
-    if missing_files:
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    missing_from_listing = sorted(
+        f for f in files_to_validate if norm(f) not in listed_files
+    )
+    if missing_from_listing:
+        missing_files = (
+            missing_from_listing
+            if is_uri
+            else [f for f in missing_from_listing if not os.path.isfile(f)]
+        )
+        if missing_files:
+            raise RuntimeError(
+                f"{index_file} references {len(missing_files)} shard file(s) missing "
+                f"from {hf_folder} (incomplete download?): "
+                f"{[os.path.basename(f) for f in missing_files]}"
+            )
         raise RuntimeError(
-            f"{index_file} references {len(missing_files)} shard file(s) missing "
-            f"from {hf_folder} (incomplete download?): "
-            f"{[os.path.basename(f) for f in missing_files]}"
+            f"{index_file} references {len(missing_from_listing)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in missing_from_listing]}"
         )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 

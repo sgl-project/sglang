@@ -195,7 +195,8 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     allow_patterns=["transformer/*.safetensors"],
                 )
 
-    def test_local_index_allows_subset_of_existing_shards(self):
+    def test_local_index_raises_when_existing_shard_missing_from_listing(self):
+        """Fail fast when os.path.isfile() sees an indexed shard omitted by readdir."""
         _write_index(
             self.folder,
             {"w1": "first.safetensors", "w2": "second.safetensors"},
@@ -203,9 +204,25 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         first = _touch(self.folder, "first.safetensors")
         _touch(self.folder, "second.safetensors")
 
-        result = filter_duplicate_safetensors_files([first], self.folder, INDEX_NAME)
+        with self.assertRaisesRegex(
+            RuntimeError, r"directory listing.*second\.safetensors"
+        ):
+            filter_duplicate_safetensors_files([first], self.folder, INDEX_NAME)
 
-        self.assertEqual(result, [first])
+    def test_local_index_normalizes_paths_for_listing_check(self):
+        """Relative index entries and trailing slashes must not trigger false positives."""
+        _write_index(
+            self.folder,
+            {"w1": "./first.safetensors", "w2": "second.safetensors"},
+        )
+        first = _touch(self.folder, "first.safetensors")
+        second = _touch(self.folder, "second.safetensors")
+
+        result = filter_duplicate_safetensors_files(
+            [first, second], self.folder + os.sep, INDEX_NAME
+        )
+
+        self.assertEqual(sorted(result), sorted([first, second]))
 
 
 class TestDownloadSafetensorsIndexFile(CustomTestCase):
