@@ -93,6 +93,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     DecodeInputs,
     PrefillInputs,
     RowShard,
+    TopKSelector,
     make_candidate_indexer,
     make_full_topk_indexer,
 )
@@ -123,6 +124,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.model_executor.encoder_swa_replay import folded_replay_lens
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     get_server_return_hidden_states_mode,
@@ -386,7 +388,7 @@ def _low_ratio_source_projections(
                 put("score", score)
     if run_indexer and layer.indexer is not None:
         # Only the captured consumers read these; a full top-k layer projects
-        # once inside its eager break (_index_q_and_weights), so skip them there.
+        # once inside its eager break (index_q_and_weights), so skip them there.
         indexer = layer.indexer
         put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
         put("w", indexer.head_weights(x[:real]))
@@ -1394,12 +1396,17 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
+        low_ratio_topk_selector = TopKSelector(
+            self.dsa_topk_backend, device=self.device
+        )
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             page_size=self.page_size,
             candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
             candidate_block_size=getattr(cfg, "candidate_block_size", 0),
+            selector=low_ratio_topk_selector,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
         self.full_topk_indexer = make_full_topk_indexer(
@@ -1407,6 +1414,7 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             index_heads=int(cfg.index_n_heads),
             index_topk=self.index_topk,
+            selector=low_ratio_topk_selector,
         )
         self.max_kv_len = self.req_to_token_pool.row_width
 
@@ -1431,7 +1439,6 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}
-        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
         self._cutedsl_h16_c128_combined_topk: Optional[int] = None
         if self.dsv4_prefill_backend == DSV4_CUTEDSL_H16_PREFILL_BACKEND:
@@ -1906,14 +1913,22 @@ class DeepseekV4AttnBackend(
                 for req in batch.reqs
             )
         ) and not self.model_runner.spec_algorithm.is_dspark()
+        extend_lens = list(batch.extend_lens)
+        logprob_start_lens = (
+            list(batch.extend_logprob_start_lens) if batch.return_logprob else None
+        )
+        # Vote on the lengths fold_encoder_swa_replay hands can_run_prefill_cuda_graph.
+        if self.folds_encoder_swa_replay and batch.encoder_swa_reset is not None:
+            replay = folded_replay_lens(batch)
+            extend_lens = [n + r for n, r in zip(extend_lens, replay)]
+            if logprob_start_lens is not None:
+                logprob_start_lens = [s + r for s, r in zip(logprob_start_lens, replay)]
         whole_extend = _late_layer_whole_extend(
-            extend_lens=batch.extend_lens,
-            logprob_start_lens=(
-                batch.extend_logprob_start_lens if batch.return_logprob else None
-            ),
+            extend_lens=extend_lens,
+            logprob_start_lens=logprob_start_lens,
             full_hidden_states=full_hidden_states,
         )
-        return self._prefill_graph_fits_late_tail(batch.extend_lens, whole_extend)
+        return self._prefill_graph_fits_late_tail(extend_lens, whole_extend)
 
     def _prefill_graph_fits_late_tail(
         self, extend_lens: List[int], whole_extend: Optional[List[bool]]
@@ -3011,12 +3026,14 @@ class DeepseekV4AttnBackend(
             return
 
         # Prefill CP lays out its own padding (cp_metadata).
-        real_num_tokens = (
-            padded_extend_real_tokens(forward_batch.positions.shape[0], forward_batch)
-            if _get_logical_forward_mode(forward_batch).is_prefill()
-            and not is_cp_active(forward_batch)
-            else None
-        )
+        real_num_tokens = None
+        if logical_forward_mode.is_prefill() and not is_cp_active(forward_batch):
+            # TBO pads the model inputs after splitting, while the child's batch
+            # positions keep their unpadded extent. Attention must trim those rows too.
+            num_tokens = forward_batch.tbo_padded_len
+            if num_tokens is None:
+                num_tokens = forward_batch.positions.shape[0]
+            real_num_tokens = padded_extend_real_tokens(num_tokens, forward_batch)
         with (
             real_rows_scope(forward_batch, real_num_tokens)
             if real_num_tokens is not None
@@ -3603,8 +3620,11 @@ class DeepseekV4AttnBackend(
         forward_batch: ForwardBatch,
         run_compressor: bool = True,
         run_indexer: bool = True,
+        index_q: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        """Runs on every ratio 1/2 layer before its attention."""
+        """Runs on every ratio 1/2 layer before its attention. ``index_q`` holds the
+        decode indexer's projected queries for the rows of
+        `low_ratio_decode_index_positions`."""
         if forward_batch.forward_mode.is_idle():
             return
         if forward_batch.encoder_swa_replay:
@@ -3694,7 +3714,41 @@ class DeepseekV4AttnBackend(
         if run_compressor and layer.compressor is not None:
             self._low_ratio_compress(layer, x, req, pos, forward_batch)
         if run_indexer and layer.indexer is not None:
-            self._low_ratio_index_topk(layer, x, q_lora, req, pos, forward_batch)
+            self._low_ratio_index_topk(
+                layer, x, q_lora, req, pos, forward_batch, index_q=index_q
+            )
+
+    def low_ratio_decode_index_positions(
+        self, *, layer, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """The positions this decode or verify step's layer indexer scores, when it
+        scores through `get_deep_gemm_decode_data` and so takes its queries projected
+        ahead (`index_q` of `forward_low_ratio_sources`); None otherwise."""
+        mode = forward_batch.forward_mode
+        if layer.indexer is None or not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            skip_candidate_filtering,
+            skip_low_ratio_indexer,
+        )
+
+        if skip_low_ratio_indexer(layer.compress_ratio):
+            return None
+        uses_candidates = not skip_candidate_filtering() and (
+            layer.indexer.is_candidate_source or layer.indexer.uses_candidates
+        )
+        if uses_candidates:
+            if not isinstance(self.decode_candidates, SparseTableBackend):
+                return None
+        elif not self.full_topk_indexer.use_deep_gemm_decode:
+            return None
+        hoisted_pos = getattr(self.forward_metadata, "low_ratio_pos_i64", None)
+        if hoisted_pos is None:
+            return positions
+        # Mirrors forward_low_ratio_sources, which keeps the first n rows.
+        if hoisted_pos.shape[0] < positions.shape[0]:
+            return None
+        return hoisted_pos[: positions.shape[0]]
 
     def _forward_low_ratio_sources_cp(
         self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
@@ -4100,6 +4154,7 @@ class DeepseekV4AttnBackend(
         forward_batch,
         *,
         rows_per_request=None,  # NOTE: only used in CP
+        index_q=None,
     ) -> None:
         is_source = layer.indexer.is_candidate_source
         is_consumer = layer.indexer.uses_candidates
@@ -4118,7 +4173,7 @@ class DeepseekV4AttnBackend(
                 is_source = is_consumer = False
 
             inputs = self._make_low_ratio_decode_indexer_inputs(
-                layer, x, q_lora, req, pos, mode
+                layer, x, q_lora, req, pos, mode, index_q=index_q
             )
             if is_source:
                 published = self.decode_candidates.publish_decode(inputs)
@@ -4164,7 +4219,9 @@ class DeepseekV4AttnBackend(
             inputs, self.forward_metadata.candidate_metadata
         )
 
-    def _make_low_ratio_decode_indexer_inputs(self, layer, x, q_lora, req, pos, mode):
+    def _make_low_ratio_decode_indexer_inputs(
+        self, layer, x, q_lora, req, pos, mode, index_q=None
+    ):
         ratio = layer.compress_ratio
         metadata = (
             self.forward_metadata.c1_indexer_metadata
@@ -4186,6 +4243,7 @@ class DeepseekV4AttnBackend(
             out_page_indices=self.forward_metadata.core_metadata.sparse_page_indices(
                 ratio
             ),
+            index_q=index_q,
         )
 
     def _make_low_ratio_prefill_indexer_inputs(
