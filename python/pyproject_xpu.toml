@@ -23,7 +23,7 @@ dependencies = [
   "blake3>=1.0.0",
   "blobfile==3.0.0",
   "build",
-  "compressed-tensors",
+  "compressed-tensors==0.18.0",
   "datasets",
   "easydict",
   "einops",
