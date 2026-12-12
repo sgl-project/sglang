@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     get_updatable_modules,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.layers.attention.vision_utils import release_packed_segment_indices
 
 logger = init_logger(__name__)
 
@@ -175,6 +176,8 @@ class MemoryOccupationController:
                 restore_map[name] = device
 
         self._move_modules(list(restore_map.keys()), "cpu")
+        # gather indices that packed vision attention caches per layout
+        release_packed_segment_indices()
         self._clear_torch_device_cache()
         return restore_map
 

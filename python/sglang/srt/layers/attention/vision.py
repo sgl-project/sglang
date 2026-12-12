@@ -93,6 +93,9 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.distributed import utils as dist_utils
+from sglang.srt.layers.attention.vision_utils import (
+    sdpa_packed_segments,
+)
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -441,31 +444,10 @@ class VisionSdpaAttention(nn.Module):
     def _sdpa_per_sequence(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
     ) -> torch.Tensor:
-        # [s, h, head_size] --> [1, h, s, head_size]
-        q, k, v = (
-            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
-            for x in (q, k, v)
+        q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
+        return sdpa_packed_segments(
+            q, k, v, seq_lens, scale=self.scale, dropout_p=self.dropout
         )
-        output = torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    qi,
-                    ki,
-                    vi,
-                    dropout_p=self.dropout,
-                    is_causal=False,
-                    scale=self.scale,
-                )
-                for qi, ki, vi in zip(
-                    q.split(seq_lens, dim=2),
-                    k.split(seq_lens, dim=2),
-                    v.split(seq_lens, dim=2),
-                )
-            ],
-            dim=2,
-        )
-        # [1, h, s, head_size] --> [s, h, head_size]
-        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
     def _sdpa_equal_segments(
         self,
