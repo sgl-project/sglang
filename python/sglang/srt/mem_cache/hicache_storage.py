@@ -486,6 +486,9 @@ class HiCacheStorage(ABC):
         """
         return []
 
+    def set_kv_event_publication(self, enabled: bool) -> None:
+        """Withdraw and pause residency announcements until old writes drain."""
+
     def get_kv_hint_source(self) -> Optional[dict]:
         """Describe this rank's backend-owned router source, without starting IO.
 
@@ -809,6 +812,9 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
     def take_kv_events(self) -> list:
         return self._backend.take_kv_events()
+
+    def set_kv_event_publication(self, enabled: bool) -> None:
+        self._backend.set_kv_event_publication(enabled)
 
     def get_kv_hint_source(self) -> Optional[dict]:
         return self._backend.get_kv_hint_source()

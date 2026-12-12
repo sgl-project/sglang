@@ -2186,6 +2186,8 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
     timeout_s: Optional[float] = None
     # Internal PP relay: PP0 asks the stages of this DP replica to vote.
     pp_probe: bool = False
+    # A weight update requests a one-shot flush with its own allocator policy.
+    pp_empty_cache: Optional[bool] = None
 
 
 class FlushCacheReqOutput(BaseReq, kw_only=True):

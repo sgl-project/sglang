@@ -554,11 +554,16 @@ class UnifiedRadixCache(BasePrefixCache):
     def sync_storage_weight_epoch(self) -> None:
         """Hand the served weights' epoch to the tree's storage chains."""
         self.tree_core.set_storage_weight_epoch(get_flags().storage.weight_epoch)
+        if self.storage_kv_events_enabled:
+            # Old D2H copies can still enqueue writes with the same router hashes.
+            self.cache_controller.storage_backend.set_kv_event_publication(False)
 
     def reset(self) -> None:
         if self.linker is not None:
             self.linker.reset()
         self._reset_full()
+        if self.storage_kv_events_enabled:
+            self.cache_controller.storage_backend.set_kv_event_publication(True)
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""

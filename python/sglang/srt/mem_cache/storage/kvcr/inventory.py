@@ -47,6 +47,7 @@ class KVCRInventory:
         self._resident = {}
         self._pending = Counter()
         self._published = set()
+        self._publishing = True
         self.events = deque()
 
     def configure(self, namespace: str, required_pools) -> None:
@@ -66,7 +67,7 @@ class KVCRInventory:
     def register(self, metadata: dict, keys) -> set:
         """Hold the identities of an IO's pages; returns what release() takes."""
         retained = set()
-        if not metadata:
+        if not self._publishing or not metadata:
             return retained
         for physical_key in keys:
             parsed = self._parse(physical_key)
@@ -121,14 +122,26 @@ class KVCRInventory:
             self.events.append(metadata)
             self._published.add(page)
         elif not ready and page in self._published:
-            self.events.append(
-                BlockRemoved(
-                    block_hashes=list(metadata.block_hashes),
-                    medium=KVCR_MEDIUM,
-                    ownership=KVCR_OWNERSHIP,
-                )
-            )
+            self._emit_removal(page)
             self._published.remove(page)
+
+    def _emit_removal(self, page) -> None:
+        self.events.append(
+            BlockRemoved(
+                block_hashes=list(self._metadata[page].block_hashes),
+                medium=KVCR_MEDIUM,
+                ownership=KVCR_OWNERSHIP,
+            )
+        )
+
+    def set_publication_enabled(self, enabled: bool) -> None:
+        """Withdraw token identities without changing physical residency or pending IO."""
+        self._publishing = enabled
+        if not enabled:
+            for page in self._published:
+                self._emit_removal(page)
+            self._published.clear()
+            self._metadata.clear()
 
     def _prune(self, page) -> None:
         if page not in self._resident and page not in self._pending:

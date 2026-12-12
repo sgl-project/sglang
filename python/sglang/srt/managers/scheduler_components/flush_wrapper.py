@@ -21,6 +21,9 @@ class SchedulerFlushWrapper:
         self._pp_rank = pp_rank
         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
         self._pp_retry = False
+        self._pp_weight_reply: Optional[Callable[[bool, bool], None]] = None
+        self.pp_load_ok = True
+        self.pp_weights_changed = False
 
     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
         if self._pp_rank is not None and self._pp_rank != 0:
@@ -68,20 +71,47 @@ class SchedulerFlushWrapper:
                 pending_req,
             )
 
-    def prepare_pp_probe(self, vote: Callable[[float], list[int]]) -> bool:
+    def defer_pp_weight_flush(
+        self,
+        reply: Callable[[bool, bool], None],
+        *,
+        loaded: bool,
+        changed: bool,
+        empty_cache: bool,
+    ) -> None:
+        """Each stage votes on loading. Only PP0 owns the one-shot flush and reply."""
+        self.pp_load_ok = loaded
+        self.pp_weights_changed = changed
+        if self._pp_rank != 0:
+            return
+        if self._pending is not None:
+            reply(loaded, False)
+            return
+        self._pp_weight_reply = reply
+        probe = FlushCacheReqInput(pp_probe=True, pp_empty_cache=empty_cache)
+        self._pending = (probe, time.monotonic())
+
+    def prepare_pp_probe(
+        self, vote: Callable[[float], list[int]]
+    ) -> Optional[FlushCacheReqInput]:
         if self._pending is None:
-            return False
-        _, deadline = self._pending
+            return None
+        req, deadline = self._pending
         idle, self._pp_retry = vote(deadline)
         if not idle:
             self.finish_pp_probe(False)
-        return bool(idle)
+            return None
+        return req if req.pp_probe else FlushCacheReqInput(pp_probe=True)
 
-    def finish_pp_probe(self, success: bool) -> None:
+    def finish_pp_probe(self, success: bool, loaded: bool = True) -> None:
         if self._pending is None or (not success and self._pp_retry):
             return
         req, _ = self._pending
         self._pending = None
+        if self._pp_weight_reply is not None:
+            reply, self._pp_weight_reply = self._pp_weight_reply, None
+            reply(loaded, success)
+            return
         message = (
             "Timed out waiting for idle state." if not success and req.timeout_s else ""
         )

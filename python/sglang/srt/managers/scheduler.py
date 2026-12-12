@@ -6929,18 +6929,9 @@ class Scheduler(
             self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
 
-    def process_paused_linker_io(self) -> None:
-        """Commit external-linker offload ACKs while the loop is paused."""
-        # is_fully_idle waits for them, and only batch scheduling polls them otherwise.
-        if (
-            self.enable_unified_cache_external_linker
-            and self.tree_cache.linker is not None
-            and self.tree_cache.linker.pending_offloads
-        ):
-            self.tree_cache.check_hicache_events()
-
     def _record_scheduler_state_for_paused_engine(self) -> None:
-        self.process_paused_linker_io()
+        # A flush waits for outstanding copies even while scheduling is paused.
+        self._process_hicache_events(should_retry_storage_prefetch=False)
         if self.deferred_responses.has_pending():
             self.deferred_responses.stream_released()
             time.sleep(0)

@@ -16,7 +16,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.models.gemma import GemmaForCausalLM
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import MultiprocessingSerializer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -169,8 +169,13 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         )
         with (
             get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
+            get_flags().storage.override(weight_epoch=None),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda result: [result, result],
             ),
         ):
             return manager.update_weights_from_tensor(request)

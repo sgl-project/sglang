@@ -379,10 +379,45 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_last_batch.filter_batch.assert_not_called()
         scheduler.running_batch.merge_batch.assert_not_called()
 
+    def _new_flush_scheduler(self) -> Scheduler:
+        scheduler = self._new_scheduler()
+        scheduler.grammar_manager = MagicMock(grammar_queue=[])
+        scheduler.dllm_manager = MagicMock()
+        scheduler.enable_hisparse = False
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.draft_worker = None
+        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+        scheduler.deferred_responses = DeferredResponses(
+            output_streamer=None,
+            request_retirer=None,
+            send_abort=None,
+        )
+        return scheduler
+
+    def test_paused_flush_can_retry_after_a_storage_write_finishes(self):
+        """A completed backup must stop blocking a weight update without resuming generation."""
+        scheduler = self._new_flush_scheduler()
+        scheduler.enable_hierarchical_cache = scheduler.enable_hicache_storage = True
+        cache = scheduler.tree_cache
+        cache.enable_storage = True
+        cache.ongoing_backup = {1: object()}
+        cache.transfers_in_flight.side_effect = lambda: bool(cache.ongoing_backup)
+        cache.check_hicache_events.side_effect = cache.ongoing_backup.clear
+        scheduler._process_storage_prefetch_retries = MagicMock()
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        self.assertFalse(scheduler.flush_cache(empty_cache=False))
+        scheduler._record_scheduler_state_for_paused_engine()
+        self.assertTrue(scheduler.flush_cache(empty_cache=False))
+        scheduler._process_storage_prefetch_retries.assert_not_called()
+
     def test_cache_flush_while_paused_is_published_before_resume(self):
         """A cache flush during a retract pause (the weight-update window) must be
         published by the paused loop, not held until continue_generation."""
-        scheduler = self._new_scheduler()
+        scheduler = self._new_flush_scheduler()
         scheduler.tree_cache = RadixCache.create_simulated(enable_kv_cache_events=True)
         scheduler.tree_cache.take_events()  # Drop the construction-time clear.
         published = []
@@ -397,20 +432,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.kv_events_publisher.enable_kv_cache_events = True
         scheduler.kv_events_publisher.kv_event_publisher = SimpleNamespace(
             publish=published.append
-        )
-        scheduler.grammar_manager = MagicMock(grammar_queue=[])
-        scheduler.dllm_manager = MagicMock()
-        scheduler.enable_hisparse = False
-        scheduler.enable_hierarchical_cache = False
-        scheduler.enable_lmcache = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.draft_worker = None
-        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
         )
 
         scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
@@ -1052,6 +1073,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             side_effect=lambda batch, result: events.append(("result", batch))
         )
         scheduler.on_idle = MagicMock()
+        scheduler._process_hicache_events = MagicMock()
         # Three passes over the two slots, then leave the endless loop.
         scheduler.increment_scheduler_iterations = MagicMock(
             side_effect=[None, None, None, StopLoop]
@@ -1088,6 +1110,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             ],
         )
         scheduler.get_next_batch_to_run.assert_not_called()
+        scheduler._process_hicache_events.assert_called_with(
+            should_retry_storage_prefetch=False
+        )
         self.assertTrue(scheduler.pause_state.paused)
         self.assertEqual(scheduler.last_mbs, [None, None])
         self.assertEqual([mb.reqs for mb in scheduler.running_mbs], [[], []])

@@ -305,7 +305,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1)
+        override = get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         epoch = get_flags().storage.override(weight_epoch=None)
@@ -392,6 +392,82 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertNotEqual(epochs[0], epochs[1])
         self.assertEqual(epochs[0], epochs[2])
 
+    def test_disk_retry_invalidates_the_previous_cache(self):
+        """A retry that loads the new checkpoint must flush the old checkpoint's KV."""
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        loader = Mock(spec=weight_updater.DefaultModelLoader)
+        loader.load_weights_and_postprocess.side_effect = [OSError("short read"), None]
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=SimpleNamespace(
+                model_path="old", revision=None, dtype=torch.float32
+            ),
+            custom_weight_loaders={},
+            get_model=Mock(return_value=nn.Linear(1, 1)),
+            update_model_fields=Mock(),
+            recapture_cuda_graph=Mock(),
+            get_model_runner=Mock(),
+        )
+        manager = self._manager(SimpleNamespace(weight_updater=updater), session=False)
+        manager.flush_cache = Mock(return_value=True)
+        with (
+            patch.object(weight_updater, "get_model_loader", return_value=loader),
+            patch.object(weight_updater, "get_available_gpu_memory", return_value=1.0),
+        ):
+            output = manager.update_weights_from_disk(_request(model_path="new"))
+        self.assertTrue(output.success, output.message)
+        updater.update_model_fields.assert_called_once()
+        manager.flush_cache.assert_called_once()
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+
+    def test_retry_uses_the_same_epoch_after_one_rank_fails(self):
+        """Two ranks that retry together must agree even if only one failed."""
+        epochs = []
+        for first in ((False, "iterator unavailable"), (True, "ok")):
+            runner = _runner()
+            runner.weight_updater.update_weights_from_disk.side_effect = [
+                first,
+                (True, "ok"),
+            ]
+            manager = self._manager(runner, session=False)
+            manager.update_weights_from_disk(_request())
+            self.assertTrue(manager.update_weights_from_disk(_request()).success)
+            epochs.append(get_flags().storage.weight_epoch)
+        self.assertEqual(epochs[0], epochs[1])
+
+    def test_another_ranks_load_failure_fails_the_disk_update(self):
+        """The replying rank can find a checkpoint that a peer cannot open."""
+        manager = self._manager(_runner(), session=False)
+        with patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            side_effect=lambda local: [local, (False, True)],
+        ):
+            output = manager.update_weights_from_disk(_request())
+        self.assertFalse(output.success)
+        self.assertIn("another rank", output.message)
+
+    def test_partial_update_preserves_the_other_runners_identity(self):
+        """A shared draft version must not merge KV from different targets."""
+
+        def update(target_id, draft_version):
+            manager = self._manager(_runner(), _runner())
+            for request in (
+                _request(selector="target", rid=target_id, weight_version=None),
+                _request(selector="draft", weight_version=draft_version),
+            ):
+                self.assertTrue(
+                    manager.update_weights_from_distributed(request).success
+                )
+            return get_flags().storage.weight_epoch
+
+        first = update("target-a", "draft-v1")
+        self.assertNotEqual(first, update("target-b", "draft-v1"))
+        self.assertNotEqual(first, update("target-a", "draft-v2"))
+        self.assertEqual(first, update("target-a", "draft-v1"))
+
     def test_failed_update_keeps_the_storage_epoch(self):
         """A failed weight update must keep the current storage keys readable."""
         manager = self._manager(_runner((False, "boom")), session=False)
@@ -401,17 +477,107 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_target_update_with_failed_draft_moves_the_storage_epoch(self):
         """A target weight update must move the storage keys even if the draft update fails."""
         manager = self._manager(_runner(), _runner((False, "boom")), session=False)
-        self.assertFalse(manager.update_weights_from_disk(_request()).success)
+        manager.flush_cache = Mock(return_value=False)
+        result = manager.update_weights_from_disk(_request())
+        self.assertFalse(result.success)
+        self.assertIn("boom", result.message)
+        manager.flush_cache.assert_called_once()
         self.assertIsNotNone(get_flags().storage.weight_epoch)
         self.assertEqual(self.recorded, [])
 
     def test_session_without_loads_moves_the_storage_epoch(self):
         """Storage written before a P2P weight write must not be read back after it."""
         manager = self._manager(_runner())
+        manager.flush_cache = Mock(return_value=True)
         self.assertTrue(
             manager.end_weight_update(EndWeightUpdateReqInput(rid="end")).success
         )
         self.assertIsNotNone(get_flags().storage.weight_epoch)
+        manager.flush_cache.assert_called_once_with(empty_cache=False)
+
+    def test_direct_write_reports_a_refused_flush(self):
+        """End must not report success when the old prefix is still reachable."""
+        manager = self._manager(_runner())
+        manager.flush_cache = Mock(return_value=False)
+        output = manager.end_weight_update(EndWeightUpdateReqInput(rid="end"))
+        self.assertFalse(output.success)
+        self.assertIn("/flush_cache", output.message)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+
+    def test_pp_weight_update_waits_for_the_flush_vote(self):
+        """Resetting one stage while a peer is busy can strand a storage worker."""
+        from sglang.srt.managers.scheduler_components.flush_wrapper import (
+            SchedulerFlushWrapper,
+        )
+
+        for direct, idle, local_ok, peer_ok in (
+            (True, False, True, True),
+            (True, True, True, True),
+            (False, False, True, True),
+            (False, True, True, True),
+            (False, False, False, True),
+            (False, True, True, False),
+        ):
+            with (
+                self.subTest(direct=direct, idle=idle, local=local_ok, peer=peer_ok),
+                get_parallel().override(pp_size=2, attn_tp_rank=0, attn_cp_rank=0),
+            ):
+                runner = (
+                    _runner() if local_ok else _runner((False, "missing checkpoint"))
+                )
+                manager = self._manager(runner, session=direct)
+                scheduler = manager.scheduler
+                scheduler.pp_group = SimpleNamespace(is_first_rank=True)
+                scheduler.send_control_output = Mock()
+                scheduler.flush_cache = manager.flush_cache = Mock(return_value=True)
+                scheduler.pause_state = SimpleNamespace(paused=True)
+                scheduler._pp_flush_idle = lambda: False
+
+                def vote(values, *, across_stages=False):
+                    if not across_stages:
+                        return values
+                    peer = (idle, peer_ok, not peer_ok)
+                    return [a and b for a, b in zip(values, peer)]
+
+                scheduler._pp_flush_vote = vote
+                wrapper = scheduler.flush_wrapper = SchedulerFlushWrapper(
+                    flush_cache=scheduler.flush_cache,
+                    is_fully_idle=manager.is_fully_idle,
+                    send_output=scheduler.send_control_output,
+                    pp_rank=0,
+                )
+                if direct:
+                    req = EndWeightUpdateReqInput(rid="end")
+                    self.assertIsNone(manager.end_weight_update(req))
+                else:
+                    req = _request(torch_empty_cache=True)
+                    self.assertIsNone(manager.update_weights_from_disk(req))
+                scheduler._pp_flush_probe = wrapper.prepare_pp_probe(
+                    lambda deadline: Scheduler._pp_vote_on_flush_probe(
+                        scheduler, deadline
+                    )
+                )
+                # PP0's pending backup finishes after the probe is sent.
+                scheduler._pp_flush_idle = lambda: True
+                scheduler.flush_cache.assert_not_called()
+                scheduler.send_control_output.assert_not_called()
+
+                Scheduler._pp_finish_flush(scheduler)
+                if idle:
+                    scheduler.flush_cache.assert_called_once_with(
+                        empty_cache=not direct, pp_all_idle=True
+                    )
+                else:
+                    scheduler.flush_cache.assert_not_called()
+                reply, answered = scheduler.send_control_output.call_args.args
+                self.assertIs(answered, req)
+                self.assertEqual(reply.success, idle and local_ok and peer_ok)
+                if not local_ok:
+                    self.assertIn("missing checkpoint", reply.message)
+                elif not peer_ok:
+                    self.assertIn("another rank", reply.message)
+                elif not idle:
+                    self.assertIn("/flush_cache", reply.message)
 
     def test_failed_update_does_not_record_the_version(self):
         """A refit that fails must leave the version alone, or later tokens are mislabelled."""
@@ -634,8 +800,10 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
                     PluginWeightUpdateReqInput(handler="ici", weight_version="v2")
                 )
                 published_epoch = get_flags().storage.weight_epoch
+                flushes = len(self.flushes)
                 manager.end_weight_update(EndWeightUpdateReqInput())
 
+                self.assertEqual(len(self.flushes), flushes)
                 self.assertEqual(get_flags().storage.weight_epoch, published_epoch)
                 target.weight_updater.end_weight_update.assert_called_once_with(
                     run_post_load=run_post_load

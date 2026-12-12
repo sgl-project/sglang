@@ -268,15 +268,14 @@ class WeightUpdater:
                 return False, message
             try:
                 model = model_load_weights(self.get_model(), iter)
-            except Exception as e:
-                message = (
-                    f"Failed to update weights: {e}.\nRolling back to original weights."
+            except Exception:
+                logger.warning(
+                    "Retrying weight load from %s", model_path, exc_info=True
                 )
                 del iter
                 gc.collect()
                 iter = get_weight_iter(self.model_config)
-                model_load_weights(self.get_model(), iter)
-                return False, message
+                model = model_load_weights(self.get_model(), iter)
 
         self.update_model_fields(
             model,

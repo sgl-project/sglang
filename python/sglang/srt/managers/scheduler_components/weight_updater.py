@@ -122,11 +122,18 @@ class PluginWeightUpdateContext(msgspec.Struct, frozen=True):
     state: Dict[str, Any]
 
 
+_FLUSH_REFUSED = (
+    "Cache flush refused while requests or cache operations are pending. "
+    "Drain or retract requests and call /flush_cache. If the load was not "
+    "confirmed on all ranks, retry the full weight update before resuming."
+)
+
+
 class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
-    initial_update_count: int = 0
+    initial_attempts: int = 0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -143,18 +150,17 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
-    _weight_updates: int = 0
+    _update_attempts: int = 0
+    _runner_epochs: Dict[str, str] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
 
     @contextmanager
-    def _observe_weight_load(self, source: str) -> Iterator[None]:
-        # Edge-trigger weight_load_duration_seconds at the end of each
-        # update_weights_from_* call. Engine is paused during the update so
-        # the periodic log_stats path can't carry this.
-        # `source` distinguishes disk vs distributed vs tensor vs ipc.
+    def _weight_load(self, source: str) -> Iterator[None]:
+        # A rank-local failure must not skew the next successful retry's epoch.
+        self._update_attempts += 1
         t0 = time.perf_counter()
         try:
             yield
@@ -164,39 +170,72 @@ class SchedulerWeightUpdaterManager:
                     time.perf_counter() - t0, source
                 )
 
-    def flush_cache_after_weight_update(
-        self, recv_req, success: bool, message: str
-    ) -> Tuple[bool, str]:
-        """Flush the cache the old weights produced. A flush refused because
-        requests are still running or queued fails the update call."""
-        if recv_req.flush_cache and not self.flush_cache(
-            empty_cache=recv_req.torch_empty_cache
-        ):
-            return False, (
-                "Weights were updated, but the cache was not flushed because "
-                "requests are still running or queued. Retract or finish them, "
-                "then call /flush_cache."
+    def _finish_weight_load(
+        self, recv_req, output, *, selector: str = "all", target_updated: bool = False
+    ):
+        """Invalidate the changed runners' KV even if a later runner failed."""
+        if output.success:
+            self.scheduler.record_weight_version_change(
+                new_version=recv_req.weight_version
             )
-        return success, message
+        changed = output.success or target_updated
+        if changed:
+            self.move_storage_keys(
+                recv_req.weight_version,
+                recv_req.rid,
+                selector if output.success else "target",
+            )
+        if not recv_req.flush_cache:
+            return output
 
-    def record_weight_version_after_update(
-        self, weight_version: Optional[str], update_id: Optional[str]
-    ) -> None:
-        self.scheduler.record_weight_version_change(new_version=weight_version)
-        self.move_storage_keys(weight_version, update_id)
+        return self._flush_after_update(
+            recv_req, output, changed=changed, empty_cache=recv_req.torch_empty_cache
+        )
+
+    def _flush_after_update(
+        self, recv_req, output, *, changed: bool, empty_cache: bool
+    ):
+        def finish(loaded: bool, flushed: bool):
+            if output.success and not loaded:
+                output.success = False
+                output.message = (
+                    "Weight update failed on another rank. Retry the full update."
+                )
+            elif output.success and not flushed:
+                output.success, output.message = False, _FLUSH_REFUSED
+            return output
+
+        if get_parallel().pp_size > 1:
+            # Later stages still need this stage's sends before they can vote.
+            def reply(loaded: bool, flushed: bool) -> None:
+                self.scheduler.send_control_output(finish(loaded, flushed), recv_req)
+
+            self.scheduler.flush_wrapper.defer_pp_weight_flush(
+                reply, loaded=output.success, changed=changed, empty_cache=empty_cache
+            )
+            return None
+
+        flushed = not changed or self.flush_cache(empty_cache=empty_cache)
+        outcomes = control_request_all_gather_object((output.success, flushed))
+        return finish(all(ok for ok, _ in outcomes), all(done for _, done in outcomes))
 
     def move_storage_keys(
-        self, weight_version: Optional[str], update_id: Optional[str]
+        self, weight_version: Optional[str], update_id: Optional[str], selector: str
     ) -> None:
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        self._weight_updates += 1
         if weight_version is None:
             # The frontend mints one ID before fanning the update out to ranks.
             assert update_id
             epoch = f"update:{update_id}"
         else:
-            epoch = f"{self._weight_updates}:{weight_version}"
+            epoch = f"{self._update_attempts}:{weight_version}"
+        for role in _parse_runner_selector(selector):
+            self._runner_epochs[role] = epoch
+        if selector != "all":
+            # A draft-only version cannot identify the target's KV (and vice versa).
+            pair = (self._runner_epochs.get("target"), self._runner_epochs.get("draft"))
+            epoch = msgspec.json.encode(pair).decode()
         get_flags().storage.weight_epoch = epoch
         if isinstance(self.scheduler.tree_cache, UnifiedRadixCache):
             self.scheduler.tree_cache.sync_storage_weight_epoch()
@@ -207,7 +246,7 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )
-        with self._observe_weight_load("disk"):
+        with self._weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
@@ -220,21 +259,13 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(
-                    recv_req.weight_version, recv_req.rid
-                )
-            elif target_updated:
-                self.move_storage_keys(recv_req.weight_version, recv_req.rid)
-            # the served weights changed even if a draft runner failed afterwards
-            if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
             if not success:
                 logger.error(message)
-            return UpdateWeightFromDiskReqOutput(
+            output = UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
+            )
+            return self._finish_weight_load(
+                recv_req, output, target_updated=target_updated
             )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
@@ -275,7 +306,7 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
-    ) -> Tuple[bool, str]:
+    ) -> Optional[UpdateWeightsFromDistributedReqOutput]:
         """Update the online model parameter, fanning out to the selected runners."""
         if self._session is None:
             return UpdateWeightsFromDistributedReqOutput(
@@ -287,7 +318,7 @@ class SchedulerWeightUpdaterManager:
             "update_weights_from_distributed", recv_req.selector
         ):
             return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
-        with self._observe_weight_load("distributed"):
+        with self._weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
             target = self.tp_worker.model_runner.weight_updater
@@ -310,14 +341,11 @@ class SchedulerWeightUpdaterManager:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
-                self.record_weight_version_after_update(
-                    recv_req.weight_version, recv_req.rid
-                )
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            return UpdateWeightsFromDistributedReqOutput(
+            output = UpdateWeightsFromDistributedReqOutput(
                 success=success, message=message
+            )
+            return self._finish_weight_load(
+                recv_req, output, selector=recv_req.selector
             )
 
     def _load_into_selected_runners(
@@ -345,7 +373,7 @@ class SchedulerWeightUpdaterManager:
             "update_weights_from_tensor", recv_req.selector
         ):
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
-        with self._observe_weight_load("tensor"):
+        with self._weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
@@ -370,22 +398,21 @@ class SchedulerWeightUpdaterManager:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
-                self.record_weight_version_after_update(
-                    recv_req.weight_version, recv_req.rid
-                )
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            if not success:
+            else:
                 logger.error(message)
+            output = self._finish_weight_load(
+                recv_req,
+                UpdateWeightsFromTensorReqOutput(success=success, message=message),
+                selector=recv_req.selector,
+            )
             control_request_barrier()
-            return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+            return output
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         if error := self._weight_update_error("update_weights_from_ipc"):
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
-        with self._observe_weight_load("ipc"):
+        with self._weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
@@ -396,21 +423,15 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(
-                    recv_req.weight_version, recv_req.rid
-                )
-            elif target_updated:
-                self.move_storage_keys(recv_req.weight_version, recv_req.rid)
-            # the served weights changed even if a draft runner failed afterwards
-            if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
             if not success:
                 logger.error(message)
+            output = self._finish_weight_load(
+                recv_req,
+                UpdateWeightsFromIPCReqOutput(success=success, message=message),
+                target_updated=target_updated,
+            )
             control_request_barrier()
-            return UpdateWeightsFromIPCReqOutput(success=success, message=message)
+            return output
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
         parameter = self.tp_worker.get_weights_by_name(recv_req)
@@ -430,7 +451,7 @@ class SchedulerWeightUpdaterManager:
         for _, runner in self._select_runners(recv_req.selector):
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(
-            selector=recv_req.selector, initial_update_count=self._weight_updates
+            selector=recv_req.selector, initial_attempts=self._update_attempts
         )
         control_request_barrier()
         return BeginWeightUpdateReqOutput(success=True, message="Success")
@@ -442,11 +463,12 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
-        needs_storage_epoch = self._weight_updates == self._session.initial_update_count
-        run_post_load = not self._session.loaded_weights
+        session = self._session
+        direct_write = self._update_attempts == session.initial_attempts
+        run_post_load = not session.loaded_weights
         self.scheduler.wait_for_launched_forward()
         errors = []
-        for role, runner in self._select_runners(self._session.selector):
+        for role, runner in self._select_runners(session.selector):
             error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
             if error is not None:
                 errors.append(f"{role}: {error}")
@@ -458,12 +480,20 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
-        if needs_storage_epoch and not group_errors:
-            # P2P/RDMA writers changed the weights without a load call.
-            self.move_storage_keys(None, recv_req.rid)
-        return EndWeightUpdateReqOutput(
+        output = EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
+        )
+        if not direct_write:
+            return output
+        # P2P/RDMA bypasses the load call that rotates keys and drops old prefixes.
+        self._update_attempts += 1
+        if output.success:
+            self.move_storage_keys(None, recv_req.rid, session.selector)
+        elif get_parallel().pp_size == 1:
+            return output
+        return self._flush_after_update(
+            recv_req, output, changed=output.success, empty_cache=False
         )
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
@@ -493,7 +523,7 @@ class SchedulerWeightUpdaterManager:
             tp_size=get_parallel().tp_size,
             state=self._plugin_state,
         )
-        with self._observe_weight_load("plugin"):
+        with self._weight_load("plugin"):
             self.scheduler.wait_for_launched_forward()
             try:
                 weights = handler(context=context, payload=recv_req.payload)
@@ -511,24 +541,20 @@ class SchedulerWeightUpdaterManager:
             success, message, counts = self._agree_across_tp_ranks(
                 error=error, count=len(weights)
             )
-            if success:
-                if any(counts):
-                    self._session = msgspec.structs.replace(
-                        self._session, loaded_weights=True
-                    )
-                self.record_weight_version_after_update(
-                    recv_req.weight_version, recv_req.rid
+            if success and any(counts):
+                self._session = msgspec.structs.replace(
+                    self._session, loaded_weights=True
                 )
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            else:
+            elif not success:
                 # each rank loads before the gather, so the ranks that did not fail already have
                 message += "; the other TP ranks have loaded the bucket, redo it or retire the engine"
-            return PluginWeightUpdateReqOutput(
+            output = PluginWeightUpdateReqOutput(
                 success=success,
                 message=message,
                 received_tensor_counts=counts if success else [],
+            )
+            return self._finish_weight_load(
+                recv_req, output, selector=recv_req.selector
             )
 
     def _agree_across_tp_ranks(

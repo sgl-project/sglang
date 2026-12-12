@@ -83,7 +83,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, find_available_port
@@ -1493,6 +1493,41 @@ class TestKVCRInventoryPublication(CustomTestCase):
             BlockRemoved(block_hashes=[100], medium="CPU_PINNED", ownership="kvcr"),
         )
         self.assertEqual(backend._inventory._metadata, {})
+
+    def test_weight_change_withdraws_the_old_residency(self):
+        """A late eviction of the old page must not remove its replacement."""
+        backend = self._backend()
+        transport = self._running(backend)
+        cache = _hint_gate(
+            HiCacheStorageFailureInjector(backend, 0.0, 0.0),
+            KVCacheEventRecorder(enabled=False, page_size=2),
+        )
+        cache.tree_core.set_storage_weight_epoch = Mock()
+        cache._reset_full = Mock()
+        old, late, new = self.keys[:3]
+
+        def write(page):
+            self.assertEqual(
+                self._write(backend, [page], self._metadata([page])), [True]
+            )
+
+        write(old)
+        (stored,) = backend.take_kv_events()
+        with get_flags().storage.override(weight_epoch="next"):
+            cache.sync_storage_weight_epoch()
+            self.assertEqual(backend.take_kv_events(), [_owned_removal(100)])
+            # Old D2H completes after rotation, before the first successful flush.
+            write(late)
+            self.assertEqual(backend.take_kv_events(), [])
+            cache.reset()
+            write(new)
+            cache.reset()  # An ordinary flush preserves backend residency.
+            self.assertEqual(backend.take_kv_events(), [stored])
+        for page in (old, late):
+            transport.evict([block_key(page, backend._namespace, "kv")])
+            self.assertEqual(backend.take_kv_events(), [])
+        transport.evict([block_key(new, backend._namespace, "kv")])
+        self.assertEqual(backend.take_kv_events(), [_owned_removal(100)])
 
     def test_failed_or_unannotated_io_advertises_nothing(self):
         backend = self._backend()
