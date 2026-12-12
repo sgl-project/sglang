@@ -5973,7 +5973,10 @@ class Scheduler(
                 else None
             )
             retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
-                batch=batch, request_retirer=self.request_retirer
+                batch=batch,
+                request_retirer=self.request_retirer,
+                trace_pressure=kv_full_retract_flag
+                and envs.SGLANG_TRACE_DECODE_RETRACTION.get(),
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
