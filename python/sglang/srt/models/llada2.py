@@ -1010,7 +1010,9 @@ class LLaDA2MoeAttention(nn.Module):
                 )
             can_fuse_set_kv = (
                 self.head_dim == self.rotary_emb.rotary_dim
-                and enable_fused_set_kv_buffer(forward_batch)
+                and enable_fused_set_kv_buffer(
+                    forward_batch, rotary_emb=self.rotary_emb
+                )
             )
             q, k = self.rotary_emb(
                 positions,

@@ -616,7 +616,7 @@ class BailingMoEAttention(nn.Module):
             )
         can_fuse_set_kv = (
             self.head_dim == self.rotary_emb.rotary_dim
-            and enable_fused_set_kv_buffer(forward_batch)
+            and enable_fused_set_kv_buffer(forward_batch, rotary_emb=self.rotary_emb)
             and not self.is_mrope_enabled
         )
         q, k = self.rotary_emb(

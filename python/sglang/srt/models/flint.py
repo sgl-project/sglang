@@ -83,7 +83,8 @@ class FlintAttention(Qwen3MoeAttention):
             self.skip_rope
             or self._used_fused_qk_norm_rope_last_call
             or not (
-                enable_fused_set_kv_buffer(fb) and self.compatible_with_fused_kv_buffer
+                enable_fused_set_kv_buffer(fb, rotary_emb=self.rotary_emb)
+                and self.compatible_with_fused_kv_buffer
             )
         )
         attn_output = self.attn(
