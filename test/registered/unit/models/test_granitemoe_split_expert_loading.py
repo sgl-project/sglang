@@ -14,14 +14,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 
 import torch
+from torch import nn
 
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.granitemoe import (
     _is_packed_expert,
     granitemoe_load_split_experts,
 )
+from sglang.srt.models.transformers import TransformersMoEForCausalLM
 from sglang.test.test_utils import CustomTestCase
 
 NUM_EXPERTS = 4
@@ -189,6 +193,52 @@ class TestIsPackedExpert(CustomTestCase):
         ):
             with self.subTest(name=name):
                 self.assertFalse(_is_packed_expert(name))
+
+
+class TestTransformersGraniteMoeLoading(CustomTestCase):
+    def test_legacy_packed_checkpoint(self):
+        """The original checkpoint must load its packed experts and router."""
+        model = TransformersMoEForCausalLM.__new__(TransformersMoEForCausalLM)
+        nn.Module.__init__(model)
+        model.text_config = SimpleNamespace(model_type="granitemoeshared")
+        model.weight_mapper = WeightsMapper()
+        model.skip_prefixes = []
+        model.skip_substrs = []
+        model.ignore_unexpected_prefixes = []
+        model.ignore_unexpected_suffixes = []
+
+        expert_weights = {}
+        experts = nn.Module()
+        experts.load_weights = expert_weights.update
+        router = nn.Linear(2, 2, bias=False)
+        block = nn.ModuleDict({"router": router, "experts": experts})
+        model.model = nn.ModuleDict(
+            {"layers": nn.ModuleList([nn.ModuleDict({"block_sparse_moe": block})])}
+        )
+
+        gate_up = torch.arange(16, dtype=torch.float32).reshape(2, 4, 2)
+        down = torch.arange(8, dtype=torch.float32).reshape(2, 2, 2)
+        routing = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        model.load_weights(
+            [
+                (f"{PREFIX}.input_linear.weight", gate_up),
+                (f"{PREFIX}.output_linear.weight", down),
+                (f"{PREFIX}.router.layer.weight", routing),
+            ]
+        )
+
+        torch.testing.assert_close(router.weight, routing)
+        torch.testing.assert_close(
+            expert_weights,
+            {
+                "0.w1.weight": gate_up[0, :2],
+                "0.w2.weight": down[0],
+                "0.w3.weight": gate_up[0, 2:],
+                "1.w1.weight": gate_up[1, :2],
+                "1.w2.weight": down[1],
+                "1.w3.weight": gate_up[1, 2:],
+            },
+        )
 
 
 if __name__ == "__main__":

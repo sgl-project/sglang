@@ -1617,7 +1617,20 @@ class TransformersForCausalLM(CausalMixin, TransformersBase):
 
 
 class TransformersMoEForCausalLM(MoEMixin, CausalMixin, TransformersBase):
-    pass
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.text_config.model_type in {"granitemoe", "granitemoeshared"}:
+            from sglang.srt.models.granitemoe import granitemoe_split_expert_weights
+
+            # Match HF's router name and feed the fused MoE loader per-expert shards.
+            granite_mapper = WeightsMapper(
+                orig_to_new_suffix={
+                    ".block_sparse_moe.input_linear.weight": ".block_sparse_moe.experts.gate_up_proj",
+                    ".block_sparse_moe.output_linear.weight": ".block_sparse_moe.experts.down_proj",
+                    ".block_sparse_moe.router.layer.weight": ".block_sparse_moe.router.weight",
+                }
+            )
+            weights = granitemoe_split_expert_weights(granite_mapper.apply(weights))
+        return super().load_weights(weights)
 
 
 class TransformersMultiModalForCausalLM(MultiModalMixin, CausalMixin, TransformersBase):
