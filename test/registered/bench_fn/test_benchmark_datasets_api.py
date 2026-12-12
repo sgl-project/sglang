@@ -3,6 +3,7 @@ import asyncio
 import base64
 import functools
 import io
+import itertools
 import json
 import pickle
 import random
@@ -49,7 +50,7 @@ from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
 from sglang.benchmark.datasets.random import sample_random_requests
 from sglang.benchmark.datasets.sharegpt import sample_sharegpt_requests
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import (
     _BACKEND_API_PATHS,
     _EMBEDDING_BACKENDS,
     ASYNC_REQUEST_FUNCS,
@@ -61,11 +62,11 @@ from sglang.benchmark.serving import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=42, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 
-_BENCH_SERVING_CLI_CASES = {
+_SERVER_TRAFFIC_CLI_CASES = {
     "flush_cache_timeout": ["--flush-cache-timeout", "inf"],
     "zipf_without_alpha": [
         "--dataset-name",
@@ -89,19 +90,19 @@ _BENCH_SERVING_CLI_CASES = {
 
 
 @functools.lru_cache(maxsize=1)
-def _bench_serving_cli_results():
+def _server_traffic_cli_results():
     def run(args):
         return subprocess.run(
-            [sys.executable, "-m", "sglang.benchmark.serving", *args],
+            [sys.executable, "-m", "sglang.benchmark.server_traffic", *args],
             capture_output=True,
             text=True,
             timeout=180,
         )
 
-    with ThreadPoolExecutor(max_workers=len(_BENCH_SERVING_CLI_CASES)) as pool:
+    with ThreadPoolExecutor(max_workers=len(_SERVER_TRAFFIC_CLI_CASES)) as pool:
         futures = {
             name: pool.submit(run, args)
-            for name, args in _BENCH_SERVING_CLI_CASES.items()
+            for name, args in _SERVER_TRAFFIC_CLI_CASES.items()
         }
     return {name: future.result() for name, future in futures.items()}
 
@@ -158,8 +159,8 @@ class TestBenchmarkCacheFlush(CustomTestCase):
     def test_cache_flush_uses_the_backend_specific_request(self):
         """SGLang forwards its timeout without changing other backend requests."""
         with (
-            patch("sglang.benchmark.serving.get_auth_headers", return_value={}),
-            patch("sglang.benchmark.serving.requests.post") as post,
+            patch("sglang.benchmark.server_traffic.get_auth_headers", return_value={}),
+            patch("sglang.benchmark.server_traffic.requests.post") as post,
         ):
             post.return_value = MagicMock()
 
@@ -1179,24 +1180,23 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows_a), 3 * 4)
         self.assertEqual(self._row_fields(rows_a), self._row_fields(rows_b))
 
-    def test_gsp_uniform_cache_path_format_unchanged(self):
-        # The uniform-mode cache filename keeps its existing
-        # gen_shared_prefix_<seed>_<N>_<P>_<sysL>_<qL>_<outL>_<TokenizerCls>.pkl
-        # shape. The trailing class name is a transformers/tokenizers internal
-        # detail (TokenizersBackend / PreTrainedTokenizerFast depending on
-        # version), so we only pin the deterministic numeric portion.
-        path = get_gen_prefix_cache_path(
-            seed=7,
-            num_groups=3,
-            prompts_per_group=4,
-            system_prompt_len=16,
-            question_len=8,
-            output_len=4,
-            tokenizer=self.tokenizer,
+    def test_gsp_default_ignores_legacy_fast_cache(self):
+        common = dict(num_groups=3, prompts_per_group=4, seed=7)
+        fast_rows = self._run_gsp(ordered=False, fast_prepare=True, **common)
+        legacy_path = (
+            self.tmpdir_path
+            / ".cache"
+            / "sglang"
+            / "benchmark"
+            / f"gen_shared_prefix_7_3_4_4_3_2_{type(self.tokenizer).__name__}.pkl"
         )
-        self.assertTrue(path.name.startswith("gen_shared_prefix_7_3_4_16_8_4_"))
-        self.assertTrue(path.name.endswith(".pkl"))
-        self.assertEqual(path.parent, Path.home() / ".cache" / "sglang" / "benchmark")
+        with legacy_path.open("wb") as handle:
+            pickle.dump(fast_rows, handle)
+
+        rows = self._run_gsp(ordered=False, fast_prepare=False, **common)
+        self.assertEqual(len(rows), len(fast_rows))
+        for row in rows:
+            self.assertEqual(row.prompt_len, len(self.tokenizer.encode(row.prompt)))
 
     def test_zipf_group_probs_helper(self):
         # Rank-based probability vector: weight(rank) = 1 / rank ** alpha,
@@ -1357,6 +1357,8 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 question_len=common["question_len"],
                 output_len=common["output_len"],
                 tokenizer=self.tokenizer,
+                ordered=common["ordered"],
+                fast_prepare=common["fast_prepare"],
             )
             zipf_path_a = get_gen_prefix_cache_path(
                 seed=common["seed"],
@@ -1368,6 +1370,8 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 tokenizer=self.tokenizer,
                 group_distribution="zipf",
                 zipf_alpha=1.5,
+                ordered=common["ordered"],
+                fast_prepare=common["fast_prepare"],
             )
             zipf_path_b = get_gen_prefix_cache_path(
                 seed=common["seed"],
@@ -1379,6 +1383,8 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 tokenizer=self.tokenizer,
                 group_distribution="zipf",
                 zipf_alpha=2.0,
+                ordered=common["ordered"],
+                fast_prepare=common["fast_prepare"],
             )
             self.assertNotEqual(uniform_path, zipf_path_a)
             self.assertNotEqual(zipf_path_a, zipf_path_b)
@@ -1407,6 +1413,26 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 pickle.dump(zipf_sentinel, f)
             reloaded = self._run_gsp(mode="zipf", alpha=1.5, **common)
             self.assertEqual(reloaded, zipf_sentinel)
+
+    def test_gsp_cache_is_keyed_by_ordered_and_fast_prepare(self):
+        """A cached run must not be served to a run that differs in --gsp-ordered
+        or --gsp-fast-prepare: the first decides whether rows are shuffled, the
+        second stores prompt_len=1 in every row."""
+        common = dict(num_groups=3, prompts_per_group=4, seed=11)
+
+        default_rows = self._run_gsp(ordered=False, fast_prepare=False, **common)
+        self.assertTrue(all(row.prompt_len > 1 for row in default_rows))
+
+        ordered_rows = self._run_gsp(ordered=True, fast_prepare=False, **common)
+        system_prompts = [row.prompt.split("\n\n")[0] for row in ordered_rows]
+        runs = [prompt for prompt, _ in itertools.groupby(system_prompts)]
+        self.assertEqual(len(runs), len(set(runs)))
+
+        fast_rows = self._run_gsp(ordered=False, fast_prepare=True, **common)
+        self.assertEqual({row.prompt_len for row in fast_rows}, {1})
+
+        cached_rows = self._run_gsp(ordered=False, fast_prepare=False, **common)
+        self.assertEqual(self._row_fields(cached_rows), self._row_fields(default_rows))
 
     def test_zipf_total_rows_and_unique_prompts(self):
         # Total returned row count under Zipf equals num_groups *
@@ -1473,7 +1499,7 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
     def test_from_args_rejects_invalid_distribution_and_alpha(self):
         # Defensive validation in from_args protects in-process callers
         # that build a Namespace by hand and bypass the argparse boundary
-        # in bench_serving.py. Covers: unknown distribution, zipf without
+        # in server_traffic.py. Covers: unknown distribution, zipf without
         # alpha, uniform with alpha, and non-finite/non-positive alpha.
         cases = [
             {"gsp_group_distribution": "not-a-distribution", "gsp_zipf_alpha": None},
@@ -1492,7 +1518,7 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
 
     def test_serving_benchmark_cli_rejects_invalid_flush_cache_timeout(self):
         """Invalid timeouts fail before the benchmark contacts a server or hangs."""
-        res = _bench_serving_cli_results()["flush_cache_timeout"]
+        res = _server_traffic_cli_results()["flush_cache_timeout"]
         self.assertEqual(res.returncode, 2, res.stderr)
         self.assertIn("expected a finite float > 0", res.stderr)
 
@@ -1501,11 +1527,11 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     _finite_positive_float(value)
 
-    def test_bench_serving_cli_rejects_zipf_without_alpha_before_server(self):
+    def test_server_traffic_cli_rejects_zipf_without_alpha_before_server(self):
         # Malformed CLI combinations (zipf with no alpha) must fail at
         # argparse time so users see the GSP-flag error directly, not a
         # downstream connection or model-fetch failure.
-        res = _bench_serving_cli_results()["zipf_without_alpha"]
+        res = _server_traffic_cli_results()["zipf_without_alpha"]
         # parser.error() exits with code 2 (argparse convention).
         self.assertEqual(res.returncode, 2, res.stderr)
         stderr = res.stderr + res.stdout
@@ -1522,10 +1548,10 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         ]:
             self.assertNotIn(forbidden, stderr)
 
-    def test_bench_serving_cli_rejects_uniform_with_alpha_before_server(self):
+    def test_server_traffic_cli_rejects_uniform_with_alpha_before_server(self):
         # The complementary malformation: uniform distribution with an
         # explicit alpha value. Must also fail at argparse time.
-        res = _bench_serving_cli_results()["uniform_with_alpha"]
+        res = _server_traffic_cli_results()["uniform_with_alpha"]
         self.assertEqual(res.returncode, 2, res.stderr)
         stderr = res.stderr + res.stdout
         self.assertIn("--gsp-group-distribution", stderr)
@@ -1538,6 +1564,147 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
             "Traceback",
         ]:
             self.assertNotIn(forbidden, stderr)
+
+
+class TestDatasetSpecificResultArgs(unittest.TestCase):
+    """`_dataset_specific_args` should only surface args for the active dataset."""
+
+    def _args(self, dataset_name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            dataset_name=dataset_name,
+            sharegpt_output_len=None,
+            random_input_len=1024,
+            random_output_len=1024,
+            random_range_ratio=0.0,
+            gsp_num_groups=64,
+            gsp_prompts_per_group=16,
+            gsp_system_prompt_len=2048,
+            gsp_question_len=128,
+            gsp_output_len=256,
+            gsp_range_ratio=1.0,
+            gsp_group_distribution="uniform",
+            gsp_zipf_alpha=None,
+        )
+
+    def _partial_args(self, dataset_name: str) -> SimpleNamespace:
+        return SimpleNamespace(dataset_name=dataset_name)
+
+    def test_random_dataset_omits_gsp_and_sharegpt(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._args("random"))
+        self.assertEqual(
+            result,
+            {
+                "random_input_len": 1024,
+                "random_output_len": 1024,
+                "random_range_ratio": 0.0,
+            },
+        )
+
+    def test_mmmu_dataset_reports_only_output_len(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._args("mmmu"))
+        self.assertEqual(result, {"random_output_len": 1024})
+
+    def test_gsp_dataset_omits_random_and_sharegpt(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._args("generated-shared-prefix"))
+        self.assertNotIn("random_input_len", result)
+        self.assertNotIn("sharegpt_output_len", result)
+        self.assertEqual(result["gsp_system_prompt_len"], 2048)
+        self.assertEqual(result["gsp_output_len"], 256)
+        self.assertEqual(result["gsp_group_distribution"], "uniform")
+        self.assertIsNone(result["gsp_zipf_alpha"])
+
+    def test_sharegpt_like_datasets_report_only_sharegpt_output_len(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        for dataset_name in (
+            "agentic-trace",
+            "sharegpt",
+            "custom",
+            "autobench",
+            "openai",
+            "longbench_v2",
+        ):
+            result = _dataset_specific_args(self._args(dataset_name))
+            self.assertEqual(result, {"sharegpt_output_len": None}, dataset_name)
+
+    def test_agentic_trace_reports_sharegpt_output_len_override(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        args = self._args("agentic-trace")
+        args.sharegpt_output_len = 64
+        self.assertEqual(_dataset_specific_args(args), {"sharegpt_output_len": 64})
+
+    def test_every_registered_dataset_is_classified(self):
+        """A new dataset must get result keys or join the deliberate exceptions."""
+        from sglang.benchmark.datasets import DATASET_MAPPING, DATASET_RESULT_ARG_KEYS
+
+        unlisted = set(DATASET_MAPPING) - set(DATASET_RESULT_ARG_KEYS)
+        self.assertEqual(unlisted, {"mooncake", "speed-bench"})
+
+    def test_other_dataset_returns_empty(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        for dataset_name in ("mooncake", "speed-bench"):
+            self.assertEqual(
+                _dataset_specific_args(self._args(dataset_name)), {}, dataset_name
+            )
+
+    def test_manual_random_namespace_missing_fields_returns_none(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._partial_args("random"))
+        self.assertEqual(
+            result,
+            {
+                "random_input_len": None,
+                "random_output_len": None,
+                "random_range_ratio": None,
+            },
+        )
+
+    def test_manual_mmmu_namespace_missing_fields_returns_none(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._partial_args("mmmu"))
+        self.assertEqual(result, {"random_output_len": None})
+
+    def test_manual_gsp_namespace_missing_fields_returns_none(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        result = _dataset_specific_args(self._partial_args("generated-shared-prefix"))
+        self.assertEqual(
+            result,
+            {
+                "gsp_num_groups": None,
+                "gsp_prompts_per_group": None,
+                "gsp_system_prompt_len": None,
+                "gsp_question_len": None,
+                "gsp_output_len": None,
+                "gsp_range_ratio": None,
+                "gsp_group_distribution": None,
+                "gsp_zipf_alpha": None,
+            },
+        )
+
+    def test_manual_sharegpt_like_namespace_missing_fields_returns_none(self):
+        from sglang.benchmark.server_traffic import _dataset_specific_args
+
+        for dataset_name in (
+            "agentic-trace",
+            "sharegpt",
+            "custom",
+            "autobench",
+            "openai",
+            "longbench_v2",
+        ):
+            result = _dataset_specific_args(self._partial_args(dataset_name))
+            self.assertEqual(result, {"sharegpt_output_len": None}, dataset_name)
 
 
 if __name__ == "__main__":

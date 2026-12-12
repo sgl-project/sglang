@@ -21,6 +21,9 @@ from unittest.mock import patch
 
 import torch
 
+# Load the Transformers patches before installing the torch_npu test double.
+import sglang.srt.hf_transformers  # noqa: F401
+
 # Mock NPU-only modules before importing the source module.
 for _ in (
     "torch_npu",
@@ -170,8 +173,8 @@ class TestDoCpAttnFia(unittest.TestCase):
         strategy = ZigzagCPStrategy(cp_size=2)
         with patch.object(ascend_backend, "get_cp_strategy", return_value=strategy):
             with patch.object(
-                ascend_backend.torch_npu,
-                "npu_fused_infer_attention_score",
+                ascend_backend,
+                "fused_infer_attention_score",
                 self._fia,
             ):
                 return self.backend.do_cp_attn_fia(

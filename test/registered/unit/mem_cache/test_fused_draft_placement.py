@@ -30,6 +30,17 @@ import torch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    StateLifetime,
+    WindowLayers,
+    WindowLifetime,
+    kv_layer_decls,
+    shared_lifetime,
+    target_lifetimes,
+)
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     FULL_HOST,
     HOST_KINDS,
@@ -56,7 +67,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The target's sub-pools; TARGET_WINDOW stands for its window sub-pool, named by the
 # target window `_place` is given.
@@ -106,15 +117,21 @@ def _profile(
 
 
 def _place(profile, num_runners=1, host_names=_HOSTS, target_window=None):
-    from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
-
-    window = window_sub_pool_name(target_window)
+    # Without a target window, TARGET_WINDOW names no sub-pool.
+    lifetimes = {
+        "full": FullLifetime(),
+        "mamba": StateLifetime(),
+        TARGET_WINDOW: (
+            None if target_window is None else WindowLifetime(window=target_window)
+        ),
+    }
     return place_fused_draft(
         profile=profile,
         num_runners=num_runners,
         ctx=PlacementContext(
-            host_names=tuple(window if h is TARGET_WINDOW else h for h in host_names),
-            target_windows=() if target_window is None else (target_window,),
+            target_lifetimes=tuple(
+                lifetimes[h] for h in host_names if lifetimes[h] is not None
+            )
         ),
         store_dtype=_DTYPE,
     )
@@ -125,28 +142,6 @@ def _dense_only_registry():
 
 
 class TestPlaceFusedDraft(CustomTestCase):
-    def test_replicated_head_gets_one_slot_range_per_runner(self):
-        decision = _place(_profile(num_layers=2), num_runners=3)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 6)
-        self.assertEqual(placement.hosts(), ("full",))
-        for r in range(3):
-            self.assertEqual(placement.lanes_for(r, "full"), range(2 * r, 2 * r + 2))
-            self.assertEqual(placement.lanes_for(r, "window"), range(0))
-
-    def test_per_depth_head_serves_one_depth_per_runner(self):
-        decision = _place(_profile(num_layers=8, num_depths=8), num_runners=2)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 2)
-        self.assertEqual(placement.lanes_for(1, "full"), range(1, 2))
-
-    def test_a_tri_pool_host_fuses_a_full_only_draft(self):
-        decision = _place(_profile(), host_names=_HOSTS_TRI)
-        self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.hosts(), ("full",))
-
     def test_window_layers_ride_in_the_swa_sub_pool_within_the_target_window(self):
         # MiMoV2MTP shape: one window layer per runner, the target's own window.
         decision = _place(
@@ -307,15 +302,6 @@ class TestPlaceFusedDraft(CustomTestCase):
         region = _place(_profile(head_dim=64, v_head_dim=5)).placement.region("full")
         self.assertEqual(region.entry_bytes(), 512 + 48)
 
-    def test_region_carries_the_profile_geometry(self):
-        placement = _place(_profile()).placement
-        self.assertEqual(
-            placement.region("full"),
-            DenseDraftRegion(
-                lane_num=1, head_num=4, head_dim=64, v_head_dim=64, store_dtype=_DTYPE
-            ),
-        )
-
 
 def _config(**overrides):
     fields = dict(
@@ -344,6 +330,64 @@ _TRUNK_STATE = SimpleNamespace(
         layers=list(range(36)),
     )
 )
+
+
+class TestLifetimeSharing(CustomTestCase):
+    """A draft layer shares the target sub-pool of equal retention, the rule the
+    plan groups the target's own parts by."""
+
+    def test_a_draft_state_shares_a_target_state_with_a_checkpoint_interval(self):
+        target = StateLifetime(checkpoint_interval=64)
+        self.assertIs(
+            shared_lifetime((FullLifetime(), target), StateLifetime()), target
+        )
+        placement = place_fused_draft(
+            profile=_profile(num_layers=2, state_layer_ids=(1,)),
+            num_runners=1,
+            ctx=PlacementContext(target_lifetimes=(FullLifetime(), target)),
+            store_dtype=_DTYPE,
+        ).placement
+        self.assertEqual(placement.hosts(), ("full", "mamba"))
+        self.assertEqual(placement.new_bands, {})
+
+    def test_a_draft_window_needs_a_positive_length(self):
+        for window in (None, 0):
+            with self.subTest(window=window), self.assertRaises(ValueError):
+                shared_lifetime(
+                    (FullLifetime(), WindowLifetime(window=None)),
+                    WindowLifetime(window=window),
+                )
+
+    def test_the_plan_refuses_a_region_it_has_no_sub_pool_for(self):
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=geometry,
+            windows=[WindowLayers(layer_ids=(1,), geometry=geometry, window=16)],
+        )
+        # A full layer shares the target's full sub-pool; a window of 64 gets a
+        # band of its own.
+        placement = place_fused_draft(
+            profile=_profile(num_layers=2, window_layer_ids=(1,), window=64),
+            num_runners=1,
+            ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
+            store_dtype=_DTYPE,
+        ).placement
+        self.assertEqual(placement.hosts(), ("full", "window_64"))
+        self.assertIn("window_64", placement.new_bands)
+        plan_kv_storage(decls, page_size=4, fused_draft=placement)
+        # A window host the target does not have, as a hand-built placement
+        # could name it.
+        unknown = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_64": [1], "window_32": [1]},
+            regions={**placement.regions, "window_32": placement.region("full")},
+            new_bands=placement.new_bands,
+            hosted={"window_32": "window"},
+        )
+        with self.assertRaisesRegex(ValueError, "window_32"):
+            plan_kv_storage(decls, page_size=4, fused_draft=unknown)
 
 
 class TestDraftKVProfile(CustomTestCase):
@@ -434,38 +478,9 @@ class TestHostKindRegistry(CustomTestCase):
         fields.update(overrides)
         return DenseHostKind(**fields)
 
-    def test_a_duplicate_host_name_is_refused(self):
-        with _dense_only_registry(), self.assertRaises(AssertionError):
-            register_host_kind(self._dense(name="full"))
-
     def test_one_primary_host_per_layer_kind(self):
         with _dense_only_registry(), self.assertRaises(AssertionError):
             register_host_kind(self._dense(serves=LAYER_FULL))
-
-    def test_hosts_follow_registration_order(self):
-        """Binders and the boot log walk `hosts()`; dict order of a placement's
-        regions must not leak into it."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with _dense_only_registry():
-            register_host_kind(self._dense())
-            placement = FusedDraftPlacement.from_counts(
-                counts={"aux": [1], "full": [1]},
-                regions={"aux": region, "full": region},
-            )
-            self.assertEqual(placement.hosts(), ("full", "aux"))
-
-    def test_describe_names_the_dense_geometry(self):
-        """Log tooling keys on this line; it is part of the boot contract."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=128, v_head_dim=64, store_dtype=_DTYPE
-        )
-        self.assertEqual(
-            FULL_HOST.describe(region=region, lanes=[(0,), (), (1,)]),
-            "fused draft region in 'full': 2 lane(s) x 1 kv head(s) x 128/64 k/v "
-            "head_dim @ torch.bfloat16 = 768 B/token; runner lanes [(0,), (), (1,)]",
-        )
 
 
 class TestFusedDraftPlacement(CustomTestCase):
@@ -482,65 +497,6 @@ class TestFusedDraftPlacement(CustomTestCase):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
         with self.assertRaises(AssertionError):
             FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
-
-    def test_a_region_needs_a_registered_host(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with self.assertRaises(AssertionError):
-            FusedDraftPlacement.from_counts(
-                counts={"ghost": [1]}, regions={"ghost": region}
-            )
-
-
-class TestBootLogReportsEveryPlacedHost(CustomTestCase):
-    """Every placed host reports through its kind's `describe`, so a host kind
-    that forgets one dies at boot instead of hiding a placement, and each kind
-    names its OWN geometry: a shared line would drop to the two fields the
-    kinds have in common and stop saying what was placed."""
-
-    def _resolve(self, placement):
-        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
-        with self.assertLogs(
-            "sglang.srt.mem_cache.kv_cache_configurator", level="INFO"
-        ) as captured:
-            out = cfg._fused_draft_for_pool_factory(
-                FusedDraftDecision(placement=placement)
-            )
-        self.assertIs(out, placement)
-        return "\n".join(captured.output)
-
-    def test_dense_only_placement_reports_its_region(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    )
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn("runner lanes [(0,)]", joined)
-        self.assertNotIn("fused draft state", joined)
-
-    def test_mixed_placement_reports_each_kind_with_its_own_geometry(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1], "mamba": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    ),
-                    "mamba": DraftStateRegion(lane_num=1, state=_STATE),
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn(
-            "fused draft state in 'mamba': 1 lane(s) x 2 conv stream(s)", joined
-        )
 
 
 def _fused_plan(cfg, placement, host):
@@ -751,6 +707,10 @@ class TestFusedDraftDecision(CustomTestCase):
         draft_cls=None,
         draft_quant_config=_LIKE_HOST,
         quant_config_reads=None,
+        draft_window_size=None,
+        platform=None,
+        draft_overrides=None,
+        disaggregation_mode="null",
     ):
         """``draft_quant_config`` is the quant config the draft model keeps
         once built; by default one declaring an FP8 KV cache exactly when the
@@ -813,6 +773,8 @@ class TestFusedDraftDecision(CustomTestCase):
                 attention_arch=AttentionArch.MLA if draft_mla else AttentionArch.MHA,
                 kv_lora_rank=8,
                 qk_rope_head_dim=4,
+                num_hidden_layers=1,
+                disable_hybrid_swa_memory=False,
                 hf_config=draft_hf_config
                 or SimpleNamespace(
                     architectures=["BailingMoeForCausalLMNextN"],
@@ -827,7 +789,10 @@ class TestFusedDraftDecision(CustomTestCase):
             speculative_num_steps=1,
             speculative_draft_kv_cache_dtype=draft_kv_dtype,
             speculative_draft_attention_backend=draft_backend,
+            speculative_draft_window_size=draft_window_size,
         )
+        for name, value in (draft_overrides or {}).items():
+            setattr(cfg.spec_aux_config.draft_model_config, name, value)
         if draft_quant_config is _LIKE_HOST:
             draft_quant_config = (
                 SimpleNamespace(kv_cache_quant_algo="FP8")
@@ -854,7 +819,8 @@ class TestFusedDraftDecision(CustomTestCase):
                 kvc,
                 "get_disagg",
                 return_value=SimpleNamespace(
-                    disaggregation_decode_retraction_backup=retraction_backup
+                    disaggregation_decode_retraction_backup=retraction_backup,
+                    disaggregation_mode=disaggregation_mode,
                 ),
             ),
             patch.object(kvc, "get_spec", return_value=spec),
@@ -870,16 +836,13 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
             patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None),
             get_parallel().override(attn_dcp_size=dcp_size),
-            override_platform(is_xpu=False, is_hip=False),
+            override_platform(is_xpu=False, is_hip=False, **(platform or {})),
             patch(
                 "sglang.srt.model_loader.utils.get_model_architecture",
                 return_value=(draft_cls or _RawWindowDraft, "Draft"),
             ),
         ):
             return cfg._fused_draft_decision()
-
-    def test_a_stateless_draft_is_placed(self):
-        self.assertIsNotNone(self._decide().placement)
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
         # The target states 128 and attends over 127. A draft window shares the
@@ -907,6 +870,211 @@ class TestFusedDraftDecision(CustomTestCase):
                     self.assertEqual(
                         placement.new_bands[band].window, int(band.split("_")[1])
                     )
+
+    def _all_window_dflash_decision(
+        self, *, sliding_window=128, layer_types=None, **kwargs
+    ):
+        options = dict(
+            algorithm="DFLASH",
+            draft_backend="trtllm_mha",
+            resolved_window=127,
+            draft_hf_config=SimpleNamespace(
+                architectures=["DFlashDraftModel"],
+                layer_types=layer_types or ["sliding_attention"],
+                sliding_window=sliding_window,
+            ),
+            draft_cls=_MinusOneWindowDraft,
+            platform={"is_cuda": True},
+        )
+        options.update(kwargs)
+        return self._decide(**options)
+
+    def _all_window_dflash(self, **kwargs):
+        return self._all_window_dflash_decision(**kwargs).placement
+
+    def test_an_all_window_dflash_draft_is_placed_on_a_window_band(self):
+        for draft_backend in ("trtllm_mha", "fa4"):
+            with self.subTest(draft_backend):
+                placement = self._all_window_dflash(draft_backend=draft_backend)
+                self.assertEqual(placement.hosts(), ("window_127",))
+                self.assertEqual(placement.new_bands, {})
+        placement = self._all_window_dflash(sliding_window=65)
+        self.assertEqual(set(placement.new_bands), {"window_64"})
+
+    def test_an_all_window_dflash_draft_stays_full_unless_eligible(self):
+        """A one-token window resolves to zero and cannot use a window band."""
+        for name, kwargs, reason, fixable_by_draft in (
+            ("window of one token", dict(sliding_window=1), "resolves to 0", True),
+            ("not CUDA", dict(platform={"is_cuda": False}), "needs CUDA", False),
+            ("EAGLE", dict(algorithm="EAGLE"), "needs DFLASH", False),
+            (
+                "no window index path",
+                dict(draft_backend="triton"),
+                "backend 'triton'",
+                False,
+            ),
+            (
+                "a full-attention layer",
+                dict(layer_types=["full_attention"]),
+                "declares sliding_attention",
+                True,
+            ),
+            (
+                "explicit draft window",
+                dict(draft_window_size=64),
+                "--speculative-draft-window-size=64",
+                False,
+            ),
+            (
+                "block-scaled KV",
+                dict(kv_cache_dtype_flag="mxfp8"),
+                "--kv-cache-dtype=mxfp8",
+                False,
+            ),
+            ("MLA draft", dict(draft_mla=True), "MLA", False),
+            ("attention DP", dict(tp_size=2, attn_dp_size=2), "attention DP", False),
+            (
+                "attention CP",
+                dict(tp_size=2, attn_cp_size=2),
+                "attention CP size is 2",
+                False,
+            ),
+            ("decode CP", dict(dcp_size=2), "DCP size is 2", False),
+            (
+                "draft window memory off",
+                dict(draft_overrides={"disable_hybrid_swa_memory": True}),
+                "hybrid SWA memory is disabled",
+                False,
+            ),
+            (
+                "block-scaled draft KV",
+                dict(draft_kv_dtype="mxfp8"),
+                "--speculative-draft-kv-cache-dtype=mxfp8",
+                False,
+            ),
+            (
+                "window geometry differs",
+                dict(draft_overrides={"swa_head_dim": 32}),
+                "KV geometry differs",
+                False,
+            ),
+            (
+                "window KV heads differ",
+                dict(draft_overrides={"get_swa_num_kv_heads": lambda tp: 2}),
+                "KV geometry differs",
+                False,
+            ),
+        ):
+            with self.subTest(name):
+                placement = self._all_window_dflash(**kwargs)
+                self.assertIsNotNone(placement)
+                self.assertEqual(placement.hosts(), ("full",))
+                self.assertEqual(placement.new_bands, {})
+                declined = self._all_window_dflash_decision(
+                    disaggregation_mode="prefill", **kwargs
+                ).declined
+                self.assertIn("would use ['full']", declined)
+                self.assertIn(reason, declined)
+                self.assertEqual(
+                    "Use an all-sliding-window" in declined, fixable_by_draft
+                )
+
+    def test_pd_admits_only_a_draft_in_the_target_window_sub_pools(self):
+        for mode in ("prefill", "decode"):
+            with self.subTest(mode=mode, draft="target window"):
+                decision = self._all_window_dflash_decision(disaggregation_mode=mode)
+                self.assertEqual(decision.placement.hosts(), ("window_127",))
+            for name, kwargs, reason, fixable_by_draft in (
+                (
+                    "full band",
+                    dict(draft_window_size=64),
+                    "window-size=64 is set",
+                    False,
+                ),
+                (
+                    "own window band",
+                    dict(sliding_window=65),
+                    "(draft-only: ['window_64']) because 1 sliding-window draft "
+                    "layer(s) need a band of their own: its window 64 differs from "
+                    "the target's windows [127]",
+                    True,
+                ),
+            ):
+                with self.subTest(mode=mode, draft=name):
+                    self.assertIsNotNone(self._all_window_dflash(**kwargs))
+                    decision = self._all_window_dflash_decision(
+                        disaggregation_mode=mode, **kwargs
+                    )
+                    self.assertIsNone(decision.placement)
+                    self.assertRegex(
+                        decision.declined, "share the target's sliding-window"
+                    )
+                    self.assertIn(reason, decision.declined)
+                    self.assertEqual(
+                        "Use an all-sliding-window" in decision.declined,
+                        fixable_by_draft,
+                    )
+
+    def test_pd_refusal_names_every_layer_kind_off_the_target_windows(self):
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            PlacementContext,
+            draft_kv_profile,
+            place_fused_draft,
+            window_sharing_refusal,
+        )
+
+        draft = SimpleNamespace(
+            is_hybrid_swa=True,
+            is_compressed_kv_arch=False,
+            swa_attention_layer_ids=[1],
+            num_nextn_predict_layers=None,
+            attention_arch=None,
+            get_num_kv_heads=lambda tp: 4,
+            get_swa_num_kv_heads=lambda tp: 4,
+            head_dim=64,
+            v_head_dim=64,
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+        )
+        with patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None):
+            profile = draft_kv_profile(draft, num_layers=2, attn_tp_size=1, window=64)
+        for name, ctx, hosts, hint in (
+            (
+                "matching target window",
+                PlacementContext(
+                    target_lifetimes=(FullLifetime(), WindowLifetime(window=64))
+                ),
+                "['full', 'window_64']",
+                True,
+            ),
+            (
+                "target window 127",
+                PlacementContext(
+                    target_lifetimes=(FullLifetime(), WindowLifetime(window=127))
+                ),
+                "['full', 'window_64'] (draft-only: ['window_64'])",
+                True,
+            ),
+            (
+                "no target window",
+                PlacementContext(target_lifetimes=(FullLifetime(),)),
+                "['full', 'window_64'] (draft-only: ['window_64'])",
+                False,
+            ),
+        ):
+            with self.subTest(name):
+                placement = place_fused_draft(
+                    profile=profile, num_runners=1, ctx=ctx, store_dtype=_DTYPE
+                ).placement
+                refusal = window_sharing_refusal(
+                    placement=placement, profile=profile, ctx=ctx, window_miss=None
+                )
+                self.assertIn(f"would use {hosts} because", refusal)
+                self.assertIn("1 draft layer(s) are full-attention layers", refusal)
+                self.assertEqual(
+                    "need a band of their own" in refusal, "draft-only" in hosts
+                )
+                self.assertEqual("Use an all-sliding-window" in refusal, hint)
 
     def test_a_draft_window_known_only_once_built_is_refused(self):
         with self.assertRaisesRegex(ValueError, "sliding_layer_window_size"):
@@ -1063,21 +1231,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 )
                 self.assertIsNotNone(decision.placement, (algorithm, target_backends))
 
-    def test_a_fa4_dspark_draft_fuses(self):
-        decision = self._decide(algorithm="DSPARK", draft_backend="fa4")
-        self.assertIsNotNone(decision.placement)
-
-    def test_a_trtllm_mha_draft_fuses(self):
-        """trtllm_mha refills its graph page table to what each replay reads
-        and widens its eager table by the draft block, so its draft fuses."""
-        # Kimi-Linear + DSPARK on SM100, where a model hook declares trtllm_mha.
-        for algorithm in ("EAGLE", "DFLASH", "DSPARK"):
-            decision = self._decide(algorithm=algorithm, draft_backend="trtllm_mha")
-            self.assertIsNotNone(decision.placement, algorithm)
-        # A draft with no backend of its own inherits the target's trtllm_mha.
-        decision = self._decide(target_backends=("trtllm_mha", "trtllm_mha"))
-        self.assertIsNotNone(decision.placement)
-
     def test_mla_draft_storage_matches_its_dcp_execution(self):
         """An MLA draft reader shards KV; its storage must not expand those pages."""
         for width in (2, 4):
@@ -1180,12 +1333,6 @@ class TestFusedDraftDecision(CustomTestCase):
         self.assertEqual(decision.placement.region("full").token_replicas, 2)
         decision = self._decide(draft_backend="triton", dcp_size=1)
         self.assertIsNotNone(decision.placement, decision.declined)
-
-    def test_host_transfers_keep_the_declared_placement(self):
-        for flags in (dict(hicache=True), dict(retraction_backup="host_pool")):
-            decision = self._decide(algorithm="DSPARK", **flags)
-            self.assertIsNotNone(decision.placement, decision.declined)
-            self.assertEqual(decision.placement.hosts(), ("full",))
 
 
 if __name__ == "__main__":

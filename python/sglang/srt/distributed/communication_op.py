@@ -86,13 +86,6 @@ def tensor_model_parallel_all_gather(
     return get_tp_group().all_gather(input_, dim)
 
 
-def tensor_model_parallel_gather(
-    input_: torch.Tensor, dst: int = 0, dim: int = -1
-) -> Optional[torch.Tensor]:
-    """Gather the input tensor across model parallel group."""
-    return get_tp_group().gather(input_, dst, dim)
-
-
 def broadcast_tensor_dict(
     tensor_dict: Optional[Dict[Any, Union[torch.Tensor, Any]]] = None, src: int = 0
 ):
@@ -101,7 +94,7 @@ def broadcast_tensor_dict(
     return get_tp_group().broadcast_tensor_dict(tensor_dict, src)
 
 
-def attn_cp_tp_broadcast_pyobj(data: List[Any]) -> List[Any]:
+def attn_cp_tp_broadcast_pyobj(data: Any) -> Any:
     """Broadcast from the (attn-TP 0, attn-CP 0) rank to every rank of its DP shard."""
     # attn-TP and attn-CP are orthogonal factors of the shard and no single group
     # covers both. The attn-TP 0 ranks first share it along CP, which makes every

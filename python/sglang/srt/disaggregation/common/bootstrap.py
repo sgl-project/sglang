@@ -9,19 +9,28 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
 
-BootstrapNotification = tuple[tuple[str, int], bool] | None
+import msgspec
+
+Endpoint = tuple[str, int]
+BootstrapNotification = tuple[list[Endpoint], bool] | None
 
 
-@dataclass
-class BootstrapRoom:
+class BootstrapRoom(msgspec.Struct):
     owner: object | None = None
-    endpoint: tuple[str, int] | None = None
+    endpoints: list[Endpoint] = []
+    fan_in: int = 1
     ready: bool = False
-    ready_notified: bool = False
+    ready_notified: list[Endpoint] = []
     failed: bool = False
     expires_at: float = 0.0
+    # The transfer succeeded and decode has been told; the owner has not
+    # released the room yet.
+    concluded: bool = False
+    # Decode's registrations of the room's next request, which arrived while
+    # this one was concluded but not released.
+    next_endpoints: list[Endpoint] = []
+    next_fan_in: int = 1
 
 
 class DeferredBootstrap:
@@ -45,16 +54,21 @@ class DeferredBootstrap:
         return self.rooms.setdefault(room, BootstrapRoom(expires_at=now + self.timeout))
 
     @staticmethod
-    def _notification(state: BootstrapRoom) -> BootstrapNotification:
-        if state.endpoint is not None:
-            if state.failed:
-                return state.endpoint, True
-            if state.ready and not state.ready_notified:
-                # One readiness message per transfer. Decode must consume it
-                # before publishing destinations, so none can trail Success
-                # and accidentally admit the next transfer using this room.
-                state.ready_notified = True
-                return state.endpoint, False
+    def _notification(
+        state: BootstrapRoom, endpoints: list[Endpoint]
+    ) -> BootstrapNotification:
+        if not endpoints:
+            return None
+        if state.failed:
+            return endpoints, True
+        if state.ready:
+            # One readiness message per transfer and PP stage, sent before
+            # that stage's Success; so none can trail the room's Success
+            # and accidentally admit the next transfer using this room.
+            pending = [e for e in endpoints if e not in state.ready_notified]
+            if pending:
+                state.ready_notified = state.ready_notified + pending
+                return pending, False
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -65,15 +79,32 @@ class DeferredBootstrap:
             state.owner = owner
             return state
 
-    def register(self, room: int, endpoint: tuple[str, int]) -> BootstrapNotification:
+    def register(
+        self, room: int, endpoint: Endpoint, *, fan_in: int = 1
+    ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
-            if state.endpoint is not None and state.endpoint != endpoint:
+            if state.concluded:
+                # Decode heard Success, so this registers the room's next
+                # request; it applies once this one is released.
+                if not state.next_endpoints:
+                    state.next_fan_in = fan_in
+                if (
+                    endpoint not in state.next_endpoints
+                    and len(state.next_endpoints) < state.next_fan_in
+                ):
+                    state.next_endpoints = state.next_endpoints + [endpoint]
+                return None
+            if endpoint in state.endpoints:
+                return self._notification(state, [endpoint])
+            if not state.endpoints:
+                state.fan_in = fan_in
+            if fan_in != state.fan_in or len(state.endpoints) >= state.fan_in:
                 # A room identifies one request, not a reusable allocation slot.
-                # Reject another receiver without replacing the first endpoint.
-                return endpoint, True
-            state.endpoint = endpoint
-            return self._notification(state)
+                # Reject another receiver without replacing the registered ones.
+                return [endpoint], True
+            state.endpoints = state.endpoints + [endpoint]
+            return self._notification(state, [endpoint])
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
         with self.lock:
@@ -81,15 +112,39 @@ class DeferredBootstrap:
             if state is None or state.owner is not owner or state.failed:
                 return None
             state.ready = True
-            return self._notification(state)
+            return self._notification(state, state.endpoints)
+
+    def conclude(self, room: int) -> bool:
+        """Commit the room's transfer success before decode is told. False when
+        a failure or cancellation won, which then owns decode's notification."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is None or state.failed:
+                return False
+            state.concluded = True
+            return True
+
+    def awaits_release(self, room: int) -> bool:
+        """Whether the room's previous request succeeded but is not released;
+        its next request must not open the room until then."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.owner is not None and state.concluded
 
     def fail(self, room: int) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
-            if state.failed:
+            if state.failed or state.concluded:
+                # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
-            return self._notification(state)
+            return self._notification(state, state.endpoints)
+
+    def cancel(self, room: int) -> None:
+        """Record decode's ABORT; on a concluded room it cancels the room's
+        next request, the only one decode can still abort."""
+        with self.lock:
+            self._room(room).failed = True
 
     def close(
         self, room: int, owner: object, *, success: bool = False
@@ -98,15 +153,25 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner:
                 return None
-            if success and not state.failed:
-                # The caller clears transport state before sending Success.
-                # Only then can decode reuse this room for recomputation.
-                del self.rooms[room]
-                return (state.endpoint, False) if state.endpoint is not None else None
+            if not state.failed and (success or state.concluded):
+                # The transfer worker already told decode. A registration of the
+                # room's next request that arrived since starts that room.
+                if not state.next_endpoints:
+                    del self.rooms[room]
+                else:
+                    self.rooms[room] = BootstrapRoom(
+                        endpoints=state.next_endpoints,
+                        fan_in=state.next_fan_in,
+                        expires_at=time.monotonic() + self.timeout,
+                    )
+                return None
             state.owner = None
+            state.concluded = False
             already_failed = state.failed
             state.failed = True
             state.expires_at = time.monotonic() + self.timeout
             # Retain a bounded tombstone: a late endpoint must not wait forever
             # or attach to a second request using the same bootstrap room.
-            return None if already_failed else self._notification(state)
+            return (
+                None if already_failed else self._notification(state, state.endpoints)
+            )

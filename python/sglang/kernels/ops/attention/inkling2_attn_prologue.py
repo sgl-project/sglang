@@ -5,8 +5,20 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.numerics import rsqrt_approx_f32
+from sglang.srt.utils import is_hip
 
 REL_WORKERS = 4
+
+_is_hip = is_hip()
+_IS_HIP = tl.constexpr(_is_hip)
+
+
+@triton.jit
+def _rsqrt_approx(x):
+    if _IS_HIP:
+        return tl.math.rsqrt(x)
+    else:
+        return rsqrt_approx_f32(x)
 
 
 @triton.jit
@@ -65,7 +77,7 @@ def _l2_clip(
                 )
             acc = tl.fma(x, x, acc)
     total = _lane_sum8(acc, ROWS_P)
-    norm = tl.where(total > 0.0, total * rsqrt_approx_f32(total), 0.0)
+    norm = tl.where(total > 0.0, total * _rsqrt_approx(total), 0.0)
     coeff = tl.div_rn(threshold, eps + norm)
     coeff = tl.where(coeff >= 1.0, 1.0, coeff)
     cols = tl.arange(0, D)
@@ -92,7 +104,7 @@ def _rms_norm128(X, eps, ROWS: tl.constexpr):
             x = tl.load(X + rows[:, None] * 128 + cols[None, :]).to(tl.float32)
             acc = tl.fma(x, x, acc)
     total = _lane_sum16(acc, ROWS)
-    rstd = rsqrt_approx_f32(tl.fma(total, 0.0078125, eps))
+    rstd = _rsqrt_approx(tl.fma(total, 0.0078125, eps))
     cols = tl.arange(0, 128)
     x = tl.load(X + rows[:, None] * 128 + cols[None, :]).to(tl.float32)
     return x * rstd[:, None]
@@ -196,7 +208,7 @@ def _verify_sconv(
     Y,
     Window,
     row,
-    seq,
+    window_row,
     bos,
     slot,
     has_cache,
@@ -219,7 +231,8 @@ def _verify_sconv(
     DYN_GROUPS: tl.constexpr,
 ):
     """The extend branch of _sconv_kernel (residual on) for one verify row of
-    width D, plus save_intermediate_conv_windows' window for this row."""
+    width D, plus save_intermediate_conv_windows' window for this row, at its
+    sequence's window_row."""
     col = tl.arange(0, D)
     current = tl.load(X + row * SX + col).to(tl.float32)
     acc = tl.full((D,), 0, tl.float32)
@@ -257,13 +270,31 @@ def _verify_sconv(
                 other=0,
             )
             tl.store(
-                Window + seq * SWB + (row - bos) * SWT + (W - 2 - lag) * SWW + col,
+                Window
+                + window_row * SWB
+                + (row - bos) * SWT
+                + (W - 2 - lag) * SWW
+                + col,
                 tl.where(from_x, raw, raw_prefix),
                 in_pool,
             )
     acc = acc + current
     acc = acc * SCALE
     tl.store(Y + col, acc)
+
+
+@triton.jit
+def _store_pool(KPool, VPool, PoolLoc, pool_stride, row, k, v, KV_HEADS: tl.constexpr):
+    """The row's K and V into the KV cache pool at its write loc, as the attention
+    backend's save would store them (padding rows included)."""
+    slot = tl.load(PoolLoc + row).to(tl.int64)
+    offs = (
+        slot * pool_stride
+        + tl.arange(0, KV_HEADS)[:, None] * 128
+        + tl.arange(0, 128)[None, :]
+    )
+    tl.store(KPool + offs, k.to(KPool.dtype.element_ty))
+    tl.store(VPool + offs, v.to(VPool.dtype.element_ty))
 
 
 @triton.jit
@@ -331,7 +362,14 @@ def _attention_prologue(
     VERIFY: tl.constexpr = False,
     dyn_rows=0,
     DYN_GROUPS: tl.constexpr = 0,
+    KPool=None,
+    VPool=None,
+    PoolLoc=None,
+    pool_stride=0,
+    STORE_POOL: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    WindowRows=None,
+    WINDOW_ROWS: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -354,6 +392,10 @@ def _attention_prologue(
             in_pool = tl.load(Mask + seq) != 0
             # CUDA-graph padding rows share the reserved slot 0 and must not read it.
             has_cache = in_pool & (slot > 0)
+            if WINDOW_ROWS:
+                window_row = tl.load(WindowRows + seq).to(tl.int64)
+            else:
+                window_row = seq
             _verify_sconv(
                 KX,
                 KWeight,
@@ -362,7 +404,7 @@ def _attention_prologue(
                 KConv + row * KV_WIDTH,
                 KWindow,
                 row,
-                seq,
+                window_row,
                 bos,
                 slot,
                 has_cache,
@@ -392,7 +434,7 @@ def _attention_prologue(
                 VConv + row * KV_WIDTH,
                 VWindow,
                 row,
-                seq,
+                window_row,
                 bos,
                 slot,
                 has_cache,
@@ -487,6 +529,8 @@ def _attention_prologue(
         tl.store(K + row * KV_WIDTH + heads_kv[:, None] * 128 + cols_kv[None, :], k)
         v = _rms_norm128(VConv + row * KV_WIDTH, norm_eps, KV_HEADS)
         tl.store(V + row * KV_WIDTH + heads_kv[:, None] * 128 + cols_kv[None, :], v)
+        if STORE_POOL:
+            _store_pool(KPool, VPool, PoolLoc, pool_stride, row, k, v, KV_HEADS)
     elif part == 1:
         heads_q = tl.arange(0, HEADS_P)
         cols_q = tl.arange(0, 128)
@@ -642,12 +686,14 @@ def _cuda_prologue(
     q_in, k_in, v_in, r_in, heads, kv_heads, d_rel, padded_group, k_sconv, v_sconv,
     k_cache, v_cache, metadata, q_scale, r_scale, rel_proj, outputs, windows,
     k_dynamic, v_dynamic, positions, tau_floor, tau_alpha, thresholds, eps, track,
-    shear=None,
+    shear=None, window_rows=None,
 ):  # fmt: skip
     """The compact-rel _attention_prologue in CUDA, VERIFY when windows is given
     (else decode, with track = (track_mask, track_indices) or None); False when
     unsupported. With shear = (seqlens_k, window_left, left_pad), verify writes
     the rel rows sheared as FA4's ShearingBias would."""
+    if _is_hip:
+        return False
     q, k, v, rel = outputs
     decode = windows is None
     k_window, v_window = (k_cache, v_cache) if decode else windows
@@ -704,6 +750,7 @@ def _cuda_prologue(
             and track_indices.is_contiguous()
         )
         and (positions is None or positions.dtype == torch.int64)
+        and (window_rows is None or window_rows.dtype == torch.int32)
         and (
             shear is None or shear[0].dtype == torch.int32 and shear[0].is_contiguous()
         )
@@ -761,6 +808,7 @@ def _cuda_prologue(
         0 if decode else k_window.data_ptr(),
         0 if decode else v_window.data_ptr(),
         *((0, 0, 0) if decode else k_window.stride()[:3]),
+        ptr(window_rows),
         tokens,
         *thresholds,
         *eps,
@@ -803,7 +851,9 @@ def attention_prologue(
     track_mask=None,
     track_indices=None,
     verify_windows=None,
+    verify_window_rows=None,
     shear=None,
+    kv_pool=None,
 ):
     """Decode attention prologue in one launch: K/V short convolutions (with cache
     update), Q/K/rel L2 clips (with log-scaling tau when positions is given), and
@@ -813,12 +863,15 @@ def attention_prologue(
     With verify_windows (k_window, v_window), the rows are MTP verify tokens: the
     convolutions read earlier tokens of the same sequence (metadata cu/si) instead
     of updating the cache, and each row's conv window is saved like
-    save_intermediate_conv_windows. k_dynamic / v_dynamic are the projected conv
+    save_intermediate_conv_windows, at verify_window_rows[seq] (int32) or seq when
+    that is None. k_dynamic / v_dynamic are the projected conv
     weights, or their (groups, tokens, n) FP32 split-K partials. With shear =
     (seqlens_k, window_left) (verify only), the rel bias is written sheared as
     FA4's ShearingBias builds it from the compact one for that verify attention
     call: seqlens_k its cache_seqlens, window_left its left window or None (a
-    window must be rel_extent - 1, as FA4 requires)."""
+    window must be rel_extent - 1, as FA4 requires). kv_pool (k_buffer, v_buffer,
+    loc) also stores each row's K and V into the KV cache (the Triton prologue only;
+    the attention then skips its own save)."""
     tokens = q_in.shape[0]
     kv_width = kv_heads * 128
     device = q_in.device
@@ -855,6 +908,7 @@ def attention_prologue(
     assert shear is None or verify
     if (
         tokens
+        and kv_pool is None
         and _cuda_prologue(
             q_in,
             k_in,
@@ -889,6 +943,7 @@ def attention_prologue(
                 -1 if shear[1] is None else shear[1],
                 0.0 if shear[1] is None else float("-inf"),
             ),
+            verify_window_rows,
         )  # fmt: skip
     ):
         return q, k, v, rel
@@ -954,8 +1009,15 @@ def attention_prologue(
             verify,
             tokens,
             k_dynamic.shape[0] if dynamic and k_dynamic.ndim == 3 else 0,
+            *(
+                (kv_pool[0], kv_pool[1], kv_pool[2], kv_pool[0].stride(0), True)
+                if kv_pool is not None
+                else ()
+            ),
             num_warps=4,
             enable_fp_fusion=False,
+            WindowRows=verify_window_rows,
+            WINDOW_ROWS=verify_window_rows is not None,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return q, k, v, rel
