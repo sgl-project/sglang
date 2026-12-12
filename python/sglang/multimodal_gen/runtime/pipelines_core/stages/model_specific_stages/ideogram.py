@@ -3,13 +3,19 @@
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
+from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
     LATENT_SCALE,
     LATENT_SHIFT,
+    Ideogram46PipelineConfig,
 )
-from sglang.multimodal_gen.configs.sample.ideogram import IDEOGRAM4_PRESETS
+from sglang.multimodal_gen.configs.sample.ideogram import (
+    IDEOGRAM4_PRESETS,
+    IDEOGRAM46_PRESETS,
+)
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention import build_varlen_mask_meta
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
@@ -77,10 +83,12 @@ class Ideogram4TextEncodingFingerprint:
     ae_scale_factor: int
 
 
-def get_schedule_for_resolution(image_resolution, known_mean: float, std: float):
+def get_schedule_for_resolution(
+    image_resolution, known_mean: float, std: float, alpha: float = 0.5
+):
     num_pixels = image_resolution[0] * image_resolution[1]
     known_pixels = 512 * 512
-    mean = known_mean + 0.5 * math.log(num_pixels / known_pixels)
+    mean = known_mean + alpha * math.log(num_pixels / known_pixels)
     return LogitNormalSchedule(mean=mean, std=std)
 
 
@@ -123,10 +131,10 @@ class Ideogram4TextEncodingStage(TextEncodingStage):
     def __init__(self, text_encoder, tokenizer) -> None:
         super().__init__([text_encoder], [tokenizer])
 
-    def _tokenize(self, prompt: str, max_text_tokens: int):
+    def _tokenize(self, prompt: str, max_text_tokens: int, add_generation_prompt=True):
         messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
         text = self.tokenizers[0].apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=False
+            messages, add_generation_prompt=add_generation_prompt, tokenize=False
         )
         encoded = self.tokenizers[0](
             text, return_tensors="pt", add_special_tokens=False
@@ -139,13 +147,21 @@ class Ideogram4TextEncodingStage(TextEncodingStage):
             )
         return token_ids, num_text_tokens
 
-    def _build_inputs(self, prompts: list[str], height: int, width: int, server_args):
-        cfg = server_args.pipeline_config
-        tokenized = [self._tokenize(p, cfg.max_text_tokens) for p in prompts]
-        batch_size = len(prompts)
-        patch = cfg.patch_size * cfg.ae_scale_factor
+    def _validate_canvas(self, width, height):
         if height < 256 or height > 2048 or width < 256 or width > 2048:
             raise ValueError("height/width must be between 256 and 2048")
+
+    def _build_inputs(
+        self, prompts: list[str], height: int, width: int, server_args, *, images=()
+    ):
+        cfg = server_args.pipeline_config
+        tokenized = [
+            self._tokenize(p, cfg.max_text_tokens, add_generation_prompt=not images)
+            for p in prompts
+        ]
+        batch_size = len(prompts)
+        patch = cfg.patch_size * cfg.ae_scale_factor
+        self._validate_canvas(width, height)
         if height % patch != 0 or width % patch != 0:
             raise ValueError(
                 f"height/width must be divisible by patch_size*ae_scale_factor={patch}"
@@ -196,6 +212,9 @@ class Ideogram4TextEncodingStage(TextEncodingStage):
             "max_text_tokens": max_text_tokens,
         }
 
+    def _prepare_inputs(self, prompts, batch, server_args):
+        return self._build_inputs(prompts, batch.height, batch.width, server_args)
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         prompts = batch.prompt if isinstance(batch.prompt, list) else [batch.prompt]
@@ -206,14 +225,15 @@ class Ideogram4TextEncodingStage(TextEncodingStage):
                 for prompt in prompts
                 for _ in range(batch.num_outputs_per_prompt)
             ]
-        inputs = self._build_inputs(prompts, batch.height, batch.width, server_args)
+        inputs = self._prepare_inputs(prompts, batch, server_args)
+        text_length = inputs.get("encoder_length", inputs["indicator"].shape[1])
         with self.use_declared_component(
             component_name="text_encoder", module=self.text_encoders[0]
         ) as text_encoder:
             llm_features = text_encoder.encode_ideogram_features(
-                inputs["token_ids"],
-                inputs["text_position_ids"],
-                inputs["indicator"],
+                inputs["token_ids"][:, :text_length],
+                inputs["text_position_ids"][:, :text_length],
+                inputs["indicator"][:, :text_length],
                 LLM_TOKEN_INDICATOR,
             )
         batch.prompt_embeds = [llm_features]
@@ -263,6 +283,107 @@ class Ideogram4TextEncodingStage(TextEncodingStage):
             patch_size=int(cfg.patch_size),
             ae_scale_factor=int(cfg.ae_scale_factor),
         )
+
+
+class Ideogram46TextEncodingStage(Ideogram4TextEncodingStage):
+    _validate_canvas = staticmethod(Ideogram46PipelineConfig.validate_canvas)
+
+    def __init__(self, text_encoder, tokenizer, vae):
+        super().__init__(text_encoder, tokenizer)
+        self.vae = vae
+
+    def component_uses(self, server_args, stage_name=None):
+        return [
+            ComponentUse(
+                self._component_stage_name(stage_name),
+                "vae",
+                start_at_stage_entry=False,
+                target_dtype=PRECISION_TO_TYPE[
+                    server_args.pipeline_config.vae_precision
+                ],
+            ),
+            *super().component_uses(server_args, stage_name),
+        ]
+
+    def build_dedup_fingerprint(self, batch, server_args):
+        if batch.condition_image is not None:
+            return id(batch)
+        return super().build_dedup_fingerprint(batch, server_args)
+
+    def _prepare_inputs(self, prompts, batch, server_args):
+        images = batch.condition_image or []
+        if not isinstance(images, list):
+            images = [images]
+        inputs = self._build_inputs(
+            prompts, batch.height, batch.width, server_args, images=images
+        )
+        text_len = inputs["encoder_length"] = inputs["max_text_tokens"]
+        if not images:
+            self.finish_unused_declared_component(component_name="vae", module=self.vae)
+            return inputs
+
+        cfg = server_args.pipeline_config
+        sizes = [cfg.reference_size(img) for img in images]
+        for width, height in sizes:
+            cfg.validate_canvas(width, height)
+        count = sum((width // 32) * (height // 32) for width, height in sizes)
+        if count > 20480:
+            raise ValueError(
+                f"Ideogram 4.6 accepts up to 20480 reference tokens, got {count}"
+            )
+        device = get_local_torch_device()
+        dtype = PRECISION_TO_TYPE[cfg.vae_precision]
+
+        def latent_stat(values):
+            return torch.tensor(values, device=device).view(2, 2, 32).permute(2, 0, 1)
+
+        shift, scale = latent_stat(LATENT_SHIFT), latent_stat(LATENT_SCALE)
+        ref_tokens, ref_positions = [], []
+        offset = 0
+        with self.use_declared_component(component_name="vae", module=self.vae) as vae:
+            for image, (width, height) in zip(images, sizes):
+                image = image.convert("RGB").resize(
+                    (width, height), Image.Resampling.BICUBIC
+                )
+                pixels = torch.from_numpy(np.array(image)).to(
+                    device=device, dtype=torch.float32
+                )
+                pixels = (pixels.permute(2, 0, 1)[None] / 127.5 - 1).to(dtype)
+                mean = vae.encode(pixels).mode().float()
+                gh, gw = height // 32, width // 32
+                mean = mean.view(1, 32, 2 * gh, 2, 2 * gw, 2)
+                norm = (mean - shift[:, None, :, None, :]) / scale[:, None, :, None, :]
+                tokens = norm.reshape(32, gh, 4, gw, 4).permute(1, 3, 2, 4, 0)
+                ref_tokens.append(tokens.reshape(gh * gw, 512))
+                h, w = torch.meshgrid(
+                    torch.arange(gh, device=device),
+                    torch.arange(gw, device=device),
+                    indexing="ij",
+                )
+                ref_positions.append(
+                    torch.stack((torch.zeros_like(h), h, w), dim=-1).reshape(-1, 3)
+                    + offset
+                )
+                offset += max(gh, gw) + 1
+
+        # Each output of this request shares the ordered references. Different
+        # prompts may still have different absolute positions before the references.
+        batch_size = len(prompts)
+        text_counts = (inputs["indicator"] == LLM_TOKEN_INDICATOR).sum(dim=1)
+        positions = torch.cat(ref_positions)[None] + text_counts[:, None, None]
+        for key, inserted in (
+            ("position_ids", positions),
+            ("indicator", inputs["indicator"].new_full((batch_size, count), 5)),
+            ("segment_ids", inputs["segment_ids"].new_ones((batch_size, count))),
+        ):
+            src = inputs[key]
+            inputs[key] = torch.cat(
+                (src[:, :text_len], inserted, src[:, text_len:]), dim=1
+            )
+        ref = torch.cat(ref_tokens).unsqueeze(0).expand(batch_size, -1, -1)
+        inputs["ref_latents"] = ref
+        inputs["max_text_tokens"] += count
+        return inputs
 
 
 class Ideogram4DenoisingStage(DenoisingStage):
@@ -354,11 +475,14 @@ class Ideogram4DenoisingStage(DenoisingStage):
         self, batch: Req, server_args: ServerArgs
     ) -> DenoisingContext:
         preset = getattr(batch, "preset", "V4_DEFAULT_20")
-        if preset not in IDEOGRAM4_PRESETS:
+        presets = (
+            IDEOGRAM46_PRESETS if preset in IDEOGRAM46_PRESETS else IDEOGRAM4_PRESETS
+        )
+        if preset not in presets:
             raise ValueError(
                 f"Unknown Ideogram 4 preset {preset!r}; expected one of {sorted(IDEOGRAM4_PRESETS)}"
             )
-        preset_cfg = IDEOGRAM4_PRESETS[preset]
+        preset_cfg = presets[preset]
         num_steps = int(preset_cfg["num_steps"])
         device = get_local_torch_device()
 
@@ -396,6 +520,7 @@ class Ideogram4DenoisingStage(DenoisingStage):
             (batch.height, batch.width),
             known_mean=float(preset_cfg["mu"]),
             std=float(preset_cfg["std"]),
+            alpha=float(preset_cfg.get("alpha", 0.5)),
         )
         step_intervals = make_step_intervals(num_steps).to(device)
         guidance_schedule = torch.as_tensor(
@@ -433,12 +558,16 @@ class Ideogram4DenoisingStage(DenoisingStage):
         neg_indicator = data["indicator"][:, max_text_tokens:]
         attn_mask = data["segment_ids"] > 0
         neg_attn_mask = neg_segment_ids > 0
-        neg_llm_features = torch.zeros(
-            batch_size,
-            num_image_tokens,
-            llm_features.shape[-1],
-            dtype=llm_features.dtype,
-            device=z.device,
+        neg_llm_features = (
+            None
+            if self.unconditional_transformer is None or skip_unconditional
+            else torch.zeros(
+                batch_size,
+                num_image_tokens,
+                llm_features.shape[-1],
+                dtype=llm_features.dtype,
+                device=z.device,
+            )
         )
         ctx.latents = z
         ctx.extra.update(
@@ -494,6 +623,11 @@ class Ideogram4DenoisingStage(DenoisingStage):
                     step.current_model,
                     dict(
                         llm_features=llm_features,
+                        **(
+                            {"ref_latents": data["ref_latents"]}
+                            if "ref_latents" in data
+                            else {}
+                        ),
                         x=pos_z,
                         t=t,
                         position_ids=data["position_ids"],
@@ -538,6 +672,23 @@ class Ideogram4DenoisingStage(DenoisingStage):
                     guidance_schedule[i] * pos_v + (1.0 - guidance_schedule[i]) * neg_v
                 )
             ctx.latents = z + velocity * schedule_deltas[i]
+
+
+class Ideogram46DenoisingStage(Ideogram4DenoisingStage):
+    def _run_ideogram_transformer(
+        self, current_model, call_kwargs, llm_cond_cache, branch
+    ):
+        features = call_kwargs.pop("llm_features")
+        references = call_kwargs.pop("ref_latents", None)
+        if branch not in llm_cond_cache:
+            llm_cond_cache[branch] = current_model.project_conditioning(
+                features, call_kwargs["indicator"], references
+            )
+        call_kwargs["llm_cond"] = llm_cond_cache[branch]
+        runner = self._maybe_get_bcg_runner(current_model)
+        if runner is not None:
+            return self._bcg_run(runner, call_kwargs, current_model)
+        return current_model(**call_kwargs)
 
 
 class Ideogram4DecodingStage(PipelineStage):
@@ -593,13 +744,82 @@ class Ideogram4DecodingStage(PipelineStage):
             z = z.to(vae_dtype)
             decoded = vae.decode(z)
             frames = _ensure_tensor_decode_output(decoded)
-        frames = (frames / 2 + 0.5).clamp(0, 1)
         return OutputBatch(
-            output=frames,
+            output=self._normalize_pixels(frames),
             trajectory_timesteps=batch.trajectory_timesteps,
             trajectory_latents=batch.trajectory_latents,
             rollout_trajectory_data=batch.rollout_trajectory_data,
             trajectory_decoded=None,
             metrics=batch.metrics,
             noise_pred=None,
+        )
+
+    @staticmethod
+    def _normalize_pixels(frames):
+        return (frames / 2 + 0.5).clamp(0, 1)
+
+
+class Ideogram46DecodingStage(Ideogram4DecodingStage):
+    @staticmethod
+    def _normalize_pixels(frames):
+        # The released decoder converts to FP32 before rounding to 8-bit RGB.
+        return ((frames.float().clamp(-1, 1) + 1) * 127.5).round() / 255
+
+    def forward(self, batch, server_args):
+        result = super().forward(batch, server_args)
+        references = batch.condition_image
+        if not references:
+            return result
+        reference = references[0] if isinstance(references, list) else references
+        explicit = set(batch.extra.get("explicit_fields", ()))
+        match_input_size = not explicit.intersection(("width", "height"))
+        snapback = getattr(batch, "snapback", True)
+        if not match_input_size and (
+            not snapback or reference.size != (batch.width, batch.height)
+        ):
+            return result
+
+        frames = []
+        for frame in result.output:
+            pixels = (
+                (frame.float().permute(1, 2, 0).cpu().numpy() * 255)
+                .round()
+                .astype(np.uint8)
+            )
+            image = Image.fromarray(pixels)
+            if match_input_size and reference.size != image.size:
+                image = image.resize(reference.size, Image.Resampling.BICUBIC)
+            if snapback and image.size == reference.size:
+                image = self._snapback(image, reference)
+            frames.append(
+                torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255
+            )
+        result.output = torch.stack(frames)
+        return result
+
+    @staticmethod
+    def _snapback(image, reference):
+        import cv2
+
+        out = np.array(image, dtype=np.float32)
+        ref = np.array(reference.convert("RGB"), dtype=np.float32)
+        diff = cv2.GaussianBlur(np.abs(out - ref).mean(-1), (0, 0), 8.0)
+        changed = (diff >= 15.0).astype(np.uint8)
+        dist = cv2.distanceTransform(1 - changed, cv2.DIST_L2, 5)
+        alpha = np.clip(1 - dist / 60.0, 0, 1)
+        alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
+        if changed.any():
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+            ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+            if ring.sum() > 50:
+                lab = cv2.cvtColor(out / 255, cv2.COLOR_RGB2LAB)
+                ref_lab = cv2.cvtColor(ref / 255, cv2.COLOR_RGB2LAB)
+                for channel in range(3):
+                    lab[..., channel] += (
+                        ref_lab[..., channel][ring].mean()
+                        - lab[..., channel][ring].mean()
+                    )
+                out = (cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).clip(0, 1) * 255).round()
+        return Image.fromarray(
+            (ref * (1 - alpha) + out * alpha).clip(0, 255).astype(np.uint8)
         )

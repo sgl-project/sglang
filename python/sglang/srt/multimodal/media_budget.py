@@ -1,0 +1,167 @@
+"""Account for media bytes while request workers materialize their inputs."""
+
+import asyncio
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from threading import Lock
+from typing import Any
+
+# same encoded ingress allowance as sglang-mm's MAX_REQUEST_BYTES
+MAX_REQUEST_BYTES = 1280 << 20
+
+
+# Limit the materialized PCM or RGB output of a decode independently of ingress.
+MAX_DECODED_BYTES = 1280 << 20
+
+
+class MediaBudgetExceeded(ValueError):
+    pass
+
+
+def check_decoded_bytes(size: int):
+    if size > MAX_DECODED_BYTES:
+        raise MediaBudgetExceeded("Decoded media exceeds the byte budget")
+
+
+class ByteBudget:
+    def __init__(self, limit: int):
+        self.remaining = limit
+        self.lock = Lock()
+
+    def charge(self, size: int):
+        with self.lock:
+            if size > self.remaining:
+                raise MediaBudgetExceeded("Media exceeds the request byte budget")
+            self.remaining -= size
+
+
+_active: ContextVar[ByteBudget | None] = ContextVar("media_byte_budget", default=None)
+
+
+@contextmanager
+def media_budget(limit: int = MAX_REQUEST_BYTES):
+    budget = ByteBudget(limit)
+    token = _active.set(budget)
+    try:
+        yield budget
+    finally:
+        _active.reset(token)
+
+
+def charge_media_bytes(size: int):
+    budget = _active.get()
+    if budget is not None:
+        budget.charge(size)
+
+
+# A snapshot has already paid for this exact immutable buffer. Other sources
+# decoded by the same worker still consume the active request's allowance.
+_admitted = ContextVar("admitted_media_buffer", default=None)
+
+
+@contextmanager
+def decoding_admitted_media(data):
+    token = _admitted.set(data)
+    try:
+        yield
+    finally:
+        _admitted.reset(token)
+
+
+def charge_media_buffer(data: bytes):
+    if data is not _admitted.get():
+        charge_media_bytes(len(data))
+
+
+def charge_base64(encoded: str | bytes | bytearray):
+    pad = "=" if isinstance(encoded, str) else b"="
+    padding = 2 if encoded.endswith(pad * 2) else int(encoded.endswith(pad))
+    charge_media_bytes(max(0, ((len(encoded) + 3) // 4) * 3 - padding))
+
+
+class MediaThreadPool(ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(copy_context().run, fn, *args, **kwargs)
+
+
+def _failed(future: Future) -> bool:
+    return future.done() and not future.cancelled() and future.exception() is not None
+
+
+async def wait_for_all(futures: Sequence[Future]) -> None:
+    """Wait for worker futures, resuming the caller once.
+
+    Returns when every future is done, or as soon as one fails, so a failed
+    input is reported without waiting for slower ones. On Python 3.12, awaiting
+    each ``asyncio.wrap_future`` in turn costs two event-loop turns per future
+    even when it has already finished. Read results with ``worker_result``.
+    Cancelling the wait cancels futures that have not started.
+    """
+    # Snapshot before the failure check: a future that fails in between is in
+    # ``pending`` and wakes the caller through its callback.
+    pending = [future for future in futures if not future.done()]
+    if not pending or any(_failed(future) for future in futures):
+        return
+    loop = asyncio.get_running_loop()
+    all_done = loop.create_future()
+    remaining = len(pending)
+    woken = False
+    lock = Lock()
+
+    def resolve():
+        if not all_done.done():
+            all_done.set_result(None)
+
+    def on_done(future):
+        nonlocal remaining, woken
+        with lock:
+            remaining -= 1
+            if woken or (remaining and not _failed(future)):
+                return
+            woken = True
+            loop.call_soon_threadsafe(resolve)
+
+    for future in pending:
+        future.add_done_callback(on_done)
+    try:
+        await all_done
+    except asyncio.CancelledError:
+        # Disarm the callbacks before the caller's loop can close; a worker
+        # still running finishes later.
+        with lock:
+            woken = True
+        for future in pending:
+            future.cancel()
+        raise
+
+
+async def worker_result(future: Future, group: Sequence[Future] = ()) -> Any:
+    """A worker future's result, suspending only while it still runs.
+
+    After ``wait_for_all`` that happens only when another input failed first.
+    Cancelling the read cancels the futures in ``group`` that have not started.
+    """
+    if future.done():
+        return future.result()
+    try:
+        return await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        for sibling in group:
+            sibling.cancel()
+        raise
+
+
+def clear_inherited_media_budget():
+    _active.set(None)
+    _admitted.set(None)
+
+
+@contextmanager
+def ensure_media_budget():
+    if _active.get() is not None:
+        yield
+    else:
+        with media_budget():
+            yield

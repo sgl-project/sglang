@@ -81,7 +81,10 @@ def _decode_b64_image(payload: dict[str, Any]) -> Image.Image:
         raise ValueError("image payload requires b64_json")
     if isinstance(data, str) and "," in data and data.startswith("data:"):
         data = data.split(",", 1)[1]
-    return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+    except (OSError, TypeError, SyntaxError) as exc:
+        raise ValueError(f"invalid base64 image payload: {exc}") from exc
 
 
 def _decode_tensor_payload(payload: dict[str, Any]) -> Any:
@@ -312,6 +315,7 @@ def _resolve_action_sampling_params_cls_cached(
     backend: str | None,
     model_id: str | None,
     pipeline_class_name: str | None,
+    revision: str | None = None,
 ) -> type[SamplingParams] | type[ActionSamplingParams]:
     if pipeline_class_name:
         from sglang.multimodal_gen.registry import get_pipeline_config_classes
@@ -328,6 +332,7 @@ def _resolve_action_sampling_params_cls_cached(
         model_path,
         backend=backend,
         model_id=model_id,
+        revision=revision,
     )
     sampling_params_cls = model_info.sampling_param_cls
     if not issubclass(sampling_params_cls, (SamplingParams, ActionSamplingParams)):
@@ -346,6 +351,7 @@ def _resolve_action_sampling_params_cls(
         getattr(server_args, "backend", None),
         getattr(server_args, "model_id", None),
         getattr(server_args, "pipeline_class_name", None),
+        getattr(server_args, "revision", None),
     )
 
 
@@ -429,6 +435,7 @@ def _build_action_model_sampling_params(
         ),
         "output_format": output_format,
         "return_timing": _runtime_bool(runtime.get("return_timing"), True),
+        "allow_dynamic_batching": runtime.get("allow_dynamic_batching"),
         "enable_prefix_cache": _runtime_bool(prefix_cache, True),
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
     }

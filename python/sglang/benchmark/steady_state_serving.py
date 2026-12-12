@@ -7,7 +7,7 @@ Usage example::
         --backend sglang --dataset-name random --num-prompts 1000
 
 All arguments other than the two steady-state options are forwarded unchanged to
-``sglang.benchmark.serving``.  The regular serving module is not modified and its
+``sglang.benchmark.server_traffic``.  The regular serving module is not modified and its
 normal full-run result remains intact.
 """
 
@@ -21,7 +21,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
-from sglang.benchmark import serving
+from sglang.benchmark import server_traffic
 from sglang.benchmark.steady_state import (
     SteadyStateMetrics,
     calculate_steady_state_metrics,
@@ -79,7 +79,7 @@ def _run_with_capture(
     run_serving_benchmark: Callable[[argparse.Namespace], Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], SteadyStateMetrics]:
     captured: Dict[str, Any] = {}
-    original_calculate_metrics = serving.calculate_metrics
+    original_calculate_metrics = server_traffic.calculate_metrics
     calculate_signature = inspect.signature(original_calculate_metrics)
 
     def capture_calculate_metrics(*call_args, **call_kwargs):
@@ -92,11 +92,11 @@ def _run_with_capture(
         captured["tokenizer"] = bound.arguments["tokenizer"]
         return original_calculate_metrics(*call_args, **call_kwargs)
 
-    serving.calculate_metrics = capture_calculate_metrics
+    server_traffic.calculate_metrics = capture_calculate_metrics
     try:
         benchmark_result = run_serving_benchmark(args)
     finally:
-        serving.calculate_metrics = original_calculate_metrics
+        server_traffic.calculate_metrics = original_calculate_metrics
 
     if "outputs" not in captured:
         raise RuntimeError(
@@ -126,14 +126,14 @@ def run_steady_state_benchmark(
         args=args,
         concurrency_ratio=concurrency_ratio,
         output_file=output_file,
-        run_serving_benchmark=serving.run_benchmark,
+        run_serving_benchmark=server_traffic.run_benchmark,
     )
 
 
 def _custom_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Add isolated steady-state metrics to a serving benchmark run.",
-        epilog="All other options are forwarded to sglang.benchmark.serving.",
+        epilog="All other options are forwarded to sglang.benchmark.server_traffic.",
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -163,7 +163,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> None:
     if not 0 < custom_args.steady_state_concurrency_ratio <= 1:
         custom_parser.error("--steady-state-concurrency-ratio must be in (0, 1]")
 
-    original_run_benchmark = serving.run_benchmark
+    original_run_benchmark = server_traffic.run_benchmark
     original_argv = sys.argv
 
     def run_and_report(args: argparse.Namespace):
@@ -175,13 +175,13 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> None:
         )
         return result
 
-    serving.run_benchmark = run_and_report
+    server_traffic.run_benchmark = run_and_report
     sys.argv = [original_argv[0], *serving_argv]
     try:
-        serving.cli_main()
+        server_traffic.cli_main()
     finally:
         sys.argv = original_argv
-        serving.run_benchmark = original_run_benchmark
+        server_traffic.run_benchmark = original_run_benchmark
 
 
 if __name__ == "__main__":

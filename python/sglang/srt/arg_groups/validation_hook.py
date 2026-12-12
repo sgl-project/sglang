@@ -16,9 +16,15 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.choices import (
     BUILT_IN_SAMPLING_BACKENDS,
     REMOVED_CHOICES,
+    WATERMARK_ALGORITHM_CHOICES,
     removed_choice_message,
 )
-from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    ep_offset_joiner_of,
+    model_config_of,
+    resolved_view,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import (
     _hisparse_validation,
     declare_resolution,
@@ -36,10 +42,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     num_dp_ranks_of,
 )
-from sglang.srt.sampling.watermarking.config import (
-    MAX_WATERMARK_CONTEXT_WINDOW,
-    parse_watermark_key,
-)
+from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
 from sglang.srt.utils.runai_utils import is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,13 @@ def check_watermark_server_args(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.watermark_config is not None and not cfg.enable_watermark:
         raise ValueError("--watermark-config requires --enable-watermark")
+    # Checked even with watermarking off: every request resolves its watermark
+    # policy through the configured algorithm.
+    if cfg.watermark_algorithm not in WATERMARK_ALGORITHM_CHOICES:
+        raise ValueError(
+            f"unknown --watermark-algorithm {cfg.watermark_algorithm!r}; "
+            f"choose from {WATERMARK_ALGORITHM_CHOICES}"
+        )
 
     if not cfg.enable_watermark:
         return
@@ -56,34 +66,6 @@ def check_watermark_server_args(server_args: Any) -> None:
     if cfg.device != "cuda":
         raise ValueError(
             f"--enable-watermark requires --device cuda, got {cfg.device!r}"
-        )
-    if cfg.watermark_key is not None:
-        parse_watermark_key(cfg.watermark_key)
-    if cfg.watermark_key_b is not None:
-        parse_watermark_key(cfg.watermark_key_b)
-    if (
-        isinstance(cfg.watermark_context_window, bool)
-        or not isinstance(cfg.watermark_context_window, int)
-        or not 1 <= cfg.watermark_context_window <= MAX_WATERMARK_CONTEXT_WINDOW
-    ):
-        raise ValueError("watermark context_window must be an integer from 1 to 64")
-    if cfg.watermark_key_b is not None and cfg.watermark_key is None:
-        raise ValueError("watermark key_b requires a server key")
-    if not 0 < cfg.watermark_mixing_probability < 1:
-        raise ValueError(
-            "watermark mixing_probability must be strictly between 0 and 1"
-        )
-    if cfg.watermark_key_b is None and cfg.watermark_mixing_probability != 0.5:
-        raise ValueError("watermark mixing_probability requires key_b")
-    if not 0 < cfg.watermark_max_probability <= 1:
-        raise ValueError(
-            "watermark max_probability must be greater than 0 and at most 1"
-        )
-    if (
-        cfg.watermark_default_enabled or cfg.watermark_enforce_all
-    ) and cfg.watermark_key is None:
-        raise ValueError(
-            "watermark default_enabled and enforce_all require a server key"
         )
     if cfg.enable_custom_logit_processor:
         raise ValueError(
@@ -111,13 +93,28 @@ def check_watermark_server_args(server_args: Any) -> None:
             "--enable-watermark is not supported with pipeline-parallel "
             "speculative decoding"
         )
-    if cfg.speculative_use_rejection_sampling:
-        raise ValueError(
-            "--enable-watermark is incompatible with "
-            "--speculative-use-rejection-sampling"
-        )
     if envs.SGLANG_RUST_SERVER.get():
         raise ValueError("--enable-watermark is not supported with SGLANG_RUST_SERVER")
+    # Another algorithm's fields, set directly as server arguments; the config
+    # loader refuses them in the file.
+    allowed = ALGORITHM_CONFIG_FIELDS[cfg.watermark_algorithm]
+    others = sorted(
+        f"watermark_{name}"
+        for name in set().union(*ALGORITHM_CONFIG_FIELDS.values()) - allowed
+    )
+    fields = {field.name: field for field in record_fields(type(server_args))}
+    unread = [
+        name for name in others if getattr(cfg, name) != _field_default(fields[name])
+    ]
+    if unread:
+        raise ValueError(
+            f"server arguments {unread} are not supported with "
+            f"--watermark-algorithm {cfg.watermark_algorithm}"
+        )
+    # lazy: the algorithm's adapter imports torch and its kernels.
+    from sglang.srt.sampling.watermarking.runtime import check_watermark_algorithm_args
+
+    check_watermark_algorithm_args(cfg)
 
 
 # Server arguments Rust-server mode (SGLANG_RUST_SERVER=1) does not honor, or
@@ -131,14 +128,16 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
-    "allowed_media_domains",
-    # The Rust media fetcher caps a download at this field's default, 64 MiB.
-    "media_url_max_file_size_mb",
+    "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
@@ -148,11 +147,14 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Python's changes the pad values of the items it serves. A model package
     # whose Rust server caches honors it (`rust_server_unsupported_args`).
     "mm_preprocess_cache_size_mb",
-    # The Rust server has no encoder dispatch.
+    # The Rust server has no encoder dispatch; an external router can supply
+    # one (SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF).
     "language_only",
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
+    # The Rust server does not serve the /checkpoint routes.
+    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
@@ -166,18 +168,23 @@ def rust_server_unsupported_args(
     except those a model package's Rust server ``honored`` itself.
 
     An argument counts as set when it differs from its default; where the
-    default is off (``None``, ``False`` or empty), any falsy value is off too.
+    default is off (``None``, ``False`` or empty), a falsy value is normally off too.
     """
     cfg = resolving_view(server_args)
     defaults = {
         field.name: _field_default(field) for field in record_fields(type(server_args))
     }
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        honored = (*honored, "language_only")
     offending = []
     for name in RUST_SERVER_UNSUPPORTED_ARGS:
         if name in honored:
             continue
         value, default = getattr(cfg, name), defaults[name]
-        if default is None or default is False or default == []:
+        if name == "allowed_local_media_paths":
+            # An explicit empty allowlist denies every local media file.
+            is_set = value is not None
+        elif default is None or default is False or default == []:
             is_set = bool(value)
         else:
             is_set = value != default
@@ -201,9 +208,31 @@ def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueErr
     )
 
 
+def _validate_external_encoder_handoff(cfg: Any) -> None:
+    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
+            "SGLANG_RUST_SERVER=1."
+        )
+    if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+        raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
+    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+        raise ValueError(
+            "External encoder handoff requires --encoder-transfer-backend "
+            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+        )
+    if cfg.enable_adaptive_dispatch_to_encoder:
+        raise ValueError(
+            "--enable-adaptive-dispatch-to-encoder is incompatible with external "
+            "encoder handoff."
+        )
+
+
 def validate_rust_server_unsupported_args(server_args: Any) -> None:
     """Refuse, in Rust-server mode, every argument the Rust server would ignore
     (``rust_server_unsupported_args``)."""
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        _validate_external_encoder_handoff(resolving_view(server_args))
     if not envs.SGLANG_RUST_SERVER.get():
         return
     offending = rust_server_unsupported_args(server_args)
@@ -223,6 +252,62 @@ def validate_response_store(server_args: Any) -> None:
 
 def validate_uocr_document_config(server_args: Any) -> None:
     UocrDocumentConfig.from_args(resolving_view(server_args))
+
+
+def validate_training_free_loop(server_args: Any) -> None:
+    """--training-free-loop: a valid config, for a model whose decoder stack
+    can loop, in a configuration the loop supports."""
+    from sglang.srt.layers.utils.looped_layers import loopable_call_contract
+    from sglang.srt.layers.utils.training_free_loop import (
+        check_loop_placement,
+        parse_loop_config,
+        unsupported_with,
+    )
+
+    cfg = resolving_view(server_args)
+    config = parse_loop_config(cfg.training_free_loop)
+    if config is None:
+        return
+    model_config = model_config_of(server_args)
+    loopable_call_contract(model_config.hf_config.architectures or [])
+    check_loop_placement(
+        config,
+        num_hidden_layers=model_config.num_hidden_layers,
+        pp_size=cfg.pp_size,
+    )
+    chunk = cfg.chunked_prefill_size
+    unsupported = unsupported_with(
+        config,
+        enabled=(
+            ("speculative decoding", cfg.speculative_algorithm is not None),
+            ("--enable-return-aux-hidden-states", cfg.enable_return_aux_hidden_states),
+            ("DP attention", attn_dp_enabled_of(cfg)),
+            ("PD disaggregation", cfg.disaggregation_mode != "null"),
+            ("--enable-two-batch-overlap", cfg.enable_two_batch_overlap),
+            ("--cpu-offload-gb", cfg.cpu_offload_gb > 0),
+            ("--offload-group-size", cfg.offload_group_size > 0),
+            (
+                "--enable-mixed-chunk",
+                cfg.enable_mixed_chunk and chunk is not None and chunk > 0,
+            ),
+            ("--enable-eplb", cfg.enable_eplb),
+            (
+                "--expert-distribution-recorder-mode",
+                cfg.expert_distribution_recorder_mode is not None,
+            ),
+            ("--enable-torch-compile", cfg.enable_torch_compile),
+            # Only the SGLang implementations build their stack with make_layers.
+            (
+                f"--model-impl {cfg.model_impl}",
+                cfg.model_impl not in ("auto", "sglang"),
+            ),
+        ),
+        layernorm_sp=cfg.enable_layernorm_sp,
+    )
+    if unsupported:
+        raise ValueError(
+            "--training-free-loop is not supported with " + ", ".join(unsupported)
+        )
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
@@ -296,8 +381,8 @@ def check_server_args(server_args: Any):
 
     cfg = resolving_view(server_args)
 
-    # Check parallel size constraints
-    if cfg.ep_join_mode != "scale":
+    # Check parallel size constraints (offset joiners run per-cohort tp_size).
+    if not ep_offset_joiner_of(cfg):
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
             "tp_size must be divisible by number of nodes"
         )
@@ -342,6 +427,16 @@ def check_server_args(server_args: Any):
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
 
+    if cfg.checkpoint_prepare_on_startup:
+        assert cfg.enable_memory_saver, (
+            "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+        )
+        # /checkpoint/prepare and /checkpoint/restore are ADMIN_FORCE.
+        assert cfg.admin_api_key, (
+            "--checkpoint-prepare-on-startup requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY)"
+        )
+
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
         "(--attn-dp-size) across nodes"
@@ -361,6 +456,11 @@ def check_server_args(server_args: Any):
             "--port listener, so the other replicas' listeners advertise "
             "registries that never become ready. Launch one prefill server per "
             "replica, or unset SGLANG_RUST_SERVER."
+        )
+
+    if cfg.disable_multimodal and cfg.enable_multimodal:
+        raise ValueError(
+            "--disable-multimodal cannot be combined with --enable-multimodal"
         )
 
     assert cfg.base_gpu_id >= 0, "base_gpu_id must be non-negative"
@@ -415,12 +515,21 @@ def check_server_args(server_args: Any):
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
     # Check scheduling policy
+    # A PP stage whose transfer poll lags releases requests later, so its gamma diverges.
+    assert not (
+        cfg.enable_uniboost_gamma_ada
+        and cfg.pp_size > 1
+        and cfg.disaggregation_mode == "prefill"
+    ), (
+        "--enable-uniboost-gamma-ada is not supported with --pp-size > 1 on a PD prefill server"
+    )
     if cfg.enable_priority_scheduling:
         assert cfg.schedule_policy in [
             "fcfs",
             "lof",
+            "lpm",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
@@ -935,6 +1044,11 @@ def validate_removed_options(server_args: Any):
     The CLI rejects a removed value while parsing; this covers the Python API.
     """
     cfg = resolving_view(server_args)
+    if cfg.num_continuous_decode_steps is not None:
+        logger.warning("num_continuous_decode_steps is deprecated and has no effect.")
+        declare_resolution(
+            server_args, "validate_removed_options", num_continuous_decode_steps=None
+        )
     for field in REMOVED_CHOICES:
         message = removed_choice_message(field, getattr(cfg, field))
         if message is not None:
