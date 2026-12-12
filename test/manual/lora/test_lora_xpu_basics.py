@@ -114,6 +114,7 @@ def create_attention_lora_adapter(
     seed: int = 0,
     lora_b_std: float = SINGLE_LORA_B_STD,
     rank: int = SYNTH_LORA_RANK,
+    target_modules: List[str] = SYNTH_TARGET_MODULES,
 ):
     """
     Create a randomly-initialized (untrained) LoRA adapter on the attention
@@ -136,7 +137,7 @@ def create_attention_lora_adapter(
         LoraConfig(
             r=rank,
             lora_alpha=2 * rank,
-            target_modules=SYNTH_TARGET_MODULES,
+            target_modules=target_modules,
             lora_dropout=0,
             bias="none",
             task_type="CAUSAL_LM",
@@ -146,11 +147,14 @@ def create_attention_lora_adapter(
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, param in peft_model.named_parameters():
-            if "lora_A" in name:
+            if "lora_embedding_A" in name:
+                # (r, vocab) is a row lookup, not a projection over vocab.
+                param.normal_(mean=0.0, std=1.0 / rank**0.5, generator=generator)
+            elif "lora_A" in name:
                 param.normal_(
                     mean=0.0, std=1.0 / param.shape[1] ** 0.5, generator=generator
                 )
-            elif "lora_B" in name:
+            elif "lora_B" in name or "lora_embedding_B" in name:
                 param.normal_(mean=0.0, std=lora_b_std, generator=generator)
 
     peft_model.save_pretrained(output_dir)
@@ -161,8 +165,8 @@ def create_attention_lora_adapter(
     keys = safe_open(
         os.path.join(output_dir, "adapter_model.safetensors"), framework="pt"
     ).keys()
-    assert any(t in k for k in keys for t in SYNTH_TARGET_MODULES), (
-        f"Expected {SYNTH_TARGET_MODULES} LoRA weights in adapter, got: {sorted(keys)}"
+    assert any(t in k for k in keys for t in target_modules), (
+        f"Expected {target_modules} LoRA weights in adapter, got: {sorted(keys)}"
     )
 
     del peft_model, model
@@ -186,9 +190,10 @@ def synth_adapter_path(
     identity: str,
     base_model: str = SYNTH_BASE_MODEL,
     lora_b_std: float = MULTI_LORA_B_STD,
+    target_modules: List[str] = SYNTH_TARGET_MODULES,
 ) -> str:
     """Shared adapter for ``identity``, built on first use and cached."""
-    key = (identity, base_model, lora_b_std)
+    key = (identity, base_model, lora_b_std, tuple(target_modules))
     if key not in _adapter_dirs:
         path = lora_temp_dir(f"sglang_test_lora_{identity}_{lora_b_std}_")
         create_attention_lora_adapter(
@@ -197,6 +202,7 @@ def synth_adapter_path(
             seed=ADAPTER_SEEDS[identity],
             lora_b_std=lora_b_std,
             rank=ADAPTER_RANKS.get(identity, SYNTH_LORA_RANK),
+            target_modules=target_modules,
         )
         _adapter_dirs[key] = path
     return _adapter_dirs[key]
@@ -270,6 +276,7 @@ def lora_runner(
     backend: str = "triton",
     disable_radix: bool = True,
     model_type: str = "generation",
+    target_modules: List[str] = SYNTH_TARGET_MODULES,
     **extra,
 ) -> SRTRunner:
     """SRTRunner with the kwargs shared by every case here. Graph capture is off
@@ -281,7 +288,7 @@ def lora_runner(
         torch_dtype=torch.float16,
         model_type=model_type,
         lora_backend=backend,
-        lora_target_modules=SYNTH_TARGET_MODULES,
+        lora_target_modules=target_modules,
         disable_cuda_graph=True,
         disable_radix_cache=disable_radix,
         mem_fraction_static=MEM_FRACTION_STATIC,
@@ -337,18 +344,24 @@ def isolated_reference(slots):
 # ==============================================================================
 
 
-class TestLoRAAccuracy(CustomTestCase):
+class _HFAccuracyTestCase(CustomTestCase):
     """
-    A basic attention LoRA must match HF+PEFT on every dense backend. The HF
-    reference is backend-independent, so it is computed once. This is the only
-    *absolute* numerical check in the file; everything else asserts relative
+    Matches an adapter on ``target_modules`` against HF+PEFT. The HF reference is
+    backend-independent, so it is computed once per class. These are the only
+    *absolute* numerical checks in the file; everything else asserts relative
     properties (routing, round-trip, determinism).
     """
+
+    target_modules = SYNTH_TARGET_MODULES
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.lora_path = synth_adapter_path(ADAPTER_A, lora_b_std=SINGLE_LORA_B_STD)
+        cls.lora_path = synth_adapter_path(
+            ADAPTER_A,
+            lora_b_std=SINGLE_LORA_B_STD,
+            target_modules=cls.target_modules,
+        )
         with HFRunner(
             SYNTH_BASE_MODEL, torch_dtype=torch.float16, model_type="generation"
         ) as hf_runner:
@@ -364,6 +377,7 @@ class TestLoRAAccuracy(CustomTestCase):
             backend=backend,
             lora_paths=[self.lora_path],
             max_loras_per_batch=1,
+            target_modules=self.target_modules,
             **extra,
         ) as runner:
             srt_outputs = runner.forward(
@@ -400,6 +414,10 @@ class TestLoRAAccuracy(CustomTestCase):
                     f"exceeds threshold {LOGPROB_THRESHOLD:.0e}",
                 )
 
+
+class TestLoRAAccuracy(_HFAccuracyTestCase):
+    """A basic attention LoRA must match HF+PEFT on every dense backend."""
+
     def test_lora_matches_hf(self):
         for backend in DENSE_BACKENDS:
             with self.subTest(backend=backend):
@@ -410,6 +428,17 @@ class TestLoRAAccuracy(CustomTestCase):
         for backend in DENSE_BACKENDS:
             with self.subTest(backend=backend):
                 self._check_backend(backend, max_lora_rank=SYNTH_MAX_LORA_RANK)
+
+
+class TestEmbedTokensLoRAAccuracy(_HFAccuracyTestCase):
+    """An embed_tokens LoRA must match HF+PEFT on eager (non-graph) batches."""
+
+    target_modules = ["embed_tokens"]
+
+    def test_embed_tokens_lora_matches_hf(self):
+        for backend in ("triton", "intel_xpu"):
+            with self.subTest(backend=backend):
+                self._check_backend(backend)
 
 
 # ==============================================================================
