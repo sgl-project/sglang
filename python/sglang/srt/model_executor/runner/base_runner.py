@@ -368,18 +368,22 @@ class BaseRunner(ABC):
         """Declare and bind the DCP push-combine reduce's workspace; must run
         before CG capture (the symmetric allocation is a DCP-group collective)."""
         parallel = get_parallel()
+        if not parallel.dcp_enabled:
+            return
+        num_heads = self.model_runner.model_config.num_attention_heads
+        if parallel.dcp_comm_backend == "a2a":
+            from sglang.srt.layers.dcp import init_dcp_ll_push_combine
+
+            init_dcp_ll_push_combine(parallel.dcp_group, num_heads)
         if (
-            not parallel.dcp_enabled
-            or parallel.dcp_comm_backend not in ("a2a", "fi_a2a")
+            parallel.dcp_comm_backend not in ("a2a", "fi_a2a")
             or not parallel.dcp_replicate_q_proj
         ):
             return
 
         from sglang.srt.layers.dcp import init_dcp_push_combine
 
-        init_dcp_push_combine(
-            parallel.dcp_group, self.model_runner.model_config.num_attention_heads
-        )
+        init_dcp_push_combine(parallel.dcp_group, num_heads)
 
     def _finalize_symm_workspaces(self):
         """Allocate the symmetric workspaces every consumer has requested by now;
