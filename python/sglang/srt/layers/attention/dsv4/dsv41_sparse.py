@@ -312,5 +312,5 @@ class DeepseekV41Indexer(nn.Module):
             # Same bits, without the [t, H, n] BF16 scores (SM80 prefill has no
             # DeepGEMM path, so every chunk comes here).
             return fused_head_scores(q, k, weights)
-        s = torch.einsum("bhd,nd->bhn", q, k)
-        return reduce_head_scores(s, weights)
+        scores = torch.einsum("bhd,nd->bhn", q, k)
+        return reduce_head_scores(scores, weights, overwrite_scores=True)
