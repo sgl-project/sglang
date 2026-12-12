@@ -1314,6 +1314,9 @@ class Scheduler(
                 model_path=spec.speculative_draft_model_path,
                 model_revision=spec.speculative_draft_model_revision,
                 is_draft_model=True,
+                # The draft runner is built at the target's context length (its
+                # TpModelWorker receives it); resolve its facts at the same one.
+                context_length=self.model_config.context_len,
             )
         install_model_execution_configs(resolve_model_execution_configs(model_configs))
         # The scheduler's own per-batch work (DP padding and votes, batch and
