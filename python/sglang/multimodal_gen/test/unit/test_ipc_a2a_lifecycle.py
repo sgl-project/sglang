@@ -222,28 +222,39 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
 
 
 @pytest.mark.parametrize(
-    "visible,nvlink",
-    [("3,1", False), ("3,1", True), ("MIG-0,MIG-1", False), ("3,1", None)],
+    "visible,nvlink,peer_push",
+    [
+        ("3,1", False, True),
+        ("3,1", False, False),
+        ("3,1", True, True),
+        ("MIG-0,MIG-1", False, True),
+        ("3,1", None, True),
+    ],
 )
 def test_tp_peer_partials_push_mode_follows_nvlink_topology(
-    monkeypatch, visible, nvlink
+    monkeypatch, visible, nvlink, peer_push
 ):
     from sglang.multimodal_gen.runtime.platforms.cuda import NonNvmlCudaPlatform
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     state = TpPeerPartials()
-    shareable, exported = [], []
+    device_group, cpu_group = object(), object()
+    shareable, reduces = [], []
 
     def shareable_zeros(*shape, dtype):
-        t = torch.zeros(*shape, dtype=dtype)
-        shareable.append(t)
-        return t
+        shareable.append(torch.zeros(*shape, dtype=dtype))
+        return shareable[-1]
 
     def open_peer(t, group, rank):
-        exported.append(t)
+        assert len(reduces) == 2 and any(t is s for s in shareable)
         return torch.zeros_like(t)
 
-    main = MagicMock(name="main")
+    def all_reduce(tensor, op=None, group=None):
+        assert op == torch.distributed.ReduceOp.MIN
+        reduces.append((group, int(tensor.item())))
+        if len(reduces) == 2 and not peer_push:
+            tensor.zero_()
+
     topology = MagicMock(return_value=nvlink)
     platform = (
         NonNvmlCudaPlatform()
@@ -253,12 +264,17 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
     with (
         patch(f"{_TP}.dist.get_world_size", return_value=2),
         patch(f"{_TP}.dist.get_rank", return_value=0),
-        patch(f"{_TP}.dist.all_reduce"),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
         patch(f"{_TP}.torch.cuda.current_device", return_value=0),
         patch(f"{_TP}._member_devices", return_value=[0, 1]),
         patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
         patch(f"{_TP}._StreamMemOps"),
-        patch(f"{_TP}.torch.tensor", return_value=SimpleNamespace(item=lambda: 1)),
+        patch(
+            f"{_TP}.torch.tensor",
+            side_effect=lambda v, dtype=None, device=None: torch.as_tensor(
+                v, dtype=dtype
+            ),
+        ),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
         patch(f"{_TP}.current_platform", platform),
@@ -269,24 +285,20 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
             side_effect=lambda *s, dtype, device: torch.zeros(*s, dtype=dtype),
         ),
         patch(f"{_TP}.torch.cuda.synchronize"),
-        patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
-        patch(f"{_TP}.torch.cuda.Stream", return_value=MagicMock(name="copy")),
+        patch(f"{_TP}.torch.cuda.Stream") as stream_cls,
     ):
-        state.init(SimpleNamespace(device_group=object(), cpu_group=object()))
+        state.init(SimpleNamespace(device_group=device_group, cpu_group=cpu_group))
         _, _, peer_recv = state.next_slot(8, torch.bfloat16)
-        state.publish_and_wait()
 
-    push = visible == "3,1" and nvlink is False
+    want_push = visible == "3,1" and nvlink is False
+    push = want_push and peer_push
+    expected = [(device_group, 1), (device_group, int(want_push))]
+    assert reduces == expected + [(cpu_group, 1)] * push
     assert topology.call_args_list == [call([1, 3])] * (
         visible == "3,1" and nvlink is not None
     )
     assert (state.copy_stream is not None) is push and (peer_recv is not None) is push
-    assert len(exported) == 2 and all(a is b for a, b in zip(exported, shareable))
-    main.wait_event.assert_not_called()
-    state.memops.write.assert_called_once_with(
-        state.copy_stream if push else main, state.peer_flag, 1
-    )
-    state.memops.wait.assert_called_once_with(main, state.flag, 1)
+    assert stream_cls.call_count == int(push) and len(shareable) == 2
 
 
 def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
