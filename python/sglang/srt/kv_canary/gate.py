@@ -3,8 +3,9 @@
 The canary checks the labels its own passes and copy paths keep in step with
 the KV. A feature that writes, moves or transfers KV around them would report
 false violations or index past the label buffers, so it is refused instead.
-The first check runs when the canary is installed, the second once the
-scheduler has built the prefix cache.
+The first check runs when the canary is installed, and again for the new
+role before a live PD role switch; the second once the scheduler has built the
+prefix cache.
 """
 
 from __future__ import annotations
@@ -77,6 +78,19 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 def refuse_unsupported_at_install(*, pool: object, config: CanaryGateConfig) -> None:
     _raise_if_any([*_config_refusals(config), *_pool_refusals(pool, config=config)])
+
+
+def role_switch_refusal(
+    *, pool: object, canary: CanaryConfig, new_role: str
+) -> Optional[str]:
+    """Why the canary cannot check ``pool`` in ``new_role``, which a live PD
+    role switch would give it, or None: the gate install runs, for that role. A
+    pool admitted as a prefill can be one a decode refuses (its retraction
+    backup)."""
+    config = msgspec.structs.replace(
+        CanaryGateConfig.from_runtime(canary=canary), disaggregation_mode=new_role
+    )
+    return _refusal([*_config_refusals(config), *_pool_refusals(pool, config=config)])
 
 
 def refuse_unsupported_at_serving(
@@ -246,9 +260,15 @@ def _layout_refusals(pool: MHATokenToKVPool) -> list[str]:
     return []
 
 
+def _refusal(reasons: list[str]) -> Optional[str]:
+    if not reasons:
+        return None
+    return (
+        "--kv-canary cannot check this configuration yet; run without "
+        "--kv-canary, or without: " + "; ".join(reasons)
+    )
+
+
 def _raise_if_any(reasons: list[str]) -> None:
-    if reasons:
-        raise ValueError(
-            "--kv-canary cannot check this configuration yet; run without "
-            "--kv-canary, or without: " + "; ".join(reasons)
-        )
+    if (refusal := _refusal(reasons)) is not None:
+        raise ValueError(refusal)
