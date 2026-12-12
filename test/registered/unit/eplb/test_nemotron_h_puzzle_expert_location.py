@@ -110,11 +110,30 @@ def block_configs(per_block_experts=None):
     return blocks
 
 
-def puzzle_config(blocks, n_routed_experts=NUM_ROUTED_EXPERTS):
-    """The published layout; n_routed_experts=None leaves the top level out."""
-    top_level = (
-        {} if n_routed_experts is None else {"n_routed_experts": n_routed_experts}
-    )
+def homogeneous_block_configs(moe_intermediate_size=1280, num_experts_per_tok=8):
+    """The published block sequence with one expert width and top-k everywhere."""
+    blocks = block_configs()
+    for block in blocks:
+        if block["block_type"] == "moe":
+            block["moe_intermediate_size"] = moe_intermediate_size
+            block["num_experts_per_tok"] = num_experts_per_tok
+    return blocks
+
+
+def puzzle_config(
+    blocks,
+    n_routed_experts=NUM_ROUTED_EXPERTS,
+    moe_intermediate_size=None,
+    num_experts_per_tok=None,
+):
+    """The published layout; None leaves that top-level key out."""
+    top_level = {}
+    if n_routed_experts is not None:
+        top_level["n_routed_experts"] = n_routed_experts
+    if moe_intermediate_size is not None:
+        top_level["moe_intermediate_size"] = moe_intermediate_size
+    if num_experts_per_tok is not None:
+        top_level["num_experts_per_tok"] = num_experts_per_tok
     return NemotronHPuzzleConfig(
         architectures=["NemotronHPuzzleForCausalLM"],
         block_configs=blocks,
@@ -268,6 +287,22 @@ class TestPuzzleExpertLocation(CustomTestCase):
             json.dump(config_dict, file)
         return ModelConfig(model_path=checkpoint.name)
 
+    def server_args_for(self, config, **kwargs):
+        """The ServerArgs resolution a launch of this checkpoint performs."""
+        checkpoint = TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        config.save_pretrained(checkpoint.name)
+        server_args = ServerArgs(
+            model_path=checkpoint.name,
+            device="cpu",
+            disable_radix_cache=True,
+            disable_overlap_schedule=True,
+            **kwargs,
+        )
+        server_args.resolve_once()
+        server_args.check_server_args()
+        return server_args
+
     @staticmethod
     def counts(model_config):
         """(public attribute, launch max, layer 1's own count) of a text config."""
@@ -391,8 +426,15 @@ class TestPuzzleExpertLocation(CustomTestCase):
             moe_runner_backend="auto", enable_eplb=True, moe_a2a_backend="none"
         )
         _validate_expert_remap(
-            cfg, puzzle_config(block_configs()), "NemotronHPuzzleForCausalLM"
+            cfg,
+            puzzle_config(homogeneous_block_configs()),
+            "NemotronHPuzzleForCausalLM",
         )
+
+        with self.assertRaisesRegex(ValueError, "same moe_intermediate_size"):
+            _validate_expert_remap(
+                cfg, puzzle_config(block_configs()), "NemotronHPuzzleForCausalLM"
+            )
 
         per_block = [64] * len(MOE_BLOCKS)
         per_block[0] = 512
@@ -402,6 +444,73 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 puzzle_config(block_configs(per_block_experts=per_block)),
                 "NemotronHPuzzleForCausalLM",
             )
+
+    def test_eplb_startup_rejects_a_layout_with_mixed_expert_widths(self):
+        """A rebalance copies through one scratch buffer sized from the first layer."""
+        with self.assertRaisesRegex(ValueError, "same moe_intermediate_size"):
+            self.server_args_for(
+                puzzle_config(block_configs()),
+                enable_eplb=True,
+                tp_size=2,
+                ep_size=2,
+            )
+        # A layout whose MoE layers share one width still launches.
+        self.server_args_for(
+            puzzle_config(homogeneous_block_configs(1280)),
+            enable_eplb=True,
+            tp_size=2,
+            ep_size=2,
+        )
+
+    def test_lora_startup_rejects_a_layout_the_pool_cannot_size(self):
+        """The routed pool reads one top-level width for every layer."""
+        with self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"):
+            self.server_args_for(puzzle_config(block_configs()), enable_lora=True)
+        # A dense-only target set never allocates the routed-expert buffers.
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["qkv_proj", "o_proj"],
+        )
+        # A layout whose blocks share the top-level width still launches.
+        self.server_args_for(
+            puzzle_config(homogeneous_block_configs(1280), moe_intermediate_size=1280),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["down_proj"],
+        )
+
+    def test_return_routed_experts_startup_rejects_a_per_layer_top_k(self):
+        """The capturer allocates one top-k width for every layer."""
+        with self.assertRaisesRegex(ValueError, "one top-k width"):
+            self.server_args_for(
+                puzzle_config(block_configs()), enable_return_routed_experts=True
+            )
+        # A layout whose blocks select the top-level width still launches.
+        self.server_args_for(
+            puzzle_config(
+                homogeneous_block_configs(num_experts_per_tok=8),
+                num_experts_per_tok=8,
+            ),
+            enable_return_routed_experts=True,
+        )
+
+    def test_per_token_recorder_startup_rejects_more_than_eight_columns(self):
+        """The detail gatherer has eight top-k columns; the layout selects up to 18."""
+        with self.assertRaisesRegex(ValueError, "8 top-k columns"):
+            self.server_args_for(
+                puzzle_config(block_configs()),
+                expert_distribution_recorder_mode="per_token",
+            )
+        # Four experts fit in the eight columns.
+        self.server_args_for(
+            puzzle_config(
+                homogeneous_block_configs(num_experts_per_tok=4),
+                num_experts_per_tok=4,
+            ),
+            expert_distribution_recorder_mode="per_token",
+        )
 
     def per_block_model_config(self, per_block_count):
         """A real ModelConfig for a checkpoint that declares the count per block only."""
