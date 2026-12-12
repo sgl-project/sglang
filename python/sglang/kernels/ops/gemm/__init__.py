@@ -19,12 +19,41 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
+    from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
 _SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 _SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
+
+register_kernel(
+    KernelSpec(
+        op="gemm.low_latency_mxfp8_linear",
+        backend=KernelBackend.PLUGIN,
+        target="sglang.kernels.plugin_kernels.nvidia.deepseek_v41.mxfp8:low_latency_mxfp8_linear",
+        capabilities=_SM10X,
+    )
+)
+
+
+def low_latency_mxfp8_supported() -> bool:
+    from sglang.kernels.plugin_kernels.nvidia.deepseek_v41 import mxfp8
+
+    return mxfp8.low_latency_mxfp8_supported()
+
+
+def low_latency_mxfp8_linear(
+    x: torch.Tensor | Mxfp8SwizzledInput,
+    weight: torch.Tensor,
+    weight_scale: Optional[torch.Tensor],
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    return get_kernel("gemm.low_latency_mxfp8_linear", KernelBackend.PLUGIN)(
+        x, weight, weight_scale, out=out
+    )
+
 
 for _name, _backend in (
     ("linear_bf16_quack", KernelBackend.CUTE_DSL),
@@ -508,6 +537,8 @@ __all__ = [
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
     "kimi_k3_tiny_gemm",
+    "low_latency_mxfp8_linear",
+    "low_latency_mxfp8_supported",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",
     "try_qwen3x_nvfp4_gemm",
