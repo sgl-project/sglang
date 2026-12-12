@@ -65,7 +65,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.benchmark.options import PROFILE_ACTIVITIES, BatchShapeArgs
+from sglang.benchmark.options import PROFILE_ACTIVITIES, BatchRunArgs
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -233,7 +233,7 @@ def stop_profile(
 
 
 @dataclasses.dataclass
-class ModelBatchArgs(BatchShapeArgs):
+class ModelBatchArgs(BatchRunArgs):
     prompt_filename: str = ""
     correctness_test: bool = False
     # This is only used for correctness test
@@ -269,7 +269,7 @@ class ModelBatchArgs(BatchShapeArgs):
             "--profile-activities",
             type=str,
             nargs="+",
-            default=["CPU", "GPU"],
+            default=list(cls.profile_activities),
             choices=list(PROFILE_ACTIVITIES),
             help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
         )

@@ -38,7 +38,7 @@ class OptionGroup:
 
 
 @dataclasses.dataclass
-class BatchShapeArgs(OptionGroup):
+class BatchRunArgs(OptionGroup):
     run_name: str = "default"
     batch_size: Tuple[int, ...] = (1,)
     input_len: Tuple[int, ...] = (1024,)
@@ -80,7 +80,7 @@ class ServerEndpointArgs(OptionGroup):
             "--base-url",
             type=str,
             default=cls.base_url,
-            help="Server or API base url if not using http host and port.",
+            help="Base URL of the server to benchmark.",
         )
         super().add_cli_args(parser)
 
@@ -101,8 +101,7 @@ class ServerProfileArgs(OptionGroup):
             "--profile",
             action="store_true",
             default=cls.profile,
-            help="Use Torch Profiler. The endpoint must be launched with "
-            "SGLANG_TORCH_PROFILER_DIR to enable profiler.",
+            help="Profile the server during the run (POST /start_profile).",
         )
         parser.add_argument(
             "--profile-activities",
@@ -124,8 +123,7 @@ class ServerProfileArgs(OptionGroup):
             "--profile-steps",
             type=int,
             default=cls.profile_steps,
-            help="Number of steps to profile. If specified, profiling stops "
-            "automatically after this many steps.",
+            help="Forward steps to profile; unset profiles until the run ends.",
         )
         parser.add_argument(
             "--profile-by-stage", action="store_true", default=cls.profile_by_stage
@@ -186,7 +184,7 @@ class LoraArgs(OptionGroup):
 
 
 @dataclasses.dataclass
-class SamplingArgs(OptionGroup):
+class RequestArgs(OptionGroup):
     return_logprob: bool = False
     disable_ignore_eos: bool = False
     temperature: float = 0.0
@@ -204,8 +202,9 @@ class SamplingArgs(OptionGroup):
             "--disable-ignore-eos",
             action="store_true",
             default=cls.disable_ignore_eos,
-            help="Let requests finish at EOS/stop tokens instead of sending "
-            "ignore_eos=true.",
+            help="Let requests stop at EOS or stop tokens instead of sending "
+            "ignore_eos=true, for real prompts such as sharegpt or custom. Early "
+            "stops shrink the batch, so read the steady-state metrics.",
         )
         parser.add_argument(
             "--temperature",
@@ -249,6 +248,7 @@ class DatasetArgs(OptionGroup):
         "longbench_v2",
         "speed-bench",
     )
+    DATASET_NAME_HELP: ClassVar[str] = "Name of the dataset to benchmark on."
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -259,7 +259,7 @@ class DatasetArgs(OptionGroup):
             type=str,
             default=cls.dataset_name,
             choices=list(cls.DATASET_NAMES),
-            help="Name of the dataset to benchmark on.",
+            help=cls.DATASET_NAME_HELP,
         )
         parser.add_argument(
             "--dataset-path",
@@ -274,7 +274,7 @@ class DatasetArgs(OptionGroup):
             "--apply-chat-template",
             action="store_true",
             default=cls.apply_chat_template,
-            help="Encode each prompt as a single user message through the "
+            help="Format each text prompt as a user message through the "
             "model's chat template.",
         )
         gsp = argument_group(parser, GSP_ARGUMENT_GROUP)

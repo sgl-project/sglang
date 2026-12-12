@@ -52,7 +52,7 @@ from sglang.benchmark.options import (
     GSP_ARGUMENT_GROUP,
     DatasetArgs,
     LoraArgs,
-    SamplingArgs,
+    RequestArgs,
     ServerEndpointArgs,
     ServerProfileArgs,
     argument_group,
@@ -2543,7 +2543,7 @@ def cli_main():
         action="store_true",
         help="Disable streaming mode.",
     )
-    SamplingArgs.add_cli_args(parser)
+    RequestArgs.add_cli_args(parser)
     parser.add_argument(
         "--top-logprobs-num",
         type=int,

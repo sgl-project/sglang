@@ -36,10 +36,10 @@ from transformers import AutoProcessor, PreTrainedTokenizer
 from sglang.benchmark.datasets import get_dataset
 from sglang.benchmark.endpoint import acquire_endpoint
 from sglang.benchmark.options import (
-    BatchShapeArgs,
+    BatchRunArgs,
     DatasetArgs,
     LoraArgs,
-    SamplingArgs,
+    RequestArgs,
     ServerEndpointArgs,
     ServerProfileArgs,
 )
@@ -157,11 +157,11 @@ def _get_cache_tokens_once_counted(
 
 @dataclasses.dataclass
 class ServerBatchArgs(
-    BatchShapeArgs,
+    BatchRunArgs,
     ServerEndpointArgs,
     ServerProfileArgs,
     LoraArgs,
-    SamplingArgs,
+    RequestArgs,
     DatasetArgs,
 ):
     profile_steps: Optional[int] = 5
@@ -192,6 +192,10 @@ class ServerBatchArgs(
         "sharegpt",
         "custom",
         "longbench_v2",
+    )
+    DATASET_NAME_HELP: ClassVar[str] = (
+        "Name of the dataset to benchmark on. sharegpt and custom replay recorded "
+        "text prompts with --output-len in place of their recorded output lengths."
     )
 
     @classmethod
@@ -637,7 +641,7 @@ def run_one_case(
     result_filename: str,
     tokenizer: PreTrainedTokenizer | AutoProcessor,
     profile: bool = False,
-    profile_activities: Tuple[str] = ("CPU", "GPU"),
+    profile_activities: Tuple[str, ...] = ServerBatchArgs.profile_activities,
     profile_start_step: Optional[int] = None,
     profile_steps: int = ServerBatchArgs.profile_steps,
     profile_by_stage: bool = False,
