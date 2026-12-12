@@ -129,7 +129,6 @@ from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -1350,9 +1349,9 @@ def _run_begin(stub, prefix_lens, seq_lens, rows):
 def _reference_prefix_slots(per_request_prefix_pages):
     """Brute-force reference of the owner-major slot assignment: the batch's
     unique prefix pages sorted by (owner, local page), rank r's pages
-    contiguous at r * block; block = sum of per-request ceil(K_i / N)."""
-    block = sum(ceil_div(len(pages), N) for pages in per_request_prefix_pages)
-    uniq = sorted({p for pages in per_request_prefix_pages for p in pages})
+    contiguous at r * block, padded to the busiest owner after dedup."""
+    uniq = {p for pages in per_request_prefix_pages for p in pages}
+    block = max(sum(p % N == r for p in uniq) for r in range(N))
     slots = {}
     counts = {r: 0 for r in range(N)}
     for page in sorted(uniq, key=lambda p: (p % N, p // N)):
@@ -1395,7 +1394,7 @@ class TestBeginShardExtendPlan(CustomTestCase):
         """bs > 1: request 0 and request 1 share a 3-page cached prefix
         (request 1 extends it by 2 pages); request 2 is an unrelated base-2
         chain. Shared pages must gather into ONE slot (no duplicate plan
-        entries), the block is the per-request ceil sum, and every request's
+        entries), the block fits the largest unique owner set, and all
         locs translate through the same table."""
         chain_a = _chain_pages(base=0, n_pages=5)
         chain_c = _chain_pages(base=2, n_pages=4, local_start=20)
@@ -1416,7 +1415,8 @@ class TestBeginShardExtendPlan(CustomTestCase):
             rows,
         )
         slots, block = _reference_prefix_slots([chain_a[:3], chain_a[:5], chain_c[:2]])
-        self.assertEqual(block, 1 + 2 + 1)
+        # Unique owner counts [2, 1, 2, 2], down from 4 slots per rank.
+        self.assertEqual(block, 2)
         self.assertEqual(stub._block_pages, block)
         for page, slot in slots.items():
             self.assertEqual(int(stub._page_pos[page]), slot)
@@ -1448,6 +1448,51 @@ class TestBeginShardExtendPlan(CustomTestCase):
                 torch.equal(stub_r._send_rows[: len(own) * PS], expect_head)
             )
 
+    def test_shared_prefix_with_skewed_owners(self):
+        # Two requests branch after one shared page. Counts [1, 2, 0, 0]
+        # need two pages per rank even though ceil(3 unique pages / 4) = 1.
+        common = _chain_pages(base=0, n_pages=1)
+        branches = [
+            common + _chain_pages(base=1, n_pages=1, local_start=start)
+            for start in (9, 7)
+        ]
+        rows = [_chain_row(pages, 2 * PS) for pages in branches]
+        for rank, expected in enumerate(([5, 0], [7, 9], [0, 0], [0, 0])):
+            stub = _run_begin(
+                _make_pool_stub(_make_spec(), rank), [2 * PS] * 2, [2 * PS] * 2, rows
+            )
+            self.assertEqual(stub._block_pages, 2)
+            self.assertEqual(stub._send_pages.tolist(), expected)
+            self.assertEqual(stub._send_rows.numel(), 2 * PS)
+            self.assertEqual(stub._send_rows[::PS].tolist(), [p * PS for p in expected])
+            self.assertEqual(int(stub._page_pos[branches[1][1]]), 2)
+            self.assertEqual(int(stub._page_pos[branches[0][1]]), 3)
+
+    def test_repeated_prefix_does_not_grow_gather(self):
+        pages = _chain_pages(base=2, n_pages=2 * N)
+        length = len(pages) * PS
+        row = _chain_row(pages, length)
+        for rank in range(N):
+            stub = _make_pool_stub(_make_spec(), rank)
+            for copies in (1, 4):
+                _run_begin(stub, [length] * copies, [length] * copies, [row] * copies)
+                self.assertEqual(stub._block_pages, 2)
+                self.assertEqual(stub._send_pages.tolist(), [5, 6])
+                self.assertEqual(stub._send_rows.numel(), 2 * PS)
+
+    def test_disjoint_prefixes_then_empty_prefix(self):
+        # The two runs occupy different owners, so one slot per rank suffices.
+        rows = [_chain_row(_chain_pages(base, 2), 2 * PS) for base in (0, 2)]
+        stub = _make_pool_stub(_make_spec())
+        _run_begin(stub, [2 * PS] * 2, [2 * PS] * 2, rows)
+        self.assertEqual(stub._block_pages, 1)
+        self.assertEqual(stub._send_pages.tolist(), [5])
+        _run_begin(stub, [0, 0], [2 * PS] * 2, rows)
+        self.assertEqual(stub._block_pages, 0)
+        self.assertIsNone(stub._send_pages)
+        self.assertIsNone(stub._send_rows)
+        self.assertEqual(stub.prefetched, [0])
+
     def test_send_order_follows_local_page_not_position(self):
         """A freed-and-reused page can give a chain a LOWER local page id at
         a later position. Slot assignment and send packing must both order
@@ -1474,8 +1519,8 @@ class TestBeginShardExtendPlan(CustomTestCase):
 
     def test_owner_congruence_guard(self):
         """A rotation-base bug that breaks a request's prefix-owner
-        cyclicity invalidates the sync-free block bound (a rank can own more
-        than ceil(K/N) pages); the debug guard must catch it at plan time."""
+        cyclicity invalidates the scheduler's per-request reservation.
+        The debug guard must catch it at plan time."""
         pages = _chain_pages(base=1, n_pages=8)
         pages[2], pages[5] = pages[5], pages[2]  # same multiset, not cyclic
         with self.assertRaises(AssertionError) as ctx:

@@ -24,13 +24,10 @@ the prefix *and* of the current chunk. Attention reads a per-layer assembled
 scratch slot laid out ``[prefix region | chunk region | trash page]``:
 
 - The prefix is allgathered from the shard group into the slot one layer
-  ahead, off the compute stream. Under rotated owner-classed allocation the
-  owners of a cached prefix's pages are exactly cyclic, so per-rank owned
-  counts differ by <= 1: each rank packs its own prefix pages in local-page
-  order, padded to ``ceil(prefix_pages / N)`` pages with the (never
-  referenced) trash page, into its block of the slot on a dedicated side
-  stream — a *regular* in-place allgather, owner-major output, no reorder
-  pass.
+  ahead, off the compute stream. After deduplication, each rank packs its
+  prefix pages in local-page order, padded with the (never referenced) trash
+  page to the largest owner count in the batch. This gives a regular in-place
+  allgather with owner-major output and no reorder pass.
 - Multicast gather (``SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER``, single-node
   shard groups on GPUs with CUDA multicast): both slots are carved out of one
   PyTorch symmetric-memory buffer, and ``MulticastAllGather`` copies each
@@ -397,11 +394,7 @@ class PageInterleaveKVPoolMixin:
         # Per-request page samples. One logical page per position-page
         # (whole-page draws + ps-aligned chunk starts), so stride-ps sampling
         # enumerates each request's pages in position order — no run
-        # collapsing. block_pages (the padded allgather block) is the
-        # sync-free host bound sum_i ceil(K_i / N): each request's prefix is
-        # ONE cyclic rotation run (graft-declined inserts + per-request
-        # bases), so a rank owns at most ceil(K_i / N) of its pages, and the
-        # cross-request dedup below only shrinks per-rank counts.
+        # collapsing.
         empty = torch.empty((0,), dtype=torch.int64, device=self.device)
         prefix_parts = []
         chunk_parts = []
@@ -417,13 +410,8 @@ class PageInterleaveKVPoolMixin:
             if prefix_len:
                 pages_i = row[:prefix_len:ps].long() // ps
                 prefix_parts.append(pages_i)
-                block_pages += ceil_div(prefix_len // ps, shard_size)
                 if self._debug_plan_checks:
-                    # Owner-congruence: each request's prefix owners must be
-                    # exactly cyclic — the block bound above relies on it. A
-                    # broken rotation would overflow a rank's block and the
-                    # translation would silently address the wrong scratch
-                    # rows. Fail loud instead (debug mode syncs).
+                    # Scratch admission assumes one cyclic owner run per request.
                     owners = pages_i % shard_size
                     expected = (
                         int(owners[0])
@@ -446,13 +434,6 @@ class PageInterleaveKVPoolMixin:
         chunk_pages = torch.cat(chunk_parts) if chunk_parts else empty
         n_prefix = prefix_pages.numel()
         n_chunk = chunk_pages.numel()
-        n_prefix_slots = shard_size * block_pages
-        assert n_prefix_slots * ps <= spec.max_prefix_tokens, (
-            f"prefix ({n_prefix} pages, padded gather span "
-            f"{n_prefix_slots * ps} tokens) exceeds the scratch prefix "
-            f"capacity ({spec.max_prefix_tokens}) — the PrefillAdder scratch "
-            f"reservation should have deferred this batch"
-        )
         assert n_chunk * ps <= spec.chunk_tokens, (
             f"chunk ({n_chunk * ps} tokens) exceeds the scratch chunk "
             f"capacity ({spec.chunk_tokens})"
@@ -469,15 +450,35 @@ class PageInterleaveKVPoolMixin:
             order = torch.argsort(owners * self._local_page_stride + local_pages)
             sorted_pages = prefix_pages[order]
             sorted_owners = owners[order]
-            counts = torch.bincount(sorted_owners, minlength=shard_size)
-            starts = torch.cumsum(counts, 0) - counts
-            within = (
-                torch.arange(n_prefix, dtype=torch.int64, device=self.device)
-                - starts[sorted_owners]
+            # A shared prefix contributes only once. Mirrored inputs let all
+            # ranks derive the same tight block size without a collective.
+            # One cyclic request is balanced to within a page. Across requests
+            # the busiest owner can exceed ceil(n_prefix / shard_size).
+            offsets = torch.searchsorted(
+                sorted_owners, torch.arange(shard_size + 1, device=self.device)
             )
-            self._page_pos[sorted_pages] = (sorted_owners * block_pages + within).to(
-                torch.int32
+            block_pages = (
+                ceil_div(n_prefix, shard_size)
+                if len(prefix_parts) == 1
+                else int(offsets.diff().max().item())
             )
+            n_prefix_slots = shard_size * block_pages
+            assert n_prefix_slots * ps <= spec.max_prefix_tokens, (
+                f"prefix ({n_prefix} pages, padded gather span "
+                f"{n_prefix_slots * ps} tokens) exceeds the scratch prefix "
+                f"capacity ({spec.max_prefix_tokens}) — the PrefillAdder scratch "
+                f"reservation should have deferred this batch"
+            )
+            within = torch.arange(n_prefix, device=self.device) - offsets[sorted_owners]
+            slots = sorted_owners * block_pages + within
+            self._page_pos[sorted_pages] = slots.to(torch.int32)
+
+            # Use the same slots for packing. Zero fills the unused positions
+            # with local trash page 0, including ranks with no owned pages.
+            # No variable-length boolean selection or second size readback.
+            packed = sorted_pages.new_zeros(n_prefix_slots)
+            packed[slots] = sorted_pages // shard_size
+            own_local = packed.view(shard_size, block_pages)[self.shard_rank]
         if n_chunk:
             self._page_pos[chunk_pages] = torch.arange(
                 self._chunk_base // ps,
@@ -491,19 +492,6 @@ class PageInterleaveKVPoolMixin:
         self._shard_extend_active = True
         self._translate_cache.clear()
         if block_pages:
-            # This rank's owned pages in slot order (already local-sorted) —
-            # logical page l is its local physical page l // N — padded to
-            # the regular allgather block with the reserved trash page
-            # (local page 0), whose rows the plan never references.
-            own_local = sorted_pages[sorted_owners == self.shard_rank] // shard_size
-            n_pad = block_pages - own_local.numel()
-            if n_pad:
-                own_local = torch.cat(
-                    [
-                        own_local,
-                        torch.zeros((n_pad,), dtype=torch.int64, device=self.device),
-                    ]
-                )
             self._send_pages = own_local
             self._send_rows = (
                 own_local[:, None] * ps
