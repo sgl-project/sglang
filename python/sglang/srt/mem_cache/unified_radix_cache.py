@@ -205,6 +205,19 @@ class _OngoingWriteThrough(NamedTuple):
     publish_node_ids: list[NodeId]
 
 
+class _NodeBackupSpec(NamedTuple):
+    """One node's pending D->H backup: its transfers and the lock it holds."""
+
+    node_id: NodeId
+    lock_params: Optional[DecLockRefParams]
+    device_value: torch.Tensor
+    comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    publish_node_ids: list[NodeId]
+    # Owner of the first Full KV page under logical-page KV sharding; None
+    # without sharding or without Full KV to back up.
+    rotation_phase: Optional[int]
+
+
 class _OngoingLoadBack(NamedTuple):
     """Tracks an in-flight H→D load-back operation."""
 
@@ -360,10 +373,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self.components.values():
             component.tree_core = self.tree_core
 
-        if (
-            page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
-            and not self.tree_core.supports_rotation_base
-        ):
+        self.kv_shard_size = page_interleave_shard_size(
+            params.token_to_kv_pool_allocator
+        )
+        if self.kv_shard_size > 1 and not self.tree_core.supports_rotation_base:
             # A core that does not model rotation_base would never decline a
             # cross-base graft, and the resulting cached path's page owners are
             # not one cyclic run: later readers take a negative allgather pad or
@@ -568,6 +581,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Reset Controller.
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
+        # Locked write-through nodes awaiting flush_pending_backups, in queue order.
+        self.queued_backups: dict[NodeId, Optional[DecLockRefParams]] = {}
         self._fenced_write_acks: deque[HiCacheAck] = deque()
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
@@ -2208,6 +2223,10 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, BackupKV):
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
+            elif self.buffer_pipeline is None and not self.is_write_back:
+                # Write-through backups are queued and merged at flush; write-back
+                # backs up only its target, so it stays at insert time.
+                self._queue_write_through_backup(action)
             else:
                 self._execute_and_commit_kv_backup(action)
         else:
@@ -2657,7 +2676,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
             host_indices = self._execute_kv_backup(
-                node_id, device_value, comp_xfers, sidecar_xfers
+                node_id,
+                device_value,
+                comp_xfers,
+                sidecar_xfers,
             )
             if host_indices is None:
                 return None
@@ -2671,6 +2693,97 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             written = len(host_indices)
         return written
+
+    def _build_node_backup_spec(
+        self, node_id: NodeId, lock_params: Optional[DecLockRefParams]
+    ) -> Optional[_NodeBackupSpec]:
+        """Read what a node still needs backed up; None (lock released) when nothing."""
+        device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        # Overlapping chain actions may revisit nodes with Full KV already
+        # backed up. Skip only when no transfer remains.
+        if device_value.numel() == 0 and not comp_xfers:
+            self._release_queued_backup(node_id, lock_params)
+            return None
+        return _NodeBackupSpec(
+            node_id,
+            lock_params,
+            device_value,
+            comp_xfers,
+            self._backup_publish_node_ids(node_id, comp_xfers),
+            (
+                self.tree_core.rotation_phase_of(node_id)
+                if device_value.numel() > 0
+                else None
+            ),
+        )
+
+    def _backup_specs(
+        self, specs: list[_NodeBackupSpec], *, write_back: bool = False
+    ) -> Optional[int]:
+        """Full KV tokens written, or None if host alloc fails (locks stay held)."""
+        device_value, comp_xfers, groups = self._merge_backup_transfers(specs)
+        # The drain keeps a batch's Full KV pages on one owner cycle, so the
+        # first page's owner places them all.
+        start_owner = next(
+            (s.rotation_phase for s in specs if s.rotation_phase is not None), None
+        )
+        host_indices = self._execute_kv_backup(
+            -1,
+            device_value,
+            comp_xfers,
+            self._build_backup_sidecar(device_value, comp_xfers),
+            node_ids=[spec.node_id for spec in specs],
+            start_owner=start_owner,
+        )
+        if host_indices is None:
+            return None
+        for merged, transfers in groups:
+            sizes = [len(t.device_indices) for t in transfers]
+            for transfer, host_slice in zip(
+                transfers, merged.host_indices.split(sizes)
+            ):
+                transfer.host_indices = host_slice
+        sizes = [len(spec.device_value) for spec in specs]
+        for spec, host_slice in zip(specs, host_indices.split(sizes)):
+            self.tree_core.commit_backup(spec.node_id, host_slice, spec.comp_xfers)
+            lock_params = spec.lock_params
+            if not write_back and lock_params is None:
+                lock_params = self.inc_lock_ref(spec.node_id).to_dec_params()
+            self._track_write_through_node(
+                spec.node_id, lock_params, publish_node_ids=spec.publish_node_ids
+            )
+        return len(host_indices)
+
+    @staticmethod
+    def _merge_backup_transfers(
+        specs: list[_NodeBackupSpec],
+    ) -> tuple[
+        torch.Tensor,
+        dict[ComponentType, list[PoolTransfer]],
+        list[tuple[PoolTransfer, list[PoolTransfer]]],
+    ]:
+        """Concatenate the nodes' transfers per (component, pool); each merged
+        transfer comes back paired with the per-node transfers it covers."""
+        if len(specs) == 1:
+            return specs[0].device_value, specs[0].comp_xfers, []
+        parts: dict[tuple[ComponentType, PoolName], list[PoolTransfer]] = {}
+        for spec in specs:
+            for component_type, transfers in spec.comp_xfers.items():
+                for transfer in transfers:
+                    parts.setdefault((component_type, transfer.name), []).append(
+                        transfer
+                    )
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        groups = []
+        for (component_type, name), transfers in parts.items():
+            merged = PoolTransfer(
+                name=name,
+                device_indices=torch.cat([t.device_indices for t in transfers]),
+            )
+            comp_xfers.setdefault(component_type, []).append(merged)
+            groups.append((merged, transfers))
+        device_value = torch.cat([spec.device_value for spec in specs])
+        return device_value, comp_xfers, groups
 
     @staticmethod
     def _backup_publish_node_ids(
@@ -2692,8 +2805,17 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
 
-    def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
-        """Execute Backup action."""
+    def _execute_kv_backup(
+        self,
+        node_id,
+        device_value,
+        comp_xfers,
+        sidecar_xfers,
+        *,
+        node_ids=None,
+        start_owner=None,
+    ):
+        """Allocate host slots and queue a single-node or batched D->H backup."""
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
         if (
@@ -2707,16 +2829,21 @@ class UnifiedRadixCache(BasePrefixCache):
                     return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        # Preserve the ordinary controller API when no shard owner is present.
-        start_owner = self.tree_core.rotation_phase_of(node_id)
-        shard_kwargs = {} if start_owner is None else {"start_owner": start_owner}
+        if node_ids is None:
+            start_owner = self.tree_core.rotation_phase_of(node_id)
+        # Preserve the ordinary controller API for unsharded single-node backups.
+        optional_kwargs = {}
+        if node_ids is not None:
+            optional_kwargs["node_ids"] = node_ids
+        if start_owner is not None:
+            optional_kwargs["start_owner"] = start_owner
         # Defer submission so the next flush can merge pending node backups.
         return self.cache_controller.write(
             device_value,
             node_id=node_id,
             extra_pools=aux_xfers or None,
             flush=False,
-            **shard_kwargs,
+            **optional_kwargs,
         )
 
     def _track_write_through_node(
@@ -5016,6 +5143,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
+            if self.queued_backups:
+                self._drain_queued_backups()
             cc.start_writing()
             while self.ongoing_write_through:
                 for ack in cc.ack_write_queue:
@@ -5362,7 +5491,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # The buffer-mode pipeline (storage without a host pool) tracks its
         # own device-to-host copies and load-backs.
         return bool(
-            self.ongoing_write_through
+            self.queued_backups
+            or self.ongoing_write_through
             or self.ongoing_load_back
             or self.ongoing_backup
             or self.ongoing_prefetch
@@ -5370,10 +5500,121 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def flush_pending_backups(self) -> None:
-        """Submit pending D2H backups as a merged operation."""
+        """Back queued write-through nodes up and submit every pending D2H backup."""
         if self.linker is not None or self.cache_controller is None:
             return
+        if self.queued_backups:
+            self._drain_queued_backups()
         self.cache_controller.start_writing()
+
+    def _queue_write_through_backup(self, action: BackupKV) -> None:
+        for node_id in action.node_ids:
+            if node_id in self.queued_backups or node_id in self.ongoing_write_through:
+                continue
+            self.queued_backups[node_id] = self.inc_lock_ref(node_id).to_dec_params()
+
+    def _drain_queued_backups(self) -> None:
+        """Back queued nodes up ancestors first, merged as far as SWA windows and
+        KV-shard owner cycles allow; like a failed BackupKV chain, a node whose
+        parent stays unbacked is dropped."""
+        queued, self.queued_backups = self.queued_backups, {}
+        batch: list[_NodeBackupSpec] = []
+        batch_ids: set[NodeId] = set()
+        covered: set[NodeId] = set()
+        # Owner the batch's next Full KV page must start at; None before any.
+        next_phase: Optional[int] = None
+        for node_id, lock_params in self._ancestors_first(queued).items():
+            spec = self._build_node_backup_spec(node_id, lock_params)
+            if spec is not None and (
+                not covered.isdisjoint(spec.publish_node_ids)
+                or not self._continues_rotation(spec, next_phase)
+            ):
+                # A node already in the batch sits in this one's SWA window, or
+                # this node's pages start a different owner cycle: commit the
+                # batch, then rebuild the spec as node by node would see it.
+                self._backup_queued_batch(batch)
+                batch, batch_ids, covered = [], set(), set()
+                next_phase = None
+                spec = self._build_node_backup_spec(node_id, lock_params)
+            if spec is None:
+                continue
+            if not self._parent_backed_up(node_id, batch_ids):
+                self._release_queued_backup(node_id, lock_params)
+                continue
+            batch.append(spec)
+            batch_ids.add(node_id)
+            covered.update(spec.publish_node_ids)
+            if spec.rotation_phase is not None:
+                next_phase = (
+                    spec.rotation_phase + len(spec.device_value) // self.page_size
+                )
+        self._backup_queued_batch(batch)
+
+    def _continues_rotation(
+        self, spec: _NodeBackupSpec, next_phase: Optional[int]
+    ) -> bool:
+        """Whether a merged host allocation can carry the spec's Full KV: a KV-sharded
+        batch draws owners in one cycle from its first page."""
+        return (
+            spec.rotation_phase is None
+            or next_phase is None
+            or (spec.rotation_phase - next_phase) % self.kv_shard_size == 0
+        )
+
+    def _ancestors_first(
+        self, queued: dict[NodeId, Optional[DecLockRefParams]]
+    ) -> dict[NodeId, Optional[DecLockRefParams]]:
+        """Queued nodes in an order that puts every unbacked or queued ancestor first.
+
+        A split can queue a parent behind its child or leave it unqueued (no lock
+        held). A queued ancestor with Full already backed up must still go first:
+        a descendant's SWA window would otherwise mark it pending under the
+        descendant's ack before its own incremental backup claims it."""
+        ordered: dict[NodeId, Optional[DecLockRefParams]] = {}
+        # Every node above a walked node was already placed or ruled out.
+        walked: set[NodeId] = set()
+        for node_id, lock_params in queued.items():
+            chain = []
+            parent = self.tree_core.get_parent_node_id(node_id)
+            while parent is not None and parent not in walked:
+                walked.add(parent)
+                if parent in queued or self._is_unbacked_node(parent):
+                    chain.append(parent)
+                parent = self.tree_core.get_parent_node_id(parent)
+            for ancestor in reversed(chain):
+                ordered[ancestor] = queued.get(ancestor)
+            ordered.setdefault(node_id, lock_params)
+        return ordered
+
+    def _is_unbacked_node(self, node_id: Optional[NodeId]) -> bool:
+        """A non-root node with no host backup yet."""
+        return (
+            node_id is not None
+            and not self.tree_core.is_root(node_id)
+            and not self.tree_core.is_backuped(node_id)
+        )
+
+    def _parent_backed_up(self, node_id: NodeId, batch_ids: set[NodeId]) -> bool:
+        parent = self.tree_core.get_parent_node_id(node_id)
+        return parent in batch_ids or not self._is_unbacked_node(parent)
+
+    def _release_queued_backup(
+        self, node_id: NodeId, lock_params: Optional[DecLockRefParams]
+    ) -> None:
+        if lock_params is not None:
+            self.dec_lock_ref(node_id, lock_params)
+
+    def _backup_queued_batch(self, batch: list[_NodeBackupSpec]) -> None:
+        if not batch or self._backup_specs(batch) is not None:
+            return
+        # The merged host allocation failed: retry node by node, ancestors first.
+        for spec in batch:
+            if not self._parent_backed_up(spec.node_id, set()):
+                self._release_queued_backup(spec.node_id, spec.lock_params)
+                continue
+            retry = self._build_node_backup_spec(spec.node_id, spec.lock_params)
+            if retry is not None and self._backup_specs([retry]) is None:
+                self._release_queued_backup(spec.node_id, spec.lock_params)
 
     def ready_to_load_host_cache(self) -> int:
         """Notify the cache controller to start the KV cache loading."""

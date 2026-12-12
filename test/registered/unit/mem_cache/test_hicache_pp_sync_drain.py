@@ -103,6 +103,7 @@ class TestStorageKvEventSync(CustomTestCase):
         cache._shm_count_exchange = MagicMock(return_value=None)
         cache._all_reduce = MagicMock()
         cache._drain_storage_kv_events = MagicMock()
+        cache.queued_backups = {}
         cache.cache_controller = SimpleNamespace(
             ack_write_queue=[],
             ack_load_queue=[],

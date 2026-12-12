@@ -327,7 +327,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     result: Option<InsertResult>,
     /// Emitted actions awaiting the next barrier flush (or the final step).
     pub(crate) pending_actions: CacheActions,
-    /// The node the walk's last buffer-only backup ended on; later chains stop there.
+    /// The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Option<NodeId>,
 }
 
@@ -4743,6 +4743,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.arena.node(node_id).is_root())
     }
 
+    /// The parent node's external handle, or None for the root.
+    pub fn parent_node_id(&self, node_id: NodeId) -> Result<Option<NodeId>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self
+            .arena
+            .node(node_id)
+            .try_parent()
+            .map(|parent_id| self.arena.node(parent_id).id))
+    }
+
     /// The node's last page hash, or None when it was never hashed.
     pub fn get_last_hash_value(&self, node_id: NodeId) -> Result<Option<String>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
@@ -4940,11 +4950,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.build_backup_kv_action_(self.arena.node(node_id), false))
     }
 
-    /// The walk's write-through backup for a node; buffer-only chains stop where the
-    /// previous one ended.
+    /// Queued backups already hold the ancestors from the previous walk step.
     fn insert_backup_action_(&self, state: &mut InsertWalkState<K>, node_id: NodeIdx_) -> BackupKV {
         let node = self.arena.node(node_id);
-        if !self.is_host_memory_buffer_only {
+        if self.enable_external_cache_linker {
             return self.build_backup_kv_action_(node, /* write_back = */ false);
         }
         let stop_at = state.backup_chain_tail.replace(node.id);
@@ -6106,19 +6115,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Whether the external node handle is currently live.
     pub fn inspect_contains_node(&self, node_id: NodeId) -> bool {
         self.arena.resolve(node_id).is_ok()
-    }
-
-    /// The parent node's external handle, or None for the root.
-    pub fn inspect_get_parent_node_id(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Option<NodeId>, NodeAccessError> {
-        let node_id = self.arena.resolve(node_id)?;
-        Ok(self
-            .arena
-            .node(node_id)
-            .try_parent()
-            .map(|parent_id| self.arena.node(parent_id).id))
     }
 
     /// A materialized snapshot of the node's child handles.
