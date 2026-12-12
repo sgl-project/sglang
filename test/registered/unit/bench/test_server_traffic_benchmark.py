@@ -37,6 +37,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.request_bodies.append(body)
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
@@ -63,6 +64,7 @@ class _Tokenizer:
 class _BenchmarkRunTestCase(CustomTestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ServerHandler)
+        self.server.request_bodies = []
         self.server.arrivals = []
         self.server.flushes = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -71,12 +73,14 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.output_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.output_dir.cleanup)
 
-    def _run(self, rows, backend, use_trace_timestamps=False, **extra_args):
+    def _run(
+        self, rows, backend, use_trace_timestamps=False, warmup_requests=0, **extra_args
+    ):
         args = TrafficArgs(
             backend=backend,
             dataset_name="custom",
             num_prompts=len(rows),
-            warmup_requests=0,
+            warmup_requests=warmup_requests,
             disable_stream=True,
             disable_ignore_eos=True,
             output_file=os.path.join(self.output_dir.name, "result.jsonl"),
@@ -102,10 +106,29 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 lora_zipf_alpha=None,
                 extra_request_body={},
                 profile=False,
-                warmup_requests=0,
+                warmup_requests=args.warmup_requests if args is not None else 0,
                 use_trace_timestamps=use_trace_timestamps,
                 args=args,
             )
+        )
+
+
+class TestServerTrafficWarmup(_BenchmarkRunTestCase):
+    def test_warmup_preserves_dataset_request_options(self):
+        response_format = {"type": "json_object"}
+        row = DatasetRow(
+            prompt="Return an empty JSON object",
+            prompt_len=1,
+            output_len=8,
+            extra_request_body={"response_format": response_format},
+        )
+
+        result = self._run([row], backend="vllm-chat", warmup_requests=1)
+
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(
+            [body.get("response_format") for body in self.server.request_bodies],
+            [response_format, response_format],
         )
 
 
