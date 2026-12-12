@@ -352,6 +352,12 @@ __device__ __forceinline__ void refine_core(
 
     const uint32_t thr = *s_thr;
     const uint32_t abv = *s_above;
+    // The last round's ties take places from a cursor of their own, which
+    // starts after the abv keys above them.  Set before the barrier below, so
+    // before any of this round's emits.
+    if (tx == 0 && r == 3) {
+      s_emit[1] = s_emit[0] + abv;
+    }
     // Both reads must complete before any thread can reach the next round's
     // reset of *s_thr / *s_above at the top of this loop.  The `continue` below
     // has no barrier after it, so without this a thread that took it would zero
@@ -374,11 +380,12 @@ __device__ __forceinline__ void refine_core(
         continue;
       }
       const uint32_t bin = (key >> sh) & 0xFFu;
-      // Last round: survivors in the threshold bin are numerically equal,
-      // so any of them is a correct answer.  The TopK bound on the cursor
-      // enforces the quota.
-      if (bin > thr || (bin == thr && r == 3)) {
-        const uint32_t p = atomicAdd(s_emit, 1u);
+      // Last round: the threshold bin's keys are equal, so any of them is
+      // correct.  They take the places after the keys above them, never one
+      // of theirs, and the TopK bound cuts only ties.
+      const bool hi = bin > thr;
+      if (hi || (bin == thr && r == 3)) {
+        const uint32_t p = hi ? atomicAdd(&s_emit[0], 1u) : atomicAdd(&s_emit[1], 1u);
         if (p < TOPK) {
           o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
         }
@@ -394,9 +401,10 @@ __device__ __forceinline__ void refine_core(
   }
 
   __syncthreads();
-  // The emit loop above already wrote o[above .. *s_emit) directly, so all
+  // The emit loop above already wrote o[above .. emitted) directly, so all
   // that is left is the -1 padding.
-  const uint32_t filled = *s_emit < TOPK ? *s_emit : TOPK;
+  const uint32_t emitted = s_emit[0] > s_emit[1] ? s_emit[0] : s_emit[1];
+  const uint32_t filled = emitted < TOPK ? emitted : TOPK;
   for (uint32_t i = filled + tx; i < TOPK; i += BS) {
     o[i] = -1;
   }
@@ -433,7 +441,8 @@ __device__ __forceinline__ void refine_row(
   const uint32_t remain = above < TOPK ? TOPK - above : 0u;
 
   if (tx == 0) {
-    *s_emit = above;
+    s_emit[0] = above;
+    s_emit[1] = above;
   }
 
   const bool in_lds = (n <= REF_CAP);
@@ -506,8 +515,9 @@ __device__ __forceinline__ void refine_row(
       }
     }
   } else if (PRANK && pb != 0u) {
-    // The radix fallback emits through a shared cursor and pads o[..TOPK):
-    // one block's work by construction, so the rest of the row returns here.
+    // The radix fallback emits through the row's two s_emit cursors and
+    // pads o[..TOPK): one block's work by construction, so the rest of the
+    // row returns here.
   } else if (in_lds) {
     refine_core<true>(n, above, remain, s_key, s_slot, cv, ci, o, s_hist, s_grp, s_thr, s_above, s_emit);
   } else {
@@ -570,7 +580,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
   // PTMODE is a template parameter and not a runtime flag for the same reason
   // IN_LDS is in refine_core: a runtime select would emit both forms.
   __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
-  __shared__ uint32_t s_emit;
+  __shared__ uint32_t s_emit[2];  // refinement cursors: keys above the threshold, ties
   __shared__ uint32_t s_last;
   uint32_t* const s_hist = s_pool.hist;
   int32_t* const s_wbuf = s_pool.stage.wbuf;
@@ -821,7 +831,7 @@ __global__ __launch_bounds__(BS) void k_scatter(
       s_slot,
       &s_thr,
       &s_above,
-      &s_emit,
+      s_emit,
       pre_slot,
       pre_val,
       pidx,
