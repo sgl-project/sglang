@@ -60,7 +60,7 @@ def is_virtual_node(node: Any) -> bool:
 def _tree_namespace(req: Req) -> tuple:
     """What a request's radix keys are scoped by besides their tokens, read off
     `RadixKey.from_req` so it follows the keys the tree stores."""
-    key = RadixKey.from_req(req, array("q"))
+    key = RadixKey.from_req(req, array("q"), include_routing_spans=False)
     return (key.extra_key, key.cache_salt, key.media_identity)
 
 

@@ -139,6 +139,8 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchMerger,
 )
 from sglang.srt.multimodal.mm_utils import (
+    concat_or_single,
+    materialize_multimodal_features,
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
 )
@@ -573,6 +575,49 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
         self.post_layernorm = GlmOcrRMSNorm(
             vision_config.hidden_size, eps=vision_config.rms_norm_eps
         )
+        self.max_patches_per_batch = envs.SGLANG_GLM5_NEXT_VISION_MAX_PATCHES.get()
+
+    def forward(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        max_patches = self.max_patches_per_batch
+        if max_patches <= 0 or x.shape[0] <= max_patches:
+            return super().forward(x, grid_thw)
+
+        # Each (h, w) plane is an independent cu_seqlens segment, even for
+        # an image grid row with t > 1. TP ranks plan from the same grid.
+        segments = [(1, h, w) for t, h, w in grid_thw.tolist() for _ in range(t)]
+        patch_counts = []
+        segment_counts = []
+        patches = num_segments = 0
+        for _, h, w in segments:
+            segment_patches = h * w
+            if num_segments and patches + segment_patches > max_patches:
+                patch_counts.append(patches)
+                segment_counts.append(num_segments)
+                patches = num_segments = 0
+            patches += segment_patches
+            num_segments += 1
+        patch_counts.append(patches)
+        segment_counts.append(num_segments)
+
+        if len(patch_counts) == 1:
+            return super().forward(x, grid_thw)
+
+        grids = grid_thw.new_tensor(segments).split(segment_counts)
+        output = None
+        output_start = 0
+        merge_area = self.spatial_merge_size**2
+        for batch, grid in zip(x.split(patch_counts), grids):
+            embeddings = super().forward(batch, grid)
+            if output is None:
+                output = embeddings.new_empty(
+                    (x.shape[0] // merge_area, embeddings.shape[1])
+                )
+            output_end = output_start + embeddings.shape[0]
+            output[output_start:output_end].copy_(embeddings)
+            output_start = output_end
+            del embeddings
+        assert output_start == output.shape[0]
+        return output
 
 
 class Glm5NextLinearAttention(nn.Module):
@@ -2040,22 +2085,44 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return image_embeds
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        dp_decode_sharded = items and getattr(items[0], "dp_decode_sharded", False)
+        features = [item.feature for item in items]
+        visual_dtype = getattr(self.visual, "dtype", None)
+        if len(features) == 1:
+            pixel_values = features[0]
+            if (
+                (self.use_data_parallel or dp_decode_sharded)
+                and visual_dtype is not None
+                and pixel_values.dtype != visual_dtype
+            ):
+                # DP gather also uses the input dtype for ranks with no local patches.
+                pixel_values = pixel_values.to(dtype=visual_dtype)
+        else:
+            # Pack multi-item misses directly into the tower dtype so an FP32
+            # concatenation is never allocated and held alive across the tower.
+            first = features[0]
+            pack_dtype = visual_dtype if visual_dtype is not None else first.dtype
+            if all(feat.dtype == pack_dtype for feat in features):
+                pixel_values = torch.cat(features, dim=0)
+            else:
+                pixel_values = materialize_multimodal_features(
+                    features, device=first.device, dtype=pack_dtype
+                )
+
+        video_grid_thw = concat_or_single(
+            [item.video_grid_thw for item in items], dim=0
         )
-        video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
-
-        temp_frames_hw = []
-        for t, h, w in video_grid_thw:
-            repeated_row = (
-                torch.tensor([1, h.item(), w.item()]).unsqueeze(0).repeat(t, 1)
-            )
-            temp_frames_hw.append(repeated_row)
-        flattened_video_grid_thw = torch.cat(temp_frames_hw, dim=0)
-
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert video_grid_thw.dim() == 2, video_grid_thw.dim()
-        if items and getattr(items[0], "dp_decode_sharded", False):
+
+        if (video_grid_thw[:, 0] == 1).all():
+            flattened_video_grid_thw = video_grid_thw
+        else:
+            flattened_video_grid_thw = video_grid_thw.new_tensor(
+                [[1, h, w] for t, h, w in video_grid_thw.tolist() for _ in range(t)]
+            ).reshape(-1, 3)
+
+        if dp_decode_sharded:
             if len(items) != 1:
                 raise ValueError("DP-sharded video decode requires one video item")
             dp_meta = items[0].dp_meta

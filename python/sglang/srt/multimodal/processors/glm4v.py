@@ -1,27 +1,27 @@
 import asyncio
 import json
 import math
+from copy import copy
 from typing import List, Tuple, Union
 
 import numpy as np
 import torch
 from transformers import ProcessorMixin
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
-)
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -588,25 +588,164 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             return [offset for offset in all_offsets if is_video_offset(offset)]
         return [offset for offset in all_offsets if not is_video_offset(offset)]
 
+    def _postprocess_mm_items_before_transport(self, mm_items, *, images):
+        # Cast whole videos and bind cache namespaces before slicing so temporal
+        # slices keep sharing one contiguous backing storage for SHM transport.
+        mm_items = super()._postprocess_mm_items_before_transport(
+            mm_items, images=images
+        )
+        if self.hf_config.model_type == "glm5_next":
+            max_patches = envs.SGLANG_GLM5_NEXT_VISION_MAX_PATCHES.get()
+            if max_patches <= 0:
+                return mm_items
+            layouts = [
+                self._glm5_next_video_layout(item) if item.is_video() else None
+                for item in mm_items
+            ]
+            # Evaluate patch and cache budgets across all videos in the request so
+            # mixing short and long clips cannot keep one clip whole and force the
+            # whole request onto uncached monolithic encoding in mm_schedule.
+            out_hidden_size = self.hf_config.vision_config.out_hidden_size
+            total_patches = 0
+            total_embed_bytes = 0
+            for item, layout in zip(mm_items, layouts):
+                if layout is None:
+                    continue
+                t, _h, _w, _patch_rows, span_length = layout
+                total_patches += item.feature.shape[0]
+                total_embed_bytes += (
+                    t * span_length * out_hidden_size * item.feature.element_size()
+                )
+            cache_bytes = envs.SGLANG_VLM_CACHE_SIZE_MB.get() * 1024 * 1024
+            keep_whole = (
+                total_patches <= max_patches
+                and cache_bytes > 0
+                and total_embed_bytes <= cache_bytes
+            )
+            expanded = []
+            video_index = 0
+            for item, layout in zip(mm_items, layouts):
+                if item.is_video():
+                    if layout is not None:
+                        expanded.extend(
+                            self._split_video_item(
+                                item, video_index, layout, keep_whole=keep_whole
+                            )
+                        )
+                    else:
+                        expanded.append(item)
+                    video_index += 1
+                else:
+                    expanded.append(item)
+            mm_items = expanded
+        return mm_items
+
+    def _glm5_next_video_layout(
+        self, item: MultimodalDataItem
+    ) -> tuple[int, int, int, int, int] | None:
+        # The base processor has already separated videos. Only split the
+        # known HF raw-patch layout; extra grid-aligned fields need their own
+        # slicing rules, and precomputed embeddings have different row counts.
+        feature = item.feature
+        grid = item.model_specific_data.get("video_grid_thw")
+        offsets = item.offsets
+        if (
+            item.format != MultimodalInputFormat.NORMAL
+            or item.precomputed_embeddings is not None
+            or item.model_specific_data.keys() != {"video_grid_thw"}
+            or not isinstance(grid, torch.Tensor)
+            or grid.shape != (1, 3)
+            or grid.dtype not in (torch.int32, torch.int64)
+            or not isinstance(feature, torch.Tensor)
+            or feature.ndim != 2
+            or not offsets
+        ):
+            return None
+
+        t, h, w = grid[0].tolist()
+        merge_size = self.hf_config.vision_config.spatial_merge_size
+        patch_rows = h * w
+        span_length = (h // merge_size) * (w // merge_size)
+        if (
+            t <= 0
+            or t != len(offsets)
+            or h <= 0
+            or w <= 0
+            or h % merge_size
+            or w % merge_size
+            or feature.shape[0] != t * patch_rows
+            or any(
+                start < 0 or end - start + 1 != span_length for start, end in offsets
+            )
+            or any(left[1] >= right[0] for left, right in zip(offsets, offsets[1:]))
+        ):
+            return None
+        return t, h, w, patch_rows, span_length
+
+    def _split_video_item(
+        self,
+        item: MultimodalDataItem,
+        video_index: int,
+        layout: tuple[int, int, int, int, int],
+        *,
+        keep_whole: bool,
+    ) -> List[MultimodalDataItem]:
+        t, h, w, patch_rows, _span_length = layout
+        if t == 1:
+            # Tag single-slice GLM5-Next videos as grouped too so their pad
+            # values stay out of global MM_ROUTING_LABELS and cannot contaminate
+            # later multi-slice videos sharing that opening slice.
+            item.routing_group_index = video_index
+            return [item]
+        if keep_whole:
+            return [item]
+
+        feature = item.feature
+        grid = item.model_specific_data["video_grid_thw"]
+        offsets = item.offsets
+        slice_grid = grid.new_tensor([[1, h, w]])
+        slices = []
+        for offset, patches in zip(offsets, feature.split(patch_rows)):
+            child = copy(item)
+            child.offsets = [offset]
+            child.feature = patches
+            child.model_specific_data = {"video_grid_thw": slice_grid}
+            child.routing_group_index = video_index
+            child.clear_identity()
+            slices.append(child)
+        return slices
+
     def compute_mrope_positions(self, input_ids, mm_items):
-        image_grid_thw = None
-        video_grid_thw = None
-        for item in mm_items:
-            if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
-            if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
+        # Items can arrive in modality order. Within each modality RoPE
+        # consumes grid rows in the order of the corresponding prompt spans.
+        grids = {Modality.IMAGE: [], Modality.VIDEO: []}
+        # Processor items always have offsets; put items without them last.
+        for item in sorted(
+            mm_items, key=lambda item: item.offsets[0][0] if item.offsets else math.inf
+        ):
+            if item.modality not in grids:
+                continue
+            grid = item.model_specific_data.get(
+                f"{item.modality.name.lower()}_grid_thw"
+            )
+            if grid is not None:
+                grids[item.modality].append(torch.as_tensor(grid).reshape(-1, 3))
 
-        import torch
+        image_grids, video_grids = grids[Modality.IMAGE], grids[Modality.VIDEO]
+        return self._get_mrope_positions(
+            input_ids,
+            torch.cat(image_grids) if image_grids else None,
+            torch.cat(video_grids) if video_grids else None,
+        )
 
+    def _get_mrope_positions(self, input_ids, image_grid_thw, video_grid_thw):
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
-        attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
+            attention_mask=None,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 

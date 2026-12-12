@@ -539,10 +539,26 @@ class Session:
     @staticmethod
     def _cuts_media(inputs, kept: int) -> bool:
         """Whether a cut before token ``kept`` falls inside a media item."""
-        return kept < (inputs.num_image_tokens or 0) or any(
-            item.offsets and item.offsets[0][0] < kept <= item.offsets[-1][1]
-            for item in inputs.mm_items
-        )
+        if kept < (inputs.num_image_tokens or 0):
+            return True
+        # Items split from one media input share a routing_group_index; reject
+        # cuts between sibling slices (e.g. on inter-slice video timestamps).
+        group_bounds: dict[tuple[object, int], list[int]] = {}
+        for item in inputs.mm_items:
+            if not item.offsets:
+                continue
+            start, end = item.offsets[0][0], item.offsets[-1][1]
+            if start < kept <= end:
+                return True
+            if item.routing_group_index is not None:
+                key = (item.modality, item.routing_group_index)
+                bounds = group_bounds.get(key)
+                if bounds is None:
+                    group_bounds[key] = [start, end]
+                else:
+                    bounds[0] = min(bounds[0], start)
+                    bounds[1] = max(bounds[1], end)
+        return any(start < kept <= end for start, end in group_bounds.values())
 
     @staticmethod
     def _media_before(inputs, kept: int):
