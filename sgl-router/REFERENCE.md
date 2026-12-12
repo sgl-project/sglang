@@ -36,10 +36,13 @@ present in successive answers keeps its worker identity and routing state.
 Use a headless Service that publishes ready endpoints; a regular Service
 resolves to its virtual IP.
 
-A successful empty answer removes all discovered workers. Lookup errors
-(including a name the system resolver reports as nonexistent) keep the last
-successful set until a later successful lookup. The usual per-worker circuit
-breaker still applies. Resolver caching can delay membership changes.
+A successful empty answer removes all discovered workers. After the first lookup
+error, the router retains known workers for up to 30 seconds. A successful
+lookup during that window cancels expiry and applies the new answer. If the
+window expires, the router removes those workers and continues discovery.
+This also applies when a headless Service scales to zero and the resolver
+reports a nonexistent name. A prolonged DNS outage can therefore remove
+healthy workers until resolution recovers. Resolver caching can delay changes.
 
 ### PD version groups
 
