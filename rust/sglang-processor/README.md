@@ -113,7 +113,7 @@ encodes them with the checkpoint's `tokenizer.json`, plain text without the
 added vocabulary, as SGLang's recipe path does; `deepseek_v4` lets a host that
 fetches model files itself, such as sgl-router, build the formatter with that
 file. `requested_effort` and
-`requested_thinking` (`reasoning.rs`) port `protocol.py`'s `reasoning` handling
+`requested_thinking` (`reasoning.rs`) port `protocol.py`'s `thinking`, `reasoning` and `reasoning_effort` handling
 once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook in as follows:
 
 | Code | Mirrors | Hook |
