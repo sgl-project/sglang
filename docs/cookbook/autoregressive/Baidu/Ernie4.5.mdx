@@ -179,7 +179,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -234,7 +234,7 @@ Max ITL (ms):                            4.67
 - Benchmark Command:
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -289,7 +289,7 @@ Max ITL (ms):                            105.01
 - Benchmark Command:
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -345,7 +345,7 @@ Max ITL (ms):                            185.12
 ##### 5.1.2.1 Low Concurrency
 - Benchmark Command:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -400,7 +400,7 @@ Max ITL (ms):                            7.28
 
 - Benchmark Command:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -454,7 +454,7 @@ Max ITL (ms):                            39.94
 ##### 5.1.2.3 High Concurrency
 - Benchmark Command:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -511,7 +511,7 @@ Max ITL (ms):                            74.36
 - Benchmark Command:
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -566,7 +566,7 @@ Max ITL (ms):                            5.68
 - Benchmark Command:
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \
@@ -621,7 +621,7 @@ Max ITL (ms):                            411.31
 
 - Benchmark Command:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model baidu/ERNIE-4.5-21B-A3B-PT \
   --dataset-name random \

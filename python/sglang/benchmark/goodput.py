@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import msgspec
 
 if TYPE_CHECKING:
-    from sglang.benchmark.serving import RequestFuncOutput
+    from sglang.benchmark.server_traffic import RequestFuncOutput
 
 GOODPUT_SLO_METRICS = ("ttft", "tpot", "e2el")
 
