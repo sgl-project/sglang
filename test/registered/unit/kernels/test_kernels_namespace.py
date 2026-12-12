@@ -340,6 +340,41 @@ def test_convrot_int8_specs_match_wrapper_capabilities():
         assert spec.capabilities == expected, op
 
 
+def test_convrot_fp8_specs_match_wrapper_capabilities():
+    """The gemm group cannot import the wrapper, so this pins its registry entries
+    to the wrapper's SUPPORTED_CAPABILITIES table, and the ops the wrapper builds
+    for CC 10.3 only to that one entry of it."""
+    from sglang.kernels.ops.gemm import convrot_fp8
+
+    expected = frozenset(
+        Cap.cuda(min_sm=sm, max_sm=sm) for sm in convrot_fp8.SUPPORTED_CAPABILITIES
+    )
+    for op in (
+        "gemm.convrot_fp8_rotate_quantize_activation",
+        "gemm.convrot_fp8_fused_linear",
+        "gemm.convrot_fp8_linear_prequant",
+        "gemm.convrot_fp8_gemm_cutlass",
+    ):
+        spec = K.registry.get_backend(op, KernelBackend.JIT)
+        assert spec.capabilities == expected, op
+
+    cc103_only = frozenset({Cap.cuda(min_sm=(10, 3), max_sm=(10, 3))})
+    assert cc103_only <= expected
+    for op in (
+        "gemm.convrot_fp8_zimage_qk_norm_rope_prequant",
+        "gemm.convrot_fp8_zimage_qkv_norm_rope_prequant",
+        "gemm.convrot_fp8_rotate_quantize_gated",
+        "gemm.convrot_fp8_rotate_quantize_layernorm_scale",
+        "gemm.convrot_fp8_rotate_quantize_rmsnorm_scale",
+        "gemm.convrot_fp8_fused_linear_gated",
+        "gemm.convrot_fp8_gemm_cutlass_residual",
+        "gemm.convrot_fp8_fused_linear_residual",
+        "gemm.convrot_fp8_fused_linear_gated_residual",
+    ):
+        spec = K.registry.get_backend(op, KernelBackend.JIT)
+        assert spec.capabilities == cc103_only, op
+
+
 def test_deep_select_spec_matches_wrapper_architectures():
     """The group cannot import the wrapper, so this is the only link between the two SM lists."""
     from sglang.kernels.ops.attention import deep_select

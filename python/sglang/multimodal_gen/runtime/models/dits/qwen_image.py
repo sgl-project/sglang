@@ -82,12 +82,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
     is_nunchaku_available,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
-    apply_convrot_int8_gelu_input,
-    apply_convrot_int8_shared_input,
-    apply_convrot_int8_shared_input_out,
-    convrot_int8_fuses_gelu_input,
-    convrot_int8_shares_input,
+from sglang.multimodal_gen.runtime.layers.quantization.convrot import (
+    apply_convrot_gelu_input,
+    apply_convrot_shared_input,
+    apply_convrot_shared_input_out,
+    convrot_fuses_gelu_input,
+    convrot_shares_input,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4LinearMethod,
@@ -622,8 +622,8 @@ def _joint_qkv_operands_match(
     if not all(isinstance(layer, ColumnParallelLinear) for layer in layers):
         return False
     if attn.separate_convrot_qkv_proj:
-        # apply_convrot_int8_shared_input_out stores BF16 only; FP16 streams
-        # take apply_convrot_int8_shared_input, which casts at the op boundary.
+        # apply_convrot_shared_input_out stores BF16 only; FP16 streams
+        # take apply_convrot_shared_input, which casts at the op boundary.
         return dtype == torch.bfloat16
     # The out= GEMMs below take no part in autocast and do no promotion, so
     # every operand must already be in the dtype F.linear would compute in.
@@ -699,12 +699,12 @@ def _project_qkv_into_joint_buffers(
     img_layers = (to_q, to_k, to_v)
     txt_layers = (add_q_proj, add_k_proj, add_v_proj)
     if attn.separate_convrot_qkv_proj:
-        apply_convrot_int8_shared_input_out(
+        apply_convrot_shared_input_out(
             x=hidden_states,
             layers=img_layers,
             outs=[buf[:, seq_len_txt:] for buf in bufs],
         )
-        apply_convrot_int8_shared_input_out(
+        apply_convrot_shared_input_out(
             x=encoder_hidden_states,
             layers=txt_layers,
             outs=[buf[:, :seq_len_txt] for buf in bufs],
@@ -904,7 +904,7 @@ class QwenImageCrossAttention(nn.Module):
                 self.separate_convrot_qkv_proj = (
                     not self.use_fused_qkv
                     and not self.use_fused_qkv_epilogue
-                    and convrot_int8_shares_input(_joint_qkv_layers(self))
+                    and convrot_shares_input(_joint_qkv_layers(self))
                 )
 
         if context_pre_only is not None and not context_pre_only:
@@ -1050,17 +1050,17 @@ class QwenImageCrossAttention(nn.Module):
             txt_query, txt_key, txt_value = self._get_added_qkv_projections(
                 encoder_hidden_states
             )
-        elif self.separate_convrot_qkv_proj and convrot_int8_shares_input(
+        elif self.separate_convrot_qkv_proj and convrot_shares_input(
             _joint_qkv_layers(self)
         ):
             # Same rotate-once projections as the joint-buffer path, into fresh
             # tensors when the joint layout is not applicable (SP, masks, B>1).
             # Re-checked per call: LoRA mounting swaps the projections for
             # wrappers that add their delta in forward.
-            img_query, img_key, img_value = apply_convrot_int8_shared_input(
+            img_query, img_key, img_value = apply_convrot_shared_input(
                 x=hidden_states, layers=(self.to_q, self.to_k, self.to_v)
             )
-            txt_query, txt_key, txt_value = apply_convrot_int8_shared_input(
+            txt_query, txt_key, txt_value = apply_convrot_shared_input(
                 x=encoder_hidden_states,
                 layers=(self.add_q_proj, self.add_k_proj, self.add_v_proj),
             )
@@ -1376,12 +1376,12 @@ class QwenImageFeedForward(nn.Module):
         self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         # Not cached at construction: LoRA mounting swaps net.2 for a wrapper.
-        if convrot_int8_fuses_gelu_input(self.net[2]):
+        if convrot_fuses_gelu_input(self.net[2]):
             # The down-projection's rotate kernel applies GELU(tanh) to its
             # input bit-exactly, so the up-projection runs bare and the
             # standalone activation kernel is skipped.
             up, _ = self.net[0].proj(hidden_states)
-            return apply_convrot_int8_gelu_input(layer=self.net[2], x=up), None
+            return apply_convrot_gelu_input(layer=self.net[2], x=up), None
         hidden_states = self.net[0](hidden_states)
         hidden_states = self.net[1](hidden_states)
         return self.net[2](hidden_states)

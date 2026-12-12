@@ -38,10 +38,14 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_fp8_config import (
+    ConvRotFp8Config,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
     is_nunchaku_available,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.convrot import OnePlusScale
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
@@ -50,6 +54,15 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.zimage_convrot import (
+    build_qk_fold,
+    folded_norm_gate_up,
+    fused_swiglu_down,
+    keeps_native_norm_fusion,
+    one_plus_scale,
+    project_qkv_split,
+    stored_scale,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -96,7 +109,7 @@ def zimage_rmsnorm_tanh_mul_add(
     residual: torch.Tensor,
     norm: ZImageRMSNorm,
     enable_fused: bool = True,
-    scale: torch.Tensor | None = None,
+    scale: torch.Tensor | OnePlusScale | None = None,
     scale_norm: ZImageRMSNorm | None = None,
 ):
     """``residual + tanh(gate) * norm(x)``; with ``scale``, also ``scale_norm``
@@ -117,7 +130,7 @@ def zimage_rmsnorm_tanh_mul_add(
             weight(norm),
             norm.variance_epsilon,
             weight(scale_norm) if fuse_scale else None,
-            scale if fuse_scale else None,
+            stored_scale(scale) if fuse_scale else None,
         )
         if y is not None and (fuse_scale or scale is None):
             return y
@@ -136,10 +149,11 @@ def zimage_rmsnorm_tanh_mul_add(
 
 def zimage_rmsnorm_scale(
     x: torch.Tensor,
-    scale: torch.Tensor,
+    scale: torch.Tensor | OnePlusScale,
     norm: ZImageRMSNorm,
     enable_fused: bool = True,
 ) -> torch.Tensor:
+    scale = stored_scale(scale)
     if enable_fused:
         from sglang.kernels.ops.diffusion import rmsnorm_scale
 
@@ -152,6 +166,14 @@ def zimage_rmsnorm_scale(
         if y is not None:
             return y
     return norm(x) * scale
+
+
+def _apply_input_norm(x, input_norm):
+    # x, or the (scale, norm) its block left to the attention applied to it.
+    if input_norm is None:
+        return x
+    scale, norm = input_norm
+    return zimage_rmsnorm_scale(x, scale, norm)
 
 
 def zimage_native_qk_rmsnorm(
@@ -234,6 +256,9 @@ class TimestepEmbedder(nn.Module):
 
 
 class FeedForward(nn.Module):
+    w2_may_fold_swiglu = False
+    w13_may_fold_norm = False
+
     def __init__(
         self,
         dim: int,
@@ -260,13 +285,15 @@ class FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
         self.act = SiluAndMul()
-
-    def hidden(self, x):
-        x13, _ = self.w13(x)
-        return self.act(x13)
+        self.w2_may_fold_swiglu = isinstance(quant_config, ConvRotFp8Config)
+        self.w13_may_fold_norm = isinstance(quant_config, ConvRotFp8Config)
+        self.gate_up_size = 2 * hidden_dim
 
     def forward(self, x):
-        out, _ = self.w2(self.hidden(x))
+        gate_up, _ = self.w13(x)
+        out = fused_swiglu_down(self, gate_up)
+        if out is None:
+            out, _ = self.w2(self.act(gate_up))
         return out
 
 
@@ -317,8 +344,8 @@ class ZImageAttention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.qk_norm = qk_norm
         self._head_padding_workspace = ZImageHeadPaddingWorkspace()
-        self.enable_zimage_qk_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+        self.enable_zimage_qk_fusion = keeps_native_norm_fusion(
+            quant_config=quant_config, norm_cls=norm_cls
         )
 
         tp_size = get_tp_world_size()
@@ -376,6 +403,8 @@ class ZImageAttention(nn.Module):
             self.norm_q = None
             self.norm_k = None
 
+        build_qk_fold(self, sizes=[dim, kv_dim, kv_dim])
+
         self.to_out = nn.ModuleList(
             [
                 RowParallelLinear(
@@ -419,30 +448,7 @@ class ZImageAttention(nn.Module):
             )
         return self._head_padding_workspace.pad(tensor, slot=slot, pad_heads=pad_heads)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        rope_cos_sin_cache: Optional[torch.Tensor] = None,
-        rope_positions: Optional[torch.Tensor] = None,
-        attn_mask: Optional[torch.Tensor] = None,
-        attn_mask_meta: Optional[dict] = None,
-        num_replicated_prefix: int = 0,
-        num_replicated_suffix: int = 0,
-        skip_sequence_parallel_override: bool = False,
-        *,
-        rope_freqs_complex: Optional[torch.Tensor] = None,
-        project_out: bool = True,
-    ):
-        # The fused native qk-norm kernel reads the strided fused-qkv slices
-        # directly and writes contiguous outputs, so q/k materialization is
-        # deferred to it on CUDA.
-        try_native_qk_norm = (
-            self.qk_norm
-            and _is_cuda
-            and self.enable_zimage_qk_fusion
-            and not torch.compiler.is_compiling()
-        )
+    def _project_qkv(self, hidden_states: torch.Tensor, *, try_native_qk_norm: bool):
         if self.use_fused_qkv:
             qkv, _ = self.to_qkv(hidden_states)
             q, k, v = qkv.split(
@@ -464,7 +470,18 @@ class ZImageAttention(nn.Module):
         q = q.view(*q.shape[:-1], self.local_num_heads, self.head_dim)
         k = k.view(*k.shape[:-1], self.local_num_kv_heads, self.head_dim)
         v = v.view(*v.shape[:-1], self.local_num_kv_heads, self.head_dim)
+        return q, k, v
 
+    def _qk_norm_rope(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        try_native_qk_norm: bool,
+        rope_cos_sin_cache: Optional[torch.Tensor],
+        rope_positions: Optional[torch.Tensor],
+        rope_freqs_complex: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         fused_qk = None
         if try_native_qk_norm:
             fused_qk = zimage_native_qk_rmsnorm(
@@ -511,6 +528,58 @@ class ZImageAttention(nn.Module):
                 ),
                 cos_sin_cache=rope_cos_sin_cache,
                 positions=rope_positions,
+            )
+        return q, k
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        rope_cos_sin_cache: Optional[torch.Tensor] = None,
+        rope_positions: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        attn_mask_meta: Optional[dict] = None,
+        num_replicated_prefix: int = 0,
+        num_replicated_suffix: int = 0,
+        skip_sequence_parallel_override: bool = False,
+        *,
+        rope_freqs_complex: Optional[torch.Tensor] = None,
+        project_out: bool = True,
+        input_norm: Optional[Tuple[torch.Tensor, ZImageRMSNorm]] = None,
+    ):
+        # The fused native qk-norm kernel reads the strided fused-qkv slices
+        # directly and writes contiguous outputs, so q/k materialization is
+        # deferred to it on CUDA.
+        try_native_qk_norm = (
+            self.qk_norm
+            and _is_cuda
+            and self.enable_zimage_qk_fusion
+            and not torch.compiler.is_compiling()
+        )
+        # A convrot_fp8 to_qkv runs as one GEMM per part, with its folds.
+        qkv = project_qkv_split(
+            self,
+            hidden_states,
+            try_native_qk_norm=try_native_qk_norm,
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            rope_positions=rope_positions,
+            rope_freqs_complex=rope_freqs_complex,
+            input_norm=input_norm,
+        )
+        if qkv is not None:
+            q, k, v = qkv
+        else:
+            q, k, v = self._project_qkv(
+                _apply_input_norm(hidden_states, input_norm),
+                try_native_qk_norm=try_native_qk_norm,
+            )
+            q, k = self._qk_norm_rope(
+                q=q,
+                k=k,
+                try_native_qk_norm=try_native_qk_norm,
+                rope_cos_sin_cache=rope_cos_sin_cache,
+                rope_positions=rope_positions,
+                rope_freqs_complex=rope_freqs_complex,
             )
 
         pad_heads = 0
@@ -561,6 +630,8 @@ class ZImageAttention(nn.Module):
 
 
 class ZImageTransformerBlock(nn.Module):
+    norm_scale_may_fold = False
+
     def __init__(
         self,
         layer_id: int,
@@ -579,8 +650,11 @@ class ZImageTransformerBlock(nn.Module):
         self.head_dim = dim // n_heads
         self.layer_id = layer_id
         self.modulation = modulation
-        self.enable_zimage_native_norm_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+        self.enable_zimage_native_norm_fusion = keeps_native_norm_fusion(
+            quant_config=quant_config, norm_cls=norm_cls
+        )
+        self.norm_scale_may_fold = self.enable_zimage_native_norm_fusion and isinstance(
+            quant_config, ConvRotFp8Config
         )
 
         self.attention = ZImageAttention(
@@ -652,6 +726,48 @@ class ZImageTransformerBlock(nn.Module):
             x, gate, residual, norm, self.enable_zimage_native_norm_fusion
         )
 
+    def _attention_residual(self, attn_out, gate_msa, x, ffn_scale):
+        """``(x, ffn_in)`` after the attention residual; ``ffn_in`` is ``None``
+        where ``_ffn_residual`` runs ``ffn_norm1``, so that a w13 can fold it."""
+        peer_partials = self.enable_zimage_native_norm_fusion
+        if peer_partials and not isinstance(attn_out, PartialSum):
+            x = self._norm_tanh_mul_add(attn_out, gate_msa, x, self.attention_norm2)
+            return x, None
+        return zimage_rmsnorm_tanh_mul_add(
+            attn_out,
+            gate_msa,
+            x,
+            self.attention_norm2,
+            peer_partials,
+            ffn_scale,
+            self.ffn_norm1,
+        )
+
+    def _ffn_residual(self, ffn_in, gate_mlp, x, ffn_scale):
+        """x plus the gated ``ffn_norm2`` of the FFN on ``ffn_in``; on
+        ``ffn_norm1`` of x times ``ffn_scale`` where ``ffn_in`` is ``None``."""
+        if self.enable_zimage_native_norm_fusion:
+            gate_up = None
+            if ffn_in is None:
+                # a convrot_fp8 w13 computes ffn_norm1 in its rotate
+                gate_up = folded_norm_gate_up(
+                    self.feed_forward, x, ffn_scale, self.ffn_norm1
+                )
+                if gate_up is None:
+                    ffn_in = self._norm_scale(
+                        x, stored_scale(ffn_scale), self.ffn_norm1
+                    )
+            if gate_up is None:
+                gate_up, _ = self.feed_forward.w13(ffn_in)
+            ffn_out = fused_swiglu_down(self.feed_forward, gate_up)
+            if ffn_out is None:
+                ffn_out = row_parallel_deferred(
+                    self.feed_forward.w2, self.feed_forward.act(gate_up), x
+                )
+        else:
+            ffn_out = self.feed_forward(ffn_in)
+        return self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -673,15 +789,22 @@ class ZImageTransformerBlock(nn.Module):
             scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
                 1
             ).chunk(4, dim=2)
-            scale_msa = 1.0 + scale_msa
+            scale_msa = one_plus_scale(self, scale_msa)
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
+            # The fold reproduces the native norm kernel, so it is offered only
+            # where that kernel is the chain in use.
+            attn_norm = (scale_msa, self.attention_norm1) if peer_partials else None
             attn_hidden = self.attention(
-                self._norm_scale(
-                    x,
-                    scale_msa,
-                    self.attention_norm1,
+                (
+                    x
+                    if peer_partials
+                    else self._norm_scale(
+                        x,
+                        scale_msa,
+                        self.attention_norm1,
+                    )
                 ),
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
@@ -693,6 +816,7 @@ class ZImageTransformerBlock(nn.Module):
                 skip_sequence_parallel_override=skip_sequence_parallel_override,
                 rope_freqs_complex=rope_freqs_complex,
                 project_out=not peer_partials,
+                input_norm=attn_norm,
             )
             # two-rank TP: the norm kernels add both ranks' partial sums of
             # to_out and w2 as they read them, instead of an all-reduce
@@ -701,24 +825,12 @@ class ZImageTransformerBlock(nn.Module):
                 if peer_partials
                 else attn_hidden
             )
-            x, ffn_in = zimage_rmsnorm_tanh_mul_add(
-                attn_out,
-                gate_msa,
-                x,
-                self.attention_norm2,
-                peer_partials,
-                1.0 + scale_mlp,
-                self.ffn_norm1,
-            )
+            # Shared by the peer-partial epilogue and the FFN norm below.
+            ffn_scale = one_plus_scale(self, scale_mlp)
+            x, ffn_in = self._attention_residual(attn_out, gate_msa, x, ffn_scale)
 
             # FFN block
-            if peer_partials:
-                ffn_out = row_parallel_deferred(
-                    self.feed_forward.w2, self.feed_forward.hidden(ffn_in), x
-                )
-            else:
-                ffn_out = self.feed_forward(ffn_in)
-            x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
+            x = self._ffn_residual(ffn_in, gate_mlp, x, ffn_scale)
         else:
             # Attention block
             attn_input = self.attention_norm1(x)
