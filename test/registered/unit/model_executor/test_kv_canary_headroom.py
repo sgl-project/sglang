@@ -185,17 +185,93 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
                     config_from_budget,
                     available_bytes=available,
                     labels_draft_pool=labels_draft_pool,
+                    page_size=1,
+                    fixed_bytes=lambda config: 0,
                 )
                 tokens = config.max_total_num_tokens
                 used = tokens * slot_bytes + pool_proportional_bytes(
                     full_slots=tokens,
                     window_slots=config.swa_max_total_num_tokens or 0,
                     draft_slots=tokens if labels_draft_pool else 0,
+                    page_size=1,
                 )
                 self.assertLessEqual(used, available)
                 # Not a reservation at the unshrunk pool's size: on 512-byte
                 # slots that would leave a tenth of the budget idle.
                 self.assertGreater(used, 0.999 * available)
+
+    def _fit(self, config_from_budget, *, available, slot_bytes, fixed=0):
+        """The pool and canary bytes of the sized pool, and the sized pool."""
+        config = size_pool_beside_canary(
+            config_from_budget,
+            available_bytes=available,
+            labels_draft_pool=False,
+            page_size=16,
+            fixed_bytes=lambda config: fixed,
+        )
+        tokens = config.max_total_num_tokens
+        reserved = pool_proportional_bytes(
+            full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+        )
+        return tokens * slot_bytes + reserved + fixed, tokens
+
+    def test_a_capped_pool_fits_beside_the_canary(self):
+        """--max-total-tokens caps the pool whatever its budget, so a smaller
+        budget need not give a smaller pool: the second size must still leave
+        room for the canary's bytes at the pool it returns."""
+        available, slot_bytes, cap = 1_170_000, 1024, 1024
+
+        def capped(budget: int) -> MemoryPoolConfig:
+            return MemoryPoolConfig(max_total_num_tokens=min(budget // slot_bytes, cap))
+
+        used, tokens = self._fit(capped, available=available, slot_bytes=slot_bytes)
+        self.assertLessEqual(used, available)
+        self.assertGreater(tokens, 0)
+
+    def test_a_configurator_with_its_own_fixed_cost_fits(self):
+        """A configurator that spends part of every budget on something else
+        sizes fewer slots than the budget's share; the canary still fits."""
+        available, slot_bytes, own = 64 * _GIB, 512, 3 * _GIB
+
+        def with_fixed_cost(budget: int) -> MemoryPoolConfig:
+            return MemoryPoolConfig(
+                max_total_num_tokens=max(budget - own, 0) // slot_bytes
+            )
+
+        used, _ = self._fit(with_fixed_cost, available=available, slot_bytes=slot_bytes)
+        self.assertLessEqual(used + own, available)
+
+    def test_fixed_canary_bytes_are_reserved_at_the_largest_pool(self):
+        """What the canary takes whatever the pool's slots (workspaces sized by
+        the request count, the expected-token table) comes off the budget
+        first, priced at the pool the whole budget gives: the largest, whose
+        request count bounds every smaller pool's."""
+        available, slot_bytes, fixed = 64 * _GIB, 512, 5 * _GIB
+        asked = []
+
+        def config_from_budget(budget: int) -> MemoryPoolConfig:
+            return MemoryPoolConfig(max_total_num_tokens=budget // slot_bytes)
+
+        config = size_pool_beside_canary(
+            config_from_budget,
+            available_bytes=available,
+            labels_draft_pool=False,
+            page_size=16,
+            fixed_bytes=lambda config: (
+                asked.append(config.max_total_num_tokens) or fixed
+            ),
+        )
+        self.assertEqual(asked, [available // slot_bytes])
+        tokens = config.max_total_num_tokens
+        used = (
+            tokens * slot_bytes
+            + fixed
+            + pool_proportional_bytes(
+                full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+            )
+        )
+        self.assertLessEqual(used, available)
+        self.assertGreater(used, 0.999 * available)
 
 
 if __name__ == "__main__":

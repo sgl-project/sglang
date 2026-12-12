@@ -3,15 +3,18 @@ from __future__ import annotations
 import dataclasses
 import unittest
 
+import msgspec
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.capacities import (
     CanaryLaunchCapacities,
+    fixed_canary_bytes,
     pool_proportional_bytes,
 )
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
 from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -19,6 +22,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kv_canary.fixtures import make_base_config
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -32,6 +36,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
         max_seq_len: int,
         max_total_num_tokens: int | None = None,
         speculative_num_draft_tokens: int | None = 0,
+        req_pool_size: int | None = None,
     ) -> CanaryLaunchCapacities:
         """`from_args` reads the published configuration, so publish one.
 
@@ -52,50 +57,92 @@ class TestComputeLaunchCapacities(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         return CanaryLaunchCapacities.from_args(
-            req_to_token_pool_size=max_bs,
+            req_to_token_pool_size=max_bs if req_pool_size is None else req_pool_size,
             max_seq_len_per_req=max_seq_len,
             pool_slot_count=max_total_num_tokens,
         )
 
-    def test_pool_proportional_bytes_match_what_install_allocates(self) -> None:
-        """The pool is sized with room for what the canary allocates beside it
-        per slot; a field added to the label rows or the verify plan without
-        updating the count would leave the canary to run out of memory."""
+    def test_the_reserved_bytes_match_what_install_allocates(self) -> None:
+        """The pool is sized with room for everything the canary allocates
+        beside it: each band's label rows with their padding page and its
+        verify plan, which grow with the pool, and each manager's workspace and
+        device state, the expected-token table included when the token check is
+        on. A field added to any of them without its count would leave the
+        canary to run out of memory beside a full pool."""
         device = torch.device("cpu")
-        for slots, window_slots, draft_slots in ((64, 0, 0), (64, 32, 64)):
-            with self.subTest(window_slots=window_slots, draft_slots=draft_slots):
+        page_size, slots, req_rows, row_width = 4, 64, 6, 16
+        for window_slots, labels_draft_pool, token_check in (
+            (0, False, False),
+            (0, False, True),
+            (32, True, True),
+        ):
+            with self.subTest(
+                window_slots=window_slots,
+                labels_draft_pool=labels_draft_pool,
+                token_check=token_check,
+            ):
+                config = dataclasses.replace(
+                    make_base_config(), enable_verify_token_assert=token_check
+                )
                 capacities = self._from_args(
-                    max_bs=4, max_seq_len=16, max_total_num_tokens=slots
+                    max_bs=4,
+                    max_seq_len=row_width,
+                    max_total_num_tokens=slots,
+                    req_pool_size=req_rows,
                 )
-                num_bands = 1 + (window_slots > 0) + (draft_slots > 0)
-                workspace = ForwardWorkspace.allocate(
-                    num_bands=num_bands,
-                    verify_capacity=capacities.per_forward_verify_capacity,
-                    write_req_capacity=capacities.per_forward_write_req_capacity,
-                    write_entry_capacity=capacities.per_forward_write_entry_capacity,
-                    device=device,
+                # One manager for the target's bands, one for a draft pool's.
+                managers = [[slots] + ([window_slots] if window_slots else [])]
+                managers += [[slots]] if labels_draft_pool else []
+                allocated = 0
+                for band_slots in managers:
+                    workspace = ForwardWorkspace.allocate(
+                        num_bands=len(band_slots),
+                        verify_capacity=capacities.per_forward_verify_capacity,
+                        write_req_capacity=capacities.per_forward_write_req_capacity,
+                        write_entry_capacity=capacities.per_forward_write_entry_capacity,
+                        device=device,
+                    )
+                    state = CanaryDeviceState.allocate(
+                        config=config,
+                        device=device,
+                        num_tags=len(CanaryLaunchTag),
+                        req_to_token_alloc_size=req_rows + 1,
+                        req_to_token_row_width=row_width,
+                    )
+                    labels = [
+                        alloc_canary_buf(num_slots=n + page_size, device=device)
+                        for n in band_slots
+                    ]
+                    allocated += _nbytes((workspace, state, labels))
+                reserved = pool_proportional_bytes(
+                    full_slots=slots,
+                    window_slots=window_slots,
+                    draft_slots=slots if labels_draft_pool else 0,
+                    page_size=page_size,
+                ) + fixed_canary_bytes(
+                    config=config,
+                    num_target_bands=len(managers[0]),
+                    labels_draft_pool=labels_draft_pool,
+                    req_pool_size=req_rows,
+                    req_to_token_rows=req_rows + 1,
+                    req_to_token_row_width=row_width,
                 )
-                labels = sum(
-                    alloc_canary_buf(num_slots=n, device=device).nbytes
-                    for n in (slots, window_slots, draft_slots)
-                    if n
-                )
-                verify_plans = sum(
-                    sum(t.nbytes for t in _tensors_of(plan))
-                    for plan in workspace.verify_plans
-                )
-                self.assertEqual(
-                    pool_proportional_bytes(
-                        full_slots=slots,
-                        window_slots=window_slots,
-                        draft_slots=draft_slots,
-                    ),
-                    labels + verify_plans,
-                )
+                self.assertEqual(reserved, allocated)
 
 
-def _tensors_of(plan: VerifyPlan) -> tuple[torch.Tensor, ...]:
-    return tuple(getattr(plan, field.name) for field in dataclasses.fields(plan))
+def _nbytes(value) -> int:
+    """The bytes of every tensor ``value`` holds, through structs and tuples."""
+    if isinstance(value, torch.Tensor):
+        return value.nbytes
+    if isinstance(value, (list, tuple)):
+        return sum(_nbytes(item) for item in value)
+    if dataclasses.is_dataclass(value):
+        fields = [field.name for field in dataclasses.fields(value)]
+    elif isinstance(value, msgspec.Struct):
+        fields = value.__struct_fields__
+    else:
+        return 0
+    return sum(_nbytes(getattr(value, name)) for name in fields)
 
 
 if __name__ == "__main__":

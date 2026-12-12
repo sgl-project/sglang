@@ -49,6 +49,18 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             ),
         )
 
+    @staticmethod
+    def request_bytes(
+        *, num_bands: int, write_req_capacity: int, write_entry_capacity: int
+    ) -> int:
+        """What ``allocate`` takes beside the verify plans: the parts sized by
+        the batch, not by the pool."""
+        return (
+            num_bands * WritePlan.allocation_bytes(write_req_capacity)
+            + ExpectedInputs.allocation_bytes(write_entry_capacity)
+            + PlanInput.allocation_bytes(write_req_capacity)
+        )
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PostOpsInsideGraphOutputBuffer:
