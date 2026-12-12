@@ -1472,6 +1472,8 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        if self.corrector is not None:
+            self.corrector.refresh_derived_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):

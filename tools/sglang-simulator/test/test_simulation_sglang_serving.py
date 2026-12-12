@@ -9,6 +9,7 @@ from pathlib import Path
 import psutil
 import pytest
 import requests
+from sglang_simulator.compat import serving_benchmark_module_name
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
@@ -125,7 +126,7 @@ class SGLangServingRunner:
         seed=42,
     ) -> dict:
         client = (
-            ["-m", "sglang.benchmark.serving"]
+            ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
             else [str(BENCH_SERVING), "--simulator-mode=offline"]
         )
