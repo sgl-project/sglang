@@ -262,7 +262,7 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
-    # Unified distribution layout for next_token_logits (None implies full [rows, V]).
+    # None means next_token_logits is the full [rows, V] logits.
     next_token_logits_layout: Optional[LogitsLayout] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
@@ -337,29 +337,17 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
-    def trim_next_token_logits(self, raw_num_tokens: int) -> Optional[torch.Tensor]:
-        """Trim graph or MLP-sync padding from ``next_token_logits`` using its layout."""
-        logits = self.next_token_logits
-        if logits is None:
-            return None
-        layout = self.next_token_logits_layout
-        if layout is None:
-            return logits[:raw_num_tokens]
-        return layout.trim_to_batch(logits, raw_num_tokens)
-
     def replace_next_token_logits(
         self,
         logits: Optional[torch.Tensor],
         layout: Optional[LogitsLayout] = None,
     ) -> None:
-        """Atomically update ``next_token_logits`` and its layout metadata."""
         self.next_token_logits = logits
         self.next_token_logits_layout = layout
 
     def materialize_logits(
         self, raw_num_tokens: Optional[int] = None
     ) -> Optional[torch.Tensor]:
-        """Materialize full-vocabulary FP32 ``next_token_logits`` in place."""
         layout = self.next_token_logits_layout
         if self.next_token_logits is not None:
             if layout is not None:
@@ -646,8 +634,7 @@ class LogitsProcessor(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
-        # Optional column cutoff below vocab_size; columns at [valid_vocab_size:]
-        # are masked to -inf on full logits and excluded from VocabSlice.valid.
+        # Columns at [valid_vocab_size:] are padding, masked to -inf.
         self.valid_vocab_size: Optional[int] = None
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
@@ -1473,13 +1460,11 @@ class LogitsProcessor(nn.Module):
 
     @property
     def valid_vocab_limit(self) -> int:
-        """Number of valid (non-padded) vocabulary columns."""
         return (
             self.vocab_size if self.valid_vocab_size is None else self.valid_vocab_size
         )
 
     def _shard_valid_width(self, start: int, shard_width: int) -> int:
-        """Valid (non-padded) columns within ``[start, start + shard_width)``."""
         return max(0, min(shard_width, self.valid_vocab_limit - start))
 
     def _deferred_vocab_layout(self, logits: torch.Tensor) -> LogitsLayout:
@@ -1726,7 +1711,6 @@ class LogitsProcessor(nn.Module):
     def materialize_deferred_logits(
         self, logits_output: LogitsProcessorOutput
     ) -> torch.Tensor:
-        """Gather a deferred verify shard onto ``logits_output`` and clear its layout."""
         assert logits_output.next_token_logits is not None
         full = self.finish_deferred_gather(logits_output.next_token_logits)
         logits_output.replace_next_token_logits(full)

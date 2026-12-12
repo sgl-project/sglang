@@ -1,14 +1,3 @@
-"""Unified layout contract for sharded LM-head logits.
-
-Replaces ad-hoc per-worker shard fields (``next_token_logits_vocab_shard`` and
-DFlash ``is_deferred_shard`` width checks) with a single explicit layout
-descriptor on ``LogitsProcessorOutput``.
-
-Layout kinds currently carried on ``LogitsProcessorOutput``:
-- ``"full"``: each rank holds full-vocabulary logits for its own rows.
-- ``"vocab"``: each rank holds a contiguous vocabulary slice ``[start, start + valid)``.
-"""
-
 from __future__ import annotations
 
 from typing import Literal, Optional
@@ -24,22 +13,17 @@ from sglang.srt.runtime_context import get_parallel
 
 LayoutKind = Literal["full", "vocab"]
 
-# Reuse the kernel-ABI VocabShardView directly as VocabSlice so existing
-# speculative verify kernels accept it without conversion.
 VocabSlice = VocabShardView
 
 
 class LogitsLayout(msgspec.Struct, frozen=True):
-    """Describes how ``LogitsProcessorOutput.next_token_logits`` is partitioned."""
-
     kind: LayoutKind
-    group: str = "tp"  # "tp" | "attn_tp" | "lm_head_vp"
+    group: str = "tp"
     vocab: Optional[VocabSlice] = None
     softcap: Optional[float] = None
     valid_vocab_size: Optional[int] = None
 
     def process_group(self):
-        """Resolve ``self.group`` to the live ``GroupCoordinator``."""
         parallel = get_parallel()
         if self.group == "tp":
             return parallel.tp_group
@@ -48,10 +32,6 @@ class LogitsLayout(msgspec.Struct, frozen=True):
         if self.group == "lm_head_vp":
             return parallel.lm_head_vp_group
         raise ValueError(f"Unknown LogitsLayout group: {self.group!r}")
-
-    def trim_to_batch(self, logits: torch.Tensor, raw_num_tokens: int) -> torch.Tensor:
-        """Trim graph or MLP-sync padding rows for ``raw_num_tokens`` live tokens."""
-        return logits[:raw_num_tokens]
 
     def _mask_invalid_columns(
         self, logits: torch.Tensor, *, clone_on_write: bool = False
@@ -72,7 +52,7 @@ class LogitsLayout(msgspec.Struct, frozen=True):
         *,
         group=None,
     ) -> torch.Tensor:
-        """Materialize full-vocabulary FP32 logits ``[rows, vocab_size]``."""
+        """FP32 ``[rows, vocab_size]`` logits."""
         if self.kind == "full":
             out = logits if raw_num_tokens is None else logits[:raw_num_tokens]
             aliased = out.dtype == torch.float32

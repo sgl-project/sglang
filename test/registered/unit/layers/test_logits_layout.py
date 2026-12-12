@@ -1,5 +1,3 @@
-"""CPU-only unit tests for LogitsLayout, VocabSlice, and LogitsProcessorOutput."""
-
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -42,7 +40,6 @@ class TestLogitsLayout(CustomTestCase):
         self.assertEqual(got.dtype, torch.float32)
         torch.testing.assert_close(got, want)
 
-        # valid_vocab_size masks padded columns to -inf on to_full.
         masked_layout = LogitsLayout(
             kind="vocab",
             group="tp",
@@ -54,25 +51,22 @@ class TestLogitsLayout(CustomTestCase):
         self.assertTrue(torch.isneginf(got_masked[:, 9:]).all().item())
         self.assertTrue(torch.equal(got_masked[:, :9], raw_full[:, :9].float()))
 
-        # raw_num_tokens slices materialized output.
         got_trimmed = masked_layout.to_full(
             shard0, raw_num_tokens=2, group=_FakeGroup([shard0, shard1])
         )
         self.assertEqual(got_trimmed.shape, (2, 12))
         self.assertTrue(torch.equal(got_trimmed, got_masked[:2]))
 
-    def test_logits_processor_output_trim_and_materialize(self):
+    def test_logits_processor_output_materialize(self):
         torch.manual_seed(1)
         raw_full = torch.randn(6, 16, dtype=torch.bfloat16)
         shard0, shard1 = raw_full[:, :8], raw_full[:, 8:]
         vocab = VocabSlice(start=0, valid=8, vocab_size=14)
         layout = LogitsLayout(kind="vocab", group="tp", vocab=vocab)
         out = LogitsProcessorOutput(
-            next_token_logits=shard0,
+            next_token_logits=shard0[:4],
             next_token_logits_layout=layout,
         )
-        self.assertEqual(out.trim_next_token_logits(4).shape, (4, 8))
-        out.next_token_logits = out.trim_next_token_logits(4)
 
         with mock.patch.object(
             LogitsLayout,
@@ -120,7 +114,6 @@ class TestLogitsLayout(CustomTestCase):
                 ),
             )
 
-            # Plain decode / full logits leaves layout as None.
             full = torch.ones((2, 16), dtype=torch.float32)
             decode_meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
             with mock.patch.object(lp, "_get_logits", return_value=full) as m2:
@@ -139,7 +132,6 @@ class TestLogitsLayout(CustomTestCase):
             lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
             lp.valid_vocab_size = 13
 
-            # Plain finish_deferred_gather masks padded columns [13:16].
             lp.final_logit_softcapping = None
             lp._logits_gatherer = lambda x: torch.ones((2, 16), dtype=torch.bfloat16)
             got_plain = lp.finish_deferred_gather(
@@ -149,7 +141,6 @@ class TestLogitsLayout(CustomTestCase):
             self.assertTrue(torch.isfinite(got_plain[:, :13]).all().item())
             self.assertTrue(torch.isneginf(got_plain[:, 13:]).all().item())
 
-            # Softcap-fused finish_deferred_gather also masks [13:16].
             lp.final_logit_softcapping = 20.0
             fake_tp = _FakeGroup(
                 [torch.ones((2, 8)), torch.ones((2, 8))], rank_in_group=1
@@ -168,7 +159,6 @@ class TestLogitsLayout(CustomTestCase):
             self.assertTrue(torch.equal(got_sc[:, :13], torch.full((2, 13), 1.5)))
             self.assertTrue(torch.isneginf(got_sc[:, 13:]).all().item())
 
-            # deferred_local_argmax bounds valid_width by valid_vocab_size (13 - 8 = 5).
             seen = {}
 
             def fake_argmax(logits, softcap, valid_width, col_offset):
@@ -197,7 +187,6 @@ class TestLogitsLayout(CustomTestCase):
             DFlashBinding,
         )
 
-        # Full layout does not mutate caller's FP32 buffer in place when masking.
         full_buf = torch.full((2, 10), 2.5, dtype=torch.float32)
         full_layout = LogitsLayout(kind="full", valid_vocab_size=8)
         masked = full_layout.to_full(full_buf)
@@ -205,9 +194,6 @@ class TestLogitsLayout(CustomTestCase):
         self.assertTrue(torch.isneginf(masked[:, 8:]).all().item())
         self.assertTrue(torch.equal(full_buf, torch.full((2, 10), 2.5)))
 
-        # DFlashBinding.finish_deferred_gather materializes through LogitsProcessor
-        # and atomically clears next_token_logits_layout so RoundVerify.adjust never
-        # sees a stale vocab layout.
         with published_topology():
             lp = LogitsProcessor(SimpleNamespace(vocab_size=10))
             lp.valid_vocab_size = 8
@@ -232,10 +218,8 @@ class TestLogitsLayout(CustomTestCase):
             self.assertTrue(torch.equal(got[:, :8], torch.full((2, 8), 2.5)))
             self.assertTrue(torch.isneginf(got[:, 8:]).all().item())
 
-            # Calling finish_deferred_gather again on full logits is a no-op.
             self.assertIs(binding.finish_deferred_gather(shard_out), got)
 
-        # softcap=0.0 is treated as disabled in gather_full_logits (no div-by-zero NaN).
         s0, s1 = torch.ones((2, 5)), torch.full((2, 5), 2.0)
         gathered = gather_full_logits(
             s0,

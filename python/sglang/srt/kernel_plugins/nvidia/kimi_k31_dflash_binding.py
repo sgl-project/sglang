@@ -281,7 +281,6 @@ class DFlashBinding:
     def finish_deferred_gather(
         self, logits_output: LogitsProcessorOutput
     ) -> Optional[torch.Tensor]:
-        """Gather a deferred verify vocab shard onto ``logits_output`` in place."""
         lp = self._worker._target_logits_processor
         layout = logits_output.next_token_logits_layout
         if lp is not None and layout is not None and layout.kind == "vocab":
