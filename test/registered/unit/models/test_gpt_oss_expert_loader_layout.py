@@ -526,8 +526,8 @@ class TestGptOssCpuAmxShardFallback(CustomTestCase):
             for rank, shard in enumerate(shards):
                 with self.rank_scope(4, rank):
                     module = self.loaded_layer(blocks)
-                    # w13 is 1472 x 1440 and tiles; w2 is 2880 x 368, so its
-                    # packed K is 16 mod 32 and the tile rejects it.
+                    # w13 is (4, 1472, 64); w2 is (4, 128, 368), so its packed K
+                    # is 16 mod 32 and the tile rejects it.
                     self.assertTrue(self.tiles(module.w13_weight))
                     self.assertFalse(self.tiles(module.w2_weight))
                     calls = []
