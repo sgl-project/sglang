@@ -124,4 +124,5 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
                 "CLOVER",
             }
         ),
+        supports_sgl_kernel=True,
     )

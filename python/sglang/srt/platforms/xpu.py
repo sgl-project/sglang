@@ -128,4 +128,5 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
                 "DSPARK",
             }
         ),
+        supports_sgl_kernel=True,
     )

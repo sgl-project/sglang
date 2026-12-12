@@ -29,4 +29,5 @@ class MusaSRTPlatform(MusaDeviceMixin, SRTPlatform):
         supported_speculative_algorithms=frozenset(
             {"EAGLE", "EAGLE3", "STANDALONE", "FROZEN_KV_MTP"}
         ),
+        supports_sgl_kernel=True,
     )

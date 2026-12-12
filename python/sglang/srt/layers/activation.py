@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     is_mlu,
     is_musa,
     is_npu,
+    is_sgl_kernel_supported,
     is_xpu,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -71,7 +72,7 @@ def _jit_act_supported(out: torch.Tensor) -> bool:
     return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
 
 
-if _is_cuda:
+if _is_cuda and is_sgl_kernel_supported():
     from sgl_kernel import gelu_and_mul as _sgl_gelu_and_mul
     from sgl_kernel import gelu_tanh_and_mul as _sgl_gelu_tanh_and_mul
     from sgl_kernel import silu_and_mul as _sgl_silu_and_mul
@@ -104,9 +105,9 @@ if _is_cuda:
     def gelu_tanh_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
         return _act_and_mul(_jit_gelu_tanh_and_mul, _sgl_gelu_tanh_and_mul, input, out)
 
-elif _is_xpu:
+elif _is_xpu and is_sgl_kernel_supported():
     from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul
-elif _is_hip:
+elif _is_hip and is_sgl_kernel_supported():
     from sgl_kernel import gelu_and_mul, gelu_quick, gelu_tanh_and_mul, silu_and_mul
 elif _is_musa:
     from sglang.srt.utils.patch_torch import register_fake_if_exists

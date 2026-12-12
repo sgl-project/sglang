@@ -22,7 +22,12 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
-from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.musa import MusaSRTPlatform
+from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
+from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
+from sglang.srt.platforms.xpu import XpuSRTPlatform
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -208,6 +213,79 @@ class TestFlashInferAvailability(CustomTestCase):
                 self.assertTrue(device.is_flashinfer_available())
                 device.set_cuda_arch()
                 self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
+
+
+class TestSglKernelSupport(CustomTestCase):
+    class OutOfTreePlatform(SRTPlatform):
+        _enum = PlatformEnum.OOT
+
+    class SglKernelPlatform(OutOfTreePlatform):
+        capabilities = PlatformCapabilities(supports_sgl_kernel=True)
+
+    def test_out_of_tree_platform_must_declare_support(self):
+        from sglang.srt.utils import device
+
+        cases = (
+            (self.OutOfTreePlatform(), False),
+            (self.SglKernelPlatform(), True),
+        )
+        for platform, expected in cases:
+            with (
+                self.subTest(platform=type(platform).__name__),
+                patch.object(device, "current_platform", platform),
+            ):
+                self.assertEqual(device.is_sgl_kernel_supported(), expected)
+
+    def test_in_tree_platforms_that_import_sgl_kernel_declare_support(self):
+        # Invariance: every in-tree platform passing the activation or
+        # layernorm sgl_kernel import gates declares the capability, so the
+        # gates behave exactly as before this change.
+        for platform in (
+            CudaSRTPlatform(),
+            RocmSRTPlatform(),
+            XpuSRTPlatform(),
+            MusaSRTPlatform(),
+            SailSRTPlatform(),
+        ):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertTrue(platform.capabilities.supports_sgl_kernel)
+
+    def test_default_capability_is_conservative(self):
+        self.assertFalse(PlatformCapabilities().supports_sgl_kernel)
+        for platform in (CpuSRTPlatform(), NPUSRTPlatform(), MpsSRTPlatform()):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertFalse(platform.capabilities.supports_sgl_kernel)
+
+
+class TestNpuDeviceMixin(CustomTestCase):
+    """Tests for NPU device operation defaults."""
+
+    def setUp(self):
+        # torch.device("npu", ...) requires the "npu" device type, which
+        # torch_npu registers via the privateuse1 backend rename; CPU-only
+        # builds lack it. Register it per-test so only this suite carries
+        # the process-wide side effect.
+        try:
+            torch.utils.rename_privateuse1_backend("npu")
+        except Exception:
+            # Re-registration with a different name raises on some versions;
+            # real NPU machines may have already renamed the backend.
+            pass
+        super().setUp()
+
+    def test_seed_everything_none_seed_is_noop(self):
+        mock_npu = MagicMock()
+        with (
+            patch.object(torch, "npu", mock_npu, create=True),
+            patch("torch.manual_seed") as mock_torch_seed,
+            patch("sglang.srt.platforms.device_mixin.np.random.seed") as mock_np_seed,
+            patch("sglang.srt.platforms.device_mixin.random.seed") as mock_random_seed,
+        ):
+            NPUSRTPlatform.seed_everything(None)
+        mock_random_seed.assert_not_called()
+        mock_np_seed.assert_not_called()
+        mock_torch_seed.assert_not_called()
+        mock_npu.manual_seed_all.assert_not_called()
 
 
 class TestCpuDeviceMixin(CustomTestCase):

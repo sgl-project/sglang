@@ -57,6 +57,7 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
                 "DSPARK",
             }
         ),
+        supports_sgl_kernel=True,
     )
 
     def get_default_kda_prefill_backend(self):

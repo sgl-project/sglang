@@ -40,4 +40,5 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
                 "DSPARK",
             }
         ),
+        supports_sgl_kernel=True,
     )
