@@ -333,6 +333,18 @@ def _smallm_router_topk_output(block, hidden_states):
     return StandardTopKOutput(out[0], out[1], None)
 
 
+def _requires_reference_router(config, quant_config) -> bool:
+    # On Qwen4 NVFP4, tiny GEMM changes routing enough to shift multimodal
+    # decode logits even with the SIMT schedule fixed across batch sizes.
+    return (
+        config.model_type in ("qwen4_exp_text", "qwen4_moe_text")
+        and config.hidden_size == 2048
+        and config.num_experts == 256
+        and quant_config is not None
+        and quant_config.get_name() == "modelopt_mixed"
+    )
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -481,7 +493,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._gated_inter_dim = 0
         self._tiny_router_max_tokens = 0
         self._tiny_router_align = 32
-        if _is_cuda and not _is_hip and torch.cuda.is_available():
+        if (
+            _is_cuda
+            and not _is_hip
+            and torch.cuda.is_available()
+            and not _requires_reference_router(config, quant_config)
+        ):
             self._tiny_router_max_tokens = tiny_router_gemm_max_tokens(
                 num_experts=config.num_experts,
                 hidden_size=config.hidden_size,

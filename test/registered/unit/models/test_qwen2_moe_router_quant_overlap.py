@@ -113,6 +113,24 @@ def _make_spec_probe_moe(*, quant_method, hidden_size=256, fp4_allgather=False):
     return moe, experts
 
 
+class TestQwen4Router(CustomTestCase):
+    def test_reference_router_scope(self):
+        config = SimpleNamespace(
+            model_type="qwen4_moe_text", hidden_size=2048, num_experts=256
+        )
+        mixed = SimpleNamespace(get_name=lambda: "modelopt_mixed")
+        fp8 = SimpleNamespace(get_name=lambda: "fp8")
+        use_reference = qwen2_moe._requires_reference_router
+        self.assertTrue(use_reference(config, mixed))
+        self.assertFalse(use_reference(config, fp8))
+        self.assertFalse(use_reference(config, None))
+        config.hidden_size = 2560
+        self.assertFalse(use_reference(config, mixed))
+        config.hidden_size = 2048
+        config.model_type = "qwen3_5_moe_text"
+        self.assertFalse(use_reference(config, mixed))
+
+
 class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
     def test_fp8_group_overlap_deferred_and_normal_streams(self):
         x = torch.ones(4, 128, dtype=torch.bfloat16)
