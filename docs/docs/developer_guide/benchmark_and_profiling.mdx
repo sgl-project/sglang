@@ -558,6 +558,7 @@ rocprofv3 --selected-regions --kernel-trace --pmc SQ_WAVES --output-format json 
   python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
 
 # Terminal 2: Trigger collection for 5 steady-state steps after warmup
+export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
 curl -X POST http://127.0.0.1:30000/start_profile \
   -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" \
   -H "Content-Type: application/json" \
@@ -566,6 +567,9 @@ curl -X POST http://127.0.0.1:30000/start_profile \
     "num_steps": 5,
     "activities": ["ROCPROF"]
   }'
+
+# Terminal 3: Send requests so the server advances through the selected steps
+python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 100
 ```
 
 **Method 2: Simpler approach without `/start_profile` API**

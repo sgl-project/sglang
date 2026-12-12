@@ -24,10 +24,12 @@ from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_e
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.observability.roctx_profiler import (
+    gather_group_error,
     roctx_profiler_pause,
     roctx_profiler_resume,
     start_native_profiler,
     stop_native_profiler,
+    validate_native_profiler_activities,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
@@ -88,6 +90,7 @@ class SchedulerProfilerManager:
 
         # For ROCM
         self.rpd_profiler = None
+        self._native_profiler_active: Optional[str] = None
 
     def _init_profile(
         self,
@@ -127,13 +130,16 @@ class SchedulerProfilerManager:
                 message="Profiling is already in progress. Call /stop_profile first.",
             )
 
-        self.profile_by_stage = profile_by_stage
-        self.merge_profiles = merge_profiles
-
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
+
+        if err := validate_native_profiler_activities(activities, self.dp_tp_cpu_group):
+            return ProfileReqOutput(success=False, message=err)
+
+        self.profile_by_stage = profile_by_stage
+        self.merge_profiles = merge_profiles
 
         self.torch_profiler_output_dir = Path(output_dir).expanduser()
         self.torch_profiler_with_stack = with_stack
@@ -207,6 +213,58 @@ class SchedulerProfilerManager:
             activity_map[a] for a in activities if a in activity_map
         ]
 
+        use_rocprof = "ROCPROF" in activities
+        use_cuda_profiler = "CUDA_PROFILER" in activities and not (
+            use_rocprof and is_hip()
+        )
+        first_rank = get_device().gpu_id == get_device().base_gpu_id
+
+        # Start native hardware profiler first and agree across the TP/DP group before
+        # starting torch.profiler or memory history, so a failure on any rank never
+        # leaves other ranks half-started or wedged on the stop barrier.
+        native_started: Optional[str] = None
+        native_error: Optional[str] = None
+        if use_rocprof:
+            try:
+                roctx_profiler_resume(0)
+                native_started = "rocprof"
+            except RuntimeError as e:
+                native_error = str(e)
+        elif use_cuda_profiler:
+            try:
+                start_native_profiler(first_rank_in_node=first_rank)
+                native_started = "cuda_profiler"
+            except RuntimeError as e:
+                native_error = str(e)
+
+        if use_rocprof or use_cuda_profiler:
+            group_error = gather_group_error(native_error, self.dp_tp_cpu_group)
+            if group_error is not None:
+                if native_started == "rocprof":
+                    try:
+                        roctx_profiler_pause(0)
+                    except RuntimeError:
+                        logger.warning(
+                            "Failed to unwind ROCTx profiler after group startup error",
+                            exc_info=True,
+                        )
+                elif native_started == "cuda_profiler":
+                    try:
+                        stop_native_profiler(first_rank_in_node=first_rank)
+                    except RuntimeError:
+                        logger.warning(
+                            "Failed to unwind native profiler after group startup error",
+                            exc_info=True,
+                        )
+                self._native_profiler_active = None
+                self.profile_in_progress = False
+                self.profiler_start_forward_ct = None
+                self.profiler_target_forward_ct = None
+                logger.error("Failed to start native profiler: %s", group_error)
+                return ProfileReqOutput(success=False, message=group_error)
+            self._native_profiler_active = native_started
+            self.profile_in_progress = True
+
         if "RPD" in activities:  # for ROCM
             from rpdTracerControl import rpdTracerControl
 
@@ -271,6 +329,10 @@ class SchedulerProfilerManager:
                 self.torch_profiler.start()
             except RuntimeError as e:
                 self.torch_profiler = None
+                self._unwind_native_profiler(first_rank=first_rank)
+                self.profile_in_progress = False
+                self.profiler_start_forward_ct = None
+                self.profiler_target_forward_ct = None
                 return ProfileReqOutput(success=False, message=str(e))
             self.profile_in_progress = True
 
@@ -285,32 +347,23 @@ class SchedulerProfilerManager:
                 )
             self.profile_in_progress = True
 
-        if "ROCPROF" in activities:
-            try:
-                roctx_profiler_resume(0)
-            except RuntimeError as e:
-                if self.torch_profiler is not None:
-                    self.torch_profiler.stop()
-                    self.torch_profiler = None
-                self.profile_in_progress = False
-                return ProfileReqOutput(success=False, message=str(e))
-            self.profile_in_progress = True
-
-        if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
-            try:
-                start_native_profiler(
-                    first_rank_in_node=(get_device().gpu_id == get_device().base_gpu_id)
-                )
-            except RuntimeError as e:
-                if self.torch_profiler is not None:
-                    self.torch_profiler.stop()
-                    self.torch_profiler = None
-                self.profile_in_progress = False
-                return ProfileReqOutput(success=False, message=str(e))
-            self.profile_in_progress = True
-
         self._apply_detailed_annotations(self.detailed_annotations)
         return ProfileReqOutput(success=True, message="Succeeded")
+
+    def _unwind_native_profiler(self, *, first_rank: bool) -> Optional[str]:
+        active = self._native_profiler_active
+        self._native_profiler_active = None
+        if active == "rocprof":
+            try:
+                roctx_profiler_pause(0)
+            except RuntimeError as e:
+                return str(e)
+        elif active == "cuda_profiler":
+            try:
+                stop_native_profiler(first_rank_in_node=first_rank)
+            except RuntimeError as e:
+                return str(e)
+        return None
 
     def _merge_profile_traces(self) -> str:
         if not self.merge_profiles:
@@ -423,28 +476,25 @@ class SchedulerProfilerManager:
                 torch.cuda.memory._dump_snapshot(memory_profile_path)
                 torch.cuda.memory._record_memory_history(enabled=None)
 
-        if (
-            self.profiler_activities is not None
-            and "ROCPROF" in self.profiler_activities
-        ):
-            roctx_profiler_pause(0)
-
-        if (
-            self.profiler_activities is not None
-            and "CUDA_PROFILER" in self.profiler_activities
-            and not ("ROCPROF" in self.profiler_activities and is_hip())
-        ):
-            stop_native_profiler(
-                first_rank_in_node=(get_device().gpu_id == get_device().base_gpu_id)
+        had_native = self._native_profiler_active is not None
+        native_stop_error = self._unwind_native_profiler(
+            first_rank=(get_device().gpu_id == get_device().base_gpu_id)
+        )
+        if had_native:
+            native_stop_error = gather_group_error(
+                native_stop_error, self.dp_tp_cpu_group
             )
 
         merge_message = self._merge_profile_traces()
 
-        logger.info(
-            "Profiling done. Traces are saved to: %s%s",
-            self.torch_profiler_output_dir,
-            merge_message,
-        )
+        if native_stop_error is not None:
+            logger.error("Failed to stop native profiler: %s", native_stop_error)
+        else:
+            logger.info(
+                "Profiling done. Traces are saved to: %s%s",
+                self.torch_profiler_output_dir,
+                merge_message,
+            )
 
         if self.torch_profiler is not None:
             self.torch_profiler = None
@@ -454,6 +504,8 @@ class SchedulerProfilerManager:
         self.profiler_start_forward_ct = None
 
         self._apply_detailed_annotations(False)
+        if native_stop_error is not None:
+            return ProfileReqOutput(success=False, message=native_stop_error)
         return ProfileReqOutput(success=True, message=f"Succeeded.{merge_message}")
 
     def _profile_batch_predicate(self, batch: ScheduleBatch):
@@ -520,7 +572,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_stages,
                 )
             else:
-                self._init_profile(
+                init_output = self._init_profile(
                     recv_req.output_dir,
                     recv_req.start_step,
                     recv_req.num_steps,
@@ -532,7 +584,10 @@ class SchedulerProfilerManager:
                     recv_req.merge_profiles,
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
+                    recv_req.profile_stages,
                 )
+                if not init_output.success:
+                    return init_output
                 return self._start_profile()
         else:
             return self._stop_profile()

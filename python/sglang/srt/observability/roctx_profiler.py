@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+from typing import Iterable, Optional
 
 import torch
 
@@ -29,6 +30,14 @@ _ROCTX_FALLBACK_PATHS = (
     "/opt/rocm/lib/libroctx64.so",
     "/opt/rocm/lib/libroctx64.so.4",
 )
+
+
+def uses_roctx_profiler(activities: Optional[Iterable[str]]) -> bool:
+    """Return True if ``activities`` requires ROCTx profiler control on this platform."""
+    if not activities:
+        return False
+    activity_set = set(activities)
+    return "ROCPROF" in activity_set or ("CUDA_PROFILER" in activity_set and is_hip())
 
 
 def _roctx_library_candidates() -> list[str]:
@@ -72,22 +81,46 @@ def _load_roctx_lib() -> ctypes.CDLL:
     )
 
 
-def roctx_profiler_resume(tid: int = 0) -> int:
+def gather_group_error(local_error: Optional[str], cpu_group) -> Optional[str]:
+    """Return the first non-None error across ``cpu_group`` when distributed is active."""
+    if cpu_group is not None and torch.distributed.is_initialized():
+        world_size = torch.distributed.get_world_size(cpu_group)
+        if world_size > 1:
+            errors: list[Optional[str]] = [None] * world_size
+            torch.distributed.all_gather_object(errors, local_error, group=cpu_group)
+            return next((err for err in errors if err), None)
+    return local_error
+
+
+def validate_native_profiler_activities(
+    activities: Optional[Iterable[str]],
+    cpu_group=None,
+) -> Optional[str]:
+    """Check ROCTx availability across ``cpu_group``; return error string or None."""
+    if not uses_roctx_profiler(activities):
+        return None
+    local_error: Optional[str] = None
+    try:
+        _load_roctx_lib()
+    except RuntimeError as exc:
+        local_error = str(exc)
+    return gather_group_error(local_error, cpu_group)
+
+
+def roctx_profiler_resume(tid: int = 0) -> None:
     """Resume rocprofv3 collection (`--selected-regions`). ``tid=0`` targets all threads."""
     lib = _load_roctx_lib()
     rc = int(lib.roctxProfilerResume(tid))
     if rc != 0:
-        logger.warning("roctxProfilerResume(%d) returned non-zero status %d", tid, rc)
-    return rc
+        raise RuntimeError(f"roctxProfilerResume({tid}) failed with status {rc}")
 
 
-def roctx_profiler_pause(tid: int = 0) -> int:
+def roctx_profiler_pause(tid: int = 0) -> None:
     """Pause rocprofv3 collection (`--selected-regions`). ``tid=0`` targets all threads."""
     lib = _load_roctx_lib()
     rc = int(lib.roctxProfilerPause(tid))
     if rc != 0:
-        logger.warning("roctxProfilerPause(%d) returned non-zero status %d", tid, rc)
-    return rc
+        raise RuntimeError(f"roctxProfilerPause({tid}) failed with status {rc}")
 
 
 def start_native_profiler(*, first_rank_in_node: bool = True) -> None:
