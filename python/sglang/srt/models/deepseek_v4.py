@@ -5684,6 +5684,18 @@ class DeepseekV4ForCausalLM(
                 device=residual.device,
             ),
         )
+        if _is_cuda and get_platform().is_sm90 and layer.hc_pre_from_prev_sublayer:
+            # Hopper's 2..31-row V4.1 mix-stats path uses the unfused Triton
+            # split-K kernels, which TileLang prewarm and padded verify graphs
+            # need not visit. Cover BLOCK_M=8/16 and both M alignment classes.
+            with torch.inference_mode():
+                for num_tokens in (2, 16, 17):
+                    mhc.mix_stats(
+                        layer.attn_hc,
+                        residual.new_zeros(
+                            (num_tokens, layer.hc_mult, layer.hidden_size)
+                        ),
+                    )
         torch.cuda.synchronize()
         compile_secs = time.perf_counter() - tic
         # Runs before init_memory_pool(); don't let transients skew pool sizing.
