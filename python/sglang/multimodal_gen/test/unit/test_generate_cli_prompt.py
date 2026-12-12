@@ -5,7 +5,9 @@ Parsing, sampling params and request preparation are real; model loading and
 the worker are stubbed.
 """
 
+import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -80,10 +82,22 @@ def run_generate(monkeypatch, tmp_path):
     )
 
     def run(*argv):
-        argv = ["--model-path", server.model_path, *argv]
+        argv = [
+            "--model-path",
+            server.model_path,
+            "--width",
+            "1344",
+            "--height",
+            "768",
+            "--num-inference-steps",
+            "6",
+            *argv,
+        ]
         monkeypatch.setattr(sys, "argv", ["sglang", "generate", *argv])
         parser = cli_generate.add_multimodal_gen_generate_args(FlexibleArgumentParser())
-        cli_generate.generate_cmd(parser.parse_args(argv))
+        args, unknown_args = parser.parse_known_args(argv)
+        assert not unknown_args
+        cli_generate.generate_cmd(args, unknown_args)
         return sent
 
     return run
@@ -94,12 +108,6 @@ def test_single_cli_prompt_reaches_the_request_as_a_string(run_generate, tmp_pat
     sent = run_generate(
         "--prompt",
         "A rainy London street at night",
-        "--width",
-        "1344",
-        "--height",
-        "768",
-        "--num-inference-steps",
-        "6",
         "--seed",
         "42",
         "--output-file-path",
@@ -113,6 +121,32 @@ def test_single_cli_prompt_reaches_the_request_as_a_string(run_generate, tmp_pat
     plan = req.extra[PLAN]
     assert (plan.task, plan.seed) == ("t2i", 42)
     assert (plan.shape["width"], plan.shape["height"]) == (1344, 768)
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], "images/result.png"),
+        (["--output-path", "other"], "other/result.png"),
+        (["--output-file-name", "new.png"], "images/new.png"),
+        (["--output-file-path", "other/new.png"], "other/new.png"),
+    ],
+)
+def test_output_file_path_from_config(
+    run_generate, tmp_path, monkeypatch, flags, expected
+):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps({"prompt": "a cat", "output_file_path": "images/result.png"})
+    )
+    [req] = run_generate("--config", str(config), *flags)
+    assert Path(req.output_file_path()) == Path(expected)
+
+
+def test_output_file_name_uses_server_output_path(run_generate, tmp_path):
+    [req] = run_generate("--prompt", "a cat", "--output-file-name", "result.png")
+    assert Path(req.output_file_path()) == tmp_path / "result.png"
 
 
 def test_blank_cli_prompt_is_still_rejected(run_generate):
