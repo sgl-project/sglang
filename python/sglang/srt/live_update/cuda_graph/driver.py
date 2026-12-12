@@ -161,6 +161,17 @@ class OwnedArgs:
     def address(self) -> int:
         return ctypes.addressof(self._ptrs)
 
+    def flat_arguments(self, slots: dict[int, int]) -> tuple:
+        """Normalize direct tensor pointers, keeping the exact bytes of scalar arguments."""
+        result = []
+        for buf in self._bufs:
+            raw = buf.raw
+            if len(raw) > 8:
+                raise ValueError("stage requires flat pointer/scalar arguments")
+            slot = slots.get(int.from_bytes(raw, "little")) if len(raw) == 8 else None
+            result.append(raw if slot is None else slot)
+        return tuple(result)
+
     def bindings(self, slots: dict[int, int]) -> tuple:
         """Positions of directly embedded tensor pointers, including pointers inside by-value structs.
 

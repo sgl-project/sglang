@@ -18,10 +18,12 @@ from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     TensorMeta,
     _freeze_value,
+    _Unfreezable,
     get_registry,
     materialize_value,
     region_nodes,
     region_site,
+    stage_signature,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
     RANDOM_KERNEL_MARKERS,
@@ -370,6 +372,7 @@ def capture_op_params(
     warmup: bool = True,
     chunk_size: int = 32,
     allow_collective: bool = False,
+    strict_stage: bool = False,
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
     """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` inside throwaway stream captures.
 
@@ -404,11 +407,13 @@ def capture_op_params(
     for start in range(0, len(sites), chunk_size):
         chunk = sites[start : start + chunk_size]
         alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated")
-        if sites[0].region_signature and (
+        if (sites[0].region_signature or strict_stage) and (
             alloc_before is None
             or torch.cuda.memory.get_allocator_backend() != "native"
         ):
-            raise GraphUpdateRefused("region requires native CUDA allocator statistics")
+            raise GraphUpdateRefused(
+                "verified relaunch requires native CUDA allocator statistics"
+            )
         g = torch.cuda.CUDAGraph(keep_graph=True)
         chunk_added: list[list] = []
         with get_registry().suspended(), torch.cuda.graph(g):
@@ -418,9 +423,9 @@ def capture_op_params(
                 args = tuple(materialize_value(a) for a in site.args)
                 kwargs = {k: materialize_value(v) for k, v in site.kwargs.items()}
                 result = new_fn(*args, **kwargs)
-                if site.region_signature and result is not None:
+                if (site.region_signature or strict_stage) and result is not None:
                     raise GraphUpdateRefused(
-                        "region launcher must write out= and return None"
+                        "launcher must write to supplied buffers and return None"
                     )
                 added = [n for n in driver.nodes(cap_graph) if int(n) not in seen]
                 seen.update(int(n) for n in added)
@@ -533,6 +538,88 @@ def verify_region_swap(
         except (GraphUpdateRefused, ValueError, RuntimeError, TypeError) as exc:
             bad.append(f"sample {i}: {exc}")
     return msgspec.structs.replace(swap, verified=verified, mismatches=tuple(bad))
+
+
+def stage_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
+    if len(chain) != 1 or chain[0].kind != "kernel":
+        raise GraphUpdateRefused("stage requires exactly one kernel")
+    node = chain[0]
+    kernel = driver.KernelNode(node.src_node, node.params)
+    return stage_signature(site, kernel, node.args_buf)
+
+
+def verify_stage_swap(
+    swap: OpSwap,
+    old_fn: Callable,
+    new_fn: Callable,
+    samples: Sequence[tuple[tuple, dict]],
+) -> OpSwap:
+    """Canary a preloaded single-kernel stage, e.g. a Triton dispatcher inside a larger op.
+
+    Supply valid, initialized scratch arguments for every specialization. The launcher
+    must return None, use flat arguments and expose all writes through those arguments.
+    Never warm up on dummy indices or execute the rest of the op here.
+    """
+    if not samples or swap.collective_verified:
+        raise GraphUpdateRefused("stage verification requires local samples")
+    verified, bad = {}, []
+    for i, (args, kwargs) in enumerate(samples):
+        try:
+            # Separate copies start with the same bytes, including any partially written buffers.
+            actual = _clone_value(args)
+            actual_kw = {k: _clone_value(v) for k, v in kwargs.items()}
+            site = OpSite(
+                op=swap.op,
+                nodes=(),
+                args=_freeze_value(actual),
+                kwargs={k: _freeze_value(v) for k, v in actual_kw.items()},
+            )
+            old_graphs, (old,) = capture_op_params(
+                old_fn, [site], warmup=False, strict_stage=True
+            )
+            new_graphs, (new,) = capture_op_params(
+                new_fn, [site], warmup=False, strict_stage=True
+            )
+            before = stage_launch(site, old)
+            after = stage_launch(site, new)
+            want = _clone_value(args)
+            want_kw = {k: _clone_value(v) for k, v in kwargs.items()}
+            new_fn(*want, **want_kw)
+            driver.set_params(old[0].src_node, new[0].params)
+            driver.copy_node_attributes(old[0].src_node, new[0].src_node)
+            executable = driver.instantiate(
+                driver.as_graph(old_graphs[0].raw_cuda_graph())
+            )
+            try:
+                driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+                torch.cuda.synchronize()
+                tensors = [
+                    (a, b)
+                    for a, b in zip(
+                        (*actual, *actual_kw.values()),
+                        (*want, *want_kw.values()),
+                        strict=True,
+                    )
+                    if isinstance(a, torch.Tensor)
+                ]
+                if not tensors or not all(_same_bytes(a, b) for a, b in tensors):
+                    raise ValueError("stage buffer mismatch")
+            finally:
+                driver.destroy_exec(executable)
+                del new_graphs
+            if verified.setdefault(before, after) != after:
+                raise ValueError("ambiguous stage dispatch")
+        except (
+            _Unfreezable,
+            GraphUpdateRefused,
+            ValueError,
+            RuntimeError,
+            TypeError,
+        ) as exc:
+            bad.append(f"sample {i}: {exc}")
+    return msgspec.structs.replace(
+        swap, canary_verified=True, stage_launches=verified, mismatches=tuple(bad)
+    )
 
 
 def verify_op_swap(
