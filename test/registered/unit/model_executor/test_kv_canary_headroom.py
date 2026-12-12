@@ -355,6 +355,35 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
                 fixed_bytes=self._fixed,
             )
 
+    def test_a_remainder_that_funds_no_pool_is_refused(self):
+        """One byte left after the fixed costs: the label rows of even a pool of
+        no slots (its padding page) or of one slot take more, so the sizing
+        refuses as it does for fixed costs alone, and never hands the
+        configurator a negative budget."""
+        for slots in (0, 1):
+            with self.subTest(slots=slots):
+                budgets = []
+
+                def spy(budget: int, slots=slots) -> SimpleNamespace:
+                    self.assertGreaterEqual(budget, 0)
+                    budgets.append(budget)
+                    # A configurator that sizes no pool, or the smallest one.
+                    return SimpleNamespace(
+                        max_total_num_tokens=slots, swa_max_total_num_tokens=None
+                    )
+
+                with self.assertRaisesRegex(
+                    ValueError, "fixed allocations .* leave nothing"
+                ):
+                    size_pool_beside_canary(
+                        spy,
+                        available_bytes=self._fixed(None) + 1,
+                        labels_draft_pool=False,
+                        page_size=16,
+                        fixed_bytes=self._fixed,
+                    )
+                self.assertTrue(budgets)
+
 
 if __name__ == "__main__":
     unittest.main()
