@@ -463,7 +463,6 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
     V = v.shape[3]
     N = initial_state_indices.shape[0]
 
-    is_varlen_decode = B_q == 1 and T_q == N and N > 1
     _check_compiled_constants(
         K=K,
         scale=scale,
@@ -496,7 +495,7 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"{_SUPPORTED_INDEX_DTYPES}; got {initial_state_indices.dtype}"
         )
 
-    o_shape = (1, N, HV, V) if is_varlen_decode else (N, 1, HV, V)
+    o_shape = (B_q, T_q, HV, V)
     if N == 0:
         return q.new_empty(o_shape)
 

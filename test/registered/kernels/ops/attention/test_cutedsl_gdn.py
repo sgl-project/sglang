@@ -451,6 +451,26 @@ def test_cutedsl_gdn_output_store_precision(B: int, varlen: bool, dtype: torch.d
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize(("B", "T"), [(0, 1), (1, 0)])
+def test_cutedsl_gdn_empty_batch_preserves_layout(B: int, T: int):
+    H, HV, K, V = 2, 4, 128, 64
+    q = torch.empty(B, T, H, K, dtype=torch.bfloat16)
+    v = torch.empty(B, T, HV, V, dtype=q.dtype)
+    out = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log=torch.empty(HV),
+        dt_bias=torch.empty(HV),
+        q=q,
+        k=torch.empty_like(q),
+        v=v,
+        a=torch.empty(B, T, HV, dtype=q.dtype),
+        b=torch.empty(B, T, HV, dtype=q.dtype),
+        initial_state_source=torch.empty(1, HV, V, K, dtype=torch.float32),
+        initial_state_indices=torch.empty(0, dtype=torch.int32),
+    )
+    assert out.shape == v.shape
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
 def test_cutedsl_gdn_unaligned_contiguous_qk_views():
     """Contiguous Q/K views with a 2-byte offset must match aligned copies."""
     torch.manual_seed(2029)
