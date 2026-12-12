@@ -7,6 +7,14 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def page_blocks(page_words, BLOCK: tl.constexpr):
+    """Blocks of ``BLOCK`` words in a page, in 64 bits: Triton passes a page
+    under 2**31 words as int32, and ``cdiv`` adds ``BLOCK - 1`` first, which
+    wraps negative for a page within ``BLOCK`` words of 2**31."""
+    return tl.cdiv(page_words.to(tl.int64), BLOCK)
+
+
 # Callers pass page-id slices at any element offset (compaction launches a long
 # move in chunks); each program loads only one scalar id, so specializing on
 # their alignment would only compile more variants, and those mid-serving.
@@ -28,7 +36,7 @@ def _copy_pages_kernel(
     if src != dst:
         # Grid Y is capped (`page_grid`); each program strides over the blocks.
         for blk in range(
-            tl.program_id(1), tl.cdiv(page_words, BLOCK), tl.num_programs(1)
+            tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
         ):
             offsets = blk * BLOCK + tl.arange(0, BLOCK)
             mask = offsets < page_words

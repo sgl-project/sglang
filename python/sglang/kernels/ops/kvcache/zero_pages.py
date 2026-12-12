@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.copy_pages import page_grid
+from sglang.kernels.ops.kvcache.copy_pages import page_blocks, page_grid
 
 
 @triton.jit
@@ -26,7 +26,9 @@ def _zero_pages_kernel(
 ):
     m = tl.program_id(0)
     pg = tl.load(pages_ptr + m).to(tl.int64)
-    for blk in range(tl.program_id(1), tl.cdiv(page_words, BLOCK), tl.num_programs(1)):
+    for blk in range(
+        tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
+    ):
         offs = blk * BLOCK + tl.arange(0, BLOCK)
         tl.store(buf_ptr + pg * page_words + offs, 0, mask=offs < page_words)
 
@@ -85,7 +87,9 @@ def _bind_zero_pages_kernel(
         tl.store(p2v_ptr + pg, v)
         if not HAS_PAGES:
             tl.store(out_ptr + m, pg)
-    for blk in range(tl.program_id(1), tl.cdiv(page_words, BLOCK), tl.num_programs(1)):
+    for blk in range(
+        tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
+    ):
         offs = blk * BLOCK + tl.arange(0, BLOCK)
         tl.store(buf_ptr + pg * page_words + offs, 0, mask=offs < page_words)
 
