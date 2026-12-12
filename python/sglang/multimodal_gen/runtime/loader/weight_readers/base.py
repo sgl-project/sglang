@@ -20,6 +20,7 @@ behaviour rather than taste, so they are stated here as capabilities:
 from typing import Callable, ClassVar, Iterator, Protocol, runtime_checkable
 
 import torch
+import torch.distributed as dist
 
 
 @runtime_checkable
@@ -43,5 +44,10 @@ class WeightReader(Protocol):
         key_filter: Callable[[str], bool] | None = None,
         clone_tensors: bool = True,
         show_progress: bool = True,
+        load_group: dist.ProcessGroup | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Iterate the weights, in whatever order the reader finds them."""
+        """Iterate the weights, in whatever order the reader finds them.
+
+        `load_group`, when given, is a device group whose ranks all read these
+        files at the same time; a reader may split the reads across it.
+        """

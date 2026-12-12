@@ -247,6 +247,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             ["model.safetensors"],
             key_filter=None,
             weight_load_plan=load_plan,
+            load_group=None,
         )
 
     def test_tp1_unquantized_linear_adopts_cpu_checkpoint_storage(self):
