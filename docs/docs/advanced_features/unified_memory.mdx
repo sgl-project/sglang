@@ -64,7 +64,7 @@ Page-major entries make each layer's rows strided, so only backends audited for 
 
 | Layers | Page-major allow-list |
 |---|---|
-| MHA full and sliding-window attention | `triton`, `fa3`, `fa4`, `flashinfer`, `trtllm_mha` |
+| MHA full and sliding-window attention | `triton`, `fa3`, `fa4`, `flashinfer`, `trtllm_mha`; experimental `aiter` on AMD ROCm with `SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1` |
 | MHA with asymmetric K/V head dims | `triton`, `fa3`, `fa4` |
 | MLA full attention | `triton`, `fa3`, `trtllm_mla`, `flashinfer`, `cutedsl_mla`, `flashmla`; `dsa` for sparse-attention models, with the `flashmla_kv` prefill and decode backends |
 | Linear attention, decode | `triton`, `flashinfer`; also `cutedsl` and `helion` on MLA (KDA) hybrids |
@@ -99,6 +99,7 @@ python3 -m sglang.launch_server \
 | `--swa-full-tokens-ratio` | Sets the window sub-pools' sizing target relative to full attention. It is a boot target, not a partition. |
 | `--mamba-full-memory-ratio`, `--max-mamba-cache-size` | Set the state sub-pool's boot target: a share of the arena, or an explicit slot count. The arena may give state more slots at run time. |
 | `--radix-eviction-policy joint_lru` | On full/SWA hybrids with exactly one window sub-pool and no state sub-pool, evicts full-attention and window KV in one shared least-recently-used order; elsewhere, several windows included, each component is evicted in its own least-recently-used order. See [radix eviction policies](/docs/advanced_features/radix_eviction_policy). |
+| `SGLANG_ENABLE_AITER_UNIFIED_MEMORY` | Opts into experimental AITER full and sliding-window attention on unified-memory arenas (AMD ROCm, BF16 queries, BF16/FP8 KV, equal K/V head dims, no speculative decoding); defaults to `0`. |
 | `SGLANG_DISABLE_LAZY_COMPACTION` | Must stay unset: unified memory requires lazy compaction and refuses to start with it set. |
 | `SGLANG_LAZY_COMPACTION_MAX_MOVES_PER_CALL` | Caps the page moves of one opportunistic compaction pass per band, so a large backlog does not stall the scheduler loop. Urgent compaction is uncapped. |
 | `SGLANG_LOG_LAZY_COMPACTION_STATS`, `SGLANG_LOG_LAZY_COMPACTION_STATS_INTERVAL_SEC` | Log per-sub-pool compaction statistics periodically. |
