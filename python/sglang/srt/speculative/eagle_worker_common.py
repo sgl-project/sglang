@@ -79,19 +79,21 @@ def bind_eagle_runtime_hooks(
     processors = [
         module for module in model.modules() if isinstance(module, LogitsProcessor)
     ]
-    if (
-        supports_sharded_verify
-        and type(model).__name__ in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
-        and len(processors) == 1
-    ):
+    model_class = type(model).__name__
+    supported_model = (
+        model_class == "Glm5NextForConditionalGeneration"
+        if _is_npu
+        else model_class in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
+    )
+    if supports_sharded_verify and supported_model and len(processors) == 1:
         # Only callers whose post-verify consumer understands the shard marker
         # and validated outer target models opt in. Exact class-name matching
         # deliberately excludes MTP draft models and unvalidated subclasses.
         processors[0].enable_sharded_verify(
             # A provider's local keys; the stock policy declines every
             # temperature row.
-            temperature_keys=hooks.local_keys
-            is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
+            temperature_keys=not _is_npu
+            and hooks.local_keys is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     return hooks
 

@@ -343,5 +343,29 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     assert runner._replay_graph_key == runner_mod.ShapeKey(size=4)
 
 
+@pytest.mark.parametrize("raw_bs", [2, 4])
+def test_preplanned_replay_uses_captured_logits_variant(raw_bs):
+    backend, runner, _ = make_backend(width=5, raw_bs=raw_bs)
+    runner.raw_num_token = raw_bs * runner.captured_req_width
+    runner.require_mlp_tp_gather = False
+    runner._verify_logits_processor = object()
+    runner.logits_graph_variants = (runner_mod.VERIFY_VOCAB_SHARDS,)
+    runner.buffers = SimpleNamespace(
+        input_ids=torch.zeros(20, dtype=torch.int64),
+        positions=torch.zeros(20, dtype=torch.int64),
+    )
+    batch = SimpleNamespace(
+        needs_forward_metadata_init=lambda: False,
+        input_ids=torch.arange(runner.raw_num_token),
+        positions=torch.arange(runner.raw_num_token),
+        mrope_positions=None,
+    )
+
+    assert backend.prepare_replay(batch)
+    assert runner._replay_graph_key == runner_mod.ShapeKey(
+        size=4, logits_variant=runner_mod.VERIFY_VOCAB_SHARDS
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

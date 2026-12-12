@@ -477,6 +477,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self._verify_logits_processor is not None
             else (None,)
         )
+        if (
+            self._verify_logits_processor is not None
+            and torch.device(self.device).type == "npu"
+        ):
+            # Reuse the existing post-replay gather for consumers that need
+            # full logits, avoiding a second copy of each Ascend verify graph.
+            self.logits_graph_variants = (VERIFY_VOCAB_SHARDS,)
 
         self.ragged_verify_mode = (
             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
@@ -847,6 +854,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         processor = self._verify_logits_processor
         if processor is None:
             return None
+        if self.logits_graph_variants == (VERIFY_VOCAB_SHARDS,):
+            return VERIFY_VOCAB_SHARDS
         # The full-logits graph gathers the vocabulary of every padding row too;
         # a padded replay keeps shards so the consumer gathers only real rows.
         if padded or processor.verify_uses_vocab_shards(forward_batch):
@@ -2250,13 +2259,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "
-                    "attention=%s%s",
+                    "attention=%s logits=%s%s",
                     "draft" if self.model_runner.is_draft_worker else "target",
                     self._replay_graph_key.size,
                     "num_tokens" if self.ragged_verify_mode else "bs",
                     forward_batch.forward_mode.name,
                     forward_batch.batch_size,
                     self._replay_graph_key.attention_variant,
+                    self._replay_graph_key.logits_variant,
                     (
                         f" slots={self._ragged_capture_slots(self._replay_graph_key.size)}"
                         if self.ragged_verify_mode

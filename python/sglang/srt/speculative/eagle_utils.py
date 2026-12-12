@@ -48,7 +48,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_npu, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -66,6 +66,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_is_npu = is_npu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 
@@ -781,12 +782,12 @@ def _sharded_sampling_applies(
     whatever the facts say, so this gate still gathers them.
     """
     return (
-        _is_cuda
+        (_is_cuda or _is_npu)
         and verify_input.tree_topk == 1
         and sampling_allows_vocab_shards(
             facts,
             return_logprob=return_logprob,
-            has_local_keys=has_local_keys,
+            has_local_keys=has_local_keys and not _is_npu,
         )
         and spec_allows_vocab_shards(get_spec())
     )

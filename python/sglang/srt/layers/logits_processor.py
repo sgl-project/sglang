@@ -134,6 +134,8 @@ _autotune_run_lm_head: Optional[bool] = None
 
 
 def _runtime_optimized_vocab_shards_enabled() -> bool:
+    if _is_npu:
+        return envs.SGLANG_NPU_SHARDED_GREEDY_VERIFY.get()
     return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
 
 
@@ -929,9 +931,13 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> torch.Tensor:
-        out = self._borrow_logits_buffer_storage(
-            hidden_states, lm_head, logits_metadata.next_token_logits_buffer
-        )
+        # Match the stock Ascend LM head call so this path only changes the
+        # vocabulary gather and argmax.
+        out = None
+        if not _is_npu:
+            out = self._borrow_logits_buffer_storage(
+                hidden_states, lm_head, logits_metadata.next_token_logits_buffer
+            )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         return apply_logit_scale(logits, self.logit_scale)
 
