@@ -2275,7 +2275,6 @@ def run_benchmark(args_: argparse.Namespace):
 
 
 def _fraction_of_peak(value) -> float:
-    """argparse type for a fraction of peak concurrency, in (0, 1]."""
     try:
         ratio = float(value)
     except (TypeError, ValueError) as exc:

@@ -1,9 +1,4 @@
-"""Steady-state metrics for the traffic benchmark (``--steady-state-concurrency-ratio``).
-
-This module deliberately owns only the interval-selection and interval-throughput
-logic.  The regular serving benchmark remains responsible for issuing requests
-and reporting its full-run metrics.
-"""
+"""Steady-state window, metrics and report of ``server_traffic --steady-state-concurrency-ratio``."""
 
 from __future__ import annotations
 

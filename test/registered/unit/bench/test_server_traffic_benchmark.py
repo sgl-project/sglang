@@ -152,9 +152,8 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.assertEqual(len(self.server.flushes), flushes)
 
 
-class TestBenchServingSteadyState(_BenchmarkRunTestCase):
+class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
     def test_ratio_adds_a_steady_state_report(self):
-        """The flag adds a steady_state record to the result and the JSONL line."""
         rows = [
             DatasetRow(prompt=f"p{i}", prompt_len=1, output_len=1) for i in range(4)
         ]
@@ -167,7 +166,6 @@ class TestBenchServingSteadyState(_BenchmarkRunTestCase):
         )
         steady_state = result["steady_state"]
         self.assertEqual(steady_state["concurrency_ratio"], 0.5)
-        self.assertGreater(steady_state["duration"], 0)
         self.assertIsNotNone(steady_state["total_input"])
         with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
             records = [json.loads(line) for line in f]

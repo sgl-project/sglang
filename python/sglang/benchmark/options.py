@@ -1,19 +1,15 @@
 """Benchmark options shared by more than one benchmark entry.
 
-Each group is a dataclass whose fields carry the defaults. An entry composes
-the groups it uses by inheritance, so its options stay flat attributes, and it
-changes a default or a choice list by overriding the field or the ClassVar.
-
-``add_cli_args`` is cooperative: each group adds its own flags, then calls
-``super()``, so an entry's call adds every group's flags with the entry's
-defaults. A group can also be added on its own to a plain argparse parser.
+Each group is a dataclass whose fields are the defaults. An entry inherits the
+groups it uses, so its options stay flat attributes, and overrides a field or a
+ClassVar to change a default or a choice list. ``add_cli_args`` is cooperative:
+each group adds its flags, then calls ``super()``.
 """
 
 import argparse
 import dataclasses
 from typing import ClassVar, List, Optional, Tuple
 
-# Activities a torch or CUDA profiler can capture, in-process or in a server.
 PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU")
 
 GSP_ARGUMENT_GROUP = "generated-shared-prefix dataset arguments"
