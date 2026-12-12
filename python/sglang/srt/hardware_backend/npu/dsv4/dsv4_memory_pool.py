@@ -259,10 +259,9 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
     buffers in PA_ND layout at the native C4 ``kernel_page_size``, written by
     ``torch_npu.npu_scatter_nd_update_`` and read by
     ``cann_ops_transformer.quant_lightning_indexer`` (DSV4; the backend calls it
-    through the ``sgl_kernel_npu.operators.indexer`` wrapper). DSV4.1's low-ratio
-    pools override the row format and are read by the ds41 ops instead. The base
-    packed CUDA ``index_k_with_scale_buffer`` stays None: every NPU consumer
-    reads the buffers here directly.
+    through the ``sgl_kernel_npu.operators.indexer`` wrapper). The A3 DSV4.1
+    low-ratio pool overrides the row format for BF16 index K. The base packed
+    CUDA ``index_k_with_scale_buffer`` stays None for these pools.
     """
 
     def __init__(self, *args, kernel_page_size: int, **kwargs):
@@ -310,9 +309,8 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
         """Last-dim sizes and dtypes of the NPU index K / scale PA_ND buffers.
 
         The c4 (fp8) pool stores ``index_head_dim`` fp8 values plus a single
-        fp32 scale per token. The V4.1 low-ratio pools override this to store
-        packed fp4 with one uint8 scale per 32 values (see
-        :class:`DSV41NPUIndexerPool`).
+        fp32 scale per token. The A3 V4.1 low-ratio pool overrides this to store
+        BF16 K without scales (see :class:`DSV41NPUIndexerPool`).
         """
         layout = NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
         return layout.indexer_kv_info(self.index_head_dim)
@@ -383,42 +381,50 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
 
 
 class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
-    """NPU DeepSeek-V4.1 index K: BF16 on A3, packed FP4 on A5.
-
-    ``indexer_prologue_k_dsl`` consumes two separate PA_ND buffers::
-
-        k_cache        uint8 [pages, page_size // ratio, 1, index_head_dim // 2]
-        k_scale_cache  uint8 [pages, page_size // ratio, 1, index_head_dim // 32]
-
-    which is 64 + 4 = 68 bytes per token at ``index_head_dim == 128``, matching
-    ``get_dsv4_indexer_bytes_per_token(..., use_fp4_indexer=True)``. The inherited
-    fp8-shaped buffers are replaced through :meth:`_npu_index_row_dims`.
-
-    K is written by the operator itself (its ``cache_index`` is an INT64 loc whose
-    ``-1`` entries are skipped), so the inherited torch scatter
-    :meth:`set_index_k_scale` is not used.
-    """
+    """A3 DeepSeek-V4.1 BF16 index K, with one PA_ND buffer per source."""
 
     def __init__(self, *args, kernel_page_size: int, **kwargs):
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
 
     def _npu_index_row_dims(self) -> Tuple[int, int, torch.dtype, torch.dtype]:
         assert self.index_head_dim > 0, self.index_head_dim
-        layout = (
-            NPUDSV4KVLayout.V41_CMP_FP4 if is_npu_arch35() else NPUDSV4KVLayout.V41_BF16
-        )
-        return layout.indexer_kv_info(self.index_head_dim)
+        return NPUDSV4KVLayout.V41_BF16.indexer_kv_info(self.index_head_dim)
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
-        if is_npu_arch35():
-            return super().contiguous_page_row_buffers()
+        # A3 BF16 index K has no scale payload to transfer.
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
-        if is_npu_arch35():
-            return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
         assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
         _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k)
+
+
+class DSV41NPUFp4IndexerPool(DeepSeekV4IndexerPool):
+    """A5 MXFP4 index pages, exposed to Ascend operators as two strided views.
+
+    Each page stores all packed K rows followed by all scale rows.
+    ``indexer_prologue_k_dsl`` writes directly through the two PA_ND views::
+
+        k_cache        uint8 [pages, page_size, 1, index_head_dim // 2]
+        k_scale_cache  uint8 [pages, page_size, 1, index_head_dim // 32]
+
+    At ``index_head_dim == 128`` this is 64 + 4 bytes per slot. The prologue
+    uses INT64 cache locations and skips entries with location -1.
+    """
+
+    def get_index_k(self, layer_id: int) -> torch.Tensor:
+        page = self.get_index_k_with_scale_buffer(layer_id)
+        key_bytes = self.index_head_dim // 2
+        return page[:, : self.page_size * key_bytes].unflatten(
+            1, (self.page_size, 1, key_bytes)
+        )
+
+    def get_index_scale(self, layer_id: int) -> torch.Tensor:
+        page = self.get_index_k_with_scale_buffer(layer_id)
+        scale_offset = self.page_size * (self.index_head_dim // 2)
+        return page[:, scale_offset:].unflatten(
+            1, (self.page_size, 1, self.index_head_dim // 32)
+        )
 
 
 class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
@@ -628,7 +634,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
         index_k_page8: bool = False,
-    ) -> NPUDeepSeekV4IndexerPool:
+    ) -> DeepSeekV4IndexerPool:
         assert not index_k_page8, (
             "index_k_page8 is a CUDA/AITER fp4 layout; the NPU pool expresses "
             "the same packing through indexer_prologue_k_dsl's combined_block_size."
@@ -639,9 +645,25 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 "force_fp4 indexer pools on NPU are the DeepSeek-V4.1 low-ratio "
                 f"pools, but compression_ratios={list(self.compression_ratios)}"
             )
-            # Ratios 1 and 2 share the same packed-fp4 row shape, told apart
-            # only by ``size``, so the pool needs no ratio-derived state.
-            pool = DSV41NPUIndexerPool(
+            if is_npu_arch35():
+                # Ratios 1 and 2 share the same packed-fp4 row shape, told apart
+                # only by ``size``, so the pool needs no ratio-derived state.
+                pool = DSV41NPUFp4IndexerPool(
+                    size,
+                    page_size,
+                    dtype,
+                    index_head_dim,
+                    layer_num,
+                    device,
+                    enable_memory_saver,
+                    use_fp4_indexer=True,
+                    global_page_size=global_page_size,
+                )
+                # Same fp4 reference-rounding marker the base sets for `force_fp4`
+                # pools; index_k_page8 is CUDA/AITER-only and stays False here.
+                pool.index_k_rne = True
+                return pool
+            return DSV41NPUIndexerPool(
                 size,
                 page_size,
                 dtype,
@@ -650,13 +672,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 device,
                 enable_memory_saver,
                 kernel_page_size=page_size,
-                use_fp4_indexer=is_npu_arch35(),
+                use_fp4_indexer=False,
                 global_page_size=global_page_size,
             )
-            # Same fp4 reference-rounding marker the base sets for `force_fp4`
-            # pools; index_k_page8 is CUDA/AITER-only and stays False here.
-            pool.index_k_rne = is_npu_arch35()
-            return pool
         # Indexer shares C4 addresses and therefore uses the same native page.
         return NPUDeepSeekV4IndexerPool(
             size,
@@ -695,7 +713,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 item_lens.append(buf[0].nbytes)
 
         # V4.1 has no C4 pool: its main component is the per-ratio compressed
-        # KV + index K + index scale. Both PD peers walk the V4.1 low ratios
+        # KV + index pages. Both PD peers walk the V4.1 low ratios
         # against the same compression config, so entries pair up positionally;
         # pools without such layers contribute nothing.
         for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
@@ -713,12 +731,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"not tile a full page of {slots_per_full_page} slots"
             )
             index_pages_per_full_page = slots_per_full_page // indexer_pool.page_size
-            for buf in (
-                *indexer_pool.index_k_buffer,
-                *indexer_pool.index_scale_buffer,
-            ):
-                if not buf.numel():
-                    continue  # A3 BF16 index K has no scale payload to transfer.
+            for buf in indexer_pool.indexer_buffer_info().key.buffers:
                 data_ptrs.append(buf.data_ptr())
                 data_lens.append(buf.nbytes)
                 item_lens.append(buf[0].nbytes * index_pages_per_full_page)
@@ -859,11 +872,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return kv
 
     def get_index_k(self, layer_id: int) -> torch.Tensor:
-        """The layer's indexer-K payload buffer (PA_ND, packed fp4/fp8).
+        """The layer's indexer-K payload (PA_ND).
 
-        ``DSV41NPUIndexerPool`` keeps K and its scales in two separate buffers
-        per ratio, so they are reached through the layer's *ratio* index pool
-        rather than through the token-to-KV pool itself.
+        Index K is reached through the layer's *ratio* index pool, using
+        the source's local layer ID within that pool.
         """
         self.wait_layer_transfer(layer_id)
         item = self.layer_mapping[layer_id]
@@ -1078,6 +1090,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 indexer_pool.set_index_k_scale(compress_layer_id, loc, kv, kv_scale)
                 return
             if device_type == "npu":
+                assert not isinstance(indexer_pool, DSV41NPUFp4IndexerPool), (
+                    "A5 V4.1 index K is written by indexer_prologue_k_dsl"
+                )
                 assert indexer_pool.has_npu_storage, (
                     "NPU index buffers not allocated; pool was init'd on CUDA?"
                 )
