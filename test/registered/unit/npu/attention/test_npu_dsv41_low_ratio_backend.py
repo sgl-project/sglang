@@ -1985,7 +1985,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
         backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu"
+            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
         )
         metadata.actual_seq_lengths_q_pa = torch.arange(3, dtype=torch.int32)
         backend.forward_metadata = metadata
