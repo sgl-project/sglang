@@ -148,6 +148,72 @@ class TestSparseAttentionDispatch(CustomTestCase):
                         expected,
                     )
 
+    def test_kpool_provider_dispatch(self):
+        native, registered = MagicMock(), MagicMock()
+        attention = _module(
+            "sgl_kernel_npu.operators.attention", sparse_flash_attention=registered
+        )
+        available = MagicMock()
+        registry = _module(
+            "sgl_kernel_npu.operators.utils.registry", list_impls=available
+        )
+        backend = object.__new__(AscendDSAAttnBackend)
+        backend.qk_rope_head_dim = 0
+        backend.dsa_index_kpool = 4
+        key = torch.empty((5, 128, 1, 512), dtype=torch.bfloat16, device="meta")
+        with (
+            patch.object(dsa_mod, "is_npu_arch35", return_value=True),
+            patch.object(
+                ascend_mod.torch_npu, "npu_sparse_flash_attention", native, create=True
+            ),
+            patch.object(
+                torch.ops, "npu", SimpleNamespace(sgl_sparse_flash_attention=object())
+            ),
+            dsa_mod.envs.SGLANG_NPU_DSA_COALESCED_DMA.override(True),
+            patch.dict(sys.modules, {m.__name__: m for m in (attention, registry)}),
+        ):
+            for bucket, width, draft, enabled, provider_present, expected in (
+                (1, 5, False, True, True, "ascendc_kpool_decode"),
+                (8, 5, False, True, True, "ascendc_kpool_decode"),
+                (32, 5, False, True, True, "ascendc_kpool_decode"),
+                (128, 5, False, True, True, "ascendc_kpool_decode"),
+                (16, 5, False, True, False, None),
+                (16, 5, False, False, True, None),
+                (8, 6, False, True, True, None),
+                (16, 5, True, True, True, None),
+                (1, 1, True, True, True, None),
+                (1, 1, False, True, True, "native"),
+            ):
+                with (
+                    self.subTest(
+                        bucket=bucket, width=width, draft=draft, expected=expected
+                    ),
+                    dsa_mod.envs.SGLANG_NPU_DSA_KPOOL_STRIDED_DMA.override(enabled),
+                ):
+                    backend.is_draft_worker = draft
+                    available.return_value = (
+                        ("ascendc", "ascendc_kpool_decode")
+                        if provider_present
+                        else ("ascendc",)
+                    )
+                    query = torch.empty(
+                        (bucket, width, 8, 512), dtype=torch.bfloat16, device="meta"
+                    )
+                    indices = torch.empty(
+                        (bucket, width, 1, 2051), dtype=torch.int32, device="meta"
+                    )
+                    selected = backend._get_unquantized_sparse_attention(
+                        query, key, indices, "BSND"
+                    )
+                    if expected == "native":
+                        self.assertIs(selected, native)
+                    elif expected is None:
+                        self.assertIs(selected, registered)
+                    else:
+                        selected()
+                        registered.assert_called_once_with(impl=expected)
+                        registered.reset_mock()
+
 
 class TestGetTopkNpu(CustomTestCase):
     def test_packs_pooled_indices(self):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -160,12 +161,25 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         ):
             from sgl_kernel_npu.operators.attention import sparse_flash_attention
 
+            if (
+                envs.SGLANG_NPU_DSA_KPOOL_STRIDED_DMA.get()
+                and not self.is_draft_worker
+                and self.dsa_index_kpool == 4
+                and query.shape[1] == 5
+            ):
+                from sgl_kernel_npu.operators.utils.registry import list_impls
+
+                if "ascendc_kpool_decode" in list_impls(sparse_flash_attention):
+                    if not self._logged_coalesced_sfa:
+                        logger.info(
+                            "DSA uses the strided KPool sparse attention provider"
+                        )
+                        self._logged_coalesced_sfa = True
+                    return partial(sparse_flash_attention, impl="ascendc_kpool_decode")
             if not self._logged_coalesced_sfa:
                 logger.info(
-                    "DSA target verify uses sgl_kernel_npu sparse_flash_attention "
-                    "for query shape %s and KV page size %d",
-                    tuple(query.shape),
-                    key.shape[1],
+                    "DSA uses sgl_kernel_npu sparse attention for query width %d",
+                    query.shape[1],
                 )
                 self._logged_coalesced_sfa = True
             return sparse_flash_attention
