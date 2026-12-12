@@ -15,9 +15,8 @@
 
 Wraps FlashInfer's fused EP all-to-all + expert-compute mega kernel so it can
 be selected as a model-agnostic MoE runner backend through the standard
-FusedMoE dispatch -> run_moe_core -> combine flow. The mega kernel does its EP
-communication internally via the deep_gemm symmetric buffer, so the dispatcher
-and combine stay pure no-ops; this module owns the layer build + forward.
+FusedMoE dispatch -> run_moe_core -> combine flow. The mega kernel handles EP
+communication internally, so the dispatcher and combine stay pure no-ops.
 """
 
 from __future__ import annotations
@@ -40,6 +39,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 
@@ -252,10 +252,10 @@ def _bind_transformed_weights(
     from sglang.srt.layers.utils.common import copy_or_rebind_param
 
     (w13_weight, w13_scale), (w2_weight, w2_scale) = transformed_weights
-    copy_or_rebind_param(layer, "w13_weight", w13_weight)
-    copy_or_rebind_param(layer, w13_scale_name, w13_scale)
-    copy_or_rebind_param(layer, "w2_weight", w2_weight)
-    copy_or_rebind_param(layer, w2_scale_name, w2_scale)
+    copy_or_rebind_param(layer, "w13_weight", w13_weight, match_stride=True)
+    copy_or_rebind_param(layer, w13_scale_name, w13_scale, match_stride=True)
+    copy_or_rebind_param(layer, "w2_weight", w2_weight, match_stride=True)
+    copy_or_rebind_param(layer, w2_scale_name, w2_scale, match_stride=True)
 
 
 def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
@@ -374,15 +374,26 @@ def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             bucketed_forward=True,
         )
 
-    from flashinfer.moe_ep import DeepGemmMegaMoeConfig
+    if get_device_sm() == 107:
+        from flashinfer.moe_ep import Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
 
-    return _ensure_flashinfer_megamoe_layer(
-        layer,
-        megakernel_config=DeepGemmMegaMoeConfig(
+        megakernel_config = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+            gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+        )
+    else:
+        from flashinfer.moe_ep import DeepGemmMegaMoeConfig
+
+        megakernel_config = DeepGemmMegaMoeConfig(
             intermediate_size=layer.intermediate_size_per_partition,
             top_k=layer.top_k,
             activation_clamp=layer.moe_runner_config.swiglu_limit,
-        ),
+        )
+
+    return _ensure_flashinfer_megamoe_layer(
+        layer,
+        megakernel_config=megakernel_config,
         w13_scale=layer.w13_weight_scale_inv,
         w2_scale=layer.w2_weight_scale_inv,
     )
@@ -438,15 +449,28 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             input_norm_const = _scalar_float(layer.w13_input_scale_quant)
             layer._flashinfer_megamoe_input_norm_const = input_norm_const
 
-        megakernel_config = Nvfp4CutedslMegaMoeConfig(
+        config_kwargs = dict(
             intermediate_size=layer.intermediate_size_per_partition,
             top_k=layer.top_k,
-            apply_topk_in_fc1=True,
-            enable_in_kernel_fc2_reduce=envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get(),
             combine_dtype=resolve_flashinfer_megamoe_combine_dtype(),
             input_norm_const=input_norm_const,
             **activation_kwargs,
         )
+        in_kernel_reduce = envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
+        if get_device_sm() == 107:
+            from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+
+            megakernel_config = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+                apply_routing_weights_before_fc2=True,
+                in_kernel_fc2_reduce=in_kernel_reduce,
+                **config_kwargs,
+            )
+        else:
+            megakernel_config = Nvfp4CutedslMegaMoeConfig(
+                apply_topk_in_fc1=True,
+                enable_in_kernel_fc2_reduce=in_kernel_reduce,
+                **config_kwargs,
+            )
 
     return _ensure_flashinfer_megamoe_layer(
         layer,
@@ -464,17 +488,28 @@ def ensure_mxfp8_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     if mega is not None:
         return mega
 
-    from flashinfer.moe_ep import Mxfp8CutedslMegaMoeConfig
+    config_kwargs = dict(
+        intermediate_size=layer.intermediate_size_per_partition,
+        top_k=layer.top_k,
+        kind="mxfp8_e4m3",
+        gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+    )
+    in_kernel_reduce = envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
+    if get_device_sm() == 107:
+        from flashinfer.moe_ep import Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
 
+        megakernel_config = Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+            in_kernel_fc2_reduce=in_kernel_reduce, **config_kwargs
+        )
+    else:
+        from flashinfer.moe_ep import Mxfp8CutedslMegaMoeConfig
+
+        megakernel_config = Mxfp8CutedslMegaMoeConfig(
+            enable_in_kernel_fc2_reduce=in_kernel_reduce, **config_kwargs
+        )
     return _ensure_flashinfer_megamoe_layer(
         layer,
-        megakernel_config=Mxfp8CutedslMegaMoeConfig(
-            intermediate_size=layer.intermediate_size_per_partition,
-            top_k=layer.top_k,
-            kind="mxfp8_e4m3",
-            gate_up_clamp=layer.moe_runner_config.swiglu_limit,
-            enable_in_kernel_fc2_reduce=envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get(),
-        ),
+        megakernel_config=megakernel_config,
         w13_scale=layer.w13_weight_scale_inv,
         w2_scale=layer.w2_weight_scale_inv,
     )
@@ -546,37 +581,46 @@ def _prepare_sm120_cake_weights(layer: FusedMoE) -> None:
     )
 
 
+def _as_e8m0_scale(scale: torch.Tensor) -> torch.Tensor:
+    if scale.dtype == torch.uint8:
+        return scale.view(torch.float8_e8m0fnu)
+    return scale.to(torch.float8_e8m0fnu)
+
+
 def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     layer: FusedMoE,
 ) -> None:
-    """Prepare loaded FP4 weights for MegaMOE.
-
-    SGLang loads FP4-packed expert weights plus raw block scales. FlashInfer's
-    current moe_ep API owns backend-specific weight preprocessing, including
-    DeepGEMM scale layout transforms.
-    """
+    """Prepare packed FP4 weights and their scales for the selected kernel."""
     if (
         not layer.moe_runner_config.is_gated
         or layer.moe_runner_config.activation != "silu"
     ):
-        raise ValueError("FlashInfer DeepGEMM MegaMOE only supports gated SiLU.")
+        raise ValueError("FlashInfer FP4-expert MegaMOE only supports gated SiLU.")
     _init_flashinfer_megamoe_layer_state(layer)
     if _uses_sm120_cake():
         _prepare_sm120_cake_weights(layer)
         return
 
-    from flashinfer.moe_ep import (
-        MoEWeightPack,
-        preprocess_mega_weights,
-    )
+    from flashinfer.moe_ep import MoEWeightPack
 
-    weights = MoEWeightPack(
-        w13=layer.w13_weight.data,
-        w2=layer.w2_weight.data,
-        w13_scale=layer.w13_weight_scale_inv.data,
-        w2_scale=layer.w2_weight_scale_inv.data,
-    )
-    transformed_weights = preprocess_mega_weights(
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data
+    w13_scale = layer.w13_weight_scale_inv.data
+    w2_scale = layer.w2_weight_scale_inv.data
+    if get_device_sm() == 107:
+        from flashinfer.moe_ep import preprocess_sm107_mxfp4_mega_weights as preprocess
+
+        # SGLang stores packed FP4 experts as int8 and can load numeric FP32 scales.
+        weights = MoEWeightPack(
+            w13=w13.view(torch.uint8),
+            w2=w2.view(torch.uint8),
+            w13_scale=_as_e8m0_scale(w13_scale),
+            w2_scale=_as_e8m0_scale(w2_scale),
+        )
+    else:
+        from flashinfer.moe_ep import preprocess_mega_weights as preprocess
+
+        weights = MoEWeightPack(w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale)
+    transformed_weights = preprocess(
         weights,
         intermediate_size=layer.intermediate_size_per_partition,
         hidden_size=layer.hidden_size,
@@ -668,8 +712,6 @@ def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
             hidden_size=layer.hidden_size,
         )
     else:
-        from flashinfer.moe_ep import preprocess_nvfp4_cutedsl_mega_weights
-
         input_norm_const = _scalar_float(layer.w13_input_scale_quant)
         if (
             mega is not None
@@ -682,13 +724,24 @@ def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
                 "input activation scale. Restart the server to change it."
             )
         layer._flashinfer_megamoe_input_norm_const = input_norm_const
-        transformed_weights = preprocess_nvfp4_cutedsl_mega_weights(
-            weights,
-            intermediate_size=layer.intermediate_size_per_partition,
-            hidden_size=layer.hidden_size,
-            gate_up_clamp=activation_kwargs["gate_up_clamp"],
-            activation_clamp=None,
-        )
+        if get_device_sm() == 107:
+            from flashinfer.moe_ep import preprocess_sm107_nvfp4_mega_weights
+
+            transformed_weights = preprocess_sm107_nvfp4_mega_weights(
+                weights,
+                intermediate_size=layer.intermediate_size_per_partition,
+                hidden_size=layer.hidden_size,
+            )
+        else:
+            from flashinfer.moe_ep import preprocess_nvfp4_cutedsl_mega_weights
+
+            transformed_weights = preprocess_nvfp4_cutedsl_mega_weights(
+                weights,
+                intermediate_size=layer.intermediate_size_per_partition,
+                hidden_size=layer.hidden_size,
+                gate_up_clamp=activation_kwargs["gate_up_clamp"],
+                activation_clamp=None,
+            )
     if weight_views is not None:
         for name, (_, prepared_view) in weight_views.items():
             getattr(layer, name).data = prepared_view
@@ -718,10 +771,7 @@ def prepare_mxfp8_moe_weights_for_flashinfer_megamoe(
         raise ValueError("FlashInfer MXFP8 MegaMOE only supports gated SiLU.")
     _init_flashinfer_megamoe_layer_state(layer)
 
-    from flashinfer.moe_ep import (
-        MoEWeightPack,
-        preprocess_mxfp8_cutedsl_mega_weights,
-    )
+    from flashinfer.moe_ep import MoEWeightPack
 
     if layer.hidden_size % 128 != 0:
         raise ValueError(
@@ -739,20 +789,34 @@ def prepare_mxfp8_moe_weights_for_flashinfer_megamoe(
             f"ep_size, got {layer.num_experts=} and {layer.moe_ep_size=}."
         )
 
+    w13_scale = layer.w13_weight_scale_inv.data
+    w2_scale = layer.w2_weight_scale_inv.data
+    is_rubin = get_device_sm() == 107
     weights = MoEWeightPack(
         w13=layer.w13_weight.data,
         w2=layer.w2_weight.data,
-        w13_scale=layer.w13_weight_scale_inv.data,
-        w2_scale=layer.w2_weight_scale_inv.data,
+        w13_scale=_as_e8m0_scale(w13_scale) if is_rubin else w13_scale,
+        w2_scale=_as_e8m0_scale(w2_scale) if is_rubin else w2_scale,
     )
-    transformed_weights = preprocess_mxfp8_cutedsl_mega_weights(
-        weights,
-        intermediate_size=layer.intermediate_size_per_partition,
-        hidden_size=layer.hidden_size,
-        kind="mxfp8_e4m3",
-        gate_up_clamp=layer.moe_runner_config.swiglu_limit,
-        activation_clamp=None,
-    )
+    if is_rubin:
+        from flashinfer.moe_ep import preprocess_sm107_mxfp8_mega_weights
+
+        transformed_weights = preprocess_sm107_mxfp8_mega_weights(
+            weights,
+            intermediate_size=layer.intermediate_size_per_partition,
+            hidden_size=layer.hidden_size,
+        )
+    else:
+        from flashinfer.moe_ep import preprocess_mxfp8_cutedsl_mega_weights
+
+        transformed_weights = preprocess_mxfp8_cutedsl_mega_weights(
+            weights,
+            intermediate_size=layer.intermediate_size_per_partition,
+            hidden_size=layer.hidden_size,
+            kind="mxfp8_e4m3",
+            gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+            activation_clamp=None,
+        )
     _bind_transformed_weights(
         layer,
         transformed_weights,
