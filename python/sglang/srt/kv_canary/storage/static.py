@@ -63,6 +63,16 @@ class StaticCanaryStorage:
     def serves(pool: KVCache) -> bool:
         return type(pool) in _SERVED_POOLS
 
+    @staticmethod
+    def carriage_of(pool: KVCache) -> CanaryCarriage:
+        """Which copy paths carry ``pool``'s labels: none for DeepSeek-V4,
+        whose labels cover one of its sub-pools; PD for any other served pool;
+        the retraction backup where the label wrapper handles the pool's CPU
+        copy."""
+        if isinstance(pool, DeepSeekV4TokenToKVPool):
+            return CanaryCarriage(pd=False, retraction=False)
+        return CanaryCarriage(pd=True, retraction=_retraction_carried(pool))
+
     @classmethod
     def attach(
         cls,
@@ -90,7 +100,7 @@ class StaticCanaryStorage:
                         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
                     ),
                 ),
-                carriage=CanaryCarriage(pd=False, retraction=False),
+                carriage=cls.carriage_of(pool),
             )
         else:
             read_bytes = resolve_real_kv_read_bytes(config)
@@ -108,7 +118,7 @@ class StaticCanaryStorage:
                     )
                     for sub_pool in router.sub_pools()
                 ),
-                carriage=CanaryCarriage(pd=True, retraction=True),
+                carriage=cls.carriage_of(pool),
             )
         logger.info(
             "kv-canary static storage: pool=%s read_bytes=%d bands=%s "
@@ -155,6 +165,25 @@ def _mha_band(
     # Per sub-pool: a window's copy is indexed and masked in window slots.
     patch_cpu_copy_methods(view, band=band)
     return band
+
+
+def _retraction_carried(pool: KVCache) -> bool:
+    """Whether the label wrapper handles the CPU copy of every token sub-pool
+    of ``pool``: a list of per-layer entries, whose chunks a window restore
+    can filter when the sub-pool is a window."""
+    if isinstance(pool, SWAKVPool):
+        return _copy_carries_labels(
+            pool.full_kv_pool, window=False
+        ) and _copy_carries_labels(pool.swa_kv_pool, window=True)
+    return _copy_carries_labels(pool, window=False)
+
+
+def _copy_carries_labels(sub_pool: object, *, window: bool) -> bool:
+    # An NHD MHA pool copies a list of [K, V(, scales)] chunks per layer. An HND
+    # pool refuses its copy; a vectorized_5d one indexes its pages by slot.
+    if isinstance(sub_pool, MHATokenToKVPool):
+        return sub_pool.kv_cache_layout == "nhd"
+    return False
 
 
 def _dsv4_window_band(

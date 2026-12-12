@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.kv_canary.gate import (
     CanaryGateConfig,
     refuse_unsupported_at_install,
     refuse_unsupported_at_serving,
 )
+from sglang.srt.kv_canary.storage.api import CanaryCarriage
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -27,6 +30,15 @@ def _window_pool(*, full: object, window: object) -> SWAKVPool:
     pool = SWAKVPool.__new__(SWAKVPool)
     pool.full_kv_pool = full
     pool.swa_kv_pool = window
+    return pool
+
+
+def _deepseek_v4_pool(
+    *, swa_kv_pool: object = SimpleNamespace(size=128), ring_size=None
+) -> DeepSeekV4TokenToKVPool:
+    pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+    pool.swa_kv_pool = swa_kv_pool
+    pool.swa_req_ring_size = ring_size
     return pool
 
 
@@ -114,7 +126,7 @@ class TestInstallGate(CustomTestCase):
             ),
             (ring, {}, "a per-request sliding-window ring"),
             (
-                DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool),
+                _deepseek_v4_pool(),
                 dict(disaggregation_mode="prefill"),
                 "DeepSeek-V4 with PD disaggregation",
             ),
@@ -125,8 +137,43 @@ class TestInstallGate(CustomTestCase):
 
     def test_deepseek_v4_without_pd_passes(self):
         refuse_unsupported_at_install(
-            pool=DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool),
-            config=CanaryGateConfig(),
+            pool=_deepseek_v4_pool(), config=CanaryGateConfig()
+        )
+
+    def test_a_pd_decode_refuses_a_pool_whose_backup_drops_labels(self):
+        """A PD decode backs a retracted request's KV up through the pool's CPU
+        copy; a pool whose labels that copy does not carry is refused on a
+        decode, with that one reason standing for PD, and kept on a prefill."""
+        decode = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="decode")
+        self.assertIn("its retraction backup does not carry its labels", decode)
+        prefill = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="prefill")
+        self.assertNotIn("retraction backup", prefill)
+        # Its labels travel by no transfer: one PD reason, not a second one.
+        v4 = self._refusal(pool=_deepseek_v4_pool(), disaggregation_mode="decode")
+        self.assertEqual(v4.count("PD"), 1)
+        self.assertNotIn("retraction backup", v4)
+
+
+class TestRetractionCarriage(CustomTestCase):
+    def test_carriage_per_family(self):
+        """The retraction backup carries labels only through a CPU copy the
+        label wrapper handles; claiming it for another family would let a PD
+        decode restore KV without its labels."""
+        cases = (
+            (_mha_pool(), True),
+            (_mha_pool("hnd"), False),
+            (_mha_pool("vectorized_5d"), False),
+            (_window_pool(full=_mha_pool(), window=_mha_pool()), True),
+        )
+        for pool, retraction in cases:
+            with self.subTest(pool=type(pool).__name__, retraction=retraction):
+                self.assertEqual(
+                    StaticCanaryStorage.carriage_of(pool),
+                    CanaryCarriage(pd=True, retraction=retraction),
+                )
+        self.assertEqual(
+            StaticCanaryStorage.carriage_of(_deepseek_v4_pool()),
+            CanaryCarriage(pd=False, retraction=False),
         )
 
 
