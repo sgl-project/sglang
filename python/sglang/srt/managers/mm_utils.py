@@ -495,17 +495,24 @@ def embed_mm_inputs(
                         continue
                     if chunk_end <= chunk_start:
                         continue
-                    token_count = mm_schedule._item_overlap(
-                        item, chunk_start, chunk_end
-                    )
-                    if token_count is not None:
+                    if len(item.offsets) == 1 or item.is_audio():
+                        token_count = mm_schedule._item_overlap(
+                            item, chunk_start, chunk_end
+                        )
+                        if token_count is None:
+                            continue
+                    else:
+                        token_count = 0
+                    in_chunk = 0
+                    for start, end in item.offsets:
+                        overlap_start = max(start, chunk_start)
+                        overlap_end = min(end + 1, chunk_end)
+                        if overlap_end > overlap_start:
+                            in_chunk += overlap_end - overlap_start
+                    if in_chunk > 0:
                         overlapping_items.append(item)
                         req_overlapping.append((idx, item, token_count))
-                        for start, end in item.offsets:
-                            overlap_start = max(start, chunk_start)
-                            overlap_end = min(end + 1, chunk_end)
-                            if overlap_end > overlap_start:
-                                num_mm_tokens_in_extend += overlap_end - overlap_start
+                        num_mm_tokens_in_extend += in_chunk
             overlapping_per_req.append(req_overlapping)
         if not items:
             continue

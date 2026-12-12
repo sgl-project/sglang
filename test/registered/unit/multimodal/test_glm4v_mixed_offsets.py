@@ -580,12 +580,7 @@ def test_glm5_next_split_respects_cache_and_patch_budgets(monkeypatch):
         proc = _glm5_next_processor(out_hidden_size=out_hidden)
         src = torch.zeros((t * 8, 3), dtype=torch.bfloat16)
         offs = [(3 * i + 1, 3 * i + 2) for i in range(t)]
-        item = _item(
-            _V,
-            feature=src,
-            offsets=offs,
-            model_specific_data={"video_grid_thw": torch.tensor([[t, 2, 4]])},
-        )
+        item = _item(_V, feature=src, offsets=offs, model_specific_data={"video_grid_thw": torch.tensor([[t, 2, 4]])})
         return item, proc._postprocess_mm_items_before_transport([item], images=[])
 
     # Fits both one tower pass and embedding cache -> stays whole & ungrouped.
@@ -595,51 +590,30 @@ def test_glm5_next_split_respects_cache_and_patch_budgets(monkeypatch):
     _, by_patch = run(budget=8, cache_mb=1)
     _, by_zero_cache = run(budget=16, cache_mb=0)
     _, by_cache_cap = run(budget=16, cache_mb=1, out_hidden=1 << 20)
-    assert len(by_patch) == 2 and len(by_zero_cache) == 2 and len(by_cache_cap) == 2
-    assert all(
-        i.routing_group_index == 0 for i in by_patch + by_zero_cache + by_cache_cap
-    )
+    assert len(by_patch) == len(by_zero_cache) == len(by_cache_cap) == 2
+    assert all(i.routing_group_index == 0 for i in by_patch + by_zero_cache + by_cache_cap)
     # Patch budget == 0 disables splitting completely (even when cache_mb == 0).
     bypass, out0 = run(budget=0, cache_mb=0, t=2)
     single0, out1 = run(budget=0, cache_mb=0, t=1)
     assert out0 == [bypass] and bypass.routing_group_index is None
     assert out1 == [single0] and single0.routing_group_index is None
     # Request-wide combined budget: two clips that fit individually (16 <= 24)
-    # but exceed combined max_patches (32 > 24) both split so mm_schedule stays
-    # on the per-item cached path.
+    # but exceed combined max_patches (32 > 24) both split.
     monkeypatch.setenv("SGLANG_GLM5_NEXT_VISION_MAX_PATCHES", "24")
     monkeypatch.setenv("SGLANG_VLM_CACHE_SIZE_MB", "1")
     proc2 = _glm5_next_processor(out_hidden_size=4096)
-    v0 = _item(
-        _V,
-        feature=torch.zeros((16, 3), dtype=torch.bfloat16),
-        offsets=[(1, 2), (4, 5)],
-        model_specific_data={"video_grid_thw": torch.tensor([[2, 2, 4]])},
-    )
-    v1 = _item(
-        _V,
-        feature=torch.zeros((16, 3), dtype=torch.bfloat16),
-        offsets=[(10, 11), (13, 14)],
-        model_specific_data={"video_grid_thw": torch.tensor([[2, 2, 4]])},
-    )
+    g2 = {"video_grid_thw": torch.tensor([[2, 2, 4]])}
+    v0 = _item(_V, feature=torch.zeros((16, 3), dtype=torch.bfloat16), offsets=[(1, 2), (4, 5)], model_specific_data=g2)
+    v1 = _item(_V, feature=torch.zeros((16, 3), dtype=torch.bfloat16), offsets=[(10, 11), (13, 14)], model_specific_data=g2)
     both_split = proc2._postprocess_mm_items_before_transport([v0, v1], images=[])
-    assert len(both_split) == 4 and [i.routing_group_index for i in both_split] == [
-        0,
-        0,
-        1,
-        1,
-    ]
+    assert len(both_split) == 4 and [i.routing_group_index for i in both_split] == [0, 0, 1, 1]
 
 
 def test_session_second_video_turn_tracks_rebased_items():
     from sglang.srt.managers.req import Req
 
     def make_turn(offs, val):
-        feats = [torch.full((4, 2), float(val + i)) for i in range(len(offs))]
-        items = [
-            _item(_V, offsets=[o], feature=f, routing_group_index=0)
-            for o, f in zip(offs, feats)
-        ]
+        items = [_item(_V, offsets=[o], feature=torch.full((4, 2), float(val + i)), routing_group_index=0) for i, o in enumerate(offs)]
         return _MM_IN(mm_items=items)
 
     req = object.__new__(Req)
@@ -649,16 +623,10 @@ def test_session_second_video_turn_tracks_rebased_items():
     req._extend_session_image_inputs(t1)
     req._extend_session_image_inputs(t2)
     rebased = req.multimodal_inputs.mm_items[2:]
-    assert [i.routing_group_index for i in rebased] == [1, 1]
-    assert req._session_mm_items[2:] == rebased
-    assert all(
-        s is r and s is not orig
-        for s, r, orig in zip(req._session_mm_items[2:], rebased, t2.mm_items)
-    )
+    assert [i.routing_group_index for i in rebased] == [1, 1] and req._session_mm_items[2:] == rebased
+    assert all(s is r and s is not orig for s, r, orig in zip(req._session_mm_items[2:], rebased, t2.mm_items))
     req.release_mm_inputs_on_abort()
-    assert (
-        all(r.feature is None for r in rebased) and t2.mm_items[0].feature is not None
-    )
+    assert all(r.feature is None for r in rebased) and t2.mm_items[0].feature is not None
 
 
 if __name__ == "__main__":

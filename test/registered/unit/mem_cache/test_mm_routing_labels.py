@@ -263,20 +263,11 @@ class TestMmRoutingLabels(CustomTestCase):
             item.hash = i + 1
         self.assertEqual([i.cache_key for i in items], keys)
         out = self._mm_out(ids, items)
-        wire_kw = dict(
-            input_text="",
-            input_ids=ids,
-            input_embeds=None,
-            mm_inputs=out,
-            token_type_ids=None,
-            sampling_params=SamplingParams(),
-            return_logprob=False,
-            logprob_start_len=0,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
+        wire = TokenizedGenerateReqInput(
+            input_text="", input_ids=ids, input_embeds=None, mm_inputs=out,
+            token_type_ids=None, sampling_params=SamplingParams(), return_logprob=False,
+            logprob_start_len=0, top_logprobs_num=0, token_ids_logprob=None, stream=False,
         )
-        wire = TokenizedGenerateReqInput(**wire_kw)
         dec = msgpack_decode(msgpack_encode(wire)).mm_inputs
         groups = [i.routing_group_index for i in dec.mm_items]
         self.assertEqual(groups, [0, 0, None, None])
@@ -328,12 +319,7 @@ class TestMmRoutingLabels(CustomTestCase):
 
         def spans_of(req, pad):
             evts = self._stored(req, pad, cache=cache)
-            return [
-                (i, sp)
-                for e in evts
-                for i, blk in enumerate(e.mm_routing_spans or [])
-                for sp in blk
-            ]
+            return [(i, sp) for e in evts for i, blk in enumerate(e.mm_routing_spans or []) for sp in blk]
 
         self.assertEqual({s[2] for _, s in spans_of(ra, pa)}, {LABEL_U})
         want_b = [(p, (0, 1, LABEL_V)) for p in (1, 2, 3, 4, 6, 7, 8, 9)]
@@ -347,10 +333,7 @@ class TestMmRoutingLabels(CustomTestCase):
         proc = object.__new__(Glm4vImageProcessor)
         vc = SimpleNamespace(spatial_merge_size=2, out_hidden_size=1 << 26)
         proc.hf_config = SimpleNamespace(model_type="glm5_next", vision_config=vc)
-        proc.processor_fingerprint, proc._pixel_values_dtype = (
-            "sha256:" + "12" * 32,
-            None,
-        )
+        proc.processor_fingerprint, proc._pixel_values_dtype = "sha256:" + "12" * 32, None
         px = torch.arange(24, dtype=torch.float32).reshape(8, 3)
 
         def split(feat, offs, t):
@@ -488,10 +471,7 @@ class TestMmRoutingLabels(CustomTestCase):
             return out
 
         def res_ns(**kw):
-            base = dict(
-                last_device_node=1, mamba_exist=False, host_insert_dropped=False
-            )
-            return ns(**base, cache_actions=[], **kw)
+            return ns(last_device_node=1, mamba_exist=False, host_insert_dropped=False, cache_actions=[], **kw)
 
         def begin(_p=None):
             if fail[0]:
@@ -499,12 +479,7 @@ class TestMmRoutingLabels(CustomTestCase):
                 raise RuntimeError("injected insert failure")
             evts, pfx = steps.pop(0)
             q.extend(evts)
-            ex = dict(swa_branch_inserted=False, rotation_tail_declined=False)
-            r = (
-                None
-                if pfx is None
-                else res_ns(prefix_len=pfx, adopted_ranges=None, **ex)
-            )
+            r = None if pfx is None else res_ns(prefix_len=pfx, adopted_ranges=None, swa_branch_inserted=False, rotation_tail_declined=False)
             return ns(actions=[], result=r)
 
         def ins_host(*_a, **_kw):
@@ -512,29 +487,16 @@ class TestMmRoutingLabels(CustomTestCase):
             q.extend(evts)
             return res_ns(prefix_len=pfx, total_len=pfx, inserted_host_node=node)
 
-        def st(h, p, t, med=StorageMedium.GPU):
-            return ("block_stored", h, p, t, 4, med.value) + (None,) * 4 + (False,)
-
-        def rm(h, med=StorageMedium.GPU):
-            return ("block_removed", h, med.value, None)
-
-        binding = ns(take_events=take, begin_insert=begin, resume_insert=begin)
-        binding.insert_host = ins_host
+        st = lambda h, p, t, med=StorageMedium.GPU: ("block_stored", h, p, t, 4, med.value) + (None,) * 4 + (False,)
+        rm = lambda h, med=StorageMedium.GPU: ("block_removed", h, med.value, None)
+        binding = ns(take_events=take, begin_insert=begin, resume_insert=begin, insert_host=ins_host)
         core = object.__new__(rust_adapter.RustUnifiedTreeCore)
-        rec = rust_adapter._RustKVCacheEventRecorder(
-            binding, True, 4, events.KvEventLoraNames(), dynamo_format=True
-        )
+        rec = rust_adapter._RustKVCacheEventRecorder(binding, True, 4, events.KvEventLoraNames(), dynamo_format=True)
         core._binding, core._bindings, core._family_slot_ids = binding, mk_ipb, {}
         core._ids = ns(core=lambda x: x, tree=lambda x: x)
         core._emit_request_cache_salt, core._page_size = False, 4
-        core.device, core._active_insert_key, core.kv_events = (
-            torch.device("cpu"),
-            None,
-            rec,
-        )
-
-        def rk(toks, spans=()):
-            return RadixKey(array("q", toks), mm_routing_spans=spans)
+        core.device, core._active_insert_key, core.kv_events = torch.device("cpu"), None, rec
+        rk = lambda toks, spans=(): RadixKey(array("q", toks), mm_routing_spans=spans)
 
         def run_ins(key, *step_list, take_evts=True):
             steps.extend(step_list)
@@ -546,8 +508,7 @@ class TestMmRoutingLabels(CustomTestCase):
         def run_host(key, evts, pfx, node):
             steps.append((evts, pfx, node))
             n = len(key)
-            hashes = [f"h{i}" for i in range(n // 4)]
-            core.insert_host(1, key, torch.zeros(n, dtype=torch.int64), hashes)
+            core.insert_host(1, key, torch.zeros(n, dtype=torch.int64), [f"h{i}" for i in range(n // 4)])
             return core.take_events()
 
         # (i) Shared opening slice across Video A / B + HiCache backup/reload.
@@ -613,143 +574,74 @@ class TestMmRoutingLabels(CustomTestCase):
 
         # (ix) Text-only / non-MM Dynamo recorder skips _block_depth bookkeeping.
         txt_rec = rust_adapter._RustKVCacheEventRecorder(
-            binding,
-            True,
-            4,
-            events.KvEventLoraNames(),
-            dynamo_format=True,
-            track_mm_routing_spans=False,
+            binding, True, 4, events.KvEventLoraNames(), dynamo_format=True, track_mm_routing_spans=False
         )
         q.append(st([700, 701], None, text + alt))
         self.assertEqual(len(txt_rec.take()), 1)
         self.assertEqual((txt_rec._block_depth, txt_rec._block_depth_mediums), ({}, {}))
 
     def test_pp_buffer_prefetch_ticket_preserves_gpu_block_stored_spans(self):
-        import queue
-        import threading
-
+        import queue, threading
         from sglang.srt.mem_cache import unified_radix_cache as urc
         from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-            HybridCacheController,
-        )
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import HybridCacheController
 
         events.MM_ROUTING_LABELS = events.MmRoutingLabels(capacity=32)
         events.enable_mm_routing_labels()
         cc = object.__new__(HybridCacheController)
-        cc.pp_prefetch_command_group = object()
-        cc.storage_config = SimpleNamespace(pp_rank=0)
-        cc.pp_prefetch_state_lock = threading.Lock()
+        cc.pp_prefetch_command_group, cc.storage_config = object(), SimpleNamespace(pp_rank=0)
+        cc.pp_prefetch_state_lock, cc.pp_prefetch_command_queue = threading.Lock(), queue.Queue()
         cc.pp_prefetch_states, cc.pp_prefetch_decisions = {}, {}
-        cc.pp_prefetch_command_queue = queue.Queue()
-        h = CacheRequestHandle(rid="pp-ticket", attempt_id=0)
-        pfx, sfx = [1, 2, 3, 4], list(X) + list(Y)
-        pkey = RadixKey(
-            array("q", sfx), mm_routing_spans=((0, 4, LABEL_U), (4, 8, LABEL_V))
-        )
+        h, pfx, sfx = CacheRequestHandle(rid="pp-ticket", attempt_id=0), [1, 2, 3, 4], list(X) + list(Y)
+        pkey = RadixKey(array("q", sfx), mm_routing_spans=((0, 4, LABEL_U), (4, 8, LABEL_V)))
         cc.submit_prefetch(h, pkey, None, None, pfx, None)
         ticket = cc.pp_prefetch_command_queue.get_nowait()
         self.assertEqual(ticket.prefetch_key.mm_routing_spans, pkey.mm_routing_spans)
         pipe = object.__new__(BufferModePipeline)
-        pipe._cache = SimpleNamespace(
-            page_size=4, tree_core=SimpleNamespace(is_eagle=False)
-        )
-        info = urc._OngoingPrefetch(
-            1,
-            ticket.prefetch_key,
-            torch.zeros(8, dtype=torch.int64),
-            SimpleNamespace(id=1),
-            None,
-            {},
-        )
+        pipe._cache = SimpleNamespace(page_size=4, tree_core=SimpleNamespace(is_eagle=False))
+        info = urc._OngoingPrefetch(1, ticket.prefetch_key, torch.zeros(8, dtype=torch.int64), SimpleNamespace(id=1), None, {})
         staged = pipe._build_staged_prefetch(h, info, pfx, 8, ["h0", "h1"], [], 8)
         cache = self._sim_cache(4)
-        cache.insert(
-            InsertParams(
-                key=RadixKey(
-                    staged.key_tokens, mm_routing_spans=staged.mm_routing_spans
-                ),
-                value=None,
-            )
-        )
+        cache.insert(InsertParams(key=RadixKey(staged.key_tokens, mm_routing_spans=staged.mm_routing_spans), value=None))
         evts = [e for e in cache.take_events() if isinstance(e, BlockStored)]
-        got = [s for e in evts for s in (e.mm_routing_spans or [])]
-        self.assertEqual(got, [[], [(0, 4, LABEL_U)], [(0, 4, LABEL_V)]])
+        self.assertEqual([s for e in evts for s in (e.mm_routing_spans or [])], [[], [(0, 4, LABEL_U)], [(0, 4, LABEL_V)]])
 
     def test_ungrouped_image_keeps_first_label_wins_and_match_only_skips_spans(self):
         events.MM_ROUTING_LABELS = events.MmRoutingLabels(capacity=32)
         events.enable_mm_routing_labels()
         cache = self._sim_cache(4)
         for idx, (pfx, lbl) in enumerate(((10, LABEL_U), (20, LABEL_V))):
-            item = self._mk_item(
-                Modality.IMAGE, hash=77, offsets=[(1, 2)], routing_label=lbl
-            )
-            mm = MultimodalInputs.from_processor_output(
-                self._mm_out([pfx, 99, 99, 3], [item])
-            )
+            item = self._mk_item(Modality.IMAGE, hash=77, offsets=[(1, 2)], routing_label=lbl)
+            mm = MultimodalInputs.from_processor_output(self._mm_out([pfx, 99, 99, 3], [item]))
             pad = pad_mm_tokens(array("q", [pfx, 99, 99, 3]), mm)
             req = self._make_req(f"img-{idx}", pad, mm)
             self.assertEqual(RadixKey.from_req(req, pad).mm_routing_spans, ())
-            evts = self._stored(req, pad, cache=cache)
-            self.assertEqual(evts[0].mm_routing_spans, [[(1, 2, LABEL_U)]])
-
+            self.assertEqual(self._stored(req, pad, cache=cache)[0].mm_routing_spans, [[(1, 2, LABEL_U)]])
         # Match-only RadixKey.from_req skips walking grouped video slices.
-        g_item = self._mk_item(
-            Modality.VIDEO,
-            hash=88,
-            offsets=[(1, 2)],
-            routing_label=LABEL_V,
-            routing_group_index=0,
-        )
-        g_mm = MultimodalInputs.from_processor_output(
-            self._mm_out([1, 99, 99, 2], [g_item])
-        )
+        g_item = self._mk_item(Modality.VIDEO, hash=88, offsets=[(1, 2)], routing_label=LABEL_V, routing_group_index=0)
+        g_mm = MultimodalInputs.from_processor_output(self._mm_out([1, 99, 99, 2], [g_item]))
         g_pad = pad_mm_tokens(array("q", [1, 99, 99, 2]), g_mm)
         g_req = self._make_req("vid-match", g_pad, g_mm)
-        self.assertEqual(
-            RadixKey.from_req(
-                g_req, g_pad, include_routing_spans=False
-            ).mm_routing_spans,
-            (),
-        )
-        self.assertEqual(
-            RadixKey.from_req(g_req, g_pad).mm_routing_spans, ((1, 3, LABEL_V),)
-        )
+        self.assertEqual(RadixKey.from_req(g_req, g_pad, include_routing_spans=False).mm_routing_spans, ())
+        self.assertEqual(RadixKey.from_req(g_req, g_pad).mm_routing_spans, ((1, 3, LABEL_V),))
 
     def test_page_stores_advances_span_cursor_across_pages(self):
         from sglang.srt.disaggregation.kv_events import StorageMedium
 
         class CountingSpans:
-            def __init__(self, data):
-                self._data, self.reads = data, 0
-
-            def __len__(self):
-                return len(self._data)
-
-            def __bool__(self):
-                return bool(self._data)
-
+            def __init__(self, data): self._data, self.reads = data, 0
+            def __len__(self): return len(self._data)
+            def __bool__(self): return bool(self._data)
             def __getitem__(self, idx):
                 self.reads += 1
                 return self._data[idx]
 
         spans = CountingSpans(tuple((2 * i, 2 * i + 2, f"lbl-{i}") for i in range(16)))
         toks = array("q", [events.MM_PAD_SHIFT_VALUE + i for i in range(32)])
-        node = SimpleNamespace(
-            key=RadixKey(toks, mm_routing_spans=spans),
-            parent=None,
-            hash_value=[f"{i:016x}" for i in range(16)],
-        )
+        node = SimpleNamespace(key=RadixKey(toks, mm_routing_spans=spans), parent=None, hash_value=[f"{i:016x}" for i in range(16)])
         rec = events.KVCacheEventRecorder(enabled=True, page_size=2, dynamo_format=True)
-        evts = list(
-            rec._page_stores(
-                node, medium=StorageMedium.GPU, session_id=None, routing_spans=True
-            )
-        )
-        self.assertEqual(
-            [e.mm_routing_spans for e in evts],
-            [[[(0, 2, f"lbl-{i}")]] for i in range(16)],
-        )
+        evts = list(rec._page_stores(node, medium=StorageMedium.GPU, session_id=None, routing_spans=True))
+        self.assertEqual([e.mm_routing_spans for e in evts], [[[(0, 2, f"lbl-{i}")]] for i in range(16)])
         # Cursor avoids O(P*S) rescanning (62 reads vs 151 without cursor).
         self.assertLessEqual(spans.reads, 64)
 
