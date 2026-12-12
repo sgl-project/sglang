@@ -152,6 +152,7 @@ pub(super) fn app_state(core: CoreHandle) -> Arc<super::AppState> {
         server_args,
         chat_formatter: None,
         generate_hook: None,
+        generate_body_hook: None,
         openai_chat: None,
     })
 }
@@ -289,6 +290,7 @@ pub(super) fn answering_app_state_built(
         server_args,
         chat_formatter: Some(formatter),
         generate_hook: None,
+        generate_body_hook: None,
     })
 }
 

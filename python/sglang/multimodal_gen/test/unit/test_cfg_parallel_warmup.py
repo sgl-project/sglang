@@ -1156,6 +1156,21 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
                 task_type.name,
             )
 
+    def test_ideogram46_skips_synthetic_warmup_image(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+            Ideogram46PipelineConfig,
+        )
+
+        server_args = MagicMock()
+        server_args.pipeline_config = Ideogram46PipelineConfig()
+
+        self.assertFalse(
+            should_include_warmup_image(server_args, server_based_warmup=True)
+        )
+        self.assertFalse(
+            should_include_warmup_image(server_args, server_based_warmup=False)
+        )
+
     def test_action_pipeline_skips_synthetic_warmup_before_sampling_defaults(self):
         server_args = MagicMock()
         server_args.pipeline_config.task_type = ModelTaskType.VLA_ACTION
@@ -1334,7 +1349,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(reqs[0].image_path, ["/tmp/warmup.png"])
 
-    def test_server_based_warmup_keeps_image_input_count(self):
+    def test_server_based_warmup_keeps_configured_images_without_bcg(self):
         server_args = MagicMock()
         server_args.warmup_steps = 1
         server_args.enable_cfg_parallel = False
@@ -1358,7 +1373,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
 
         self.assertEqual(
             reqs[0].image_path,
-            ["/tmp/warmup.png", "/tmp/warmup.png"],
+            ["first.png", "second.png"],
         )
 
     def test_breakable_warmup_uses_configured_references(self):
