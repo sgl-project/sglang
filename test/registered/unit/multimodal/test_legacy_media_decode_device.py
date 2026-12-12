@@ -223,7 +223,9 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         cuda = self.cuda
 
         class Wrapper:
-            def prepare_image_features(self, images):
+            def prepare_image_features(
+                self, images, *, allow_gpu=True, retry_on_cpu=True
+            ):
                 cuda.record("cuda")
                 return images, [(2, 2)], [{}], [(1, 1, 1)]
 
@@ -252,7 +254,9 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
             preprocess_config = None
             norm_device = None
 
-            def prepare_image_features(self, images):
+            def prepare_image_features(
+                self, images, *, allow_gpu=True, retry_on_cpu=True
+            ):
                 if self.norm_device is None:
                     self.norm_device = cuda.current_device()
                 if cuda.current_device() != self.norm_device:
