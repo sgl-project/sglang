@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
@@ -9,6 +11,29 @@ from sglang.srt.runtime_context import (
 
 # "ahead" is a count of tokens past kv_committed_len; *_lens and row_width are
 # positions in the req_to_token row.
+
+
+def fit_mamba_requests(
+    max_requests: int,
+    *,
+    available_bytes: int,
+    context_tokens: int,
+    state_bytes_per_request: int,
+    fixed_state_bytes: int,
+    kv_bytes_for_tokens: Callable[[int], int],
+) -> int:
+    """Fit a requested concurrency while reserving one full-context KV request."""
+    low, high = 0, max_requests
+    while low < high:
+        candidate = (low + high + 1) // 2
+        # The scheduler also caps concurrent requests at half the KV capacity.
+        kv_bytes = kv_bytes_for_tokens(max(context_tokens, 2 * candidate))
+        state_bytes = fixed_state_bytes + candidate * state_bytes_per_request
+        if state_bytes + kv_bytes <= available_bytes:
+            low = candidate
+        else:
+            high = candidate - 1
+    return low
 
 
 def get_mamba_tracking_slots(
