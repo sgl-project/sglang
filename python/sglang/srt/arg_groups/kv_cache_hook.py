@@ -157,8 +157,17 @@ def handle_mxfp4_ds_mla_kv_cache_compatibility(server_args: Any) -> None:
         or cfg.device != "cuda"
     ):
         raise ValueError(f"{label} requires ROCm gfx950 on --device cuda.")
-    if cfg.dcp_size != 1 or cfg.attn_cp_size != 1 or cfg.enable_prefill_cp:
-        raise ValueError(f"{label} requires DCP1 and no prefill context parallelism.")
+    if cfg.attn_cp_size != 1 or cfg.enable_prefill_cp:
+        raise ValueError(f"{label} does not support prefill context parallelism.")
+    if cfg.dcp_size > 1:
+        from sglang.srt.layers.attention.dsa.utils import (
+            aiter_can_use_preshuffle_paged_mqa,
+        )
+
+        if not aiter_can_use_preshuffle_paged_mqa():
+            raise ValueError(
+                f"{label} with --dcp-size > 1 requires paged preshuffled KV."
+            )
     if cfg.speculative_algorithm is not None:
         raise ValueError(f"{label} does not support --speculative-algorithm.")
     if attention_backends_of(cfg) != ("dsa", "dsa"):
@@ -175,6 +184,13 @@ def handle_mxfp4_ds_mla_kv_cache_compatibility(server_args: Any) -> None:
     model_config = model_config_of(server_args)
     if not is_kimi_k31(model_config.hf_config):
         raise ValueError(f"{label} only supports Kimi-K3.1 models with DSA.")
+    if (
+        cfg.dcp_size > 1
+        and model_config.hf_config.architectures[0] != "KimiK31ForConditionalGeneration"
+    ):
+        raise ValueError(
+            f"{label} with --dcp-size > 1 requires KimiK31ForConditionalGeneration."
+        )
     if model_config.dtype != torch.bfloat16:
         raise ValueError(f"{label} requires bfloat16 model dtype.")
     if get_dsa_index_kpool(model_config.hf_config) != 1:

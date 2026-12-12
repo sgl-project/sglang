@@ -5679,7 +5679,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
         elif self.dsa_kv_cache_store_mxfp4:
-            set_mla_kv_buffer_mxfp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
+            world = self._write_loc_dcp_span
+            rank = get_parallel().attn_dcp_rank if world > 1 else 0
+            set_mla_kv_buffer_mxfp4(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
         elif (
             self.fp8_cast_on_write
             and cache_k_nope.dtype == torch.bfloat16

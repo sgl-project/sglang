@@ -1,4 +1,4 @@
-"""Kimi-K3.1 ROCm DSA partials over this rank's fp8_ds_mla shard."""
+"""Kimi-K3.1 ROCm DSA partials over this rank's latent KV shard."""
 
 from __future__ import annotations
 
@@ -94,6 +94,7 @@ def forward_triton_dcp_partial(
         lengths=topk_length,
         expected_topk=expected_topk,
         natural_lse=True,
+        kv_format="mxfp4" if backend.dsa_kv_cache_store_mxfp4 else "auto",
     )
     return o.squeeze(0), lse
 
@@ -118,4 +119,4 @@ def dcp_gather_kv_cache(
         row_ids=metadata.dcp_local_kv_rows,
         page_size=backend.physical_page_size,
     )
-    return gathered.view(kv_cache.dtype)
+    return gathered.view(kv_cache.dtype).view(-1, *kv_cache.shape[1:])
