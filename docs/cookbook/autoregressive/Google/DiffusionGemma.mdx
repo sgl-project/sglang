@@ -3,6 +3,7 @@ title: DiffusionGemma
 metatags:
     description: "Deploy DiffusionGemma with SGLang - Google's uniform-state renoising block-diffusion language model (26B-A4B MoE) served with the Gemma4Renoise sampler."
 tag: NEW
+modalities: [text]
 ---
 
 ## 1. Model Introduction

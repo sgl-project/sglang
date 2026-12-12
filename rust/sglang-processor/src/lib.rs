@@ -5,6 +5,8 @@
 //! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+mod beam_format;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
@@ -44,8 +46,9 @@ pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
-    dynamo_tool_parser_name, parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
+    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
+    split_reasoning, tool_call_stream, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{

@@ -306,6 +306,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -332,6 +333,7 @@ mod tests {
                 .unwrap(),
             ),
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         })
     }

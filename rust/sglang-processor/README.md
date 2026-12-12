@@ -26,6 +26,7 @@ src/
     legacy/        conversation.py templates
   mm/              image bytes + prompt ids -> model inputs
   parser/          engine output -> chat events
+  beam_format.rs   Beam-1.0 XML tool/channel format, coercion, and stop settlement
   deepseek_output.rs  DeepSeek-V4 / V4.1 output ids -> reasoning, content, tool calls
   openai/          OpenAI requests over /generate
 ```
@@ -62,7 +63,7 @@ setting and picks one per request.
 select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<String>)
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
-ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8, StepFun
+ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
@@ -78,6 +79,7 @@ native formatters.
 
 | Model | Formatter |
 |---|---|
+| Beam (Beam-1.0) | `models/beam.rs` on the checkpoint's Jinja template, picked by the template |
 | DeepSeek V4, V4.1 | `models/deepseek_v4.rs` on deepseek-recipe |
 | GLM-5.3, GLM-5.3-Flash | `models/glm53.rs` on the checkpoint's Jinja template, picked by the template |
 | Kimi K3 | `models/kimi_k3.rs` on Dynamo's K3 formatter |
@@ -118,6 +120,7 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 |---|---|---|
 | `thinking.rs` | `parser/template_detection.py` | Reads the Jinja template's thinking toggle and its default; `resolve_thinking` writes that default into the kwargs before rendering. |
 | `legacy/` | `parser/conversation.py` | Replaces Dynamo: a native port of `Conversation.get_prompt()`, the built-in templates, and model-path inference. |
+| `models/beam.rs` | `entrypoints/openai/serving_chat.py`, `parser/beam.py`, `parser/response_template.py`, `parser/template_detection.py` (`_is_beam`), `function_call/beam_detector.py` | Picked by the template (`<|channel|>` + `<rfl:parameter`). Validates `tool_choice`, `reasoning_effort`, and `chat_template_kwargs`, preserves Beam-1.0 messages (including `root` and `latest_reminder` roles, name-only tool results, and parsed tool arguments), and renders with Dynamo's Jinja formatter. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, and `bos_token`/`eos_token`/`unk_token` kwargs are left to the engine. |
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
 | `models/pydantic_dump.rs` | `protocol.py` | The message, tool-call and tool dumps that GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render from. |
 | `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Hands MiniMax-M3's and StepFun's templates the messages SGLang prepared, under a private context key the template is wrapped to read, so Dynamo's content rewrites never reach them. |
@@ -200,6 +203,83 @@ kernels, under the recorded Pillow version. `tests/mm_parity.rs` checks the
 expanded ids, offsets, grids, M-RoPE positions and feature bytes of every case,
 over the images in `tests/fixtures/mm_parity/images/`.
 
+
+### Experimental native audio validation
+
+Native gRPC `Generate.audio_data` and the Rust HTTP generate route accept a
+single 16 kHz mono PCM16 WAV up to 30 seconds on the opt-in Qwen3-ASR
+profile. Use a unified single-node server with TP, PP, and DP all set to 1.
+The native launch requires the supported Whisper extractor and tokenizer
+markers, with no `--mm-process-config` or processor override. Provide a prompt
+with exactly one audio start/pad/end span. The native profile does not fill in
+an empty transcription prompt or accept already-expanded pad spans.
+The shared Qwen3-ASR family in [`dynamo-multimodal` 0.2.27](https://docs.rs/crate/dynamo-multimodal/0.2.27)
+owns feature extraction, token expansion and positions. SGLang uses its
+`audio-decode` feature and the PCM16 WAV entry point. The accepted input
+formats stay the same even though the dependency builds other codecs.
+The worker hands the scheduler Python's padded `[1, 128, 3000]` f32 features
+and `[1, 3000]` attention mask, including for short clips.
+
+From `rust/`, run the processor and worker buffer tests on Linux CPU:
+
+```sh
+cargo test --locked -p sglang-processor --test qwen3_asr --test mm_parity
+cargo test --locked -p sglang-server --lib native_audio
+```
+
+For a serving check, use an installed SGLang GPU environment and run from the
+repository root. Download `Qwen/Qwen3-ASR-0.6B` at revision
+`5eb144179a02acc5e5ba31e748d22b0cf3e303b0` into a writable local `$MODEL_DIR`.
+This checkpoint ships the vocabulary and merges. Export the fast tokenizer
+beside them for the Rust tokenizer loader:
+
+```sh
+python - "$MODEL_DIR" <<'PY'
+from pathlib import Path
+import sys
+from transformers import AutoTokenizer
+
+model = Path(sys.argv[1])
+tokenizer = AutoTokenizer.from_pretrained(model, use_fast=True, local_files_only=True)
+tokenizer.backend_tokenizer.save(str(model / "tokenizer.json"))
+PY
+PYTHONPATH="$PWD/python" SGLANG_RUST_SERVER=1 SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO=1 \
+  python -m sglang.launch_server --host 127.0.0.1 --port 30000 \
+  --grpc-port 50051 --model-path "$MODEL_DIR"
+```
+
+In another shell, set `WAV` to a short speech sample that meets the input
+restrictions and send the same prompt and bytes used for the Python baseline:
+
+```sh
+python - "$WAV" <<'PY' | grpcurl -plaintext -import-path proto \
+  -proto sglang/api/v1/service.proto -d @ 127.0.0.1:50051 \
+  sglang.api.v1.SglangService/Generate
+import base64, json, pathlib, sys
+
+audio = base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode()
+prompt = "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n"
+print(json.dumps({
+    "text": {"one": prompt},
+    "audioData": {"item": {"source": "data:audio/wav;base64," + audio}},
+    "samplingParams": {"one": {"temperature": 0, "maxNewTokens": "64"}},
+    "returnPromptTokenIds": True,
+    "stream": False,
+}))
+PY
+```
+
+Record the terminal frame text, prompt IDs and generated IDs. Compare
+with Python `/generate` on the same checkpoint and GPU, using flat JSON
+(`text`, `audio_data`, and `sampling_params`). Also send one malformed WAV
+and one prompt missing the audio placeholder. Both must fail without output.
+Qualifying the numerical backend requires comparing features against the
+checkpoint's Python `WhisperFeatureExtractor`, in addition to the serving check.
+The [audio fixture](tests/fixtures/audio_parity/qwen3-asr-0.6b.audio.json)
+records the Qwen3-ASR log-mel rounding difference and eight-clip calibration.
+The test checks every float against both limits (max absolute error `1e-4`,
+RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
+
 ## parser
 
 ```rust
@@ -269,6 +349,13 @@ exactly is `Unsupported`, and the host sends it to the engine's own route.
 `/generate` output of a live engine, or on hand-written (`synthetic`) output.
 Chat splits reasoning with `think/`, and serves only the parser names
 `think/models/` ports.
+
+Without a tool-call parser, a `required` or named `tool_choice` is constrained
+by the JSON-schema array `get_json_schema_constraint` builds
+(`openai/chat/tools.rs`), and the model's array comes back as `content`,
+as SGLang returns it without a parser. A forced call or strict tools under a
+tool-call parser or a chat encoding spec, and tool schemas with definitions
+nested below their root, are `Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>

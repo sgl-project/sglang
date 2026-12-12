@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -29,11 +30,16 @@ def _parse_gemma4_value(value_str: str) -> object:
         return True
     if value_str == "false":
         return False
+    if value_str == "null":
+        return None
 
-    # Number (int or float)
+    # Number (int or float, including exponent notation)
     try:
-        if "." in value_str:
-            return float(value_str)
+        if "." in value_str or ("e" in value_str.lower() and "_" not in value_str):
+            number = float(value_str)
+            # An out-of-range literal such as 1e999 overflows to inf, which
+            # json.dumps would serialize as the invalid JSON token Infinity.
+            return number if math.isfinite(number) else value_str
         return int(value_str)
     except ValueError:
         pass
@@ -258,19 +264,23 @@ class Gemma4Detector(BaseFormatDetector):
                 break
             normal_text.append(text[search_from:start])
             end = text.find(TOOL_CALL_END, start)
-            if end == -1:
-                break
-            inner = text[start + len(TOOL_CALL_START) : end]
+            inner = text[
+                start + len(TOOL_CALL_START) : end if end != -1 else None
+            ].lstrip(" \n\t")
             if inner.startswith("call:"):
                 brace = inner.find("{")
                 if brace != -1:
                     func_name = inner[5:brace]
                     args_content = inner[brace + 1 :]
                     match_idx = _find_matching_brace(args_content)
-                    args_str = (
-                        args_content[:match_idx] if match_idx != -1 else args_content
-                    )
-                    results.append((func_name, args_str))
+                    if match_idx != -1:
+                        results.append((func_name, args_content[:match_idx]))
+                    elif end != -1:
+                        results.append((func_name, args_content))
+            # An unclosed block (output cut by max_tokens) is dropped from the text
+            # unless its arguments are complete, as streaming does.
+            if end == -1:
+                break
             search_from = end + len(TOOL_CALL_END)
         return "".join(normal_text), results
 
@@ -285,7 +295,7 @@ class Gemma4Detector(BaseFormatDetector):
         try:
             normal_text, matches = self._extract_tool_calls(text)
             if not matches:
-                return StreamingParseResult(normal_text=text)
+                return StreamingParseResult(normal_text=normal_text)
 
             tool_indices = self._get_tool_indices(tools)
             for func_name, args_str in matches:
@@ -429,6 +439,12 @@ class Gemma4Detector(BaseFormatDetector):
 
         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
         return StreamingParseResult(calls=calls, normal_text=normal_text)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release text held while waiting for a possible opening marker."""
+        text = "" if self.is_inside_tool_call else self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
 
     def supports_structural_tag(self) -> bool:
         return False

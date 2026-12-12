@@ -40,6 +40,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -76,6 +77,7 @@ from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.disagg_service import start_disagg_service_for_rust_server
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
+    CheckpointReqOutput,
     CloseSessionReqInput,
     DestroyWeightsUpdateGroupReqInput,
     EmbeddingReqInput,
@@ -98,6 +100,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -149,6 +152,7 @@ from sglang.srt.utils import (
     SerializedTensorPayload,
     assert_pkg_version,
     configure_logger,
+    configure_torch_cuda_env,
     get_bool_env_var,
     is_cuda,
     is_mnnvl_fabric_device,
@@ -1507,6 +1511,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             if (
                 self.tokenizer_manager is not None
@@ -1877,6 +1882,26 @@ class Engine(EngineScoreMixin, EngineBase):
             self.tokenizer_manager.resume_memory_occupation(obj, None)
         )
 
+    def checkpoint_prepare(
+        self, mode: Literal["abort", "retract"] = "abort"
+    ) -> CheckpointReqOutput:
+        """Start preparing for an external process checkpoint: pause generation
+        with `mode` as pause_generation does, then release the KV cache. Poll
+        checkpoint_state() until its state is PREPARED. If the engine cannot
+        prepare now, success is False and nothing changed."""
+        return self.loop.run_until_complete(
+            self.tokenizer_manager.checkpoint_prepare(mode)
+        )
+
+    def checkpoint_restore(self) -> CheckpointReqOutput:
+        """Bring back what preparing released and continue generation, in a
+        process started from the capture or in place."""
+        return self.loop.run_until_complete(self.tokenizer_manager.checkpoint_restore())
+
+    def checkpoint_state(self) -> CheckpointReqOutput:
+        """The lifecycle state of every DP rank, with the error if FAILED."""
+        return self.loop.run_until_complete(self.tokenizer_manager.checkpoint_state())
+
     def freeze_gc(self):
         """
         To maintain a high performance server with low latency, we want to reduce the
@@ -1938,6 +1963,9 @@ def _set_envs_and_config(server_args: ServerArgs):
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    configure_torch_cuda_env(
+        borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    )
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
@@ -1972,7 +2000,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.4",
+                "0.7.6.post1",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
@@ -1980,7 +2008,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         if _is_cuda:
             assert_pkg_version(
                 "sglang-kernel",
-                "0.4.11",
+                "0.4.12",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
 

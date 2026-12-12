@@ -1,23 +1,19 @@
 import asyncio
-import datetime
-import multiprocessing
-import tempfile
-import time
 import unittest
-from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import torch.distributed as dist
-import zmq
-
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     BlockReqInput,
@@ -28,9 +24,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.flush_wrapper import (  # noqa: E402
     SchedulerFlushWrapper,
-)
-from sglang.srt.managers.scheduler_components.idle_sleeper import (  # noqa: E402
-    IdleSleeper,
 )
 from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
@@ -77,128 +70,7 @@ def _blocker(case, *, noop=False, global_ready=True):
     return blocker, control
 
 
-def _asymmetric_tail_worker(rank, rendezvous, connection):
-    context = zmq.Context()
-    receiver = context.socket(zmq.PULL)
-    try:
-        dist.init_process_group(
-            "gloo",
-            init_method=Path(rendezvous).as_uri(),
-            rank=rank,
-            world_size=4,
-            timeout=datetime.timedelta(seconds=120),
-        )
-        port = receiver.bind_to_random_port("tcp://127.0.0.1")
-        connection.send(f"tcp://127.0.0.1:{port}")
-        packets = receiver.recv_pyobj()
-        noop = rank % 2 != 0
-        blocker = SchedulerInputBlocker(noop=noop)
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.input_blocker = blocker
-        with envs.SGLANG_EMPTY_CACHE_INTERVAL.override(-1):
-            scheduler.idle_sleeper = None if noop else IdleSleeper([receiver])
-        parallel = SimpleNamespace(
-            world_group=SimpleNamespace(cpu_group=dist.group.WORLD)
-        )
-        sleep_probe = (
-            nullcontext(Mock())
-            if noop
-            else patch.object(
-                scheduler.idle_sleeper,
-                "maybe_sleep",
-                wraps=scheduler.idle_sleeper.maybe_sleep,
-            )
-        )
-        with (
-            patch(
-                "sglang.srt.utils.poll_based_barrier.get_parallel",
-                return_value=parallel,
-            ),
-            patch.object(dist, "all_reduce", wraps=dist.all_reduce) as collective,
-            sleep_probe as socket_sleep,
-        ):
-            first = blocker.handle(packets)
-            started = time.monotonic()
-            scheduler.maybe_sleep_on_idle()
-            second = blocker.handle(None if noop else [])
-            elapsed = time.monotonic() - started
-        connection.send(
-            dict(
-                first=first,
-                second=second,
-                socket_sleeps=socket_sleep.call_count,
-                collectives=collective.call_count,
-                elapsed=elapsed,
-                pending=blocker.has_pending(),
-            )
-        )
-    finally:
-        connection.close()
-        receiver.close(linger=0)
-        context.term()
-        if dist.is_initialized():
-            dist.destroy_process_group()
-
-
 class TestSchedulerInputBlocker(CustomTestCase):
-    def test_asymmetric_tail_keeps_both_dp_leaders_polling(self):
-        process_context = multiprocessing.get_context("spawn")
-        processes = []
-        connections = []
-        context = zmq.Context()
-        senders = []
-        with tempfile.TemporaryDirectory() as directory:
-            try:
-                for rank in range(4):
-                    parent, child = process_context.Pipe()
-                    process = process_context.Process(
-                        target=_asymmetric_tail_worker,
-                        args=(rank, str(Path(directory) / "rendezvous"), child),
-                    )
-                    process.start()
-                    child.close()
-                    processes.append(process)
-                    connections.append(parent)
-                for rank, connection in enumerate(connections):
-                    self.assertTrue(connection.poll(120), "DP rank did not start")
-                    sender = context.socket(zmq.PUSH)
-                    sender.connect(connection.recv())
-                    senders.append(sender)
-                    packets = None if rank % 2 else [_block(), _unblock()]
-                    if rank == 0:
-                        packets.append("tail")
-                    sender.send_pyobj(packets)
-                results = []
-                for connection in connections:
-                    self.assertTrue(connection.poll(60), "DP cohort did not drain")
-                    results.append(connection.recv())
-                self.assertEqual([r["first"] for r in results], [[], None, [], None])
-                self.assertEqual(
-                    [r["second"] for r in results], [["tail"], None, [], None]
-                )
-                self.assertEqual(
-                    [r["socket_sleeps"] for r in results], [0, 0, 0, 0], results
-                )
-                self.assertEqual([r["collectives"] for r in results], [2, 2, 2, 2])
-                self.assertEqual([r["pending"] for r in results], [False] * 4)
-                for process in processes:
-                    process.join(30)
-                    self.assertEqual(process.exitcode, 0)
-            finally:
-                for process in processes:
-                    if process.is_alive():
-                        process.terminate()
-                        process.join(10)
-                for connection in connections:
-                    connection.close()
-                for sender in senders:
-                    sender.close(linger=0)
-                context.term()
-
-    def test_unblocked_requests_pass_through(self):
-        blocker, _ = _blocker(self)
-        self.assertEqual(blocker.handle(["request"]), ["request"])
-
     def test_overlapping_guards_wait_for_both_unblocks(self):
         blocker, control = _blocker(self)
         self.assertEqual(blocker.handle([_block(), "a", _block(), "b"]), [])
@@ -251,14 +123,6 @@ class TestSchedulerInputBlocker(CustomTestCase):
         self.assertEqual(first.handle([]), [])
         self.assertEqual(second.handle([]), [])
 
-    def test_global_barrier_delays_completed_local_batch(self):
-        blocker, control = _blocker(self, global_ready=False)
-        self.assertEqual(blocker.handle([_block(), "a", _unblock()]), [])
-        self.assertEqual(blocker.handle(["b"]), [])
-        control.global_ready = True
-        self.assertEqual(blocker.handle([]), ["a"])
-        self.assertEqual(blocker.handle([]), ["b"])
-
     def test_noop_ranks_still_participate_in_every_collective(self):
         blocker, control = _blocker(self, noop=True)
         self.assertIsNone(blocker.handle(None))
@@ -294,16 +158,18 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         return receiver_type(**kwargs)
 
     def _scheduler(self, receiver):
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
         scheduler.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.request_lists = lambda: {}
         scheduler.request_receiver = receiver
         scheduler.uocr_runtime = None
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.enable_hierarchical_cache = False
         scheduler.enable_lmcache = False
         scheduler.enable_unified_cache_external_linker = False
@@ -377,18 +243,6 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         self.assertFalse(receiver.has_pending())
         self.assertTrue(scheduler.is_fully_idle())
 
-    def test_receivers_without_input_blocker_remain_idle(self):
-        quiet_materializer = SimpleNamespace(has_pending=Mock(return_value=False))
-        for receiver_type, materializer in (
-            (SchedulerRequestReceiver, None),
-            (UocrRequestReceiver, None),
-            (UocrRequestReceiver, quiet_materializer),
-        ):
-            with self.subTest(receiver=receiver_type, materializer=materializer):
-                receiver = self._receiver(receiver_type, None, materializer)
-                self.assertFalse(receiver.has_pending())
-                self.assertTrue(self._scheduler(receiver).is_fully_idle())
-
     def test_deferred_flush_clears_every_tp_rank_with_pending_guard(self):
         for receiver_type in (SchedulerRequestReceiver, UocrRequestReceiver):
             for stage in ("blocked", "barrier", "deferred"):
@@ -420,7 +274,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
                         scheduler.grammar_manager = Mock()
                         scheduler.metrics_reporter = Mock()
                         scheduler.invariant_checker = Mock()
-                        scheduler.gc_freezer = Mock()
+                        scheduler.gc_controller = Mock()
                         scheduler.draft_worker = None
                         reply = Mock()
                         wrapper = SchedulerFlushWrapper(

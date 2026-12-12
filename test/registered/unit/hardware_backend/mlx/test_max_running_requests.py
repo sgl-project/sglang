@@ -21,7 +21,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_mlx_ci
 from sglang.test.test_utils import CustomTestCase
@@ -118,6 +118,7 @@ def _hybrid_stub_for_initialize(
         num_hidden_layers=1,
         num_attention_layers=1,
         context_len=64,
+        vocab_size=32000,
         use_ngram_embedding=False,  # short-circuits NgramEmbeddingManager
         ngram_embedding_n=0,
         use_engram=False,

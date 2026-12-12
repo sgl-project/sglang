@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify import (
     modeling_fm_modules,
+    modeling_qwen3,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_neo_chat import (
     NEOLLMConfig,
@@ -357,10 +358,10 @@ def test_sensenova_u1_fused_dense_mlp_matches_original(monkeypatch):
 
     monkeypatch.setattr(mlp, "_use_npu_fused_mlp", lambda _x: True)
     monkeypatch.setattr(
-        torch.ops,
-        "npu",
+        modeling_qwen3,
+        "npu_activation_ops",
         SimpleNamespace(
-            npu_swiglu=lambda x, dim=-1: (
+            swiglu=lambda x, dim=-1: (
                 F.silu(x.chunk(2, dim=dim)[0]) * x.chunk(2, dim=dim)[1]
             )
         ),
@@ -522,7 +523,7 @@ def test_sensenova_u1_registry_resolves_local_and_hf_paths(tmp_path):
 def test_sensenova_u1_registry_requires_exact_hub_id(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {},
+        lambda _, *, revision=None: {},
     )
     _get_config_info.cache_clear()
     get_model_info.cache_clear()
@@ -552,7 +553,7 @@ def test_sensenova_u1_registry_does_not_route_lora_only_repositories(tmp_path):
 def test_sensenova_u1_known_adapter_only_repo_rejected_before_backend_resolution(
     monkeypatch, backend
 ):
-    def fail_model_index_download(_):
+    def fail_model_index_download(_, *, revision=None):
         raise AssertionError("adapter-only repo should not download model_index")
 
     def fail_diffusers_resolution(**_kwargs):

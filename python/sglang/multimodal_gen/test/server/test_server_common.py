@@ -25,7 +25,10 @@ from openai import OpenAI
 from PIL import ImageOps
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    failure_locations,
+    init_logger,
+)
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.utils.vision import load_image
 from sglang.multimodal_gen.test.server.realtime_consistency import (
@@ -79,12 +82,12 @@ from sglang.multimodal_gen.test.test_utils import (
     get_dynamic_server_port,
     gt_exists,
     image_bytes_to_numpy,
-    is_in_ci,
     load_action_consistency_gt,
     load_audio_consistency_gt,
     load_consistency_gt,
     save_audio_gt_artifact,
     save_consistency_failure_artifact,
+    save_failed_generation,
     save_generated_artifact_images,
     save_missing_consistency_gt_artifact,
     wait_for_req_perf_record,
@@ -167,9 +170,6 @@ def diffusion_server(
     default_port = get_dynamic_server_port()
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
     extra_args = "--model-type diffusion"
-    if is_in_ci():
-        # Capture the seed for reproducibility without emitting prompt text.
-        extra_args += " --log-requests --log-requests-level 1"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
 
@@ -419,6 +419,9 @@ class DiffusionServerBase:
             ctx, case_id, generate_fn, client
         )
 
+        logger.info(
+            "Generated output for %s: request=%s, bytes=%d", case_id, rid, len(content)
+        )
         if not collect_perf:
             return None, content
 
@@ -960,7 +963,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             artifact_dir = os.environ.get("SGLANG_DIFFUSION_ARTIFACT_DIR")
             if artifact_dir:
                 try:
-                    save_generated_artifact_images(
+                    paths = save_generated_artifact_images(
                         out_dir=Path(artifact_dir) / "consistency_failures",
                         case_id=case.id,
                         num_gpus=num_gpus,
@@ -968,6 +971,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                         is_video=is_video,
                         output_format="png",
                     )
+                    logger.info("Generated frames in consistency_failures: %s", paths)
                 except (OSError, ValueError):
                     logger.exception("Could not save generated frames for %s", case.id)
             raise
@@ -1795,7 +1799,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 failures.append(f"[{label}] Required request skipped: {exc}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             except (Exception, pytest.fail.Exception) as exc:
-                failures.append(f"[{label}] {exc}")
+                failures.append(f"[{label}] {exc}\n{failure_locations(exc)}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             else:
                 _print_case_log_separator(case.id, f"PASSED {label}")
@@ -1836,6 +1840,9 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     self._test_diffusion_request(case, diffusion_server, request_index)
             except PerformanceValidationError as exc:
                 _print_case_log_separator(case.id, f"FAILED {label}")
+                if failures:
+                    failures.append(f"[{label}] {exc}")
+                    break
                 raise PerformanceValidationError(f"[{label}] {exc}") from exc
             except pytest.skip.Exception as exc:
                 if request_index == 1:
@@ -1844,7 +1851,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 _print_case_log_separator(case.id, f"FAILED {label}")
                 break
             except (Exception, pytest.fail.Exception) as exc:
-                failures.append(f"[{label}] {exc}")
+                failures.append(f"[{label}] {exc}\n{failure_locations(exc)}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             else:
                 _print_case_log_separator(case.id, f"PASSED {label}")
@@ -1870,7 +1877,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         if os.environ.get("SGLANG_GEN_GT", "0") == "1":
             self._save_gt_output(lead, content)
         elif lead.run_consistency_check:
-            self._validate_consistency(lead, content)
+            try:
+                self._validate_consistency(lead, content)
+            except (Exception, pytest.fail.Exception):
+                save_failed_generation(lead.id, 1, content)
+                raise
 
     def _test_diffusion_request(
         self,
@@ -1898,9 +1909,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             self._save_gt_output(case, content)
             return
 
-        failures: list[tuple[str, str]] = []
+        failures: list[str] = []
+        perf_error = None
 
         def run_case_check(name: str, fn: Callable[[], None]) -> None:
+            nonlocal perf_error
             try:
                 fn()
             except BaseException as exc:
@@ -1909,8 +1922,13 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 if name == "performance" and isinstance(
                     exc, (AssertionError, pytest.fail.Exception)
                 ):
-                    raise PerformanceValidationError(f"[performance] {exc}") from exc
-                failures.append((name, str(exc)))
+                    perf_error = exc
+                    return
+                message = str(exc)
+                separator = "\n" if "\n" in message else " "
+                failures.append(
+                    f"[{name}]{separator}{message}\n{failure_locations(exc)}"
+                )
 
         if is_realtime_case:
             chunk_stats = pop_realtime_perf_stats(case.id)
@@ -1957,17 +1975,6 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
 
             run_case_check("mesh correctness", validate_mesh_output)
 
-        if case.run_models_api_check:
-            run_case_check(
-                "/v1/models endpoint",
-                lambda: self._test_v1_models_endpoint(diffusion_server, case),
-            )
-        if case.run_t2v_input_reference_check:
-            run_case_check(
-                "t2v input_reference rejection",
-                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
-            )
-
         if (
             case.run_consistency_check
             and os.environ.get("SGLANG_SKIP_CONSISTENCY", "0") != "1"
@@ -1981,6 +1988,26 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     "audio consistency",
                     lambda: self._validate_audio_consistency(case, content),
                 )
+
+        # Score the existing output before deciding whether this is a retryable
+        # timing failure. No extra generation is needed to detect wrong pixels.
+        if perf_error is not None:
+            save_failed_generation(case.id, request_index, content)
+            detail = f"[performance] {perf_error}"
+            if failures:
+                pytest.fail("\n\n".join([*failures, detail]), pytrace=False)
+            raise PerformanceValidationError(detail) from perf_error
+
+        if case.run_models_api_check:
+            run_case_check(
+                "/v1/models endpoint",
+                lambda: self._test_v1_models_endpoint(diffusion_server, case),
+            )
+        if case.run_t2v_input_reference_check:
+            run_case_check(
+                "t2v input_reference rejection",
+                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
+            )
 
         # before the LoRA checks below, which change the server's adapter state
         if case.reference_quality is not None or case.run_lora_effect_check:
@@ -2021,14 +2048,9 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             )
 
         if failures:
-            formatted_failures = []
-            for name, message in failures:
-                if "\n" in message:
-                    formatted_failures.append(f"[{name}]\n{message}")
-                else:
-                    formatted_failures.append(f"[{name}] {message}")
+            save_failed_generation(case.id, request_index, content)
             pytest.fail(
                 f"Diffusion testcase '{case.id}' failed {len(failures)} check(s):\n\n"
-                + "\n\n".join(formatted_failures),
+                + "\n\n".join(failures),
                 pytrace=False,
             )
