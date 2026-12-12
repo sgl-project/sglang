@@ -136,6 +136,17 @@ def fused_kda_conv_gating_verify_kernel(
     CACHE_RING: tl.constexpr = False,
     ring_indices=None,
     SEPARATE_RING_INDEX: tl.constexpr = False,
+    stride_x_layer=0,
+    stride_w_layer=0,
+    stride_cs_layer=0,
+    stride_iw_layer=0,
+    stride_a_layer=0,
+    stride_b_layer=0,
+    stride_A_log_layer=0,
+    stride_dt_bias_layer=0,
+    stride_h0_layer=0,
+    stride_inter_layer=0,
+    STORE_OUTPUT: tl.constexpr = True,
 ):
     # PDL: overlap prologue with the tail of the producer qkv-projection GEMM;
     # every global load (conv_state_indices, mixed_qkv, weights) happens after
@@ -150,6 +161,18 @@ def fused_kda_conv_gating_verify_kernel(
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+
+    i_l = tl.program_id(2).to(tl.int64)
+    x += i_l * stride_x_layer
+    w += i_l * stride_w_layer
+    conv_state += i_l * stride_cs_layer
+    inter_conv_window += i_l * stride_iw_layer
+    a += i_l * stride_a_layer
+    b_gate += i_l * stride_b_layer
+    A_log += i_l * stride_A_log_layer
+    dt_bias += i_l * stride_dt_bias_layer
+    h0_source += i_l * stride_h0_layer
+    inter_states += i_l * stride_inter_layer
 
     bos = i_n * T
     o_k = tl.arange(0, BK)
@@ -406,12 +429,13 @@ def fused_kda_conv_gating_verify_kernel(
         b_v -= tl.sum(b_h * b_k[:, None], 0)
         b_v *= b_beta
         b_h += b_k[:, None] * b_v[None, :]
-        b_o = tl.sum(b_h * b_q[:, None], 0)
-        tl.store(
-            o + ((bos + t) * HV + i_hv) * V + o_v,
-            b_o.to(o.dtype.element_ty),
-            mask=mask_v,
-        )
+        if STORE_OUTPUT:
+            b_o = tl.sum(b_h * b_q[:, None], 0)
+            tl.store(
+                o + ((bos + t) * HV + i_hv) * V + o_v,
+                b_o.to(o.dtype.element_ty),
+                mask=mask_v,
+            )
 
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
@@ -718,3 +742,111 @@ def fused_kda_conv_gating_verify(
         **pdl_kwargs,
     )
     return o.view(1, seq_len, HV, V)
+
+
+def fused_kda_conv_gating_verify_layers(
+    mixed_qkv: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    intermediate_conv_window: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    intermediate_states_buffer: torch.Tensor,
+    cache_indices: torch.Tensor,
+    intermediate_state_indices: torch.Tensor,
+    scale: float,
+    T: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    lower_bound: Optional[float] = None,
+) -> None:
+    """``fused_kda_conv_gating_verify``'s state writes for L layers in one
+    launch, without the output. Every tensor leads with the layer axis:
+    mixed_qkv [L, seq_len, dim], a [L, seq_len, HV * K], b [L, seq_len, HV],
+    conv_weight [L, dim, W], A_log [L, HV], dt_bias [L, HV * K],
+    conv_state [L, lines, dim, W - 1], intermediate_conv_window
+    [L, lines, steps, dim, W - 1], ssm_states [L, slots, HV, V, K] and
+    intermediate_states_buffer [L, lines, steps, HV, V, K], both fp32.
+    cache_indices picks each request's conv and SSM state row.
+
+    Covers chain verify with per-step state snapshots, no conv bias and no
+    ReplaySSM ring; it does not take the gfx950 kernels."""
+    H, HV, K, V = num_q_heads, num_v_heads, head_k_dim, head_v_dim
+    num_layers, seq_len, dim = mixed_qkv.shape
+    B = seq_len // T
+    W = conv_weight.shape[-1]
+    assert dim == 2 * H * K + HV * V, f"packed dim mismatch: {dim}"
+    assert W == 4 and T >= W - 1 and seq_len == B * T
+    assert mixed_qkv.stride(-1) == 1 and a.stride(-1) == 1 and b.stride(-1) == 1
+    assert conv_weight.stride(-1) == 1 and conv_state.stride(2) == 1
+    assert ssm_states[0].is_contiguous()
+    assert intermediate_states_buffer[0].is_contiguous()
+    assert K == triton.next_power_of_2(K), "K must be a power of two"
+    BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
+    s_iw = intermediate_conv_window.stride()
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    fused_kda_conv_gating_verify_kernel[(triton.cdiv(V, BV), B * HV, num_layers)](
+        x=mixed_qkv,
+        w=conv_weight,
+        conv_bias=conv_weight,
+        conv_state=conv_state,
+        conv_state_indices=cache_indices,
+        inter_conv_window=intermediate_conv_window,
+        inter_state_indices=intermediate_state_indices,
+        a=a,
+        b_gate=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=lower_bound,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        h0_source=ssm_states,
+        h0_indices=cache_indices,
+        inter_states=intermediate_states_buffer,
+        o=mixed_qkv,
+        scale=scale,
+        cache_steps=intermediate_states_buffer.shape[2],
+        stride_x_tok=mixed_qkv.stride(1),
+        stride_w_dim=conv_weight.stride(1),
+        stride_cs_line=conv_state.stride(1),
+        stride_cs_tok=conv_state.stride(3),
+        stride_iw_line=s_iw[1],
+        stride_iw_step=s_iw[2],
+        stride_iw_dim=s_iw[3],
+        stride_iw_win=s_iw[4],
+        stride_a_tok=a.stride(1),
+        stride_b_tok=b.stride(1),
+        T=T,
+        W=W,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK=K,
+        BV=BV,
+        HAS_BIAS=False,
+        USE_QK_L2NORM_IN_KERNEL=True,
+        USE_LOWER_BOUND=lower_bound is not None,
+        SAVE_INTERMEDIATE_WINDOW=True,
+        CACHE_INTERMEDIATE_STATES=True,
+        ROUND_CONV_PRODUCTS=is_hip_runtime() and conv_weight.dtype == torch.float32,
+        stride_x_layer=mixed_qkv.stride(0),
+        stride_w_layer=conv_weight.stride(0),
+        stride_cs_layer=conv_state.stride(0),
+        stride_iw_layer=s_iw[0],
+        stride_a_layer=a.stride(0),
+        stride_b_layer=b.stride(0),
+        stride_A_log_layer=A_log.stride(0),
+        stride_dt_bias_layer=dt_bias.stride(0),
+        stride_h0_layer=ssm_states.stride(0),
+        stride_inter_layer=intermediate_states_buffer.stride(0),
+        STORE_OUTPUT=False,
+        num_warps=1 if is_hip_runtime() else 4,
+        num_stages=3,
+        **pdl_kwargs,
+    )

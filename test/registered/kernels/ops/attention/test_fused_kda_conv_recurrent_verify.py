@@ -7,6 +7,7 @@ import torch
 import sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl as flydsl_verify
 from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
     fused_kda_conv_gating_verify,
+    fused_kda_conv_gating_verify_layers,
 )
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
@@ -320,6 +321,50 @@ def test_output_does_not_depend_on_cta_scheduling():
         squeezed = _run_fused(inp, B, T, H, HV, K, V, lower_bound, num_warps=4)[0]
     streams[0].synchronize()
     assert torch.equal(full, squeezed)
+
+
+def test_layers_match_one_launch_per_layer():
+    """One launch over a layer axis has to write each layer's conv windows and
+    states exactly as that layer's own launch does, padded rows skipped."""
+    B, T, H, HV, K, V, W, lower_bound = 3, 8, 4, 4, 128, 128, 4, -5.0
+    layers = [
+        _make_inputs(B, T, H, HV, K, V, W, False, True, seed, torch.float32)
+        for seed in (31, 32, 33)
+    ]
+    one_launch_each = [
+        _run_fused(inp, B, T, H, HV, K, V, lower_bound, num_warps=None)
+        for inp in layers
+    ]
+
+    def stack(name, dim=0):
+        return torch.stack([inp[name] for inp in layers], dim)
+
+    win, ic = stack("win_pool"), stack("inter_ssm")
+    fused_kda_conv_gating_verify_layers(
+        mixed_qkv=stack("mixed", 1).transpose(0, 1),
+        conv_weight=stack("w"),
+        conv_state=stack("conv_pool").transpose(-1, -2),
+        intermediate_conv_window=win.transpose(-1, -2),
+        a=stack("a"),
+        b=stack("b", 1).transpose(0, 1),
+        A_log=stack("A_log"),
+        dt_bias=stack("dt_bias"),
+        ssm_states=stack("ssm"),
+        intermediate_states_buffer=ic,
+        cache_indices=layers[0]["cache_indices"],
+        intermediate_state_indices=layers[0]["inter_indices"],
+        scale=K**-0.5,
+        T=T,
+        num_q_heads=H,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        lower_bound=lower_bound,
+    )
+    valid = [i for i, slot in enumerate(layers[0]["idx_vals"]) if slot >= 0]
+    for layer, (_, _, win_one, ic_one) in enumerate(one_launch_each):
+        assert torch.equal(win[layer][valid], win_one[valid])
+        assert torch.equal(ic[layer][valid], ic_one[valid])
 
 
 @pytest.mark.parametrize("case", _RING_CASES)

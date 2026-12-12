@@ -1670,6 +1670,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             core_attn_out = torch.where(covered.view(1, -1, 1, 1), core_attn_out, 0.0)
         return core_attn_out
 
+    @property
+    def fuses_chain_verify(self) -> bool:
+        return self._fused_chain_verify_fn is not None
+
     def _can_run_fused_chain_verify(
         self,
         *,

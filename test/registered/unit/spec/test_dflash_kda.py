@@ -18,6 +18,7 @@ from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_state import DFlashDraftState
+from sglang.srt.speculative.dflash_kda_forward import FusedKDAForwardHelper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
@@ -114,6 +115,17 @@ def _specforge_kda_checkpoint(layer_id, *, full_rank_gate):
     }
 
 
+def _loaded_draft(*, full_rank_gate):
+    model = DFlashDraftModel(_draft_config(full_rank_gate=full_rank_gate))
+    checkpoint = {}
+    for layer_id in KDA_LAYERS:
+        checkpoint.update(
+            _specforge_kda_checkpoint(layer_id, full_rank_gate=full_rank_gate)
+        )
+    model.load_weights(checkpoint.items())
+    return model, checkpoint
+
+
 def _state_tensors(state):
     cache = state.pool.mamba_cache
     return [*cache.conv, cache.temporal]
@@ -134,15 +146,7 @@ class TestDFlashKDA(CustomTestCase):
         for full_rank_gate in (True, False):
             with self.subTest(full_rank_gate=full_rank_gate):
                 torch.manual_seed(0)
-                model = DFlashDraftModel(_draft_config(full_rank_gate=full_rank_gate))
-                checkpoint = {}
-                for layer_id in KDA_LAYERS:
-                    checkpoint.update(
-                        _specforge_kda_checkpoint(
-                            layer_id, full_rank_gate=full_rank_gate
-                        )
-                    )
-                model.load_weights(checkpoint.items())
+                model, checkpoint = _loaded_draft(full_rank_gate=full_rank_gate)
 
                 hidden = torch.randn(5, HIDDEN)
                 for layer_id in KDA_LAYERS:
@@ -205,6 +209,25 @@ class TestDFlashKDA(CustomTestCase):
                     self.assertEqual(
                         attn.attn.lower_bound, -5.0 if full_rank_gate else None
                     )
+
+    def test_stacked_projection_matches_each_layer(self):
+        """One GEMM over every KDA layer's stacked rows has to give each layer
+        the q, k, v, decay gate and beta its own projections give, for both
+        output gate layouts."""
+        for full_rank_gate in (True, False):
+            with self.subTest(full_rank_gate=full_rank_gate):
+                torch.manual_seed(0)
+                model, _ = _loaded_draft(full_rank_gate=full_rank_gate)
+                attns = [model.layers[layer_id].self_attn for layer_id in KDA_LAYERS]
+                hidden = torch.randn(5, HIDDEN)
+                with torch.no_grad():
+                    stacked = FusedKDAForwardHelper(attns).project(hidden)
+                    for i, attn in enumerate(attns):
+                        qkv, beta, decay_gate, _ = attn.forward_qkvbfg_fused(hidden)
+                        for actual, expected in zip(stacked, (qkv, decay_gate, beta)):
+                            torch.testing.assert_close(
+                                actual[i], expected, atol=1e-5, rtol=1e-5
+                            )
 
     def test_kda_layers_keep_state_even_when_labeled_sliding(self):
         draft = _model_config(
@@ -293,9 +316,7 @@ class TestDFlashKDA(CustomTestCase):
                 state_ids=lambda sub_pool: SimpleNamespace(ids=lambda ids: ids)
             ),
         )
-        DFlashDraftState(
-            draft_runner=runner, draft_model=None, kda_layers=[]
-        )._clear_and_copy_slots(
+        DFlashDraftState(draft_runner=runner, kda_layers=[])._clear_and_copy_slots(
             SimpleNamespace(
                 mamba_clear_indices=torch.tensor([1]),
                 mamba_cow_src_indices=torch.tensor([2]),

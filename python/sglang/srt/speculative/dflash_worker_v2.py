@@ -704,7 +704,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_state = (
             DFlashDraftState(
                 draft_runner=self.draft_model_runner,
-                draft_model=self.draft_model,
                 kda_layers=kda_layers,
             )
             if kda_layers
@@ -2634,9 +2633,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     commit_lens=commit_lens,
                 )
             self._draft_state.forward_update_state(
-                ctx_hidden=ctx_hidden,
-                positions=positions,
-                forward_batch=state_forward_batch,
+                ctx_hidden=ctx_hidden, forward_batch=state_forward_batch
             )
 
             if cache_loc_2d is not None:
