@@ -2066,6 +2066,7 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_host_value=None,
             mamba_host_src=None,
             allow_missing_mamba=True,
+            refresh_existing_mamba=False,
         )
         return req.bidir_prefix_len, state_params
 
@@ -2094,6 +2095,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     mamba_host_value=None,
                     mamba_host_src=None,
                     allow_missing_mamba=True,
+                    refresh_existing_mamba=False,
                     prev_prefix_len=page_aligned_len,
                     inserted_len=page_aligned_len,
                 )
