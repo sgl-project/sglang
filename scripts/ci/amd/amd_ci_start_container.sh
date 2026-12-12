@@ -63,6 +63,10 @@ while [[ $# -gt 0 ]]; do
       echo "      Host directory for the persistent cache. Default: /home/runner/sglang-data."
       echo "  AMD_CI_GPU_ARCH=mi35x|mi30x"
       echo "      GPU architecture for runners whose hostname is not linux-<arch>-gpu-N (non-ARC hosts)."
+      echo "  HF_ENDPOINT=http://NODE_IP:PORT"
+      echo "      Optional HF caching proxy. Passed into the container only if it answers /healthz with 200; otherwise downloads go to huggingface.co. Must not be a loopback address."
+      echo "  HF_HUB_DISABLE_XET=0|1"
+      echo "      Passed through when set. Defaults to 1 when HF_ENDPOINT is used, so blobs are not fetched from Xet storage around the proxy."
       exit 0
       ;;
     *) echo "Unknown option $1"; exit 1;;
@@ -309,6 +313,10 @@ case "${ENABLE_CACHE_HOST,,}" in
     ;;
 esac
 
+# shellcheck source=scripts/ci/utils/hf_proxy_env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../utils/hf_proxy_env.sh"
+hf_proxy_env bridge
+
 echo "Launching container: $CI_CONTAINER_NAME"
 docker run -dt --user root --device=/dev/kfd ${DEVICE_FLAG} \
   --ulimit nofile=65536:65536 \
@@ -321,6 +329,7 @@ docker run -dt --user root --device=/dev/kfd ${DEVICE_FLAG} \
   -e HF_HOME=/sgl-data/hf-cache \
   -e HF_HUB_ETAG_TIMEOUT=300 \
   -e HF_HUB_DOWNLOAD_TIMEOUT=300 \
+  ${HF_PROXY_ENV[@]+"${HF_PROXY_ENV[@]}"} \
   -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
   -e MIOPEN_CUSTOM_CACHE_DIR=/sgl-data/miopen-cache \
   -e PYTHONPATH="/opt/tilelang:${PYTHONPATH:-}" \

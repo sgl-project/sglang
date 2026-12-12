@@ -41,6 +41,12 @@ while [[ $# -gt 0 ]]; do
       shift 2;;
     -h|--help)
       echo "Usage: $0 [--mi30x-base-tag TAG] [--mi35x-base-tag TAG] [--custom-image IMAGE] [--rocm-version VERSION]"
+      echo ""
+      echo "Environment:"
+      echo "  HF_ENDPOINT=http://NODE_IP:PORT"
+      echo "      Optional HF caching proxy. Passed into the container only if it answers /healthz with 200; otherwise downloads go to huggingface.co."
+      echo "  HF_HUB_DISABLE_XET=0|1"
+      echo "      Passed through when set. Defaults to 1 when HF_ENDPOINT is used, so blobs are not fetched from Xet storage around the proxy."
       exit 0
       ;;
     *) echo "Unknown option $1"; exit 1;;
@@ -312,6 +318,10 @@ add_mount_if_exists "libmnl" "libmnl.so*"
 
 echo "Mount args: $MOUNT_ARGS"
 
+# shellcheck source=scripts/ci/utils/hf_proxy_env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../utils/hf_proxy_env.sh"
+hf_proxy_env host
+
 echo "Launching container: ci_sglang"
 docker run -dt --user root \
   --device=/dev/kfd \
@@ -339,6 +349,7 @@ docker run -dt --user root \
   -e HF_HOME=/sgl-data/hf-cache \
   -e HF_HUB_ETAG_TIMEOUT=300 \
   -e HF_HUB_DOWNLOAD_TIMEOUT=300 \
+  ${HF_PROXY_ENV[@]+"${HF_PROXY_ENV[@]}"} \
   -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
   -e MIOPEN_CUSTOM_CACHE_DIR=/sgl-data/miopen-cache \
   -w /sglang-checkout \
