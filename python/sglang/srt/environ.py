@@ -1887,6 +1887,11 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Opt-in: the launcher reads a local checkpoint into the Linux page cache in the
+    # background while the server imports and resolves arguments. Checkpoints over
+    # half the free host memory are skipped, so it helps small models; measured on
+    # Qwen4-35B only.
+    SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH = EnvBool(False)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch

@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -2552,6 +2553,32 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         return hidden_states
 
 
+def _expert_mapping_matcher(expert_params_mapping):
+    """The entries of ``expert_params_mapping`` whose weight name occurs in a
+    checkpoint name, in mapping order: what a scan of the whole mapping visits,
+    without testing every expert of every projection for each name."""
+    by_weight_name = {}
+    for index, mapping in enumerate(expert_params_mapping):
+        by_weight_name.setdefault(mapping[1], (index, mapping))
+    projections = sorted({name.split(".")[2] for name in by_weight_name})
+    if not projections:
+        return lambda name: ()
+    # Lookahead so overlapping occurrences are found, as substring tests would.
+    pattern = re.compile(
+        r"(?=(experts\.\d+\.(?:" + "|".join(map(re.escape, projections)) + r")\.))"
+    )
+
+    def match(name: str):
+        hits = {
+            by_weight_name[found]
+            for found in pattern.findall(name)
+            if found in by_weight_name
+        }
+        return [mapping for _, mapping in sorted(hits)]
+
+    return match
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2696,6 +2723,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
         ]
+        match_expert_params = _expert_mapping_matcher(expert_params_mapping)
         ignore_suffixes = (
             ".bias",
             "_bias",
@@ -2925,7 +2953,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 current_expert_params_mapping = (
                     fused_expert_params_mapping
                     if is_fused_expert
-                    else expert_params_mapping
+                    else match_expert_params(name)
                 )
                 for mapping in current_expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
