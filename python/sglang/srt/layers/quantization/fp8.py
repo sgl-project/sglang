@@ -1008,13 +1008,19 @@ class Fp8LinearMethod(LinearMethodBase):
         ):
             from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 
-            # Set from the config alone, so all ranks holding such layers reject
-            # together; a reload cannot re-normalize FNUZ weights.
+            # Set from the config alone, so every rank that instantiates such a
+            # layer rejects. A PP stage whose linears are all `ignored_layers`
+            # never instantiates this layer, so WeightUpdater agrees the verdict
+            # across PP ranks once at startup (see agree_gfx942_group32_fp8_rejection).
             layer._derived_weight_cache_error = (
                 "Online weight updates are not supported for group32 FP8 "
                 "weights on gfx942: reloads cannot re-normalize FNUZ weights, "
                 "and captured CUDA graphs retain any BF16 expansions."
             )
+            # Marks only this reason as PP-rank-nonuniform, so the updater
+            # agrees it across PP ranks without treating every model-owned
+            # `_derived_weight_cache_error` as PP-nonuniform.
+            layer._gfx942_group32_fp8_requires_pp_broadcast = True
             # FNUZ normalization halves the E4M3 values and doubles the scales, so the
             # exact range above shifts by one; reject non-power-of-two scales.
             exact_bf16_scales = (
