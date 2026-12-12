@@ -67,6 +67,9 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        uniform_samples: Optional[torch.Tensor] = None,
+        uniform_samples_final: Optional[torch.Tensor] = None,
+        target_probs: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -78,6 +81,9 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            target_probs=target_probs,
         )
 
     @classmethod
@@ -93,6 +99,9 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        uniform_samples: Optional[torch.Tensor] = None,
+        uniform_samples_final: Optional[torch.Tensor] = None,
+        target_probs: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -104,6 +113,9 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            target_probs=target_probs,
         )
 
 
@@ -118,12 +130,23 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
+    uniform_width = candidates.shape[1] if _is_npu else gamma
+    if uniform_samples is None:
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
+        and target_probs is None
         and plain
         and not block_verification
         and not _is_npu
@@ -149,10 +172,8 @@ def _accept_sampling_core(
             accept_token_num=accept_token_num,
             candidates=candidates,
             retrive_index=retrieve_index,
-            uniform_samples=torch.rand((bs, gamma), dtype=torch.float32, device=device),
-            uniform_samples_for_final_sampling=torch.rand(
-                (bs,), dtype=torch.float32, device=device
-            ),
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_final,
             target_logits=target_logits,
             temperatures=sampling_info.temperatures,
             draft_probs=draft_probs,
@@ -165,7 +186,9 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if plain:
+    if target_probs is not None:
+        target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
+    elif plain:
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
@@ -192,13 +215,6 @@ def _accept_sampling_core(
         draft_token_num=verify_num_draft_tokens,
         device=device,
     )
-    # The NPU implementation uses the candidate width as its row stride.  The
-    # last value is intentionally unused because candidate slot 0 is the root.
-    uniform_width = candidates.shape[1] if _is_npu else gamma
-    uniform_samples = torch.rand(
-        (bs, uniform_width), dtype=torch.float32, device=device
-    )
-    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
         # Startup validation rejects NPU, whose sampler has no block mode.
@@ -240,6 +256,9 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -253,6 +272,9 @@ def accept_sampling(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+        target_probs=target_probs,
     )
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
@@ -310,6 +332,9 @@ def accept_sampling_triton(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -321,6 +346,9 @@ def accept_sampling_triton(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+        target_probs=target_probs,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
