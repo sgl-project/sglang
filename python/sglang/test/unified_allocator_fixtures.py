@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
@@ -899,16 +900,8 @@ def _ends_summary(views) -> tuple:
 
 def _sub_pool_summary(arena: KVArena, spec) -> dict:
     out = {
-        "kind": type(spec).__name__,
         "layer_num": spec.layer_num,
         "entry_bytes": spec.entry_bytes(),
-        # A request sub-pool's payload never goes to the host.
-        "host_entry_bytes": (
-            None if isinstance(spec, RequestSubPoolSpec) else spec.host_entry_bytes()
-        ),
-        "draft_offset": (
-            None if spec.draft_region is None else spec.draft_offset_in_entry()
-        ),
         "max_slots": arena.num_entries(spec.name),
         "min_slot_index": arena.first_entry(spec.name),
     }
@@ -956,17 +949,6 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             for name, view in spec.part_views(arena).items()
         }
         return out
-    out["parts"] = tuple(
-        (
-            p.name,
-            p.offset_bytes,
-            p.layer_stride_bytes,
-            p.layer_num,
-            tuple(p.row_shape),
-            str(p.dtype),
-        )
-        for p in spec.layout().parts
-    )
     if isinstance(spec, MHASubPoolSpec):
         k, v = spec.views(arena)
         out["views"] = {"k": _ends_summary(k), "v": _ends_summary(v)}
@@ -1064,15 +1046,70 @@ def _capacity_summary(bundle) -> dict:
     return out
 
 
+def _band_facts(arena: KVArena) -> dict:
+    """Each band's entry, unit, end, zeroing on hand-out and whole-unit copies."""
+    return {
+        b.name: (
+            b.entry_bytes,
+            b.unit_entries,
+            b.grow_direction,
+            b.zero_on_handout,
+            b.copies_whole_units,
+        )
+        for b in arena.bands
+    }
+
+
+def _region_facts(region, raw_base: int) -> dict:
+    facts = msgspec.structs.asdict(region)
+    facts["ptrs"] = tuple(ptr - raw_base for ptr in region.ptrs)
+    return facts
+
+
+def _consumer_facts(storage, raw_base: int) -> dict:
+    """What PD and HiCache take of the sub-pools: the memory a PD peer
+    registers (the owner's KV entries, then each state entry in wire order),
+    per sub-pool whether a host copy takes page envelopes or the view's
+    projection, and the tag L3 files the pages under."""
+    entries = tuple(
+        (
+            e.state_type,
+            e.key,
+            e.sub_pool,
+            e.part,
+            _region_facts(storage.regions(e.sub_pool, part=e.part), raw_base),
+        )
+        for e in storage.wire_entries()
+    )
+    host = {}
+    for name in storage.sub_pool_names():
+        layout = storage.host_layout(name)
+        host[name] = (
+            ("envelope", tuple(layout.buffer.shape))
+            if isinstance(layout, PageEnvelopeHostLayout)
+            else ("projection", layout.device_layer_num)
+        )
+    return {
+        "pd": {
+            "kv": _region_facts(storage.regions(storage.owner), raw_base),
+            "entries": entries,
+        },
+        "host": host,
+        "storage_format_tag": storage.storage_format_tag(),
+    }
+
+
 def unified_layout_summary(bundle) -> dict:
     """Plain data describing a built unified pool stack's byte layout: chain,
-    entries, part offsets, views, envelopes, slot bounds and empty capacities."""
+    bands, entries, views, envelopes, slot bounds, what PD and HiCache take and
+    empty capacities."""
     arena = bundle.arena
     plan = bundle.token_to_kv_pool_allocator.storage.plan
     specs = [plan.sub_pool(band.name).spec for band in arena.bands]
     raw_base = arena.raw.data_ptr()
     out = {
         "chain": tuple((b.name, b.grow_direction) for b in arena.bands),
+        "bands": _band_facts(arena),
         "total_bytes": arena.total_bytes,
         "reserved_floor": plan.sink_bytes(),
         "active_allocation_bytes": arena.accessible_bytes,
@@ -1086,6 +1123,7 @@ def unified_layout_summary(bundle) -> dict:
         },
         "layer_maps": _layer_maps(bundle),
         "capacity": _capacity_summary(bundle),
+        **_consumer_facts(bundle.storage, raw_base),
     }
     if bundle.token_to_kv_pool_allocator.state is None:
         # Only a plan without state resizes after capture, where the backing
@@ -1108,6 +1146,7 @@ def build_declared_bundle(
     fused_draft: Optional[FusedDraftPlacement] = None,
     max_num_reqs: int = 4,
     context_len: int = 256,
+    speculative_num_draft_tokens: Optional[int] = None,
 ):
     """Build the unified pool stack for arbitrary declarations, sized by token
     and slot counts, through the plan, sizing and builder production uses."""
@@ -1131,6 +1170,7 @@ def build_declared_bundle(
         head_dim=8,
         max_num_reqs=max_num_reqs,
         state_cache_params=state_cache_params,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
     )
     return storage_parts(
         build_unified_pools(
@@ -1209,15 +1249,19 @@ def _bytes_fact(tensor: Optional[torch.Tensor], raw_base: int):
 
 
 def _layer_facts(layer, raw_base: int) -> dict:
-    """A routed layer's key (or latent) and value, as its readers take them."""
+    """A routed layer's key (or latent) and value, as its readers take them,
+    and their MXFP8 block scales where the view stores them."""
     try:
         value = layer.value()
     except NotImplementedError:
         value = None
-    return {
+    out = {
         "key": _bytes_fact(layer.key(), raw_base),
         "value": _bytes_fact(value, raw_base),
     }
+    if isinstance(layer.view, MHAView) and layer.view.is_mxfp8:
+        out["scales"] = tuple(_bytes_fact(s, raw_base) for s in layer.kv_scales())
+    return out
 
 
 def _router_facts(router, raw_base: int) -> dict:
@@ -1316,24 +1360,16 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     """Plain data pinning every byte a target and its fused draft runners
     address, read off the built views (offsets from the arena's first byte,
     shapes, strides, dtypes) rather than off layout specs: the chain, each
-    band, the sink, the placement, the target's routed layers and state, and
-    each draft runner's routed layers, state and id spaces."""
+    band, the sink, the placement, the target's routed layers, state, request
+    parts (verify scratch among them), what PD and HiCache take, and each draft runner's
+    routed layers, state and id spaces."""
     arena = bundle.arena
     allocator = bundle.token_to_kv_pool_allocator
     plan = allocator.plan
     raw_base = arena.raw.data_ptr()
     out = {
         "chain": tuple((b.name, b.grow_direction) for b in arena.bands),
-        "bands": {
-            b.name: (
-                b.entry_bytes,
-                b.unit_entries,
-                b.grow_direction,
-                b.zero_on_handout,
-                b.copies_whole_units,
-            )
-            for b in arena.bands
-        },
+        "bands": _band_facts(arena),
         "sink_bytes": plan.sink_bytes(),
         "target": _router_facts(bundle.token_to_kv_pool.layer_router, raw_base),
     }
@@ -1356,6 +1392,16 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
         out["target_parts"] = parts
     if allocator.state is not None:
         out["target_state"] = _state_facts(allocator.state.pool, raw_base)
+    requests = {
+        s.name: {
+            name: _bytes_fact(view, raw_base)
+            for name, view in s.spec.part_views(arena).items()
+        }
+        for s in plan.requests()
+    }
+    if requests:
+        out["target_requests"] = requests
+    out.update(_consumer_facts(bundle.storage, raw_base))
     if placement is not None:
         out["placement"] = {
             "regions": {h: placement.region(h).lane_num for h in placement.hosts()},
