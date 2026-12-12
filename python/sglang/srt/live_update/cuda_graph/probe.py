@@ -123,6 +123,8 @@ class StatefulSample:
 
     ``reset`` restores the initial state in place, including any indirect bindings. ``observe``
     returns fixed views of all outputs and mutable state, not just the launcher's return value.
+    Set ``allocated_output`` when the launcher also returns one fresh, fully written CUDA tensor.
+    In that mode include all fixed tensor arguments in ``observe`` for alias checks.
     The fixture owns its buffers (including any pinned host storage) for the entire check.
     """
 
@@ -131,29 +133,52 @@ class StatefulSample:
     new: Callable[[], object]
     reset: Callable[[], None]
     observe: Callable[[], tuple[torch.Tensor, ...]]
+    allocated_output: bool = False
 
 
 def _stateful_node(
     fn: Callable, ref: KernelRef
-) -> tuple[torch.cuda.CUDAGraph, driver.KernelNode]:
+) -> tuple[torch.cuda.CUDAGraph, driver.KernelNode, object]:
     """Inspect the launch before running it. A state reset must never be captured as a second node."""
     g = torch.cuda.CUDAGraph(keep_graph=True)
     with get_registry().suspended(), torch.cuda.graph(g):
-        fn()
+        result = fn()
     nodes = driver.nodes(driver.as_graph(g.raw_cuda_graph()))
     if len(nodes) != 1 or not driver.is_kernel_node(nodes[0]):
         raise GraphUpdateRefused("expected a single kernel launch")
     k = driver.kernel_node_at(nodes[0])
     if k.func != ref.func or k.name != ref.name or is_collective(k.name):
         raise GraphUpdateRefused("unexpected or collective kernel")
-    return g, k
+    return g, k, result
 
 
-def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> bool:
+def _check_allocated_output(state, captured, new_capture, eager, old_args, new_args):
+    """Validate the separate scratch outputs before poisoning the captured destination."""
+    occupied = {t.untyped_storage().data_ptr() for t in state}
+    layouts = set()
+    for t in (captured, new_capture, eager):
+        if not isinstance(t, torch.Tensor) or not t.is_cuda or not t.numel():
+            raise GraphUpdateRefused("expected one nonempty CUDA output")
+        storage = t.untyped_storage().data_ptr()
+        if storage in occupied or t.data_ptr() != storage:
+            raise GraphUpdateRefused("output must have independent storage")
+        occupied.add(storage)
+        layouts.add((t.device, t.dtype, t.shape, t.stride()))
+    if len(layouts) != 1:
+        raise GraphUpdateRefused("allocated output layout changed")
+    old_slot = old_args.bindings({captured.data_ptr(): 0})
+    if not old_slot or old_slot != new_args.bindings({new_capture.data_ptr(): 0}):
+        raise GraphUpdateRefused("allocated output binding changed")
+    # Do not let old data pass the canary if even one byte is left unwritten.
+    poison = eager.contiguous().reshape(-1).view(torch.uint8).bitwise_not()
+    captured.copy_(poison.view(eager.dtype).view(eager.shape))
+
+
+def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> Optional[Launch]:
     sample.reset()
     state = sample.observe()
     if not state:
-        return False
+        return None
 
     def bindings(tensors):
         return tuple(
@@ -172,13 +197,14 @@ def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> bool:
     # mutations behind. A captured launch always uses the original pointers.
     addresses = bindings(state)
     initial = snapshot()
-    old_graph, old = _stateful_node(sample.old, swap.old)
-    _new_graph, new = _stateful_node(sample.new, swap.new)
+    old_graph, old, captured = _stateful_node(sample.old, swap.old)
+    _new_graph, new, new_capture = _stateful_node(sample.new, swap.new)
+    original = old.launch
     launch = swap.launch.resolve(old.launch) if swap.launch else old.launch
     if launch != new.launch or driver.swap_incompatibilities(
         old.func, new.func, name=new.name, smem=launch.smem, block=launch.block
     ):
-        return False
+        return None
     args = driver.OwnedArgs(old)
     driver.set_params(
         old.node, driver.node_params(old, args, func=new.func, launch=swap.launch)
@@ -187,19 +213,27 @@ def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> bool:
     try:
         sample.reset()
         if not matches(initial):
-            return False
-        sample.new()
+            return None
+        eager = sample.new()
         torch.cuda.synchronize()
         if bindings(sample.observe()) != addresses:
-            return False
+            return None
+        if sample.allocated_output:
+            _check_allocated_output(
+                state, captured, new_capture, eager, args, driver.OwnedArgs(new)
+            )
         want = snapshot()
         torch.cuda.synchronize()
         sample.reset()
         if not matches(initial):
-            return False
+            return None
         driver.launch(executable, torch.cuda.current_stream().cuda_stream)
         torch.cuda.synchronize()
-        return matches(want)
+        if sample.allocated_output and not _same_bytes(
+            captured.contiguous(), eager.contiguous()
+        ):
+            return None
+        return original if matches(want) else None
     finally:
         driver.destroy_exec(executable)
 
@@ -210,11 +244,18 @@ def verify_stateful_swap(
     """Canary non-collective kernels with side effects, without zeroing their input/output buffers."""
     if not samples or is_collective(swap.old.name) or is_collective(swap.new.name):
         raise GraphUpdateRefused("stateful verification needs local, nonempty samples")
+    allocated = samples[0].allocated_output
+    if any(s.allocated_output != allocated for s in samples):
+        raise GraphUpdateRefused("inconsistent output contract")
+    launches = []
     bad = []
     for sample in samples:
         try:
-            if not _check_stateful(swap, sample):
+            launch = _check_stateful(swap, sample)
+            if launch is None:
                 bad.append(sample.label)
+            elif launch not in launches:
+                launches.append(launch)
         except (GraphUpdateRefused, RuntimeError, ValueError) as exc:
             bad.append(f"{sample.label}: {exc}")
         finally:
@@ -222,7 +263,12 @@ def verify_stateful_swap(
             torch.cuda.synchronize()
             sample.reset()
             torch.cuda.synchronize()
-    return msgspec.structs.replace(swap, mismatches=tuple(bad), canary_verified=True)
+    return msgspec.structs.replace(
+        swap,
+        mismatches=tuple(bad),
+        canary_verified=True,
+        verified_launches=tuple(launches) if allocated else None,
+    )
 
 
 def _single(fn_or_launches) -> tuple[KernelRef, Launch]:

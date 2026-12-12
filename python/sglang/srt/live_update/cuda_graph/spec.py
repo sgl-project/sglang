@@ -186,10 +186,18 @@ def infer_launch_override(
         scaled = True
     old_blocks = {lo.block for lo, _ in pairs}
     old_smems = {lo.smem for lo, _ in pairs}
+    # Some kernels assign one whole work item to a CTA, independently of its
+    # thread count. An explicit identity factor suppresses resolve's default
+    # thread-count compensation without pinning the grid to a single shape.
+    keep_grid = (
+        not scaled
+        and old_blocks != {new_block}
+        and len({lo.grid for lo, _ in pairs}) > 1
+    )
     override = LaunchOverride(
         block=new_block if old_blocks != {new_block} else None,
         smem=new_smem if old_smems != {new_smem} else None,
-        grid_mul=tuple(mul) if scaled and any(m != 1 for m in mul) else None,
+        grid_mul=tuple(mul) if keep_grid or any(m != 1 for m in mul) else None,
         grid_div=tuple(div) if scaled and any(d != 1 for d in div) else None,
     )
     return override if all(override.resolve(lo) == ln for lo, ln in pairs) else None
@@ -221,6 +229,9 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Only functions claimed here — and only when the swap is kept and ``canary_verified`` with no mismatches —
     # are exempted from forcing RECAPTURE on Stage.GRAPHS; any other changed Stage.GRAPHS function recaptures.
     covered_functions: tuple[str, ...] = ()
+    # Allocating stateful wrappers may have several specializations with the
+    # same symbol. Only repoint handles and original launches checked together.
+    verified_launches: Optional[tuple[Launch, ...]] = None
 
 
 class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
@@ -302,6 +313,8 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     graphs: int = 0
     # Kernel name -> nodes across all registered graphs, for the kernels asked about.
     kernel_nodes: dict[str, int] = {}
+    # Only requested for swaps that require complete specialization coverage.
+    kernel_launches: dict[str, tuple[tuple[int, Launch], ...]] = {}
     # Kernel name -> programmatic (PDL) in-edges of those nodes.
     pdl_in_edges: dict[str, int] = {}
     # Recorded op id -> sites across all registered graphs, for the ops asked about.

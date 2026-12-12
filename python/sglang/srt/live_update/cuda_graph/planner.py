@@ -22,6 +22,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphInventory,
     GraphPlan,
     KernelSwap,
+    Launch,
     OpSwap,
     RegionSwap,
     TopologyEdit,
@@ -30,6 +31,31 @@ from sglang.srt.live_update.cuda_graph.spec import (
 )
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
+
+
+def launch_coverage_error(
+    swaps: Sequence[KernelSwap], name: str, launches: Sequence[tuple[int, Launch]]
+) -> Optional[str]:
+    """A symbol is insufficient: all of its captured specializations must be mapped exactly once."""
+    checked = {}
+    for swap in swaps:
+        if swap.old.name != name:
+            continue
+        if (
+            not swap.old.func
+            or not swap.new.func
+            or not swap.canary_verified
+            or swap.mismatches
+            or not swap.verified_launches
+            or swap.old.func in checked
+        ):
+            return f"{name}: ambiguous or unverified kernel specialization"
+        checked[swap.old.func] = swap.verified_launches
+    if checked.keys() != {func for func, _ in launches} or any(
+        launch not in checked[func] for func, launch in launches
+    ):
+        return f"{name}: missing canary or stale kernel specialization"
+    return None
 
 
 def plan_graph_update(
@@ -87,8 +113,27 @@ def plan_graph_update(
             )
         )
     if plan.kernel_paths or swaps:
+        for name in {
+            s.old.name for s in swaps or () if s.verified_launches is not None
+        }:
+            n = inventory.kernel_nodes.get(name, 0)
+            if n:
+                launches = inventory.kernel_launches.get(name, ())
+                reason = launch_coverage_error(swaps, name, launches)
+                if reason or len(launches) != n:
+                    votes.append(
+                        (
+                            GraphAction.RECAPTURE,
+                            reason or f"{name}: incomplete inventory",
+                        )
+                    )
         for swap in swaps or ():
             n = inventory.kernel_nodes.get(swap.old.name, 0)
+            if swap.verified_launches is not None:
+                n = sum(
+                    func == swap.old.func
+                    for func, _ in inventory.kernel_launches.get(swap.old.name, ())
+                )
             if n == 0:
                 votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
                 continue
