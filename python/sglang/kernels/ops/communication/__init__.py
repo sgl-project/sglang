@@ -141,3 +141,19 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+for _fn in (
+    "all_reduce",
+    "all_reduce_norm_residual_norm",
+    "mm_all_reduce_norm_residual_norm",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.tlx_{_fn}",
+            backend=KernelBackend.TLX,
+            target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn

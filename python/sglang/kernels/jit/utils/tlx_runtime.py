@@ -48,6 +48,32 @@ class InvalidInput(ValueError):
     """Upstream ``tlx.ops`` ``InvalidInput``: inputs outside the vendored TLX kernel's contract."""
 
 
+class UnsupportedBackward(UnsupportedOp):
+    """Upstream ``tlx.ops`` ``UnsupportedBackward``: the vendored TLX kernel has no autograd support."""
+
+
+# The two envelopes below are copied from upstream ``tlx.ops._catalog``, which both the catalog and the kernels'
+# own entry points check.
+def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
+    """The envelope of ``tpmoe_mxfp4`` that its tests cover: H = 4096, world 2, 4 or 8, top 1-8 of 32 to 256
+    experts (a power of two), 1-64 tokens."""
+    return (
+        1 <= T <= 64
+        and H == 4096
+        and world in (2, 4, 8)
+        and 1 <= topk <= 8
+        and 32 <= experts <= 256
+        and experts & (experts - 1) == 0
+    )
+
+
+def mm_all_reduce_norm_residual_norm_accepts(T, H, K, world, route=False):
+    """The envelope of ``mm_all_reduce_norm_residual_norm`` that its tests cover: 1-64 rows, world 2, 4 or 8, and
+    (H, K) of (4096, 512), (4096, 1024) or (8192, 1024); with ``route``, (8192, 1024)."""
+    shapes = ((8192, 1024),) if route else ((4096, 512), (4096, 1024), (8192, 1024))
+    return 1 <= T <= 64 and world in (2, 4, 8) and (H, K) in shapes
+
+
 @functools.cache
 def add_missing_triton_knobs() -> None:
     """Define fbtriton-only instrumentation knobs as False on stock Triton; a no-op on fbtriton.

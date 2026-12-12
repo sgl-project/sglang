@@ -281,6 +281,16 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         self._cc_empty_fp32 = torch.empty(0, dtype=torch.float32, device=device)
         self._weights_cached = True
 
+    def tlx_boundary_supported(self) -> bool:
+        """Whether the TLX boundary kernels take this boundary's operands: a weight after the pre-norm (not its
+        input-scale form) and a scalar, per-channel or no residual gate."""
+        self._ensure_cached_weights(torch.bfloat16)
+        return not self._pre_norm_is_input_scale and self._cc_alpha.numel() in (
+            0,
+            1,
+            self._hidden_size,
+        )
+
     def forward_triton(
         self,
         stream: torch.Tensor,
