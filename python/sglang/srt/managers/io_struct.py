@@ -230,6 +230,7 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
 
 @dataclass
 class GenerateReqInput:
+    is_chat_prompt: bool = field(default=False, kw_only=True)
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
     rid: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)
@@ -1147,6 +1148,7 @@ class GenerateReqInput:
         if i in cache:
             return cache[i]
         sub = GenerateReqInput(
+            is_chat_prompt=self.is_chat_prompt,
             rid=self.rid[i],
             session_id=self.session_id,
             text=self.text[i] if self.text is not None else None,

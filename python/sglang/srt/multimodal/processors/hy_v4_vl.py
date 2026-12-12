@@ -155,6 +155,14 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
                 f"{re.escape(self.video_placeholder)}|{re.escape(VIDEO_MARKER)}"
             ),
         ).build(_processor)
+        # Chat templates emit full image placeholders. Bare <image> in message text is literal.
+        self.chat_mm_tokens = MultimodalSpecialTokens(
+            image_token=self.image_placeholder,
+            image_token_id=hf_config.image_token_id,
+            video_token=self.video_placeholder,
+            video_token_id=hf_config.video_token_id,
+            video_token_regex=self.mm_tokens.video_token_regex,
+        ).build(_processor)
         image_triple = [
             hf_config.image_start_token_id,
             hf_config.image_token_id,
@@ -180,18 +188,23 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
             marker_ids = self._tokenizer.encode(marker, add_special_tokens=False)
             if marker_ids:
                 self.id_placeholder_patterns.append((marker_ids, triple, modality))
+        self.chat_id_patterns = [
+            entry
+            for entry in self.id_placeholder_patterns
+            if entry[2] != Modality.IMAGE or entry[0] == image_triple
+        ]
 
     def _placeholder_text(self, modality: Modality) -> str:
         if modality == Modality.IMAGE:
             return self.image_placeholder
         return self.video_placeholder
 
-    def _normalize_text_prompt(self, text: str, rid) -> tuple[str, dict]:
+    def _normalize_text_prompt(self, text: str, rid, mm_tokens) -> tuple[str, dict]:
         counts = {Modality.IMAGE: 0, Modality.VIDEO: 0}
         parts = []
-        for index, part in enumerate(self.mm_tokens.get_combined_regex().split(text)):
+        for index, part in enumerate(mm_tokens.get_combined_regex().split(text)):
             if index % 2:
-                modality = self.mm_tokens.get_modality_of_token(part)
+                modality = mm_tokens.get_modality_of_token(part)
                 counts[modality] += 1
                 parts.append(self._placeholder_text(modality))
             elif any(token in part for token in self.raw_media_tokens):
@@ -200,12 +213,14 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
                 parts.append(part)
         return "".join(parts), counts
 
-    def _normalize_id_prompt(self, input_ids: List[int], rid) -> tuple[str, list, dict]:
+    def _normalize_id_prompt(
+        self, input_ids: List[int], rid, patterns
+    ) -> tuple[str, list, dict]:
         counts = {Modality.IMAGE: 0, Modality.VIDEO: 0}
         canonical_ids, parts, text_run = [], [], []
         index = 0
         while index < len(input_ids):
-            for pattern, triple, modality in self.id_placeholder_patterns:
+            for pattern, triple, modality in patterns:
                 if input_ids[index : index + len(pattern)] == pattern:
                     break
             else:
@@ -231,15 +246,23 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
         )
 
     def _canonicalize_prompt(
-        self, input_text, num_images: int, num_videos: int, rid
+        self, input_text, num_images: int, num_videos: int, rid, is_chat_prompt=False
     ) -> tuple[str, Optional[List[int]]]:
         canonical_ids = None
         if isinstance(input_text, list):
             text, canonical_ids, counts = self._normalize_id_prompt(
-                input_ids=input_text, rid=rid
+                input_ids=input_text,
+                rid=rid,
+                patterns=self.chat_id_patterns
+                if is_chat_prompt
+                else self.id_placeholder_patterns,
             )
         else:
-            text, counts = self._normalize_text_prompt(text=input_text, rid=rid)
+            text, counts = self._normalize_text_prompt(
+                text=input_text,
+                rid=rid,
+                mm_tokens=self.chat_mm_tokens if is_chat_prompt else self.mm_tokens,
+            )
         if counts[Modality.IMAGE] != num_images or counts[Modality.VIDEO] != num_videos:
             raise ValueError(
                 f"HYV4 VL prompt has {counts[Modality.IMAGE]} image and "
@@ -342,24 +365,27 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
         image_data = image_data or []
         video_data = request_obj.video_data or []
         canonical_ids = None
+        is_chat_prompt = getattr(request_obj, "is_chat_prompt", False)
+        mm_tokens = self.chat_mm_tokens if is_chat_prompt else self.mm_tokens
         if not self._all_mm_data_is_preprocessed(image_data, video_data):
             input_text, canonical_ids = self._canonicalize_prompt(
                 input_text=input_text,
                 num_images=len(image_data),
                 num_videos=len(video_data),
                 rid=request_obj.rid,
+                is_chat_prompt=is_chat_prompt,
             )
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
             video_data=video_data,
-            multimodal_tokens=self.mm_tokens,
+            multimodal_tokens=mm_tokens,
         )
         if canonical_ids is not None:
             base_output.input_ids = canonical_ids
         base_output.videos = await self._sample_videos(base_output.videos)
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens
+            base_output, mm_tokens
         )
         if any(
             item.format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING
