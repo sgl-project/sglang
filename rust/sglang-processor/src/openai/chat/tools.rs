@@ -242,15 +242,8 @@ fn contains_definitions(value: &Value) -> bool {
     }
 }
 
-pub(crate) fn is_python_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
+fn is_python_truthy(value: &Value) -> bool {
+    crate::py::py_truthy(value)
 }
 
 #[cfg(test)]

@@ -28,6 +28,10 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn has_incomplete_calls(&self) -> bool {
         false
     }
+    #[cfg(feature = "openai")]
+    fn reconcile_unstreamed(&mut self) -> Vec<ToolCallItem> {
+        Vec::new()
+    }
 }
 
 /// Python's `call_` id: 24 hex digits of a UUID4.

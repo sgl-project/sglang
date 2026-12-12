@@ -1,3 +1,8 @@
+//! Beam-1.0 XML and JSON call-array tool detectors
+//! (`function_call/beam_detector.py`, `function_call/json_array_parser.py`,
+//! `function_call/base_format_detector.py`,
+//! `entrypoints/openai/serving_chat.py:_check_for_unstreamed_tool_args`).
+
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -493,4 +498,604 @@ fn forward_unknown_tools() -> bool {
     std::env::var("SGLANG_FORWARD_UNKNOWN_TOOLS")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ParamsFlush {
+    Incremental,
+    CallComplete,
+    #[cfg(feature = "openai")]
+    StreamReconcile,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct JsonArrayToolDetector {
+    buf: String,
+    cursor: usize,
+    consumed: usize,
+    in_array: bool,
+    tool_index: i64,
+    depth: usize,
+    arr_depth: usize,
+    in_string: bool,
+    escaped: bool,
+    str_start: usize,
+    expecting_key: bool,
+    current_key: Option<String>,
+    name_sent: bool,
+    in_params: bool,
+    params_start: Option<usize>,
+    params_end: Option<usize>,
+    prev_params_json: Option<String>,
+    prev_params_truthy: bool,
+    streamed_params: String,
+    stalled: bool,
+}
+
+enum JsonFrame {
+    Object { safe_len: usize, has_colon: bool },
+    Array { safe_len: usize },
+}
+
+fn parse_hex_u16(hex: &[u8]) -> Option<u16> {
+    if hex.len() != 4 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in hex {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(digit);
+    }
+    Some(val)
+}
+
+fn safe_string_prefix_end(body: &str) -> usize {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut high_surrogate: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            if let Some(hs) = high_surrogate {
+                return hs;
+            }
+            i += 1;
+            continue;
+        }
+        let Some(&esc) = bytes.get(i + 1) else {
+            return high_surrogate.unwrap_or(i);
+        };
+        if !esc.is_ascii() {
+            return high_surrogate.unwrap_or(i);
+        }
+        if esc != b'u' {
+            if let Some(hs) = high_surrogate {
+                return hs;
+            }
+            i += 2;
+            continue;
+        }
+        let Some(code) = bytes.get(i + 2..i + 6).and_then(parse_hex_u16) else {
+            return high_surrogate.unwrap_or(i);
+        };
+        if (0xD800..=0xDBFF).contains(&code) {
+            if let Some(hs) = high_surrogate {
+                return hs;
+            }
+            high_surrogate = Some(i);
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            if high_surrogate.is_none() {
+                return i;
+            }
+            high_surrogate = None;
+        } else if let Some(hs) = high_surrogate {
+            return hs;
+        }
+        i += 6;
+    }
+    high_surrogate.unwrap_or(bytes.len())
+}
+
+struct PartialJsonScan {
+    frames: Vec<JsonFrame>,
+    in_string: bool,
+    str_start: usize,
+    primitive_start: Option<usize>,
+}
+
+fn scan_partial_json_frames(bytes: &[u8]) -> PartialJsonScan {
+    let mut frames: Vec<JsonFrame> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut str_start = 0;
+    let mut primitive_start: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if let Some(
+                    JsonFrame::Object {
+                        safe_len,
+                        has_colon: true,
+                    }
+                    | JsonFrame::Array { safe_len },
+                ) = frames.last_mut()
+                {
+                    *safe_len = i + 1;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                str_start = i;
+                primitive_start = None;
+            }
+            b'{' => {
+                frames.push(JsonFrame::Object {
+                    safe_len: i + 1,
+                    has_colon: false,
+                });
+                primitive_start = None;
+            }
+            b'[' => {
+                frames.push(JsonFrame::Array { safe_len: i + 1 });
+                primitive_start = None;
+            }
+            b':' => {
+                if let Some(JsonFrame::Object { has_colon, .. }) = frames.last_mut() {
+                    *has_colon = true;
+                }
+                primitive_start = None;
+            }
+            b',' => {
+                match frames.last_mut() {
+                    Some(JsonFrame::Object {
+                        safe_len,
+                        has_colon,
+                    }) => {
+                        if primitive_start.is_some() {
+                            *safe_len = i;
+                        }
+                        *has_colon = false;
+                    }
+                    Some(JsonFrame::Array { safe_len }) if primitive_start.is_some() => {
+                        *safe_len = i;
+                    }
+                    _ => {}
+                }
+                primitive_start = None;
+            }
+            b'}' | b']' => {
+                frames.pop();
+                if let Some(JsonFrame::Object { safe_len, .. } | JsonFrame::Array { safe_len }) =
+                    frames.last_mut()
+                {
+                    *safe_len = i + 1;
+                }
+                primitive_start = None;
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                primitive_start.get_or_insert(i);
+            }
+        }
+    }
+    PartialJsonScan {
+        frames,
+        in_string,
+        str_start,
+        primitive_start,
+    }
+}
+
+fn complete_partial_primitive(token: &str) -> Option<String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    for lit in ["true", "false", "null"] {
+        if lit.starts_with(tok) {
+            return Some(lit.to_owned());
+        }
+    }
+    let mut num = tok;
+    if let Some(idx) = num.rfind(['e', 'E']) {
+        let exp = &num[idx + 1..];
+        if exp.is_empty() || exp == "+" || exp == "-" {
+            num = &num[..idx];
+        }
+    }
+    num = num.strip_suffix('.').unwrap_or(num);
+    if num.is_empty() || num == "-" {
+        return None;
+    }
+    serde_json::from_str::<Value>(num)
+        .ok()
+        .filter(Value::is_number)
+        .map(|_| num.to_owned())
+}
+
+fn complete_partial_json(raw: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return Some(value);
+    }
+    let scan = scan_partial_json_frames(raw.as_bytes());
+    if scan.frames.is_empty() {
+        if scan.in_string && raw.starts_with('"') {
+            let cut = safe_string_prefix_end(&raw[1..]);
+            let mut s = raw[..1 + cut].to_owned();
+            s.push('"');
+            return serde_json::from_str::<Value>(&s).ok();
+        }
+        let prim_start = scan.primitive_start?;
+        let prim = complete_partial_primitive(&raw[prim_start..])?;
+        return serde_json::from_str::<Value>(&prim).ok();
+    }
+    let last = scan.frames.last()?;
+    let mut completed = if scan.in_string {
+        if let JsonFrame::Object {
+            safe_len,
+            has_colon: false,
+        } = *last
+        {
+            raw[..safe_len].to_owned()
+        } else {
+            let cut = safe_string_prefix_end(&raw[scan.str_start + 1..]);
+            let mut s = raw[..scan.str_start + 1 + cut].to_owned();
+            s.push('"');
+            s
+        }
+    } else {
+        let safe_len = match *last {
+            JsonFrame::Object { safe_len, .. } | JsonFrame::Array { safe_len } => safe_len,
+        };
+        if let Some(start) = scan.primitive_start.filter(|_| {
+            matches!(
+                *last,
+                JsonFrame::Object {
+                    has_colon: true,
+                    ..
+                } | JsonFrame::Array { .. }
+            )
+        }) && let Some(prim) = complete_partial_primitive(&raw[start..])
+        {
+            let mut s = raw[..start].to_owned();
+            s.push_str(&prim);
+            s
+        } else {
+            raw[..safe_len].to_owned()
+        }
+    };
+    for frame in scan.frames.iter().rev() {
+        completed.push(match frame {
+            JsonFrame::Object { .. } => '}',
+            JsonFrame::Array { .. } => ']',
+        });
+    }
+    serde_json::from_str::<Value>(&completed).ok()
+}
+
+fn common_prefix_str<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut end = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        end += ca.len_utf8();
+    }
+    &a[..end]
+}
+
+fn json_call_item(index: i64, value: &Value) -> Option<ToolCallItem> {
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.to_owned();
+    let empty = Value::Object(serde_json::Map::new());
+    let params = obj.get("parameters").unwrap_or(&empty);
+    Some(ToolCallItem {
+        tool_index: index,
+        name,
+        parameters: crate::py::python_json(params, false),
+    })
+}
+
+impl JsonArrayToolDetector {
+    fn reset_obj(&mut self) {
+        self.depth = 0;
+        self.arr_depth = 0;
+        self.in_string = false;
+        self.escaped = false;
+        self.str_start = 0;
+        self.expecting_key = false;
+        self.current_key = None;
+        self.name_sent = false;
+        self.in_params = false;
+        self.params_start = None;
+        self.params_end = None;
+        self.prev_params_json = None;
+        self.prev_params_truthy = false;
+        self.streamed_params.clear();
+    }
+
+    fn compact(&mut self) {
+        let n = self.consumed;
+        if n == 0 {
+            return;
+        }
+        self.buf.drain(..n);
+        self.cursor -= n;
+        if self.str_start >= n {
+            self.str_start -= n;
+        }
+        if let Some(v) = &mut self.params_start {
+            *v -= n;
+        }
+        if let Some(v) = &mut self.params_end {
+            *v -= n;
+        }
+        self.consumed = 0;
+    }
+
+    fn emit_params_delta(&mut self, calls: &mut Vec<ToolCallItem>, target: &str) {
+        if target.len() > self.streamed_params.len() && target.starts_with(&self.streamed_params) {
+            let delta = &target[self.streamed_params.len()..];
+            calls.push(ToolCallItem {
+                tool_index: self.tool_index,
+                name: String::new(),
+                parameters: delta.to_owned(),
+            });
+            self.streamed_params.push_str(delta);
+        }
+    }
+
+    fn flush_params(&mut self, calls: &mut Vec<ToolCallItem>, mode: ParamsFlush) -> bool {
+        if !self.name_sent {
+            return false;
+        }
+        let Some(start) = self.params_start else {
+            return false;
+        };
+        let val = if let Some(end) = self.params_end {
+            serde_json::from_str::<Value>(&self.buf[start..end]).ok()
+        } else if self.in_params {
+            complete_partial_json(&self.buf[start..])
+        } else {
+            None
+        };
+        let Some(val) = val.filter(|v| !v.is_null()) else {
+            return false;
+        };
+        let cur_json = crate::py::python_json(&val, false);
+        match mode {
+            ParamsFlush::CallComplete => self.emit_params_delta(calls, &cur_json),
+            #[cfg(feature = "openai")]
+            ParamsFlush::StreamReconcile => {
+                let expected = match &val {
+                    Value::String(s) => s.as_str(),
+                    _ => cur_json.as_str(),
+                };
+                self.emit_params_delta(calls, expected);
+            }
+            ParamsFlush::Incremental => {
+                if self.prev_params_truthy
+                    && let Some(prefix) = self
+                        .prev_params_json
+                        .as_deref()
+                        .filter(|prev| *prev != cur_json)
+                        .map(|prev| common_prefix_str(&cur_json, prev))
+                {
+                    self.emit_params_delta(calls, prefix);
+                }
+            }
+        }
+        self.prev_params_truthy = crate::py::py_truthy(&val);
+        self.prev_params_json = Some(cur_json);
+        true
+    }
+
+    fn finish_string_token(&mut self, calls: &mut Vec<ToolCallItem>) {
+        if self.depth != 1 || self.arr_depth != 0 {
+            return;
+        }
+        let slice = &self.buf[self.str_start..=self.cursor];
+        if self.expecting_key {
+            self.current_key = serde_json::from_str::<String>(slice).ok();
+            self.expecting_key = false;
+        } else if self.current_key.as_deref() == Some("name") {
+            if !self.name_sent
+                && let Ok(name) = serde_json::from_str::<String>(slice)
+            {
+                calls.push(ToolCallItem {
+                    tool_index: self.tool_index,
+                    name,
+                    parameters: String::new(),
+                });
+                self.name_sent = true;
+            }
+        } else if self.in_params && self.params_start == Some(self.str_start) {
+            self.params_end = Some(self.cursor + 1);
+            self.in_params = false;
+        }
+    }
+
+    fn scan_string_byte(&mut self, b: u8, calls: &mut Vec<ToolCallItem>) {
+        if self.escaped {
+            self.escaped = false;
+        } else if b == b'\\' {
+            self.escaped = true;
+        } else if b == b'"' {
+            self.in_string = false;
+            self.finish_string_token(calls);
+        }
+        self.cursor += 1;
+    }
+
+    fn handle_close_brace(&mut self, calls: &mut Vec<ToolCallItem>) -> bool {
+        if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+            self.params_end = Some(self.buf[..self.cursor].trim_end().len());
+            self.in_params = false;
+        }
+        self.depth -= 1;
+        if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+            self.params_end = Some(self.cursor + 1);
+            self.in_params = false;
+            return false;
+        }
+        if self.depth == 0 {
+            let had_params = self.flush_params(calls, ParamsFlush::CallComplete);
+            if self.name_sent && !had_params {
+                self.stalled = true;
+                return true;
+            }
+            if self.name_sent {
+                self.tool_index += 1;
+            }
+            self.reset_obj();
+            self.cursor += 1;
+            self.consumed = self.cursor;
+            return true;
+        }
+        false
+    }
+
+    fn scan_structural_byte(&mut self, b: u8, calls: &mut Vec<ToolCallItem>) {
+        if self.in_params && self.params_start.is_none() && !b.is_ascii_whitespace() {
+            self.params_start = Some(self.cursor);
+        }
+        match b {
+            b'"' => {
+                self.in_string = true;
+                self.str_start = self.cursor;
+            }
+            b'{' => self.depth += 1,
+            b'}' => {
+                if self.handle_close_brace(calls) {
+                    return;
+                }
+            }
+            b'[' => self.arr_depth += 1,
+            b']' => {
+                self.arr_depth = self.arr_depth.saturating_sub(1);
+                if self.in_params && self.depth == 1 && self.arr_depth == 0 {
+                    self.params_end = Some(self.cursor + 1);
+                    self.in_params = false;
+                }
+            }
+            b':' if self.depth == 1 && self.arr_depth == 0 => {
+                if self.current_key.as_deref() == Some("parameters") {
+                    self.in_params = true;
+                }
+            }
+            b',' if self.depth == 1 && self.arr_depth == 0 => {
+                if self.in_params {
+                    self.params_end = Some(self.buf[..self.cursor].trim_end().len());
+                    self.in_params = false;
+                }
+                self.expecting_key = true;
+                self.current_key = None;
+            }
+            _ => {}
+        }
+        self.cursor += 1;
+    }
+
+    fn scan(&mut self, calls: &mut Vec<ToolCallItem>) {
+        while !self.stalled && self.cursor < self.buf.len() {
+            let b = self.buf.as_bytes()[self.cursor];
+            if !self.in_array {
+                if b == b'[' {
+                    self.in_array = true;
+                    self.cursor += 1;
+                } else if b.is_ascii_whitespace() {
+                    self.cursor += 1;
+                } else {
+                    break;
+                }
+            } else if self.depth == 0 {
+                if b == b'{' {
+                    self.reset_obj();
+                    self.depth = 1;
+                    self.expecting_key = true;
+                }
+                self.cursor += 1;
+            } else if self.in_string {
+                self.scan_string_byte(b, calls);
+            } else {
+                self.scan_structural_byte(b, calls);
+            }
+        }
+        self.compact();
+    }
+}
+
+impl ToolDetector for JsonArrayToolDetector {
+    fn has_tool_call(&self, text: &str) -> bool {
+        !text.trim().is_empty()
+    }
+
+    fn parse_non_stream(&self, text: &str) -> Parsed {
+        let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+            return (text.to_owned(), Vec::new());
+        };
+        let items: Vec<ToolCallItem> = match &value {
+            Value::Array(arr) => arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| json_call_item(i as i64, v))
+                .collect(),
+            Value::Object(_) => json_call_item(0, &value).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            (text.to_owned(), Vec::new())
+        } else {
+            (String::new(), items)
+        }
+    }
+
+    fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
+        if self.stalled {
+            return (String::new(), Vec::new());
+        }
+        self.buf.push_str(text);
+        let mut calls = Vec::new();
+        self.scan(&mut calls);
+        if !self.stalled {
+            self.flush_params(&mut calls, ParamsFlush::Incremental);
+        }
+        if flush
+            && !self.stalled
+            && !self.in_array
+            && self.tool_index == 0
+            && !self.name_sent
+            && !self.buf.trim().is_empty()
+        {
+            let (normal, parsed) = self.parse_non_stream(&self.buf);
+            if !parsed.is_empty() {
+                self.tool_index += parsed.len() as i64;
+                calls.extend(parsed);
+            }
+            return (normal, calls);
+        }
+        (String::new(), calls)
+    }
+
+    #[cfg(feature = "openai")]
+    fn reconcile_unstreamed(&mut self) -> Vec<ToolCallItem> {
+        if self.stalled {
+            return Vec::new();
+        }
+        let mut calls = Vec::new();
+        self.flush_params(&mut calls, ParamsFlush::StreamReconcile);
+        calls
+    }
 }

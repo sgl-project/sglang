@@ -36,7 +36,6 @@ use crate::tool_call::{
 mod tools;
 
 use tools::RequestTools;
-pub(super) use tools::is_python_truthy;
 
 mod beam;
 #[cfg(feature = "render")]
@@ -814,6 +813,10 @@ fn lower_chat_inner(
     }
     if beam_lowered.skip_tool_extraction {
         tool_parsing = None;
+    } else if beam_lowered.json_call_array
+        && let Some((parser_name, _)) = tool_parsing.as_mut()
+    {
+        *parser_name = crate::beam_format::BEAM_JSON_ARRAY_PARSER.into();
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
@@ -1759,6 +1762,11 @@ impl ChatResponder {
                     .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
+            let reconciled = if finish_type.is_some() {
+                detector.reconcile_unstreamed()
+            } else {
+                Vec::new()
+            };
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
             if !normal.is_empty() {
                 let mut chunk =
@@ -1766,7 +1774,11 @@ impl ChatResponder {
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
-            for call in calls {
+            for (call, chunk_usage) in calls
+                .into_iter()
+                .map(|call| (call, usage.clone()))
+                .chain(reconciled.into_iter().map(|call| (call, Value::Null)))
+            {
                 self.has_tool_calls.insert(index);
                 let mut tool_call = self.tool_call(call.tool_index, &call);
                 // Python streams an id and name only for a non-empty name.
@@ -1777,7 +1789,7 @@ impl ChatResponder {
                 let calls = json!([tool_call]);
                 let mut chunk =
                     self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
+                chunk["usage"] = chunk_usage;
                 events.push(format!("data: {chunk}\n\n"));
             }
         } else if !delta.is_empty() {
