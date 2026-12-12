@@ -139,7 +139,9 @@ class AscendDSAAttnBackend(AscendAttnBackend):
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
 
-    def _get_unquantized_sparse_attention(self, query, key, sparse_indices, layout_query):
+    def _get_unquantized_sparse_attention(
+        self, query, key, sparse_indices, layout_query
+    ):
         if (
             layout_query == "BSND"
             and envs.SGLANG_NPU_DSA_COALESCED_DMA.get()
@@ -213,11 +215,19 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             and is_npu_arch35()
             and (forward_mode.is_decode() or forward_mode.is_draft_extend_v2())
         ):
-            width = self.speculative_num_draft_tokens if forward_mode.is_draft_extend_v2() else 1
+            width = (
+                self.speculative_num_draft_tokens
+                if forward_mode.is_draft_extend_v2()
+                else 1
+            )
             if width in (1, 3, 4, 5, 6):
-                metadata.dsa_verify_bsnd_query_lengths = torch.full_like(metadata.actual_seq_lengths_q, width)
+                metadata.dsa_verify_bsnd_query_lengths = torch.full_like(
+                    metadata.actual_seq_lengths_q, width
+                )
                 metadata.dsa_draft_bsnd_query_width = width
-                logger.info("DSA draft uses BSND for %s bs=%d width=%d", forward_mode, bs, width)
+                logger.info(
+                    "DSA draft uses BSND for %s bs=%d width=%d", forward_mode, bs, width
+                )
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
@@ -491,6 +501,92 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
     """Create an Ascend backend that generates DSA metadata for each draft decode step."""
 
     backend_cls = AscendDSAAttnBackend
+
+    def __init__(self, model_runner, topk, speculative_num_steps):
+        super().__init__(model_runner, topk, speculative_num_steps)
+        self._draft_metadata_buffers = {}
+        self._fused_draft_metadata = False
+        if (
+            not envs.SGLANG_NPU_DSA_FUSED_DRAFT_METADATA.get()
+            or topk != 1
+            or speculative_num_steps != 4
+        ):
+            return
+        attention = self.attn_backends[0]
+        config = model_runner.model_config.hf_config
+        config = getattr(config, "text_config", config)
+        self._fused_draft_metadata = (
+            getattr(config, "model_type", None) == "glm5_next_text"
+            and attention.page_size == 128
+            and attention.dsa_index_kpool == 4
+            and attention.speculative_num_draft_tokens == 5
+            and attention.kv_cache_dtype == torch.bfloat16
+            and attention.qk_rope_head_dim == 0
+            and attention.attn_cp_size == 1
+            and not attention.dsa_dcp_target
+            and not attention.is_hybrid_swa
+            and not attention.use_sliding_window_kv_pool
+            and not attention.use_flash_mla
+            and not attention.use_paged_mtp
+            and not attention.use_quant_flash_attn
+            and is_npu_arch35()
+        )
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ) -> None:
+        bs = forward_batch.batch_size
+        if (
+            self._fused_draft_metadata
+            and bs > 0
+            and forward_batch.spec_info is not None
+        ):
+            from .dsa_draft_metadata import destination_buffers, refresh_draft_metadata
+
+            backends = self.attn_backends[:-1]
+            if in_capture:
+                super().init_forward_metadata_out_graph(forward_batch, in_capture=True)
+                metadata = tuple(backend.graph_metadata[bs] for backend in backends)
+                buffers = tuple(map(destination_buffers, metadata))
+                layouts = tuple(t.shape for t in buffers[0])
+                if all(
+                    tuple(t.shape for t in row) == layouts
+                    and all(t.is_contiguous() and t.shape[0] == bs for t in row)
+                    for row in buffers
+                ):
+                    self._draft_metadata_buffers[bs] = metadata, buffers
+                    logger.info("DSA fused draft metadata enabled for bucket=%d", bs)
+                return
+
+            captured = self._draft_metadata_buffers.get(bs)
+            cpu_lengths = forward_batch.seq_lens_cpu
+            if captured is not None and cpu_lengths is not None:
+                metadata, buffers = captured
+                max_len = int(cpu_lengths[:bs].max().item())
+                slot_table = backends[0].req_to_token_pool.req_to_token
+                max_pages = min(buffers[0][2].shape[1], buffers[0][3].shape[1])
+                if (
+                    slot_table.stride(1) == 1
+                    and max_len >= 0
+                    and max_len + len(backends)
+                    <= min(slot_table.shape[1], max_pages * backends[0].page_size)
+                ):
+                    # build_inner_fb_view preserves the runtime mode and exposes
+                    # one query row per captured slot for non-idle draft replay.
+                    active_batch = 0 if forward_batch.forward_mode.is_idle() else bs
+                    refresh_draft_metadata(
+                        buffers,
+                        forward_batch.req_pool_indices[:bs],
+                        forward_batch.seq_lens[:bs],
+                        slot_table,
+                        max_len,
+                        active_batch,
+                    )
+                    for backend, values in zip(backends, metadata, strict=True):
+                        backend.forward_metadata = values
+                        backend.graph_mode = True
+                    return
+        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
 
 
 def _index_k_scale_cache(pool, layer_id: int):
