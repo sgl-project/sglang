@@ -693,7 +693,7 @@ class TestFusedDraftDecision(CustomTestCase):
         cfg.spec_aux_config = SimpleNamespace(
             eagle_draft_num_layers=1,
             draft_kv_num_layers=1,
-            dflash_draft_num_layers=1,
+            dflash_draft_full_attention_layers=1,
             draft_model_config=SimpleNamespace(
                 model_path="draft-model",
                 revision="test-revision",

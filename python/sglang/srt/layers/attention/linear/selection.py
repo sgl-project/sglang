@@ -153,6 +153,8 @@ def select_linear_attn_backends(
         verify = _gdn_verify_backend(
             verify, decode=decode, prefill=prefill, platform=platform
         )
+    if model.family is LinearAttnFamily.KDA:
+        verify = _kda_verify_backend(verify, model=model)
     return LinearAttnBackends(
         decode=decode,
         prefill=prefill,
@@ -214,6 +216,18 @@ def _gdn_verify_backend(
     rank0_log(
         f"No {verify.value} GDN target-verify kernel runs with this decode and "
         "prefill choice on this device. Using Triton for verify."
+    )
+    return LinearAttnKernelBackend.TRITON
+
+
+def _kda_verify_backend(
+    verify: LinearAttnKernelBackend, *, model: LinearAttnModelFacts
+) -> LinearAttnKernelBackend:
+    if model.kda_gate_lower_bound is None or not verify.is_flashinfer():
+        return verify
+    rank0_log(
+        "The FlashInfer KDA target-verify kernel does not take a gate lower "
+        "bound. Using Triton for verify."
     )
     return LinearAttnKernelBackend.TRITON
 

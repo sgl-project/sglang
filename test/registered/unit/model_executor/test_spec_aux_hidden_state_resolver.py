@@ -87,44 +87,53 @@ class TestEagleResolverDraftConfig(unittest.TestCase):
         self.assertEqual(config.eagle_draft_num_layers, 2)
 
 
+def _resolve_dflash(*, draft_hf_config, target, is_dspark, draft_state_layer_ids=()):
+    """Run the DFLASH-family resolver with the draft config factory stubbed."""
+    config = _mod.SpecAuxHiddenStateConfig()
+    draft = SimpleNamespace(
+        hf_config=draft_hf_config, draft_state_layer_ids=draft_state_layer_ids
+    )
+    spec = SimpleNamespace(
+        speculative_draft_model_path="/draft",
+        speculative_draft_model_revision=None,
+    )
+    with (
+        patch.object(_mod, "get_spec", return_value=spec),
+        patch.object(_mod.ModelConfig, "from_server_args", return_value=draft),
+    ):
+        _mod._resolve_dflash_aux_hidden_state(
+            config=config,
+            server_args=None,
+            model_config=target,
+            spec_algorithm=SimpleNamespace(
+                is_dflash_family=lambda: True,
+                uses_block_verify=lambda: True,
+                is_dspark=lambda: is_dspark,
+            ),
+            is_draft_worker=False,
+        )
+    return config
+
+
 class TestDSparkResolverStages(unittest.TestCase):
     def _resolve(self, architecture):
         """Run the DFLASH-family resolver for a DSpark draft that inherits a
         40-layer config but captures three target layers."""
-        config = _mod.SpecAuxHiddenStateConfig()
-        draft = SimpleNamespace(
-            hf_config=SimpleNamespace(
+        config = _resolve_dflash(
+            draft_hf_config=SimpleNamespace(
                 architectures=[architecture],
                 num_hidden_layers=40,
                 dspark_block_size=5,
                 dspark_markov_rank=1,
                 dspark_target_layer_ids=[1, 20, 39],
-            )
+            ),
+            target=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+                hf_text_config=SimpleNamespace(num_hidden_layers=43),
+            ),
+            is_dspark=True,
         )
-        target = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
-            hf_text_config=SimpleNamespace(num_hidden_layers=43),
-        )
-        spec = SimpleNamespace(
-            speculative_draft_model_path="/draft",
-            speculative_draft_model_revision=None,
-        )
-        with (
-            patch.object(_mod, "get_spec", return_value=spec),
-            patch.object(_mod.ModelConfig, "from_server_args", return_value=draft),
-        ):
-            _mod._resolve_dflash_aux_hidden_state(
-                config=config,
-                server_args=None,
-                model_config=target,
-                spec_algorithm=SimpleNamespace(
-                    is_dflash_family=lambda: True,
-                    uses_block_verify=lambda: True,
-                    is_dspark=lambda: True,
-                ),
-                is_draft_worker=False,
-            )
-        self.assertEqual(config.dflash_draft_num_layers, 40)
+        self.assertEqual(config.dflash_draft_full_attention_layers, 40)
         self.assertEqual(config.dflash_target_layer_ids, [1, 20, 39])
         return config
 
@@ -135,6 +144,28 @@ class TestDSparkResolverStages(unittest.TestCase):
     def test_dense_draft_leaves_stages_unset(self):
         config = self._resolve("Qwen3DSparkModel")
         self.assertIsNone(config.dspark_num_stages)
+
+
+class TestDFlashResolverDraftKvBudget(unittest.TestCase):
+    def test_kda_draft_charges_token_kv_for_attention_layers_only(self):
+        """KDA layers of a DFLASH draft keep recurrent state, not token KV, so the
+        per-token budget counts only its attention layers; the unified layout
+        still sees every layer id."""
+        config = _resolve_dflash(
+            draft_hf_config=SimpleNamespace(
+                architectures=["DFlash2DraftModel"],
+                num_hidden_layers=5,
+                dflash_config={"target_layer_ids": [1, 3]},
+            ),
+            draft_state_layer_ids=(0, 1, 3, 4),
+            target=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["KimiK3LinearForCausalLM"]),
+                hf_text_config=SimpleNamespace(num_hidden_layers=8),
+            ),
+            is_dspark=False,
+        )
+        self.assertEqual(config.dflash_draft_full_attention_layers, 1)
+        self.assertEqual(config.draft_kv_num_layers, 5)
 
 
 if __name__ == "__main__":
