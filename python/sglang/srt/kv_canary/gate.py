@@ -153,10 +153,45 @@ def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
         return []
     if not StaticCanaryStorage.serves(pool):
         return [f"the {type(pool).__name__} KV pool"]
+    reasons = _carriage_refusals(pool, config=config)
+    if reasons:
+        # One reason per configuration: the carriage reason stands for PD.
+        config = msgspec.structs.replace(config, disaggregation_mode="null")
+    return reasons + _family_refusals(pool, config=config)
+
+
+def _carriage_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
+    """PD transfers KV, and a PD decode backs it up on retraction: a pool whose
+    labels one of them does not carry is refused with it."""
+    if config.disaggregation_mode == "null":
+        return []
+    carriage = StaticCanaryStorage.carriage_of(pool)
+    if not carriage.pd:
+        return [
+            f"{_pool_name(pool)} with PD disaggregation: no transfer carries its labels"
+        ]
+    if config.disaggregation_mode == "decode" and not carriage.retraction:
+        return [
+            f"{_pool_name(pool)} on a PD decode: its retraction backup does not "
+            "carry its labels"
+        ]
+    return []
+
+
+def _pool_name(pool: object) -> str:
     if isinstance(pool, DeepSeekV4TokenToKVPool):
-        # Its labels cover one of its sub-pools, and no transfer carries them.
-        if config.disaggregation_mode != "null":
-            return ["DeepSeek-V4 with PD disaggregation"]
+        return "DeepSeek-V4"
+    if isinstance(pool, SWAKVPool):
+        return (
+            f"sliding-window attention over the {type(pool.swa_kv_pool).__name__} pool"
+        )
+    if isinstance(pool, MHATokenToKVPool) and pool.kv_cache_layout != "nhd":
+        return f"the {pool.kv_cache_layout} KV cache layout"
+    return f"the {type(pool).__name__} KV pool"
+
+
+def _family_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
+    if isinstance(pool, DeepSeekV4TokenToKVPool):
         return []
     if isinstance(pool, SWAKVPool):
         if pool.swa_req_ring_size is not None or pool.request_window is not None:
