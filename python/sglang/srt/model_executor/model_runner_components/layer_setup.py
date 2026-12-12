@@ -96,6 +96,21 @@ def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
         if hasattr(layer, "moe") and hasattr(layer.moe, "experts"):
             moe_block = layer.moe.experts
             moe_fusion = layer.moe
+        zaya_block = (
+            layer._modules.get("zaya_block")
+            if isinstance(layer, nn.Module)
+            else layer.__dict__.get("zaya_block")
+        )
+        zaya_experts = (
+            zaya_block._modules.get("experts")
+            if isinstance(zaya_block, nn.Module)
+            else (
+                zaya_block.__dict__.get("experts") if zaya_block is not None else None
+            )
+        )
+        if zaya_block is not None and zaya_experts is not None:
+            moe_block = zaya_experts
+            moe_fusion = zaya_block
         # For NemotronH MoE layers using 'mixer' attribute
         if hasattr(layer, "mixer") and hasattr(layer.mixer, "experts"):
             moe_block = layer.mixer.experts

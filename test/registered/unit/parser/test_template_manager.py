@@ -278,6 +278,19 @@ class TestTemplateManagerReasoningDetection(CustomTestCase):
                 _, config, _ = self._detect(template, [])
                 self.assertIsNone(config)
 
+    def test_hybrid_enable_thinking_default_selects_qwen3(self):
+        template = """
+        {% set enable_thinking = enable_thinking if enable_thinking is defined else 'hybrid' %}
+        {% if enable_thinking == 'hybrid' %}<think>{% elif enable_thinking %}<think>\n{% else %}<think></think>\n\n{% endif %}
+        """
+        _, config, parser = self._detect(template, ["<|endoftext|>"])
+
+        self.assertEqual(
+            config,
+            ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True),
+        )
+        self.assertEqual(parser, "qwen3")
+
     MINIMAX_M3_TEMPLATE = (
         "{%- set ns_token = ']<]minimax[>[' -%}\n"
         "{%- set toolcall_begin_token = ns_token ~ '<tool_call>' -%}\n"

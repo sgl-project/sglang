@@ -337,7 +337,12 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True)"
+                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
+                r"{%\s*set\s+enable_thinking\s*=\s*(?:true|True)\s*%}",
+                re.DOTALL,
+            )
+            or ctx.has_pattern(
+                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True|['\"]hybrid['\"])"
             )
             or ctx.has_pattern(
                 r"enable_thinking\s+is\s+defined\s+and\s+(?:enable_thinking\s+is\s+false|not\s+enable_thinking)"
@@ -598,6 +603,10 @@ def _is_step3(ctx):
     )
 
 
+def _is_zyphra_xml(ctx):
+    return ctx.has_text("<zyphra_tool_call>") and ctx.has_text("<function=")
+
+
 def _is_qwen3_coder(ctx):
     return ctx.has_text("<function=") and ctx.has_text("<parameter=")
 
@@ -740,6 +749,7 @@ TOOL_CALL_PARSER_RULES = (
         value="granite_toolcall_parser",
         predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
     ),
+    DetectionRule(name="zyphra_xml", value="zyphra_xml", predicate=_is_zyphra_xml),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
     DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),

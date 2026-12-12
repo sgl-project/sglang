@@ -64,7 +64,7 @@ def _weight_updater(model):
         tp_rank=0,
         device="cpu",
         gpu_id=0,
-        model_config=SimpleNamespace(dtype=torch.float32),
+        model_config=SimpleNamespace(dtype=torch.float32, model_path="original"),
         custom_weight_loaders={},
         get_model=lambda: model,
         update_model_fields=MagicMock(),
@@ -171,7 +171,15 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         with (
             patch(
                 "sglang.srt.weight_cache.utils.get_model",
-                return_value=SimpleNamespace(weight_cache_mode="off"),
+                return_value=SimpleNamespace(
+                    weight_cache_mode="off", load_format="auto"
+                ),
+            ),
+            patch(
+                f"{module}.get_model",
+                return_value=SimpleNamespace(
+                    weight_cache_mode="off", load_format="auto"
+                ),
             ),
             patch(f"{module}.LoadConfig"),
             patch(f"{module}.get_pp_stage_load_group"),

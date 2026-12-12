@@ -1163,7 +1163,9 @@ class DefaultModelLoader(BaseModelLoader):
         DefaultModelLoader.postprocess_weights(model, target_device)
 
     @staticmethod
-    def load_weights_only(model, weights, target_device):
+    def load_weights_only(
+        model, weights, target_device, *, validate_complete: bool = True
+    ):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1192,8 +1194,24 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
+        from typing import Protocol, runtime_checkable
+
+        @runtime_checkable
+        class _FullWeightLoadValidatedModel(Protocol):
+            def begin_full_weight_load(self) -> None: ...
+            def validate_loaded_weights(self) -> None: ...
+
         weights = monokernel_weights_iterator(model=model, weights=weights)
+        validated_model = (
+            model
+            if validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
+            else None
+        )
+        if validated_model is not None:
+            validated_model.begin_full_weight_load()
         model.load_weights(weights)
+        if validated_model is not None:
+            validated_model.validate_loaded_weights()
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -1762,7 +1780,6 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        from safetensors.torch import safe_open
 
         from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
 
@@ -1808,64 +1825,128 @@ class ShardedStateLoader(BaseModelLoader):
                                     split_dim,
                                     parts,
                                 )
-            rank = _checkpoint_shard_rank()
-            pattern = os.path.join(
-                local_model_path,
-                self.pattern.format(rank=rank, part="*"),
+                model._sharded_padded_weights = padded_weights
+            self._load_sharded_state_files(
+                model, model_config, local_model_path, padded_weights
             )
-            filepaths = glob.glob(pattern)
-            if not filepaths:
-                # TODO: support un-sharded checkpoints too
-                raise ValueError(
-                    f"Could not find checkpoint files '{pattern}', only "
-                    f"pre-sharded checkpoints are currently supported!"
-                )
-            state_dict = self._filter_subtensors(model.state_dict())
-            skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
-            for path in filepaths:
-                with safe_open(path, framework="pt") as f:
-                    for key in f.keys():  # noqa: SIM118
-                        if skip_vision_weights and key.startswith("vision_tower."):
-                            continue
-                        tensor = f.get_tensor(key)
-                        if (
-                            key in padded_weights
-                            and tensor.shape != state_dict[key].shape
-                        ):
-                            original_shape, split_dim, num_parts = padded_weights[key]
-                            self._copy_padded_shard(
-                                destination=state_dict[key],
-                                source=tensor,
-                                original_shape=original_shape,
-                                split_dim=split_dim,
-                                num_parts=num_parts,
-                            )
-                            state_dict.pop(key)
-                            continue
-                        # If loading with LoRA enabled, additional padding may
-                        # be added to certain parameters. We only load into a
-                        # narrowed view of the parameter data.
-                        param_data = state_dict[key].data
-                        param_shape = state_dict[key].shape
-                        for dim, size in enumerate(tensor.shape):
-                            if size < param_shape[dim]:
-                                param_data = param_data.narrow(dim, 0, size)
-                        if tensor.shape != param_shape:
-                            logger.warning(
-                                "loading tensor of shape %s into "
-                                "parameter '%s' of shape %s",
-                                tensor.shape,
-                                key,
-                                param_shape,
-                            )
-                        param_data.copy_(tensor)
-                        state_dict.pop(key)
-            if state_dict:
-                raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
-
-            post_load_weights(model)
 
         return model.eval()
+
+    def _infer_padded_weight_specs(
+        self, model: nn.Module
+    ) -> Dict[str, tuple[Optional[torch.Size], int, int]]:
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
+
+        recorded = model.__dict__.get("_sharded_padded_weights")
+        if recorded is not None:
+            return recorded
+        specs: Dict[str, tuple[Optional[torch.Size], int, int]] = {}
+        for module_name, module in model.named_modules():
+            quant_method = module.__dict__.get("quant_method")
+            if not (
+                isinstance(quant_method, ModelOptFp8MoEMethod)
+                and quant_method.get_moe_runner_backend(module).is_triton()
+            ):
+                continue
+            num_parts = 2 if module.moe_runner_config.is_gated else 1
+            for name, split_dim, parts in (
+                ("w13_weight", 1, num_parts),
+                ("w2_weight", 2, 1),
+            ):
+                key = f"{module_name}.{name}" if module_name else name
+                specs[key] = (None, split_dim, parts)
+        return specs
+
+    def _load_sharded_state_files(
+        self,
+        model: nn.Module,
+        model_config: ModelConfig,
+        local_model_path: str,
+        padded_weights: Dict[str, tuple[Optional[torch.Size], int, int]],
+    ) -> None:
+        from safetensors.torch import safe_open
+
+        rank = _checkpoint_shard_rank()
+        pattern = os.path.join(
+            local_model_path,
+            self.pattern.format(rank=rank, part="*"),
+        )
+        filepaths = glob.glob(pattern)
+        if not filepaths:
+            # TODO: support un-sharded checkpoints too
+            raise ValueError(
+                f"Could not find checkpoint files '{pattern}', only "
+                f"pre-sharded checkpoints are currently supported!"
+            )
+        state_dict = self._filter_subtensors(model.state_dict())
+        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        for path in filepaths:
+            with safe_open(path, framework="pt") as f:
+                for key in f.keys():  # noqa: SIM118
+                    if skip_vision_weights and key.startswith("vision_tower."):
+                        continue
+                    tensor = f.get_tensor(key)
+                    if key in padded_weights and tensor.shape != state_dict[key].shape:
+                        original_shape, split_dim, num_parts = padded_weights[key]
+                        dst_shape = state_dict[key].shape
+                        if original_shape is None:
+                            if (
+                                len(tensor.shape) == len(dst_shape)
+                                and all(
+                                    tensor.shape[d] == dst_shape[d]
+                                    for d in range(len(dst_shape))
+                                    if d != split_dim
+                                )
+                                and tensor.shape[split_dim] <= dst_shape[split_dim]
+                                and tensor.shape[split_dim] % num_parts == 0
+                            ):
+                                original_shape = tensor.shape
+                            else:
+                                raise ValueError(
+                                    f"Unexpected processed shard shape {tuple(tensor.shape)} "
+                                    f"for padded parameter '{key}' of shape {tuple(dst_shape)}"
+                                )
+                        self._copy_padded_shard(
+                            destination=state_dict[key],
+                            source=tensor,
+                            original_shape=original_shape,
+                            split_dim=split_dim,
+                            num_parts=num_parts,
+                        )
+                        state_dict.pop(key)
+                        continue
+                    # If loading with LoRA enabled, additional padding may
+                    # be added to certain parameters. We only load into a
+                    # narrowed view of the parameter data.
+                    param_data = state_dict[key].data
+                    param_shape = state_dict[key].shape
+                    for dim, size in enumerate(tensor.shape):
+                        if size < param_shape[dim]:
+                            param_data = param_data.narrow(dim, 0, size)
+                    if tensor.shape != param_shape:
+                        logger.warning(
+                            "loading tensor of shape %s into "
+                            "parameter '%s' of shape %s",
+                            tensor.shape,
+                            key,
+                            param_shape,
+                        )
+                    param_data.copy_(tensor)
+                    state_dict.pop(key)
+        if state_dict:
+            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+
+        post_load_weights(model)
+
+    def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
+        """Reload pre-sharded safetensors weights into an existing model in place."""
+        local_model_path = self._prepare_weights(
+            model_config.model_path, model_config.revision
+        )
+        padded_weights = self._infer_padded_weight_specs(model)
+        self._load_sharded_state_files(
+            model, model_config, local_model_path, padded_weights
+        )
 
     @staticmethod
     def _copy_padded_shard(
