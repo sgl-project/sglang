@@ -13,7 +13,6 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policies.planner import ChunkedReqPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -78,10 +77,11 @@ class _Adder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
+        self.dllm_config = None
         self.chunked_req_waits = False
         self.skipped_chunked_req = None
 
-    def _add_chunked_req(self, req, cap):
+    def _add_chunked_req(self, req, chunk_tokens):
         self.can_run_list.append(req)
         return None
 
@@ -109,7 +109,7 @@ class _Adder(PrefillAdder):
 class _ParkingAdder(_Adder):
     """The chunked request finds no budget and stays out of the batch."""
 
-    def _add_chunked_req(self, req, cap):
+    def _add_chunked_req(self, req, chunk_tokens):
         return req
 
 
@@ -134,7 +134,8 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.plan_chunked_req.return_value = ChunkedReqPlan(skip=skip)
+        # 0 tokens skips the chunk; any other count runs it.
+        s.schedule_planner.plan_chunked_req.return_value = 0 if skip else 8192
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None

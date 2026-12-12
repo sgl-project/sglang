@@ -5407,14 +5407,14 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            plan = self.schedule_planner.plan_chunked_req(
+            chunk_tokens = self.schedule_planner.plan_chunked_req(
                 resumed_req,
                 self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
+                adder.chunk_budget,
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if adder.add_chunked_req(resumed_req, plan) is None:
+            if adder.add_chunked_req(resumed_req, chunk_tokens) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -5454,8 +5454,9 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A parked chunk found no budget in this pass: admit no one ahead of it.
-        # One the planner skipped has its rest reserved and lets others in.
+        # A parked chunk found no memory in this pass: admit no one ahead of it.
+        # One given 0 tokens has its rest reserved and lets others in, if the
+        # pass has chunk budget left.
         chunk_waits = adder.chunked_req_waits
         if (
             chunk_waits

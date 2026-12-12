@@ -71,7 +71,6 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_policies.planner import ChunkedReqPlan
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -412,8 +411,9 @@ class PrefillAdder:
 
     @property
     def counted_reqs(self) -> List[Req]:
-        """The requests this pass counts toward request rows, adapters and the
-        decode projection: those it runs, and a skipped chunked request."""
+        """The requests that hold this pass's budget: those it runs, and a
+        skipped chunked request. Request rows, adapters, the decode projection
+        and the idle checks count them."""
         if self.skipped_chunked_req is None:
             return self.can_run_list
         return [*self.can_run_list, self.skipped_chunked_req]
@@ -912,16 +912,23 @@ class PrefillAdder:
             exhausted = self._get_dllm_remain_tokens(req) <= 0
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
+    @property
+    def chunk_budget(self) -> int:
+        """The compute tokens this pass leaves the chunked request's next chunk;
+        memory may cut the chunk further. Mixed decode rows can spend it all."""
+        return max(self.rem_chunk_tokens, 0)
+
     @capacity_decision
-    def add_chunked_req(self, req: Req, plan: ChunkedReqPlan):
-        """Add the unfinished chunked request's next chunk; returns it while it is
-        unfinished. Returned but not added, it waits and closes this pass, unless
-        the planner skipped it."""
-        if plan.skip:
+    def add_chunked_req(self, req: Req, chunk_tokens: int):
+        """Add the unfinished chunked request's next chunk, of at most
+        ``chunk_tokens``; returns it while it is unfinished. At 0 it is skipped:
+        no chunk, its rest still reserved. Returned but not added otherwise, it
+        waits and closes this pass."""
+        if chunk_tokens == 0:
             self._reserve_chunked_rest(req)
             self.skipped_chunked_req = req
             return req
-        result = self._add_chunked_req(req, plan.cap)
+        result = self._add_chunked_req(req, chunk_tokens)
         if result is req and not any(r is req for r in self.can_run_list):
             self.chunked_req_waits = True
         return result
@@ -944,7 +951,7 @@ class PrefillAdder:
             commit_unfinished=True,
         )
 
-    def _add_chunked_req(self, req: Req, cap: Optional[int]):
+    def _add_chunked_req(self, req: Req, chunk_tokens: int):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -978,14 +985,12 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
-        if cap is not None:
-            assert cap > 0
-            limit = cap
-            if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
-                # A cut below the grid waits: the room kept for shorter
-                # requests must leave the continuation one grid unit.
-                limit = max(limit, self.mamba_chunk_grid)
-            _rem_tokens = min(_rem_tokens, limit)
+        limit = chunk_tokens
+        if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
+            # A cut below the grid waits: the room kept for shorter
+            # requests must leave the continuation one grid unit.
+            limit = max(limit, self.mamba_chunk_grid)
+        _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
@@ -1056,9 +1061,9 @@ class PrefillAdder:
                 self._admitted_decode_tokens(req) if truncated else 0
             ),
             admitted_chunk_limit=_rem_tokens,
-            # Under a chunk cap, requests are admitted after a chunk cut short;
-            # holding its rest and decode keeps them off the KV later passes need.
-            commit_unfinished=truncated and cap is not None,
+            # Requests admitted after a chunk cut short must stay off the KV
+            # its rest and decode need in later passes.
+            commit_unfinished=truncated,
         )
 
         # Return if chunked prefill not finished

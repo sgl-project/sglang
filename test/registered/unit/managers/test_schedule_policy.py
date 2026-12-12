@@ -325,7 +325,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
             return planner.plan_chunked_req(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
-            ).cap
+            )
 
         for works in ([512, 1024], [257], [3840]):
             with self.subTest(ranked_ahead=works):
@@ -349,15 +349,16 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             ("budget below two pages", [self.make_req("short", 1)], 256),
         ]:
             with self.subTest(name):
-                self.assertIsNone(limit(waiting, budget))
+                self.assertEqual(limit(waiting, budget), budget)
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5
             )
             fresh_short = self.make_req("fresh_short", 10)
             fresh_short.arrival_processed_tokens = 40000
-            self.assertIsNone(
-                limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
+            self.assertEqual(
+                limit([fresh_short], 4096, planner=aging, processed_tokens=40000),
+                4096,
             )
 
 
@@ -365,7 +366,7 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0).skip
+            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0) == 0
             for _ in range(passes)
         ]
 

@@ -288,12 +288,12 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = planner.plan_chunked_req(
+            chunk_tokens = planner.plan_chunked_req(
                 chunked, [arrival], 64, 16, processed_tokens=0
-            ).cap
-            self.assertEqual(limit, 32)
+            )
+            self.assertEqual(chunk_tokens, 32)
             remaining = prompt - prefix
-            limit = adder.grid_continuation_limit(limit, remaining)
+            limit = adder.grid_continuation_limit(chunk_tokens, remaining)
             chunk = adder.floor_chunked_tokens(min(remaining, limit), remaining)
             chunks.append(chunk)
             prefix += chunk

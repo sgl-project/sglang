@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import random
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 import torch
@@ -73,17 +72,6 @@ WAITING_PREFIX_REFRESH_INTERVAL = 32
 # Under SGLANG_TEST_FORCE_SKIP_CHUNK_PROB, a chunked request skipped this many
 # passes in a row runs in the next one.
 FORCED_SKIP_MAX_IN_A_ROW = 4
-
-
-@dataclass(frozen=True)
-class ChunkedReqPlan:
-    # Cap on the request's next chunk; None leaves the chunk to admission.
-    cap: Optional[int] = None
-    # The request runs no chunk this pass but keeps its KV and row.
-    skip: bool = False
-
-    def __post_init__(self):
-        assert not (self.skip and self.cap is not None), "a skip has no chunk to cap"
 
 
 class SchedulePlanner:
@@ -519,15 +507,15 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
-    ) -> ChunkedReqPlan:
-        """The decision for the unfinished chunked request this pass: a skip
-        under SGLANG_TEST_FORCE_SKIP_CHUNK_PROB, or, under shortest-prefill-first
-        or UniBoost, a cap on its chunk that reserves tokens for the waiting
-        requests ranked ahead of it."""
+    ) -> int:
+        """The most tokens the unfinished chunked request may take this pass, out
+        of the chunk ``budget``: all of it, less the tokens kept for the waiting
+        requests ranked ahead of it (shortest-prefill-first, UniBoost), or 0 to
+        skip it (SGLANG_TEST_FORCE_SKIP_CHUNK_PROB, or a spent budget)."""
         if self._force_skip():
-            return ChunkedReqPlan(skip=True)
+            return 0
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return ChunkedReqPlan()
+            return budget
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
@@ -548,9 +536,9 @@ class SchedulePlanner:
                 break
             reserved += charge
         if not reserved:
-            return ChunkedReqPlan()
+            return budget
         # Page alignment keeps continuation boundaries allocator-compatible.
-        return ChunkedReqPlan(cap=(budget - reserved) // page_size * page_size)
+        return (budget - reserved) // page_size * page_size
 
     def _force_skip(self) -> bool:
         """Test hook: skip the chunked request at random passes. The seeded draw
