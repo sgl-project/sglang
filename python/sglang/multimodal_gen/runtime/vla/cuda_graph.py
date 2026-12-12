@@ -124,13 +124,18 @@ class _BoundedCaptureCache:
             self.max_entries,
         )
 
-    def prepare_admission(self, signature: Any) -> None:
+    def prepare_admission(
+        self, signature: Any, device: torch.device | None = None
+    ) -> None:
         if (
             signature in self.entries
             or len(self.entries) < self.max_entries
             or not self.evict_on_miss
         ):
             return
+        if device is not None:
+            # A pending replay may still use the evicted graph's static buffers.
+            torch.cuda.synchronize(device)
         self._evict_lru()
 
     def put(self, signature: Any, entry: Any) -> bool:
@@ -208,6 +213,8 @@ def _copy_prefix_context_(dst: PrefixContext, src: PrefixContext) -> None:
 
 class VLAPrefixGraphRunner:
     """Full CUDA graph runner for VLA prefix encoding shape buckets."""
+
+    sync_on_evict = False
 
     def __init__(
         self,
@@ -298,7 +305,9 @@ class VLAPrefixGraphRunner:
             return step_fn(inputs)
         try:
             if captured is None:
-                self._cache.prepare_admission(signature)
+                self._cache.prepare_admission(
+                    signature, inputs[0].device if self.sync_on_evict else None
+                )
                 captured = self._capture(signature, step_fn, inputs)
                 self._cache.put(signature, captured)
             else:
@@ -307,10 +316,7 @@ class VLAPrefixGraphRunner:
                 ):
                     static_input.copy_(current_input)
             captured.graph.replay()
-            torch.get_device_module(inputs[0].device).current_stream(
-                device=inputs[0].device
-            ).synchronize()
-            return captured.static_output
+            return self._replay_output(captured.static_output, inputs[0].device)
         except Exception:
             self._disabled_signatures.add(signature)
             self._cache.discard(signature)
@@ -322,6 +328,12 @@ class VLAPrefixGraphRunner:
             )
             return step_fn(inputs)
 
+    def _replay_output(
+        self, output: PrefixContext, device: torch.device
+    ) -> PrefixContext:
+        torch.get_device_module(device).current_stream(device=device).synchronize()
+        return output
+
 
 class VLADenoiseGraphRunner:
     """Full CUDA graph runner for one VLA action-denoise step.
@@ -329,6 +341,8 @@ class VLADenoiseGraphRunner:
     Each signature owns fixed input and output buffers. This does not use
     diffusion BCG and does not capture prefix encoding or token decode.
     """
+
+    sync_on_evict = False
 
     def __init__(
         self,
@@ -474,7 +488,9 @@ class VLADenoiseGraphRunner:
             return step_fn(prefix_context, x_t, timestep)
         try:
             if captured is None:
-                self._cache.prepare_admission(signature)
+                self._cache.prepare_admission(
+                    signature, x_t.device if self.sync_on_evict else None
+                )
                 captured = self._capture(
                     signature, step_fn, prefix_context, x_t, timestep
                 )

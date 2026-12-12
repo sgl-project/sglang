@@ -11,6 +11,10 @@ from sglang.multimodal_gen.runtime.models.vlas import Pi05PolicyModel
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_overlap import (
+    Pi05OverlapActionDenoisingStage,
+    Pi05OverlapPrefixEncodingStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_preprocess import (
     Pi05Preprocessor,
 )
@@ -112,20 +116,46 @@ class Pi05Pipeline(ComposedPipelineBase):
             max_entries=pipeline_config.prefix_cache_max_entries
         )
 
+    def build_batch_overlap(self, scheduler, local_rank: int, gpus_per_replica: int):
+        args = scheduler.server_args
+        if not args.pipeline_config.enable_context_action_overlap:
+            return None
+
+        from sglang.multimodal_gen.runtime.managers.pi05_overlap_scheduler import (
+            Pi05OverlapScheduler,
+        )
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if (
+            not current_platform.is_cuda()
+            or gpus_per_replica != 1
+            or args.stage_role
+            or args.disagg_role != RoleType.MONOLITHIC
+        ):
+            raise ValueError(
+                "Pi0.5 context/action overlap requires one CUDA GPU per monolithic replica"
+            )
+        return Pi05OverlapScheduler(scheduler, local_rank)
+
     def create_pipeline_stages(self, server_args: ServerArgs):
         self.add_stage(
             VLAObservationPreprocessStage(self.preprocessor),
             "pi05_preprocess",
         )
+        prefix_stage = VLAPrefixEncodingStage
+        action_stage = VLAActionDenoisingStage
+        if server_args.pipeline_config.enable_context_action_overlap:
+            prefix_stage = Pi05OverlapPrefixEncodingStage
+            action_stage = Pi05OverlapActionDenoisingStage
         self.add_stage(
-            VLAPrefixEncodingStage(
+            prefix_stage(
                 self.get_module("policy_model"),
                 self.prefix_cache,
             ),
             "pi05_prefix",
         )
         self.add_stage(
-            VLAActionDenoisingStage(self.get_module("policy_model")),
+            action_stage(self.get_module("policy_model")),
             "pi05_action_denoise",
         )
         self.add_stage(

@@ -142,6 +142,7 @@ class Scheduler(
 
     # instances built without __init__ (tests) still get a lock for the socket
     _socket_lock = threading.Lock()
+    _batch_overlap = None
 
     metrics: DiffusionMetrics | None = None
 
@@ -278,6 +279,9 @@ class Scheduler(
                 max_workers=1, thread_name_prefix="sgl-diffusion-finalize"
             )
 
+        self._batch_overlap = worker.pipeline.build_batch_overlap(
+            self, local_rank, gpus_per_replica
+        )
         self._init_disagg_state(server_args, local_rank)
 
         if self._batch_metrics_enabled:
@@ -432,8 +436,7 @@ class Scheduler(
                     self._inflight_finalizes.popleft().result()
             # Reserve capacity before any forward allocates another output.
             # The single finalize worker completes futures in FIFO order.
-            while len(self._inflight_finalizes) >= _MAX_INFLIGHT_FINALIZES:
-                self._inflight_finalizes.popleft().result()
+            self._wait_for_finalize_slot()
             self._reap_finalizes()
         if self.worker.is_sleeping():
             raise RuntimeError(
@@ -1081,16 +1084,20 @@ class Scheduler(
         else:
             time.sleep(timeout_s)
 
+    def _wait_for_finalize_slot(self) -> None:
+        while len(self._inflight_finalizes) >= _MAX_INFLIGHT_FINALIZES:
+            self._inflight_finalizes.popleft().result()
+
     def _reap_finalizes(self) -> None:
         while self._inflight_finalizes and self._inflight_finalizes[0].done():
-            self._inflight_finalizes.popleft()
+            future = self._inflight_finalizes.popleft()
+            if self._batch_overlap is not None:
+                future.result()  # Surface fatal errors from the asynchronous batch.
 
     def _drain_deferred_replies(self) -> None:
-        if not self._async_output_save:
-            return
         while self._inflight_finalizes:
             self._inflight_finalizes.popleft().result()
-        if self._finalize_executor is not None:
+        if self._async_output_save and self._finalize_executor is not None:
             self._finalize_executor.shutdown(wait=True)
 
     def _return_results_sequentially(
@@ -1588,6 +1595,11 @@ class Scheduler(
             self._disagg_event_loop()
             return
 
+        if self._batch_overlap is not None:
+            return self._batch_overlap.run_loop()
+        self._monolithic_event_loop()
+
+    def _monolithic_event_loop(self) -> None:
         if self.receiver is not None:
             logger.debug("Driver scheduler of dp replica %d listening", self.dp_replica)
 
@@ -1685,6 +1697,10 @@ class Scheduler(
                         and get_first_generation_req(req) is not None
                     ):
                         self.metrics.observe_batch(1, "request_group")
+            if self._batch_overlap is not None and self._batch_overlap.try_dispatch(
+                items
+            ):
+                continue
             if self._pi05_segments_enabled() and all(
                 self._is_pi05_segment_request(req) for _, req in items
             ):
