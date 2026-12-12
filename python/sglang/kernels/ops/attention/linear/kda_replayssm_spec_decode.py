@@ -38,6 +38,15 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 
+try:
+    from flashinfer.kda_kernels.kda_replayssm_spec_fold import (
+        commit_kda_replayssm_fold_sm103,
+        kda_replayssm_fold_sm103_supported,
+    )
+except ImportError:
+    commit_kda_replayssm_fold_sm103 = None
+    kda_replayssm_fold_sm103_supported = None
+
 # Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
 # bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
@@ -293,6 +302,41 @@ def commit_kda_replayssm_spec_all_layers(
     the same per-slot recurrent replay. ssm_state_indices / accept_lens / track
     are per-request and shared across layers.
     """
+    from sglang.srt.environ import envs
+
+    if (
+        envs.SGLANG_OPT_KDA_FOLD_SM103.get()
+        and commit_kda_replayssm_fold_sm103 is not None
+        and kda_replayssm_fold_sm103_supported is not None
+        and kda_replayssm_fold_sm103_supported(
+            checkpoint_state=checkpoint_state,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            gk_cache=gk_cache,
+            beta_cache=beta_cache,
+            max_cache_len=max_cache_len,
+            num_k_heads=num_k_heads,
+        )
+    ):
+        commit_kda_replayssm_fold_sm103(
+            checkpoint_state=checkpoint_state,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            gk_cache=gk_cache,
+            beta_cache=beta_cache,
+            ssm_state_indices=ssm_state_indices,
+            accept_lens=accept_lens,
+            max_cache_len=max_cache_len,
+            num_k_heads=num_k_heads,
+            track_state_indices=mamba_track_indices,
+            track_steps=mamba_steps_to_track,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+            variant=int(envs.SGLANG_OPT_KDA_FOLD_SM103_VARIANT.get()),
+        )
+        return
+
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
