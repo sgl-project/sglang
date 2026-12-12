@@ -113,12 +113,13 @@ class ConfigManager:
         config = cls._get_raw_config()
         platform_config = config.get("platform", {})
         acc_info = platform_config.get("accelerator", {})
-        if AcceleratorInfo.find_by_hw_name(acc_info.get("name") or "") is None:
+        hw = AcceleratorInfo.from_config(acc_info)
+        if AcceleratorInfo.find_by_hw_name(acc_info.get("name")) is None:
             logger.debug(
                 f"Failed to initialize device info with {acc_info.get('name')}. All available devices are: {AcceleratorInfo.list_all_hws().keys()}"
             )
-        hw = AcceleratorInfo.from_config(acc_info)
-        logger.info(f"Device info initialized: {hw}")
+        else:
+            logger.info(f"Device info initialized: {hw}")
         return hw
 
     @classmethod

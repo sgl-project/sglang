@@ -10,6 +10,17 @@ _acc_alias: Dict[str, str] = {}
 
 logger = get_logger("sgl_simulator")
 
+# The fields an unregistered accelerator takes from its config, omitted ones as None.
+_CONFIG_FIELDS = (
+    "name",
+    "vendor",
+    "hbm_capacity_gb",
+    "hbm_bandwidth_gb",
+    "inter_node_bandwidth_gb",
+    "intra_node_bandwidth_gb",
+    "tflops",
+)
+
 
 @dataclass
 class AcceleratorInfo:
@@ -91,7 +102,9 @@ class AcceleratorInfo:
         field in ``config`` overrides that profile, so a variant such as the
         141 GB H20 needs only ``hbm_capacity_gb``. ``tflops`` entries merge
         per data type. An unregistered name builds the accelerator from
-        ``config`` alone, and an omitted optional field keeps its default.
+        ``config`` alone. An omitted field stays ``None`` rather than taking a
+        made-up default: KV transfer, for one, then requires an explicit
+        bandwidth instead of assuming the nominal inter-node bandwidth.
         """
         known = {f.name for f in fields(cls)}
         unknown = sorted(set(config) - known)
@@ -100,13 +113,10 @@ class AcceleratorInfo:
                 f"Unknown accelerator fields {unknown}; expected a subset of "
                 f"{sorted(known)}"
             )
-        overrides = {k: v for k, v in config.items() if v is not None}
-        name = config.get("name")
-        hw_info = cls.find_by_hw_name(name) if name else None
+        hw_info = cls.find_by_hw_name(config.get("name"))
         if hw_info is None:
-            for required in ("vendor", "hbm_capacity_gb", "hbm_bandwidth_gb"):
-                overrides.setdefault(required, None)
-            return cls(**overrides)
+            return cls(**{key: config.get(key) for key in _CONFIG_FIELDS})
+        overrides = {k: v for k, v in config.items() if v is not None}
         overrides.pop("name", None)
         if "tflops" in overrides:
             overrides["tflops"] = {**hw_info.tflops, **overrides["tflops"]}

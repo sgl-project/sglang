@@ -59,11 +59,11 @@ def test_overrides_never_change_the_registered_profile():
     assert _h20_fields() == before
 
 
-def test_an_unregistered_name_builds_from_config_with_defaults():
+def test_an_unregistered_name_takes_only_its_config_fields():
     hw = _resolve({"name": "custom_npu", "hbm_capacity_gb": 64})
 
     assert hw.name == "custom_npu"
     assert hw.hbm_capacity_gb == 64
+    # No made-up default: KV transfer then requires an explicit bandwidth.
+    assert hw.inter_node_bandwidth_gb is None
     assert hw.hbm_bandwidth_gb is None
-    assert hw.inter_node_bandwidth_gb == 64
-    assert hw.tflops == {}
