@@ -1209,6 +1209,8 @@ class KVCacheConfigurator:
             kv_layer_decls,
         )
 
+        # Unified sub-pools take one KV dtype for full and window layers.
+        self._reject_kv_cache_dtype_skip_layers(pool="the unified KV pool")
         has_window, has_state = self._unified_window_and_state()
         if not (has_window or has_state):
             # Fail loud, not silently fall through to the normal pools (which would
@@ -2546,12 +2548,31 @@ class KVCacheConfigurator:
                 "Choose another --kv-cache-dtype."
             )
 
+    def _kv_cache_dtype_skip_layers_swa_dtype(self) -> Optional[torch.dtype]:
+        """SWA sub-pool dtype under --kv-cache-dtype-skip-layers, else None."""
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            kv_cache_dtype_skip_layers_swa_dtype,
+        )
+
+        return kv_cache_dtype_skip_layers_swa_dtype(
+            kv_cache_dtype=self.kv_cache_dtype,
+            model_dtype=self.model_dtype,
+            is_draft_worker=self.is_draft_worker,
+        )
+
+    def _reject_kv_cache_dtype_skip_layers(self, *, pool: str) -> None:
+        if self._kv_cache_dtype_skip_layers_swa_dtype() is not None:
+            raise NotImplementedError(
+                f"--kv-cache-dtype-skip-layers does not support {pool}."
+            )
+
     def _build_ascend_swa_kv_pool(
         self,
         *,
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
     ) -> KVCache:
+        self._reject_kv_cache_dtype_skip_layers(pool="the Ascend KV pool")
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
@@ -2916,6 +2937,7 @@ class KVCacheConfigurator:
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
 
+        self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=swa_max_total_num_tokens,
@@ -3007,6 +3029,22 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
+        # --kv-cache-dtype-skip-layers: the sliding-window sub-pool keeps the
+        # model dtype while the full-attention sub-pool stores FP8.
+        swa_dtype = self._kv_cache_dtype_skip_layers_swa_dtype()
+        if swa_dtype is not None and (
+            self.is_hybrid_swa_compress
+            or self.kv_cache_dtype
+            not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
+        ):
+            raise NotImplementedError(
+                "--kv-cache-dtype-skip-layers needs an FP8 KV cache and "
+                "sliding-window layers with the full layers' head geometry."
+            )
+        if swa_dtype is not None:
+            # Passed only when set, so a custom hybrid_pool_class needs to
+            # accept it only when it supports the flag.
+            kwargs["swa_dtype"] = swa_dtype
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
         # The draft SWA ring must cover the target allocator's full token capacity.

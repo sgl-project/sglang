@@ -932,6 +932,72 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
 
+class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
+    """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""
+
+    ROW = 4 * (64 + 64)  # KV elements per token per layer
+    FULL_LAYERS = 4
+    SWA_LAYERS = 12
+    AVAILABLE = 100_000_000
+
+    def _pool_sizes(self, skip_layers):
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(self.FULL_LAYERS)),
+            swa_attention_layer_ids=list(
+                range(self.FULL_LAYERS, self.FULL_LAYERS + self.SWA_LAYERS)
+            ),
+            swa_num_kv_heads=4,
+            swa_full_tokens_ratio=0.5,
+        )
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.model_dtype = torch.bfloat16
+        _publish_config(self, kv_cache_dtype_skip_layers=skip_layers)
+        with (
+            mock_cpu_env(),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
+            ),
+        ):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            return cfg.calculate_pool_sizes(self.AVAILABLE, page_size=1)
+
+    def _used(self, config, swa_element_size):
+        return (
+            config.full_max_total_num_tokens * self.ROW * self.FULL_LAYERS
+            + config.swa_max_total_num_tokens
+            * self.ROW
+            * swa_element_size
+            * self.SWA_LAYERS
+        )
+
+    def test_swa_rows_priced_at_the_model_dtype(self):
+        config = self._pool_sizes(["sliding_window"])
+
+        used = self._used(config, swa_element_size=2)
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_capacity_sits_between_all_fp8_and_all_bf16(self):
+        all_fp8 = self._pool_sizes(None)
+        mixed = self._pool_sizes(["sliding_window"])
+
+        self.assertLessEqual(self._used(all_fp8, swa_element_size=1), self.AVAILABLE)
+        self.assertLess(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens
+        )
+        # All-BF16 holds half of all-FP8's tokens.
+        self.assertGreater(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens // 2
+        )
+
+
 class TestPerWorkerRequestSplit(CustomTestCase):
     """A --max-running-requests cap below the attention DP size must still leave
     every worker one request slot, not zero."""

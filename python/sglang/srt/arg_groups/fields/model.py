@@ -300,6 +300,19 @@ class Model(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    kv_cache_dtype_skip_layers: A[
+        Optional[List[str]],
+        Arg(
+            help=(
+                "Layers that keep the model data type in the KV cache while "
+                "the other layers use --kv-cache-dtype. Accepts "
+                '"sliding_window", or the 0-based indices of exactly the '
+                "sliding-window layers of a hybrid sliding-window model. "
+                "Requires --kv-cache-dtype fp8_e4m3 or fp8_e5m2."
+            ),
+            nargs="+",
+        ),
+    ] = None
     indexer_kv_cache_dtype: A[
         Optional[str],
         Arg(

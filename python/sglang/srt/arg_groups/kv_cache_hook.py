@@ -17,7 +17,10 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
@@ -493,8 +496,91 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
+# Attention backends that read the KV dtype per layer, as
+# --kv-cache-dtype-skip-layers needs. A backend that reads one dtype for all
+# layers would treat the unquantized sliding-window rows as FP8.
+KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
+
+
+def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    skip_layers = cfg.kv_cache_dtype_skip_layers
+    if not skip_layers:
+        return
+    flag = "--kv-cache-dtype-skip-layers"
+
+    layer_ids = set()
+    for entry in skip_layers:
+        if entry == KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW:
+            continue
+        if str(entry).isdecimal():
+            layer_ids.add(int(entry))
+        else:
+            raise ValueError(
+                f"{flag} accepts '{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' or "
+                f"0-based layer indices, got {entry!r}."
+            )
+
+    if cfg.kv_cache_dtype not in ("fp8_e4m3", "fp8_e5m2"):
+        raise ValueError(
+            f"{flag} requires --kv-cache-dtype fp8_e4m3 or fp8_e5m2, got "
+            f"{cfg.kv_cache_dtype!r}."
+        )
+    if cfg.disable_hybrid_swa_memory:
+        raise ValueError(
+            f"{flag} needs the sliding-window KV pool and does not support "
+            "--disable-hybrid-swa-memory."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(f"{flag} does not support --enable-unified-memory.")
+    if cfg.enable_hierarchical_cache:
+        raise ValueError(f"{flag} does not support --enable-hierarchical-cache.")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            f"{flag} does not support PD disaggregation: prefill and decode "
+            "servers agree on a single KV cache dtype."
+        )
+
+    model_config = model_config_of(server_args)
+    swa_layer_ids = set(model_config.swa_attention_layer_ids or ())
+    if (
+        not model_config.is_hybrid_swa
+        or not swa_layer_ids
+        or use_mla_backend(server_args)
+        or mambaish_config(model_config) is not None
+        or model_config.is_hybrid_swa_compress
+    ):
+        raise ValueError(
+            f"{flag} supports only hybrid sliding-window models with "
+            "multi-head attention, whose sliding-window layers share the "
+            "full-attention layers' head geometry."
+        )
+    if layer_ids and layer_ids != swa_layer_ids:
+        raise ValueError(
+            f"{flag} layer indices must be exactly the model's sliding-window "
+            f"layers {sorted(swa_layer_ids)}, got {sorted(layer_ids)}. Pass "
+            f"'{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' to select them."
+        )
+
+    backends = set(attention_backends_of(resolved_view(server_args)))
+    unsupported = sorted(
+        str(backend) for backend in backends - KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS
+    )
+    if unsupported:
+        raise ValueError(
+            f"{flag} is not supported by attention backend(s) "
+            f"{', '.join(unsupported)}; supported: "
+            f"{sorted(KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS)}."
+        )
+    if not get_platform().is_sm100:
+        # trtllm_mha runs XQA / FMHA-v2 kernels elsewhere, which this flag has
+        # not been validated on.
+        raise ValueError(f"{flag} with trtllm_mha requires Blackwell SM100.")
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    _validate_kv_cache_dtype_skip_layers(server_args)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"
