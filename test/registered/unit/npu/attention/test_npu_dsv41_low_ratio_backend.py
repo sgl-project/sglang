@@ -1981,13 +1981,16 @@ class TestKernelMetadataBuilders(CustomTestCase):
         backend._dsv41_candidate_block_size = 8
         backend._dsv41_candidate_topk_blocks = 0
         metadata = SimpleNamespace(
-            block_tables=torch.zeros((2, 2), dtype=torch.int32), kernel_metadata={}
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            # The capture path sets this before the builder; the builder probes the
+            # variable-size dispatch tables with it.
+            actual_seq_lengths_q_pa=torch.arange(3, dtype=torch.int32),
+            kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
         backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu"
+            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
         )
-        metadata.actual_seq_lengths_q_pa = torch.arange(3, dtype=torch.int32)
         backend.forward_metadata = metadata
 
         out = backend._dsv41_index_kernel_metadata(self._batch())

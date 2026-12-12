@@ -5,7 +5,7 @@ name: Nightly PR Test (NPU)
 
 on:
   schedule:
-    - cron: '0 8 * * *'  # Run daily at 8:00 UTC
+    - cron: '0 8,20 * * *'  # Run 2x daily, 12h apart: 08:00 and 20:00 UTC (16:00 and 04:00 Beijing)
   workflow_dispatch:
     inputs:
       ref:
