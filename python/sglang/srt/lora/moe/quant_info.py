@@ -438,18 +438,26 @@ class MoeLoraMarlinQuantInfo(msgspec.Struct, kw_only=True):
     intermediate_size: int
     hidden_size: int
     gate_up_slices: int
+    # Global expert count for EP-normalized tile heuristics; defaults to local.
+    num_experts: int | None = None
     # NVFP4 only: the per-expert global scales.
     w13_global_scale: torch.Tensor | None = None
     w2_global_scale: torch.Tensor | None = None
 
     @staticmethod
     def _prepared_fields(base_layer: FusedMoE) -> dict:
+        num_local_experts = int(base_layer.num_local_experts)
+        raw_num_experts = getattr(base_layer, "num_experts", None)
+        num_experts = (
+            int(raw_num_experts) if raw_num_experts is not None else num_local_experts
+        )
         return dict(
             w13_qweight=base_layer.w13_weight,
             w2_qweight=base_layer.w2_weight,
             w13_scales=base_layer.w13_weight_scale,
             w2_scales=base_layer.w2_weight_scale,
-            num_local_experts=int(base_layer.num_local_experts),
+            num_local_experts=num_local_experts,
+            num_experts=num_experts,
             intermediate_size=int(base_layer.intermediate_size_per_partition),
             hidden_size=int(base_layer.hidden_size),
             gate_up_slices=2 if base_layer.moe_runner_config.is_gated else 1,

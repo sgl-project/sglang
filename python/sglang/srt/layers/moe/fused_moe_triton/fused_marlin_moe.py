@@ -7,6 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.moe.utils import select_marlin_block_size_m
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
@@ -80,13 +81,11 @@ def _select_marlin_block_size_m(
     global_num_experts: int = -1,
 ) -> int:
     """Select Marlin M-tile size from average tokens per global expert."""
-    effective_num_experts = (
-        global_num_experts if global_num_experts > 0 else local_num_experts
+    return select_marlin_block_size_m(
+        num_tokens,
+        topk,
+        global_num_experts if global_num_experts > 0 else local_num_experts,
     )
-    for block_size_m in (8, 16, 32, 48, 64):
-        if num_tokens * topk / effective_num_experts / block_size_m < 0.9:
-            break
-    return block_size_m
 
 
 def _should_skip_inactive_ep(
@@ -324,6 +323,7 @@ def fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    tile_num_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -359,6 +359,8 @@ def fused_marlin_moe(
     - apply_router_weight_on_input (bool): Weight each expert's input by its
         router weight instead of its output, for any top-k. Not supported with
         a w1 bias.
+    - tile_num_experts (Optional[int]): Global expert count for block_size_m
+        selection when the dispatcher localized topk_ids without an expert_map.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -433,19 +435,15 @@ def fused_marlin_moe(
 
     is_cuda_device = _is_cuda and hidden_states.is_cuda
     is_sm90 = is_cuda_device and get_platform().is_sm90
-    use_global_experts_for_tile = is_sm90 and is_mxfp4_marlin and expert_map is not None
-
-    # M block size selection logic: use global_num_experts under SM90 MXFP4 EP
-    # so tile sizing reflects true tokens per expert rather than over-counting by EP.
-    block_size_m = _select_marlin_block_size_m(
-        M,
-        topk,
-        E,
-        global_num_experts if use_global_experts_for_tile else -1,
-    )
 
     if global_num_experts == -1:
         global_num_experts = E
+
+    # Under EP, hidden_states keeps all M tokens and non-local routes are -1,
+    # so tile sizing uses the global expert count.
+    if tile_num_experts is None:
+        tile_num_experts = global_num_experts if expert_map is not None else E
+    block_size_m = select_marlin_block_size_m(M, topk, tile_num_experts)
 
     has_act_order = g_idx1 is not None or g_idx2 is not None
     skip_inactive_ep = _should_skip_inactive_ep(

@@ -1281,3 +1281,28 @@ def route_dropped_experts_to_local(
     """Map -1 ids (EP-dropped, padded) to expert 0 at weight 0 for sgl-kernel-xpu."""
     dropped = topk_ids < 0
     return topk_weights.masked_fill(dropped, 0), topk_ids.masked_fill(dropped, 0)
+
+
+def select_marlin_block_size_m(
+    num_tokens: int,
+    topk: int,
+    num_experts: int,
+) -> int:
+    """Select Marlin MoE M-dimension block size from expected tokens per expert.
+
+    Under expert parallelism where ``hidden_states`` contains all ``num_tokens``
+    and non-local routes are masked (``-1``), pass the global expert count
+    rather than the local shard count so the heuristic reflects active tokens
+    per local expert.
+    """
+    if num_experts <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}")
+    return select_marlin_block_size_m_for_pairs(num_tokens * topk / num_experts)
+
+
+def select_marlin_block_size_m_for_pairs(pairs_per_expert: float) -> int:
+    """Select Marlin MoE M-dimension block size from precomputed pairs per expert."""
+    for block_size_m in (8, 16, 32, 48, 64):
+        if pairs_per_expert / block_size_m < 0.9:
+            break
+    return block_size_m

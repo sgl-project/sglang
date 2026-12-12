@@ -12,7 +12,7 @@ import torch
 
 from sglang.srt.layers.moe.moe_runner.base import DispatchMoeRunnerCore, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import MoeRunnerBackend, select_marlin_block_size_m
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -86,14 +86,16 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
         topk = topk_ids.shape[1]
         num_bits = quant_info.weight_bits
 
-        for block_size_m in [8, 16, 32, 48, 64]:
-            if M * topk / E / block_size_m < 0.9:
-                break
-
         # Under EP the dispatcher already localized topk_ids (-1 = non-local); align
         # over the global expert count like fused_marlin_moe, not the local E.
         align_num_experts = (
-            quant_info.global_num_experts if quant_info.expert_map is not None else E
+            quant_info.global_num_experts
+            if quant_info.expert_map is not None and quant_info.global_num_experts > 0
+            else E
+        )
+        # Ids can be localized without an expert_map, so tile by the global count.
+        block_size_m = select_marlin_block_size_m(
+            M, topk, runner_config.num_experts or align_num_experts
         )
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
