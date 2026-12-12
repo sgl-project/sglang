@@ -8,7 +8,11 @@ on DSA shapes:
   output:  [1, bs, H, D_V]  bf16
 """
 
+import functools
+
 import torch
+import triton
+from packaging.version import Version
 
 from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _FP8_MAX,
@@ -31,9 +35,34 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_split_k_kernel,
     _validate_input_dtypes,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _fp8_lengths_split_pipe_stages() -> int:
+    """PIPE_STAGES for an FP8 split-K launch with ``lengths`` (DCP decode).
+
+    Workaround for a compiler bug; the kernel itself is correct. On gfx950,
+    Triton 3.9.0 compiles this launch with three stages (the default) into
+    code that returns wrong results, different on every run: two chained MFMA
+    instructions of different kinds end up too close together, without the
+    wait the hardware needs between them. Two stages only change the order in
+    which the compiler emits the loop; in that order the two are far enough
+    apart. That is checked in the generated assembly, not guaranteed.
+
+    The real fix is in the compiler (llvm/llvm-project#218363), which Triton
+    3.9.0 does not include. Two stages are used only on Triton 3.9.x, where
+    they were checked. Other versions keep three stages: on 3.8.0 two stages
+    hit the same bug, and later versions are expected to have the fix
+    (test_dcp_owned_asm_gfx95.py covers this launch).
+    """
+    if not is_gfx95_supported():
+        return 3
+    triton_version = Version(Version(triton.__version__).base_version)
+    return 2 if Version("3.9") <= triton_version < Version("3.10") else 3
 
 
 def _gfx950_sparse_mla_decode_tile_config(
@@ -278,6 +307,11 @@ def triton_sparse_mla_decode_splitk(
             KV_SPLITS=kv_splits,
             BLOCK_H=BLOCK_H,
             BLOCK_K=BLOCK_K,
+            PIPE_STAGES=(
+                _fp8_lengths_split_pipe_stages()
+                if lengths is not None and use_fp8_dot
+                else 3
+            ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
             KV_SCALED=kv_scaled,

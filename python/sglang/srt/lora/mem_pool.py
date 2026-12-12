@@ -24,7 +24,7 @@ from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     ATTN_TP_LORA_MODULE_NAMES,
@@ -35,7 +35,6 @@ from sglang.srt.lora.utils import (
     copy_weight_into_buffer,
     get_hidden_dim,
     get_lm_head_lora_b_shard_size,
-    get_normalized_target_modules,
     get_stacked_multiply,
     get_target_module_name,
 )
@@ -431,22 +430,6 @@ class LoRAMemoryPool:
             f"Expected dict or 3D torch.Tensor, got {type(weights).__name__}."
         )
 
-    def _get_standard_shape(
-        self,
-        module_name: str,
-        base_model: torch.nn.Module,
-        max_lora_dim: int,
-        layer_idx: int,
-    ) -> Tuple[int]:
-        """Get 3D shape for standard (non-MoE) modules."""
-        input_dim, _ = get_hidden_dim(
-            module_name, self.base_hf_config, base_model, layer_idx
-        )
-        c = get_stacked_multiply(module_name, base_model)
-        if self.tp_size > 1 and module_name in ROW_PARALLELISM_LINEAR_LORA_NAMES:
-            input_dim = divide(input_dim, self.tp_size)
-        return (self.max_loras_per_batch, max_lora_dim * c, input_dim)
-
     def get_lora_A_shape(
         self,
         module_name: str,
@@ -701,21 +684,16 @@ class LoRAMemoryPool:
 
         def init_embedding_buffer(
             buffer: Dict[str, torch.Tensor],
-            target_modules: Set[str],
-            get_lora_shape_fn: Callable[[int], Tuple[int]],
+            module_name: str,
+            get_lora_shape_fn: Callable[[str, torch.nn.Module, int, int], Tuple[int]],
         ):
-            target_modules = target_modules & set(EMBEDDING_NAMES)
-            for module_name in target_modules:
-                buffer[module_name] = torch.zeros(
-                    get_lora_shape_fn(
-                        module_name,
-                        base_model,
-                        self.max_lora_rank,
-                        0,
-                    ),
-                    dtype=self.dtype,
-                    device=device,
-                )
+            if module_name not in self.target_modules:
+                return
+            buffer[module_name] = torch.zeros(
+                get_lora_shape_fn(module_name, base_model, self.max_lora_rank, 0),
+                dtype=self.dtype,
+                device=device,
+            )
 
         if self.lora_added_tokens_size > 0 and self.has_embed_tokens_lora:
             self.new_embeddings_buffer["input_embeddings"] = torch.zeros(
@@ -731,26 +709,26 @@ class LoRAMemoryPool:
         if self.has_embed_tokens_lora:
             init_embedding_buffer(
                 self.embedding_A_buffer,
-                self.target_modules,
+                "embed_tokens",
                 self.get_embedding_lora_A_shape,
             )
 
             init_embedding_buffer(
                 self.embedding_B_buffer,
-                self.target_modules,
+                "embed_tokens",
                 self.get_embedding_lora_B_shape,
             )
 
         if self.has_lm_head_lora:
             init_embedding_buffer(
                 self.lm_head_A_buffer,
-                self.target_modules,
+                "lm_head",
                 self.get_embedding_lora_A_shape,
             )
 
             init_embedding_buffer(
                 self.lm_head_B_buffer,
-                self.target_modules,
+                "lm_head",
                 self.get_embedding_lora_B_shape,
             )
 
@@ -885,6 +863,9 @@ class LoRAMemoryPool:
             for tensor in buffers:
                 if tensor is not None:
                     tensor[buffer_id].zero_()
+        self._clear_embedding_slot(buffer_id)
+
+    def _clear_embedding_slot(self, buffer_id: int) -> None:
         for buffers in (
             self.embedding_A_buffer,
             self.embedding_B_buffer,
@@ -976,6 +957,9 @@ class LoRAMemoryPool:
             # The kernels contract over the full max_lora_rank, so rank tails left
             # by an evicted higher-rank adapter must not survive into this slot.
             self._clear_buffer_slot_for_base(buffer_id)
+        else:
+            # Skipped embedding and lm_head weights leave no copy to clear their slot.
+            self._clear_embedding_slot(buffer_id)
 
         for layer_id in range(self.num_layer):
             layer = lora_adapter.layers[layer_id]
@@ -1004,6 +988,8 @@ class LoRAMemoryPool:
             }
 
             for name, weights in layer_weights.items():
+                if name in skipped_weight_names:
+                    continue
                 target_module = get_target_module_name(name, self.target_modules)
 
                 # Check if this is an MoE weight (has expert index in name)
@@ -1446,6 +1432,8 @@ class LoRAMemoryPool:
 
             # load vocab_emb and lm_head
             for name, weights in lora_adapter.embedding_layers.items():
+                if name in skipped_weight_names:
+                    continue
                 target_module = get_target_module_name(name, self.target_modules)
                 if (
                     target_module == "embed_tokens"
@@ -1491,7 +1479,6 @@ class LoRAMemoryPool:
                     and ("lora_embedding_A" in name or "lora_A" in name)
                 ):
                     buffer_view = self.lm_head_A_buffer[target_module][
-                        # buffer_id, :, :lora_rank
                         buffer_id,
                         :lora_rank,
                         :,
@@ -1551,22 +1538,6 @@ class LoRAMemoryPool:
                         f"Failed to load lm_head LoRA weight: {name}, this is only expected to happen on non-last PP stages."
                     )
                     continue
-        else:
-            # Zero out embedding/lm_head buffers for adapters without embedding LoRA
-            # to avoid using garbage values from uninitialized memory
-            for k in self.embedding_A_buffer.keys():
-                self.embedding_A_buffer[k][buffer_id].zero_()
-            for k in self.embedding_B_buffer.keys():
-                self.embedding_B_buffer[k][buffer_id].zero_()
-            for k in self.lm_head_A_buffer.keys():
-                self.lm_head_A_buffer[k][buffer_id].zero_()
-            for k in self.lm_head_B_buffer.keys():
-                self.lm_head_B_buffer[k][buffer_id].zero_()
-            if (
-                self.lora_added_tokens_size > 0
-                and "input_embeddings" in self.new_embeddings_buffer
-            ):
-                self.new_embeddings_buffer["input_embeddings"][buffer_id].zero_()
 
     def get_embedding_tensor(
         self, target_module: str, lora_type: LoRAType
@@ -1608,9 +1579,6 @@ class LoRAMemoryPool:
     ) -> torch.Tensor:
         """
         Get LoRA tensor buffer (automatically handles both 3D and 4D tensors).
-
-        if lora_type == LoRAType.LORA_A:
-            return self.A_buffer[target_module][layer_id]
 
         Args:
             target_module: Target module name (e.g., 'gate_up_proj' or 'gate_up_proj_moe' for MoE)
