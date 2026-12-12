@@ -24357,6 +24357,9 @@ impl ::serde::Serialize for GetModelInfoResponse {
                 &self.architectures,
             )?;
         }
+        if let Some(v) = &self.media_settings {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "media_settings", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24384,6 +24387,7 @@ impl<'de> ::serde::Deserialize<'de> for GetModelInfoResponse {
                 let mut f_tool_call_parser = None;
                 let mut f_model_type = None;
                 let mut f_architectures = None;
+                let mut f_media_settings = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "model_path" => {
@@ -24474,6 +24478,12 @@ impl<'de> ::serde::Deserialize<'de> for GetModelInfoResponse {
                                     .unwrap_or_default(),
                             );
                         }
+                        "media_settings" => {
+                            if f_media_settings.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("media_settings"));
+                            }
+                            f_media_settings = Some(map.next_value::<Option<MediaSettings>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24491,6 +24501,221 @@ impl<'de> ::serde::Deserialize<'de> for GetModelInfoResponse {
                     tool_call_parser: f_tool_call_parser.flatten(),
                     model_type: f_model_type.flatten(),
                     architectures: f_architectures.unwrap_or_default(),
+                    media_settings: f_media_settings.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for MediaSettings {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.image {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "image", v)?;
+        }
+        if let Some(v) = &self.video {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "video", v)?;
+        }
+        if let Some(v) = &self.audio {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "audio", v)?;
+        }
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MediaSettings {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = MediaSettings;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct MediaSettings")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_image = None;
+                let mut f_video = None;
+                let mut f_audio = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "image" => {
+                            if f_image.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("image"));
+                            }
+                            f_image = Some(map.next_value::<Option<ModalitySettings>>()?);
+                        }
+                        "video" => {
+                            if f_video.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("video"));
+                            }
+                            f_video = Some(map.next_value::<Option<ModalitySettings>>()?);
+                        }
+                        "audio" => {
+                            if f_audio.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("audio"));
+                            }
+                            f_audio = Some(map.next_value::<Option<ModalitySettings>>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MediaSettings {
+                    image: f_image.flatten(),
+                    video: f_video.flatten(),
+                    audio: f_audio.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for ModalitySettings {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.config_patches {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "config_patches",
+                &::serde_json::from_str::<::serde_json::Value>(v)
+                    .unwrap_or(::serde_json::Value::Null),
+            )?;
+        }
+        if !self.stages.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "stages", &self.stages)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "inexact", &self.inexact)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for ModalitySettings {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = ModalitySettings;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct ModalitySettings")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_config_patches = None;
+                let mut f_stages = None;
+                let mut f_inexact = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "config_patches" => {
+                            if f_config_patches.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("config_patches"));
+                            }
+                            f_config_patches = Some(
+                                map.next_value::<Option<::serde_json::Value>>()?
+                                    .map(|v| v.to_string()),
+                            );
+                        }
+                        "stages" => {
+                            if f_stages.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("stages"));
+                            }
+                            f_stages = Some(
+                                map.next_value::<Option<Vec<MediaStage>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        "inexact" => {
+                            if f_inexact.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("inexact"));
+                            }
+                            f_inexact = Some(map.next_value::<bool>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ModalitySettings {
+                    config_patches: f_config_patches.flatten(),
+                    stages: f_stages.unwrap_or_default(),
+                    inexact: f_inexact.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for MediaStage {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "kind", &self.kind)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "rule", &self.rule)?;
+        if let Some(v) = &self.params {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "params",
+                &::serde_json::from_str::<::serde_json::Value>(v)
+                    .unwrap_or(::serde_json::Value::Null),
+            )?;
+        }
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MediaStage {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = MediaStage;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct MediaStage")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_kind = None;
+                let mut f_rule = None;
+                let mut f_params = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "kind" => {
+                            if f_kind.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("kind"));
+                            }
+                            f_kind = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "rule" => {
+                            if f_rule.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("rule"));
+                            }
+                            f_rule = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "params" => {
+                            if f_params.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("params"));
+                            }
+                            f_params = Some(
+                                map.next_value::<Option<::serde_json::Value>>()?
+                                    .map(|v| v.to_string()),
+                            );
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MediaStage {
+                    kind: f_kind.unwrap_or_default(),
+                    rule: f_rule.unwrap_or_default(),
+                    params: f_params.flatten(),
                 })
             }
         }

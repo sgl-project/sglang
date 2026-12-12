@@ -75,6 +75,7 @@ def _build_server_args(
     port_offset: int = 0,
     vlm_warmup_image_base64: Optional[str] = None,
     vlm_warmup_prompt: Optional[str] = None,
+    media_settings: Optional[str] = None,
 ) -> ServerArgs:
     """The typed launch configuration for the scheduler's embedded Rust server:
     the ``server_args`` fields it reads, the already-resolved
@@ -203,6 +204,7 @@ def _build_server_args(
             is_multimodal=mc.is_multimodal,
             model_type=getattr(mc.hf_config, "model_type", None),
             architectures=mc.hf_config.architectures,
+            media_settings=media_settings,
             # Resolved default sampling params (generation_config.json when
             # `--sampling-defaults model`, {} otherwise). The rust server
             # consumes these for omitted temperature/top_p in chat

@@ -28,6 +28,9 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
+# The model types older than Qwen3-VL; the others have HF's Qwen3VLVideoProcessor.
+PRE_QWEN3_VL_MODEL_TYPES = frozenset(("qwen2_vl", "qwen2_5_vl", "qwen3_omni_moe"))
+
 _ITEM_VIDEO_LAYOUT_KEYS = frozenset(
     {
         "video_metadata",
@@ -120,12 +123,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     # token IDs go to mm_token_expansion_params instead of MultimodalSpecialTokens.
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         self.model_type = hf_config.model_type
-        # Qwen3-VL and later: the models with HF's Qwen3VLVideoProcessor.
-        self._qwen3_vl_family = self.model_type not in {
-            "qwen2_vl",
-            "qwen2_5_vl",
-            "qwen3_omni_moe",
-        }
+        self._qwen3_vl_family = self.model_type not in PRE_QWEN3_VL_MODEL_TYPES
         if self.model_type == "qwen3_omni_moe":
             hf_config = hf_config.thinker_config
 

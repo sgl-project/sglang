@@ -3872,7 +3872,7 @@ pub struct HealthCheckResponse {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetModelInfoRequest {}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetModelInfoResponse {
     #[prost(string, tag = "1")]
     pub model_path: ::prost::alloc::string::String,
@@ -3900,6 +3900,54 @@ pub struct GetModelInfoResponse {
     pub model_type: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "11")]
     pub architectures: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Unset when this server processes no media.
+    #[prost(message, optional, tag = "12")]
+    pub media_settings: ::core::option::Option<MediaSettings>,
+}
+/// What the engine runs for each modality beyond the checkpoint's processor
+/// files. A router applies it so that it counts media tokens as the engine does.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MediaSettings {
+    #[prost(message, optional, tag = "1")]
+    pub image: ::core::option::Option<ModalitySettings>,
+    #[prost(message, optional, tag = "2")]
+    pub video: ::core::option::Option<ModalitySettings>,
+    #[prost(message, optional, tag = "3")]
+    pub audio: ::core::option::Option<ModalitySettings>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ModalitySettings {
+    /// A JSON object of checkpoint file name to a JSON merge patch (RFC 7396) on
+    /// that file. JSON carries the object itself; the protobuf field holds it as
+    /// JSON text.
+    #[prost(string, optional, tag = "1")]
+    pub config_patches: ::core::option::Option<::prost::alloc::string::String>,
+    /// The stages that the engine runs and the checkpoint's processor does not,
+    /// in media order.
+    #[prost(message, repeated, tag = "2")]
+    pub stages: ::prost::alloc::vec::Vec<MediaStage>,
+    /// True when the token count depends on something these settings do not
+    /// state.
+    #[prost(bool, tag = "3")]
+    pub inexact: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MediaStage {
+    /// One of:
+    ///
+    /// * decode: bytes to frames or samples.
+    /// * select: the frames or items that the engine keeps.
+    /// * fit: the size of each image or frame before the processor.
+    /// * process: the processor.
+    /// * reduce: the tokens that the engine drops after the processor.
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    /// The behavior that the stage runs, such as `up_to`.
+    #[prost(string, tag = "2")]
+    pub rule: ::prost::alloc::string::String,
+    /// A JSON object of the rule's params.
+    #[prost(string, optional, tag = "3")]
+    pub params: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetServerInfoRequest {}
