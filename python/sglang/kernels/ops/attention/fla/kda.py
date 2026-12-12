@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_intel,
     is_nvidia,
 )
+from sglang.srt.environ import envs
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -1217,7 +1218,20 @@ def chunk_kda(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    if use_qk_l2norm_in_kernel:
+    packed_qkv = False
+    if envs.SGLANG_KDA_FUSED_QKV_PACK.get() and use_qk_l2norm_in_kernel:
+        from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
+            kda_qkv_pack,
+            supports_kda_qkv_pack,
+        )
+
+        if supports_kda_qkv_pack(q, k, v):
+            # Read the conv output's strided Q/K/V directly. Preserve the
+            # l2norm reduction/division, but omit temporary Q/K copies.
+            q, k, v = kda_qkv_pack(q, k, v)
+            packed_qkv = True
+
+    if use_qk_l2norm_in_kernel and not packed_qkv:
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
 
