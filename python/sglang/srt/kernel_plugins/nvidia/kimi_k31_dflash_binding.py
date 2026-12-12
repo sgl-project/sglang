@@ -85,6 +85,7 @@ class DFlashRuntime(Protocol):
 
     bindings: ClassVar[frozenset[str]]
     guards: ClassVar[Mapping[str, Any]]
+    draft_graph_tail_hook: Optional[Callable[..., None]]
 
     def __init__(self, binding: DFlashBinding, built: Any) -> None:
         """End of the worker's ``__init__``, before the KV pools are sized."""
