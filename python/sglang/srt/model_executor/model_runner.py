@@ -2081,9 +2081,17 @@ class ModelRunner:
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
             kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
+        # Multimodal batches carry pad values in input_ids; models that opt in
+        # apply their overrides after the multimodal embedding step instead.
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None
+            and not (
+                forward_batch.contains_mm_inputs()
+                and getattr(
+                    self.model, "applies_embed_overrides_in_mm_embedding", False
+                )
+            )
         ):
             # Token embedding overrides: get base embeddings, scatter replacements
             if "input_embeds" not in kwargs:
