@@ -587,7 +587,7 @@ export const config = {
       // ~16.5GB of weights, fp8 KV auto-enabled by the checkpoint.
       match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-bf16-head", nodes: "single" },
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -608,7 +608,7 @@ export const config = {
       // ~16.5GB of weights, fp8 KV auto-enabled by the checkpoint.
       match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-fp4-head", nodes: "single" },
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -630,7 +630,7 @@ export const config = {
       // 94.01-95.00% on the full 1319-question GSM8K.
       match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-nvidia", nodes: "single" },
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -648,7 +648,7 @@ export const config = {
       // FP8 blockwise, ~28.5GB of weights — comfortable on 96GB.
       match: { hw: "rtxpro6000", variant: "default", quant: "fp8", nodes: "single" },
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -666,7 +666,7 @@ export const config = {
       // BF16, the reference checkpoint.
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", nodes: "single" },
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
