@@ -603,9 +603,6 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
-    "pd_role_switch_config",
-    "pd_role_switch_local",
-    "pd_role_switch_controller_config",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
     "lm_head_vp_size",
@@ -650,5 +647,8 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "pd_role_switch_local",
+    "pd_role_switch_controller_config",
+    "pd_role_switch_config",
 )
 # fmt: on

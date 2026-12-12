@@ -1,9 +1,9 @@
 """Process-entry installation for the in-tree local role switch.
 
-``install()`` runs next to ``load_plugins()`` in every process entry. It
-registers the default layout's argument-resolution provider and startup gate,
-but imports none of the runtime modules and patches nothing until a process
-resolves ``--pd-role-switch-local``.
+``install()`` registers the default layout's argument-resolution provider and
+startup gate. It imports none of the runtime modules. With
+``--pd-role-switch-local`` off, the only process-visible change is an
+argument-resolution wrapper that calls the built-in step unchanged.
 """
 
 from __future__ import annotations

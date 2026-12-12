@@ -130,30 +130,41 @@ class TestRunHook(_IsolatedRegistry):
             handle_pd_disaggregation,
         )
 
-        @register_resolution_hook(
-            "handle_pd_disaggregation",
-            provider="any-provider",
-            capabilities={
-                "local_role_switch": lambda args: True,
-                "fixed_ep_role_switch": lambda args: True,
-                "speculative_role_switch": lambda args: True,
-            },
-        )
-        def wrapper(args, previous):
-            previous(args)
+        def declare(provider):
+            @register_resolution_hook(
+                "handle_pd_disaggregation",
+                provider=provider,
+                capabilities={
+                    "local_role_switch": lambda args: True,
+                    "fixed_ep_role_switch": lambda args: True,
+                    "speculative_role_switch": lambda args: True,
+                },
+            )
+            def wrapper(args, previous):
+                previous(args)
 
-        # Provider identity is not pinned: a provider that explicitly declares
-        # the capability takes responsibility for the guarded feature.
-        for extra in ({"ep_size": 4}, {"speculative_algorithm": "EAGLE"}):
-            with self.subTest(extra=extra):
-                args = ServerArgs(
-                    model_path="dummy",
-                    disaggregation_mode="prefill",
-                    disaggregation_decode_first_token_stream="first_decode",
-                    enable_pd_role_switch=True,
-                    **extra,
-                )
-                handle_pd_disaggregation(args)
+            return wrapper
+
+        # Core validation pins the provider identity, so only the in-tree
+        # role-switch provider takes responsibility for the guarded feature.
+        for provider, waived in (("sglang-role-switch", True), ("any-provider", False)):
+            with self.subTest(provider=provider):
+                wrapper = declare(provider)
+                for extra in ({"ep_size": 4}, {"speculative_algorithm": "EAGLE"}):
+                    with self.subTest(extra=extra):
+                        args = ServerArgs(
+                            model_path="dummy",
+                            disaggregation_mode="prefill",
+                            disaggregation_decode_first_token_stream="first_decode",
+                            enable_pd_role_switch=True,
+                            **extra,
+                        )
+                        if waived:
+                            handle_pd_disaggregation(args)
+                        else:
+                            with self.assertRaises(ValueError):
+                                handle_pd_disaggregation(args)
+                _unregister("handle_pd_disaggregation", wrapper)
 
     def test_provider_filter_releases_metadata(self):
         names = ("handle_pd_disaggregation", "handle_cuda_graph_config")
@@ -187,18 +198,23 @@ class TestRunHook(_IsolatedRegistry):
             handle_pd_disaggregation,
         )
 
-        @register_resolution_hook("handle_pd_disaggregation", provider="unrelated")
+        @register_resolution_hook(
+            "handle_pd_disaggregation",
+            provider="unrelated",
+            capabilities={"local_role_switch": lambda args: True},
+        )
         def wrapper(args, previous):
             previous(args)
 
         args = ServerArgs(model_path="dummy", pd_role_switch_local=True)
+        # Another provider cannot claim the gate: the identity is pinned.
         with self.assertRaisesRegex(ValueError, "require a resolution provider"):
             handle_pd_disaggregation(args)
         _unregister("handle_pd_disaggregation", wrapper)
 
         @register_resolution_hook(
             "handle_pd_disaggregation",
-            provider="any-provider",
+            provider="sglang-role-switch",
             capabilities={"local_role_switch": lambda args: True},
         )
         def declaring(args, previous):

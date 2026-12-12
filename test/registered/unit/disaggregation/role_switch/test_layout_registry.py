@@ -87,14 +87,14 @@ def isolated_registry(monkeypatch):
     saved = registered_layouts()
     saved_default = default_layout()
     reset_layouts_for_testing()
-    monkeypatch.setattr(extension, "_configured", None)
+    extension.reset_for_testing()
     try:
         yield
     finally:
         reset_layouts_for_testing()
         for provider in saved.values():
             register_layout(provider, default=provider is saved_default)
-        monkeypatch.setattr(extension, "_configured", None)
+        extension.reset_for_testing()
 
 
 def test_a_fake_layout_drives_profile_and_extension_seams(monkeypatch):
@@ -117,7 +117,61 @@ def test_disabled_layout_keeps_the_no_op_extension(monkeypatch):
         provider = register_layout(FakeLayout(enabled=False), default=True)
         assert not isinstance(extension.active(), FakeExtension)
         monkeypatch.setattr(provider, "_enabled", True)
+        extension.reset_for_testing()
         assert isinstance(extension.active(), FakeExtension)
+
+
+class _PublishedContext:
+    def is_config_namespace_published(self, name):
+        assert name == "disagg"
+        return True
+
+
+class _UnpublishedContext(_PublishedContext):
+    def is_config_namespace_published(self, name):
+        return False
+
+
+def _counting_layout(calls, enabled):
+    def factory():
+        layout = FakeLayout(enabled=enabled)
+        original = layout.enabled
+        layout.enabled = lambda: calls.append(True) or original()
+        return layout
+
+    return factory
+
+
+def test_active_resolves_once_after_the_context_is_published(monkeypatch):
+    calls = []
+    extension.reset_for_testing()
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_context", lambda: _PublishedContext()
+    )
+    monkeypatch.setattr(
+        "sglang.srt.disaggregation.role_switch.layout.default_layout",
+        _counting_layout(calls, enabled=False),
+    )
+    assert not isinstance(extension.active(), FakeExtension)
+    assert not isinstance(extension.active(), FakeExtension)
+    assert calls == [True]
+    extension.reset_for_testing()
+
+
+def test_active_re_resolves_before_the_context_is_published(monkeypatch):
+    calls = []
+    extension.reset_for_testing()
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_context", lambda: _UnpublishedContext()
+    )
+    monkeypatch.setattr(
+        "sglang.srt.disaggregation.role_switch.layout.default_layout",
+        _counting_layout(calls, enabled=False),
+    )
+    extension.active()
+    extension.active()
+    assert calls == [True, True]
+    extension.reset_for_testing()
 
 
 def test_register_is_idempotent_unless_replacing(monkeypatch):
