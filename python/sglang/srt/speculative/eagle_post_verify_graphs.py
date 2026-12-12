@@ -147,6 +147,8 @@ class EaglePostVerifyGraphs:
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
             or info.facts.edits_logits
+            # The replayed result does not carry a sampling mask.
+            or info.sampling_mask_batch_indices is not None
             # the replayed sampling info carries no seeds and no min-p
             or info.facts.seeded
             or info.facts.need_min_p

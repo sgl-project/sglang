@@ -516,8 +516,8 @@ def sample_uno_tree_target_tokens(
     batch_size: int,
     verify_width: int,
     max_top_k: int,
-) -> torch.Tensor:
-    """Sample one target token per verify node from compact top-k support."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return sampled tokens and the exact compact policy used for the draw."""
     support_ids, support_probs = _build_sparse_target_support(
         next_token_logits=next_token_logits,
         sampling_info=sampling_info,
@@ -525,7 +525,7 @@ def sample_uno_tree_target_tokens(
         forward_width=verify_width,
         max_top_k=max_top_k,
     )
-    return _sample_from_support(support_ids, support_probs)
+    return _sample_from_support(support_ids, support_probs), support_ids, support_probs
 
 
 def pack_uno_tree_result(
