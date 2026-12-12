@@ -14,12 +14,6 @@ from sglang.kernels.ops.diffusion import (
     cosmos3_lidar_qknorm_rope_pad,
 )
 from sglang.kernels.ops.diffusion.common import fast_launch
-from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.decoder import (
-    LidarTransformerDecoder,
-)
-from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.encoder import (
-    LidarTransformerEncoder,
-)
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.layers import (
     LidarAxialRoPE,
     LidarCoordPyramid,
@@ -429,15 +423,22 @@ def test_rope_cos_sin_and_coord_pyramid_caches(monkeypatch):
         )
 
 
-@pytest.mark.parametrize(
-    "module_cls",
-    [LidarTransformerEncoder, LidarTransformerDecoder],
-    ids=["encoder", "decoder"],
-)
-def test_offload_and_memory_release_drop_lidar_caches(module_cls):
+@pytest.mark.parametrize("kind", ["encoder", "decoder"])
+def test_offload_and_memory_release_drop_lidar_caches(kind):
     """Offload and sleep must drop LiDAR RoPE tables and coord pyramids from the GPU."""
+    pytest.importorskip("diffusers")
     from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
         _release_device_state,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.decoder import (
+        LidarTransformerDecoder,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.encoder import (
+        LidarTransformerEncoder,
+    )
+
+    module_cls = (
+        LidarTransformerEncoder if kind == "encoder" else LidarTransformerDecoder
     )
 
     network = {
