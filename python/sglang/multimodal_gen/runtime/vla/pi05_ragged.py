@@ -80,13 +80,14 @@ class VLARaggedPrefixCache:
         lengths = masks.sum(dim=1)
         if int(lengths.max()) + self.action_len > self.stride:
             raise ValueError("Ragged prefix does not fit the configured stride")
-        rows, _ = masks.nonzero(as_tuple=True)
-        ranks = (masks.cumsum(dim=1) - 1)[masks]
+        # Reuse the indices across layers so each K/V gather avoids a CUDA nonzero.
+        rows, cols = masks.nonzero(as_tuple=True)
+        ranks = (masks.cumsum(dim=1) - 1)[rows, cols]
         destination = rows * self.stride + ranks
         for layer, (key, value, _) in enumerate(prefix.past_key_values):
             # [batch, kv_heads, seq, dim] -> valid rows as [tokens, kv_heads, dim]
-            self.keys[layer].index_copy_(0, destination, key.transpose(1, 2)[masks])
-            self.values[layer].index_copy_(0, destination, value.transpose(1, 2)[masks])
+            self.keys[layer].index_copy_(0, destination, key[rows, :, cols])
+            self.values[layer].index_copy_(0, destination, value[rows, :, cols])
         self.prefix_lens.copy_(lengths)
         self.seqused_k.copy_(lengths + self.action_len)
         offsets = torch.arange(self.action_len, device=masks.device)
