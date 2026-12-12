@@ -211,10 +211,10 @@ class HiSparseSpecSwapManager:
         self.scratch_capacity = 0
         self._scratch_reqs: set[int] = set()
 
-        layer_num = coordinator.mem_pool_device.layer_num
+        table_layer_num = coordinator._table_layer_num
         max_num_req_slots = coordinator.req_to_token_pool.req_to_token.shape[0]
         self.req_to_scratch = torch.empty(
-            (layer_num, max_num_req_slots, 0),
+            (table_layer_num, max_num_req_slots, 0),
             dtype=torch.int32,
             device=coordinator.device,
         )
@@ -252,13 +252,13 @@ class HiSparseSpecSwapManager:
         )
         hash_size = 1 << max(1, (2 * coordinator.device_buffer_size - 1).bit_length())
         self._cache_index = torch.full(
-            (layer_num, max_num_req_slots, 2, hash_size),
+            (table_layer_num, max_num_req_slots, 2, hash_size),
             -1,
             dtype=torch.int64,
             device=coordinator.device,
         )
         self._cache_policy = torch.zeros(
-            (layer_num, max_num_req_slots + 1, coordinator.device_buffer_size),
+            (table_layer_num, max_num_req_slots + 1, coordinator.device_buffer_size),
             dtype=torch.int32,
             device=coordinator.device,
         )
@@ -274,18 +274,18 @@ class HiSparseSpecSwapManager:
         )
         self._scratch_state[0].zero_()
         self.req_to_scratch = torch.zeros(
-            (layer_num, max_num_req_slots, self.scratch_capacity),
+            (table_layer_num, max_num_req_slots, self.scratch_capacity),
             dtype=torch.int32,
             device=coordinator.device,
         )
         self.states = tuple(
             HiSparseSpecState(
-                cache_index=self._cache_index[layer_id],
-                cache_policy=self._cache_policy[layer_id],
-                scratch_locs=self.req_to_scratch[layer_id],
+                cache_index=self._cache_index[table_slot],
+                cache_policy=self._cache_policy[table_slot],
+                scratch_locs=self.req_to_scratch[table_slot],
                 scratch_state=self._scratch_state,
             )
-            for layer_id in range(layer_num)
+            for table_slot in range(table_layer_num)
         )
 
         tokens = torch.arange(
@@ -562,17 +562,18 @@ class HiSparseSpecSwapManager:
         assert self.top_k_device_locs is not None
         top_k_indices = self.top_k_device_locs[:num_reqs, :num_steps, :num_top_k]
         coordinator = self._coordinator
+        table_slot = coordinator._table_slot_for_layer(layer_id)
         load_cache_to_device_buffer_spec_mla(
             top_k_tokens=top_k_result,
-            device_buffer_tokens=coordinator.req_device_buffer_tokens[layer_id],
+            device_buffer_tokens=coordinator.req_device_buffer_tokens[table_slot],
             host_cache_locs=coordinator.req_to_host_pool,
-            device_buffer_locs=coordinator.req_device_buffer_token_locs[layer_id],
+            device_buffer_locs=coordinator.req_device_buffer_token_locs[table_slot],
             host_cache=coordinator.mem_pool_host.kv_buffer[layer_id],
             device_buffer=coordinator.mem_pool_device.kv_buffer[layer_id],
             top_k_device_locs=top_k_indices,
             req_pool_indices=req_pool_indices,
             seq_lens=compressed_seq_lens,
-            state=self.states[layer_id],
+            state=self.states[table_slot],
             num_real_reqs=coordinator.num_real_reqs,
             **plan,
         )
@@ -740,14 +741,21 @@ class HiSparseCoordinator:
 
         # initialize data structures for swap-in kernel
         layer_num = self.mem_pool_device.layer_num
+        # Resolve the prefetch pattern before allocating the persistent tables:
+        # in plan-then-IO mode only anchor (non-skip) layers own per-layer rows,
+        # so the 6 persistent GPU tables are compacted to the anchor count.
+        self._resolve_prefetch_schedule(
+            shared_index_layers=shared_index_layers,
+            layer_num=layer_num,
+        )
         self.req_device_buffer_tokens = torch.full(
-            (layer_num, max_num_req_slots, self.padded_buffer_size),
+            (self._table_layer_num, max_num_req_slots, self.padded_buffer_size),
             -1,
             dtype=torch.int32,
             device=device,
         )
         self.req_device_buffer_token_locs = torch.full(
-            (layer_num, max_num_req_slots, self.padded_buffer_size),
+            (self._table_layer_num, max_num_req_slots, self.padded_buffer_size),
             -1,
             dtype=torch.int32,
             device=device,
@@ -757,7 +765,7 @@ class HiSparseCoordinator:
         )
         self.lru_slots = (
             self._lru_init.view(1, 1, -1)
-            .repeat(layer_num, max_num_req_slots, 1)
+            .repeat(self._table_layer_num, max_num_req_slots, 1)
             .contiguous()
         )
         self.spec_swap = HiSparseSpecSwapManager(
@@ -796,21 +804,15 @@ class HiSparseCoordinator:
         # staging already backed up all prefill tokens.  Cleared after one step.
         self._skip_first_backup = [False] * max_num_req_slots
 
-        self._init_shared_index_prefetch(
-            shared_index_layers=shared_index_layers,
-            layer_num=layer_num,
-            max_num_req_slots=max_num_req_slots,
-        )
+        self._init_shared_index_prefetch(max_num_req_slots=max_num_req_slots)
 
-    def _init_shared_index_prefetch(
+    def _resolve_prefetch_schedule(
         self,
         shared_index_layers: Optional[List[bool]],
         layer_num: int,
-        max_num_req_slots: int,
     ) -> None:
-        """Set up the plan-then-IO prefetch for shared-index (IndexShare) models:
-        the anchor's kernel records its miss plan and skip layers replay it on
-        `prefetch_stream`, overlapping their IO with the intervening compute."""
+        """Resolve the per-layer shared-index pattern and the compact anchor
+        table layout. Must run before the persistent tables are allocated."""
         if shared_index_layers is not None and len(shared_index_layers) != layer_num:
             # Attention-layer count differs from num_hidden_layers (e.g. Longcat
             # doubles it): pattern would be misindexed, fall back to synchronous.
@@ -832,6 +834,42 @@ class HiSparseCoordinator:
         self._prefetch_groups, self._prefetch_slot = _build_prefetch_groups(
             self._is_shared_index_layer
         )
+
+        # Plan-then-IO anchors are the only layers that ever own a persistent
+        # table row: skip layers replay the anchor's plan and share its slot
+        # table (lockstep layout). MiniMax M3 block swap-in is per physical
+        # layer and keeps the full table.
+        if self.enable_prefetch and not self.is_m3_hisparse:
+            slot_of_layer: List[Optional[int]] = []
+            num_anchor_layers = 0
+            for layer_idx in range(layer_num):
+                if self._is_shared_index_layer[layer_idx]:
+                    slot_of_layer.append(None)
+                else:
+                    slot_of_layer.append(num_anchor_layers)
+                    num_anchor_layers += 1
+            assert num_anchor_layers >= 1, (
+                "HiSparse shared-index prefetch requires at least one anchor layer"
+            )
+            self._table_layer_num = num_anchor_layers
+            self._table_slot_of_layer = slot_of_layer
+        else:
+            self._table_layer_num = layer_num
+            self._table_slot_of_layer = list(range(layer_num))
+
+    def _table_slot_for_layer(self, layer_id: int) -> int:
+        """Physical layer id -> compact persistent-table row (anchor-only)."""
+        slot = self._table_slot_of_layer[layer_id]
+        if slot is None:
+            raise RuntimeError(
+                f"Shared-index skip layer {layer_id} unexpectedly accessed "
+                "anchor-only HiSparse table."
+            )
+        return slot
+
+    def _init_shared_index_prefetch(self, max_num_req_slots: int) -> None:
+        """Set up the plan-then-IO prefetch streams/buffers for shared-index
+        (IndexShare) models once the spec-swap workspace exists."""
         if not self.enable_prefetch:
             return
 
@@ -860,10 +898,11 @@ class HiSparseCoordinator:
         )
         logger.info(
             "HiSparse: shared-index prefetch (plan-then-IO) enabled; %d anchor "
-            "group(s), %d skip layer(s) of %d total.",
+            "group(s), %d skip layer(s) of %d total, %d anchor table row(s).",
             len(self._prefetch_groups),
             sum(self._is_shared_index_layer),
-            layer_num,
+            len(self._is_shared_index_layer),
+            self._table_layer_num,
         )
 
     def set_decode_producer_stream(self, stream) -> None:
@@ -1483,6 +1522,7 @@ class HiSparseCoordinator:
             raise ValueError("HiSparse top-k must be two- or three-dimensional.")
 
         top_k_indices = self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
+        table_slot = self._table_slot_for_layer(layer_id)
         swap_in_fn = (
             load_cache_to_device_buffer_dsv4_mla
             if self.is_dsv4_hisparse
@@ -1491,15 +1531,15 @@ class HiSparseCoordinator:
         skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
         swap_in_fn(
             top_k_tokens=top_k_result,
-            device_buffer_tokens=self.req_device_buffer_tokens[layer_id],
+            device_buffer_tokens=self.req_device_buffer_tokens[table_slot],
             host_cache_locs=self.req_to_host_pool,
-            device_buffer_locs=self.req_device_buffer_token_locs[layer_id],
+            device_buffer_locs=self.req_device_buffer_token_locs[table_slot],
             host_cache=self.mem_pool_host.kv_buffer[layer_id],
             device_buffer=self.mem_pool_device.kv_buffer[layer_id],
             top_k_device_locs=top_k_indices,
             req_pool_indices=req_pool_indices,
             seq_lens=compressed_seq_lens,
-            lru_slots=self.lru_slots[layer_id],
+            lru_slots=self.lru_slots[table_slot],
             item_size_bytes=self.item_size_bytes,
             num_top_k=self.top_k,
             hot_buffer_size=self.device_buffer_size,
