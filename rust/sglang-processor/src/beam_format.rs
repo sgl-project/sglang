@@ -1747,6 +1747,10 @@ impl BeamStopSettlementConfig {
     pub fn holds_calls(&self) -> bool {
         self.tool_grammar || self.grammar_start == Some(BeamGrammarStart::AtAnswer)
     }
+
+    pub fn needs_full_output(&self) -> bool {
+        self.tool_grammar || (!self.no_stop_trim && self.grammar_start.is_some())
+    }
 }
 
 #[cfg(feature = "openai")]
