@@ -604,6 +604,8 @@ class DFlashDraftConfig:
     attention_value_scale: Optional[float] = None
     is_mla: bool = False
     corrector: Optional[dict] = None
+    # A narrow draft's target width; None means the draft's own hidden_size.
+    target_hidden_size: Optional[int] = None
 
     @property
     def is_domino(self) -> bool:
@@ -699,6 +701,11 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
     num_target_layers = _parse_optional_int(
         raw_num_target_layers,
         field_name="DFLASH draft num_target_layers",
+        min_value=1,
+    )
+    target_hidden_size = _parse_optional_int(
+        _cfg_get(draft_hf_config, "target_hidden_size", None),
+        field_name="DFLASH draft target_hidden_size",
         min_value=1,
     )
 
@@ -943,6 +950,7 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         attention_value_scale=attention_value_scale,
         is_mla=is_mla,
         corrector=corrector,
+        target_hidden_size=target_hidden_size,
     )
 
 
