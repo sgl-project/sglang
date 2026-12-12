@@ -14,7 +14,7 @@ from sglang.srt.models import dflash
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +29,7 @@ def single_rank_native():
             # CPU runners have no CUDA rope kernel; keep RoPE on the native path.
             patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
             # The QK-norm reshape reads the CUDA graph config only on CUDA.
-            patch("sglang.srt.models.utils._is_cuda", False),
+            patch("sglang.srt.layers.qk_norm._is_cuda", False),
         ):
             yield
     finally:

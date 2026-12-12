@@ -7,6 +7,8 @@ the fixture only launches the server; the kit owns the `test_*` methods.
 - `StreamingSessionKitMixin`: KV-inheritance + chunked-prefill + abort-recovery
   + concurrent-logprob/stress test methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
+- `SessionShareHistoryKitMixin`: a session that shares its history on every turn
+  (`SessionParams.share_history`) fills the prefix cache for other requests.
 """
 
 import asyncio
@@ -15,6 +17,7 @@ import time
 import requests
 
 from sglang.test.server_fixtures.streaming_session_fixture import (
+    LEAK_FILLER,
     _abort_repro_run_all,
     _concurrent_logprob_run,
     _stress_run_all,
@@ -444,3 +447,78 @@ class AbortLeakReproKitMixin:
             200,
             "Server unhealthy after abort-heavy streaming session cleanup.",
         )
+
+
+class SessionShareHistoryKitMixin:
+    """A session that sets `SessionParams.share_history` on every turn puts its KV
+    into the prefix cache, and a sessionless request with its context reuses it."""
+
+    # The reused prefix must answer as a fresh prefill does: the same tokens, and
+    # logprobs within this gap. Shared KV of output tokens is written by decode,
+    # which differs from a prefill by ~1e-3 on a dense model; run this on a model
+    # whose greedy tokens that cannot flip (a mxfp4 MoE moves them by ~0.2).
+    logprob_atol = 0.25
+
+    def _session_generate(self, input_ids, **payload) -> requests.Response:
+        return requests.post(
+            self.base_url + "/generate",
+            json={
+                "input_ids": input_ids,
+                "sampling_params": {"temperature": 0, "max_new_tokens": 8},
+                "return_logprob": True,
+                **payload,
+            },
+            timeout=120,
+        )
+
+    def _turn_ids(self, turn: int) -> list:
+        text = f"Turn {turn}: {LEAK_FILLER[turn * 300 : turn * 300 + 1500]}"
+        ids = self.tokenizer.encode(text)
+        if turn > 0 and ids[0] == self.tokenizer.bos_token_id:
+            ids = ids[1:]
+        return ids
+
+    def test_shared_history_serves_a_request_with_the_same_context(self):
+        requests.post(self.base_url + "/flush_cache")
+        resp = requests.post(
+            self.base_url + "/open_session",
+            json={"capacity_of_str_len": 100000, "streaming": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        session_id = resp.json()
+        context: list = []
+        rid = None
+        first_turn_len = 0
+        for turn in range(6):
+            turn_ids = self._turn_ids(turn)
+            resp = self._session_generate(
+                turn_ids,
+                session_params={"id": session_id, "rid": rid, "share_history": True},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            result = resp.json()
+            rid = result["meta_info"]["id"]
+            context += turn_ids + result["output_ids"]
+            first_turn_len = first_turn_len or len(context)
+
+        reused = self._session_generate(context).json()
+        scratch = self._session_generate(context, extra_key="from-scratch").json()
+        resp = requests.post(
+            self.base_url + "/close_session", json={"session_id": session_id}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        self.assertEqual(scratch["meta_info"]["cached_tokens"], 0)
+        # Without share_history only the first prompt is in the prefix cache.
+        self.assertGreater(
+            reused["meta_info"]["cached_tokens"], first_turn_len, reused["meta_info"]
+        )
+        self.assertEqual(reused["output_ids"], scratch["output_ids"])
+        gap = max(
+            abs(a[0] - b[0])
+            for a, b in zip(
+                reused["meta_info"]["output_token_logprobs"],
+                scratch["meta_info"]["output_token_logprobs"],
+            )
+        )
+        self.assertLessEqual(gap, self.logprob_atol)

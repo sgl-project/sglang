@@ -2,6 +2,7 @@
 title: Qwen3-Coder-Next
 metatags:
     description: "Deploy Qwen3-Coder-Next code-focused models with SGLang on AMD MI300X - available in 3B to 80B sizes with enhanced code understanding."
+modalities: [text]
 ---
 
 import { Qwen3CoderNextDeployment } from '/src/snippets/autoregressive/qwen3-coder-next-deployment.jsx';

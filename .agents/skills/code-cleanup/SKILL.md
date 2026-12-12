@@ -5,7 +5,7 @@ description: Audit and clean up SGLang production code -- dead or unreachable co
 
 # Code Cleanup
 
-Keeps production code under `python/sglang/`, `sgl-kernel/` and `rust/`, and the docs that
+Keeps production code under `python/sglang/` and `rust/`, and the docs that
 describe it, free of code nothing runs, code that exists twice, and knobs that restate what
 the code can decide. Neighbors:
 
@@ -47,7 +47,7 @@ it matches, the evidence, and the action. "This module could be simpler" is not 
    - Baseline: import every module under the packages in scope and run `pytest
      --collect-only` on the test trees, on the base SHA.
 3. **Verify every candidate at every site.** Read the code, not the grep line. Check the
-   other platforms (ROCm, NPU, XPU, MUSA, CPU), out-of-tree users (the `sgl-kernel` wheel
+   other platforms (ROCm, NPU, XPU, MUSA, CPU), out-of-tree users (the `sglang-kernel` wheel
    API, plugin pins, `from sglang import ...`), open PRs that are about to use it (`gh pr
    list --state all --search <symbol>`), trackers closed by the inactivity bot (stalled, not
    finished), and its age: code merged in the last few weeks is usually waiting to be
@@ -58,9 +58,8 @@ it matches, the evidence, and the action. "This module could be simpler" is not 
    an in-flight migration covers it.
 5. **Implement.**
    - Delete the whole footprint: definition, every reader, docs and cookbook rows, tests,
-     benchmarks, CI and scripts that set it. Grep the bare name, the dotted access and the
-     string across `python/ test/ docs/ scripts/ docker/ .github/ benchmark/ rust/
-     sgl-kernel/ .agents/` until nothing is left.
+     benchmarks, CI and scripts that set it. Use `git grep` from the repository root to
+     check the bare name, the dotted access and the string across all tracked files.
    - No forwarding shims for internal moves, no comments narrating the change, no
      compatibility code for names that were never public.
    - Keep relocation commits apart from semantic ones, and bug fixes apart from both.
@@ -79,7 +78,7 @@ runs produce port collisions (`EADDRINUSE`) that look like failures.
 
 - **Dead code deletion:** whole-repo grep including strings and configs; the import walk and
   `--collect-only` show no new failures; the tests that cover the neighborhood pass. A
-  deleted AOT op needs a clean rebuild of sgl-kernel.
+  deleted AOT op needs a clean rebuild of `sglang-kernel` from `python/sglang/kernels/aot/`.
 - **Refactor that claims no behavior change:** greedy tokens and logprobs compared bitwise,
   base vs branch. A small accuracy eval cannot resolve it: identical code has moved GSM8K by
   0.03 on 200 questions.
@@ -149,7 +148,7 @@ failures it finds, not its size.
   architecture.
 - If main changes a file you deleted while the PR is open: a change that extends a guard
   or a test means the file is alive, restore it; a mechanical sync keeps it deleted.
-- `from sgl_kernel import X` under an XPU branch resolves to `sgl-kernel-xpu`; it is not a
+- `from sgl_kernel import X` under an XPU branch resolves to `sglang-kernel-xpu`; it is not a
   reader of the CUDA AOT op.
 - `DeprecationWarning` raised from library code is hidden by default; a deprecation users
   must see needs `logger.warning`, `UserWarning` or `FutureWarning`.

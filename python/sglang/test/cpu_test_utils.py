@@ -447,7 +447,6 @@ class MXFP4QuantizeUtil:
             return new_data
 
         original_shape = input.shape
-        original_dtype = input.dtype
         input = input.view(-1, cls.block_size)
         # get scales
         input_amax = input.abs().max(dim=-1, keepdim=True).values

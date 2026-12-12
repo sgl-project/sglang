@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import requests
 
+from sglang.srt.utils import is_sail
 from sglang.srt.utils.process import kill_process_tree
 from sglang.test.kits.radix_cache_server_kit import run_radix_attention_test
 from sglang.test.run_eval import run_eval
@@ -737,7 +738,9 @@ class SpecSamplingMaskKit:
                     "support",
                 ],
             },
-            timeout=60,
+            # SAIL JIT uses sailify and mixed-architecture compilation, which takes
+            # longer; extend the request timeout on SAIL.
+            timeout=600 if is_sail() else 60,
         )
         self.assertEqual(response.status_code, 200, response.text)
         outputs = response.json()

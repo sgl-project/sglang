@@ -23,7 +23,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
@@ -115,8 +115,8 @@ def _transfer_queue(decode_reqs):
     queue._clean_hicache_prefetch_resources = MagicMock()
     queue._commit_transfer_to_req = MagicMock()
     queue._record_transfer_failure = MagicMock()
+    queue.request_retirer = leaving_retirer()
     queue.scheduler = SimpleNamespace(
-        request_retirer=leaving_retirer(),
         enable_decode_hicache=False,
         enable_hisparse=False,
         metrics_reporter=SimpleNamespace(enable_metrics=False),
@@ -161,7 +161,7 @@ class TestPopTransferredFollowsConsensusOutcome(_PopTransferredCase):
         self.assertEqual(outcomes, {"s": False, "f": True})
         self.assertEqual(list(queue.queue.items()), [not_yet_agreed])
         queue._commit_transfer_to_req.assert_called_once_with(admitted)
-        queue.scheduler.request_retirer.release.assert_called_once_with(
+        queue.request_retirer.release.assert_called_once_with(
             failed_elsewhere.req, checkpoint=False
         )
         queue._record_transfer_failure.assert_called_once_with(

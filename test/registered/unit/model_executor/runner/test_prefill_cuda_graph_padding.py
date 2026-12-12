@@ -21,7 +21,7 @@ from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestPrefillCudaGraphPadding(CustomTestCase):
@@ -57,6 +57,7 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             seq_lens_cpu=torch.tensor([num_tokens], dtype=torch.int64),
             seq_lens=torch.tensor([num_tokens], dtype=torch.int64),
+            bidir_blocks=None,
         )
 
     def test_rejects_more_than_two_x_token_padding(self):
@@ -152,6 +153,8 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                     return_logprob=False,
                     multimodal_inputs=None,
                     seq_lens_cpu=active.seq_lens_cpu,
+                    reqs=[],
+                    has_bidir_reqs=False,
                 )
                 votes = [
                     _local_prefill_cuda_graph_vote(
@@ -246,7 +249,9 @@ class TestPrefillGraphRankBarrierBreaks(CustomTestCase):
         runner.backend = SimpleNamespace(replay_session=nullcontext)
         runner.model_runner = SimpleNamespace(model=SimpleNamespace())
         forward_batch = SimpleNamespace(
-            lora_ids=None, moe_num_token_non_padded=lambda: None
+            lora_ids=None,
+            moe_num_token_non_padded=lambda: None,
+            moe_dp_real_rows=lambda: None,
         )
         runner.capture_prepare = mock.Mock(return_value=(forward_batch, mock.Mock()))
         seen = []

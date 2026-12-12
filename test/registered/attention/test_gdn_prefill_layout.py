@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkv_split_gdn_prefill,
     qwen3_5_gdn_prefill_projection_views,
 )
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -35,7 +36,8 @@ class TestGdnPrefillLayout(unittest.TestCase):
     @unittest.skipIf(not is_cuda(), "conv_block_table is CUDA-only")
     def test_compact_prefill_conv_matches_rectangular_output_and_cache(self):
         torch.manual_seed(0)
-        for seq_lens in ([65, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
+        long_len = 8 * CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        for seq_lens in ([long_len, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
             with self.subTest(batch_size=len(seq_lens)):
                 dim, width = 768, 4
                 batch_size = len(seq_lens)

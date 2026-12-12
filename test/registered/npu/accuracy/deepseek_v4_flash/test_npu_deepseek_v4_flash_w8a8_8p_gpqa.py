@@ -13,10 +13,12 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 from sglang.utils import wait_for_server
 
-register_npu_ci(est_time=3600, suite="extra-c-acc-test-16-npu-a3")
+# GPQA generations have a long tail (~80k output tokens); 7200 gives
+# run_suite a 10800 s per-case budget.
+register_npu_ci(est_time=7200, suite="extra-c-acc-test-16-npu-a3", nightly=True)
 
 register_npu_ci(
-    est_time=3600,
+    est_time=7200,
     suite="full-acc-test-16-npu-a3",
     nightly=True,
 )
@@ -85,9 +87,9 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--attn-dp-size",
     16,
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill":"allgather","decode":"low_latency"}',
     "--quantization",
     "modelslim",
     "--enable-dp-lm-head",
@@ -95,6 +97,8 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "bfloat16",
     "--load-balance-method",
     "round_robin",
+    # Prefill graph is disabled here: replay hits 507018
+    # (SparseFlashMlaMetadata) on HDK 25.5.x; 26.0.rc3 passes.
     "--speculative-algorithm",
     "DSPARK",
     "--speculative-draft-model-path",

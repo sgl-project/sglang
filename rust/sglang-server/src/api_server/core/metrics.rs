@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::message::config::{DisaggregationMode, MetricsConfig};
@@ -175,7 +175,12 @@ impl CounterFamily {
     /// sample keeps it.
     fn entries(&self, out: &mut Vec<Entry>) {
         let metric_name = self.name.strip_suffix("_total").unwrap_or(self.name);
-        for (labels, counter) in self.series.read().unwrap().iter() {
+        for (labels, counter) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             out.push(Entry {
                 key: prometheus::mmap_key(metric_name, self.name, labels, self.help),
                 value: counter.0.load(Ordering::Relaxed) as f64,
@@ -207,10 +212,16 @@ impl ExtensionCounter {
                 .find(|counter| counter.0.name == name)
                 .copied()
         };
-        if let Some(counter) = find(&EXTENSION_COUNTERS.read().unwrap()) {
+        if let Some(counter) = find(
+            &EXTENSION_COUNTERS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
             return counter;
         }
-        let mut counters = EXTENSION_COUNTERS.write().unwrap();
+        let mut counters = EXTENSION_COUNTERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(counter) = find(&counters) {
             return counter;
         }
@@ -263,10 +274,16 @@ impl ExtensionHistogram {
                 .find(|histogram| histogram.0.name == name)
                 .copied()
         };
-        if let Some(histogram) = find(&EXTENSION_HISTOGRAMS.read().unwrap()) {
+        if let Some(histogram) = find(
+            &EXTENSION_HISTOGRAMS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
             return Ok(histogram);
         }
-        let mut histograms = EXTENSION_HISTOGRAMS.write().unwrap();
+        let mut histograms = EXTENSION_HISTOGRAMS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(histogram) = find(&histograms) {
             return Ok(histogram);
         }
@@ -330,7 +347,7 @@ fn same_labels(stored: &Labels, labels: &[(&str, &str)]) -> bool {
 fn existing_series<T>(series: &Series<T>, labels: &[(&str, &str)]) -> Option<Arc<T>> {
     series
         .read()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .find(|(l, _)| same_labels(l, labels))
         .map(|(_, series)| series.clone())
@@ -346,10 +363,15 @@ fn series_or_insert<T>(
     labels: impl FnOnce() -> Labels,
     new: impl FnOnce() -> T,
 ) -> Arc<T> {
-    if let Some((_, found)) = series.read().unwrap().iter().find(|(l, _)| matches(l)) {
+    if let Some((_, found)) = series
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(l, _)| matches(l))
+    {
         return found.clone();
     }
-    let mut series = series.write().unwrap();
+    let mut series = series.write().unwrap_or_else(PoisonError::into_inner);
     // Another thread may have created it between the two locks.
     if let Some((_, found)) = series.iter().find(|(l, _)| matches(l)) {
         return found.clone();
@@ -403,7 +425,12 @@ impl HistogramFamily {
     /// prometheus_client's entries, in its creation order: `_sum`, then one
     /// `_bucket` per bound.
     fn entries(&self, out: &mut Vec<Entry>) {
-        for (labels, histogram) in self.series.read().unwrap().iter() {
+        for (labels, histogram) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             let sum = f64::from_bits(histogram.sum.load(Ordering::Relaxed));
             out.push(Entry {
                 key: prometheus::mmap_key(
@@ -610,9 +637,12 @@ impl FrontendMetrics {
         for stage in QueueStage::ALL {
             metrics.queue_full(stage);
         }
-        FETCH_SLOT_WAITS.lock().unwrap().push(Arc::downgrade(
-            &metrics.fetch_slot_wait.series(&metrics.labels),
-        ));
+        FETCH_SLOT_WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(
+                &metrics.fetch_slot_wait.series(&metrics.labels),
+            ));
         Ok(metrics)
     }
 
@@ -659,7 +689,12 @@ impl FrontendMetrics {
 
     fn request_series(&self, priority: Option<i64>, stream: bool) -> Arc<RequestSeries> {
         let priority = priority.filter(|_| self.priority_label);
-        if let Some(series) = self.by_label_set.read().unwrap().get(&(priority, stream)) {
+        if let Some(series) = self
+            .by_label_set
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(priority, stream))
+        {
             return series.clone();
         }
         // Python's `collect_metrics` labels, `is_streaming` added where the
@@ -692,7 +727,7 @@ impl FrontendMetrics {
         });
         self.by_label_set
             .write()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry((priority, stream))
             .or_insert(series)
             .clone()
@@ -729,19 +764,27 @@ impl FrontendMetrics {
         // Held from the snapshot through the write, so a scrape-triggered
         // flush racing the periodic one cannot write an older snapshot over
         // a newer one.
-        let mut written = self.written.lock().unwrap();
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         let mut counters = Vec::new();
         for family in self.counters() {
             family.entries(&mut counters);
         }
-        for counter in EXTENSION_COUNTERS.read().unwrap().iter() {
+        for counter in EXTENSION_COUNTERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             counter.0.entries(&mut counters);
         }
         let mut histograms = Vec::new();
         for family in self.histograms() {
             family.entries(&mut histograms);
         }
-        for histogram in EXTENSION_HISTOGRAMS.read().unwrap().iter() {
+        for histogram in EXTENSION_HISTOGRAMS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             histogram.0.entries(&mut histograms);
         }
 
@@ -771,7 +814,10 @@ impl FrontendMetrics {
         let Err(error) = self.flush() else {
             return;
         };
-        let mut last = self.last_flush_warning.lock().unwrap();
+        let mut last = self
+            .last_flush_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if last.is_none_or(|at| at.elapsed() >= FLUSH_WARNING_INTERVAL) {
             *last = Some(Instant::now());
             tracing::warn!(%error, dir = %self.dir.display(), "writing frontend metrics failed");
@@ -1001,12 +1047,15 @@ static FETCH_SLOT_WAITS: Mutex<Vec<Weak<Histogram>>> = Mutex::new(Vec::new());
 
 /// A media fetch waited `wait` for a fetch slot.
 pub(crate) fn observe_fetch_slot_wait(wait: Duration) {
-    FETCH_SLOT_WAITS.lock().unwrap().retain(|series| {
-        series
-            .upgrade()
-            .map(|histogram| histogram.observe(wait.as_secs_f64()))
-            .is_some()
-    });
+    FETCH_SLOT_WAITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|series| {
+            series
+                .upgrade()
+                .map(|histogram| histogram.observe(wait.as_secs_f64()))
+                .is_some()
+        });
 }
 
 /// Reads how many items one stage queue holds.
@@ -1086,6 +1135,29 @@ mod tests {
     use crate::message::finish_reason::{AbortReason, FinishKind};
     use crate::message::ids::Rid;
     use crate::message::response::ChunkExtras;
+
+    /// A thread that panicked while holding a family's lock poisons it, but
+    /// later writes and reads of the family go on.
+    #[test]
+    fn a_poisoned_counter_family_still_counts() {
+        let counter = ExtensionCounter::register("sglang:test_poisoned_events_total", "");
+        let labels = [("case", "poisoned")];
+        counter.inc(&labels);
+        let poisoned = std::thread::spawn(move || {
+            let _held = counter.0.series.write().unwrap();
+            panic!("injected panic under the series lock");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(counter.0.series.is_poisoned());
+        counter.inc(&labels);
+        counter.inc(&[("case", "new series")]);
+        assert_eq!(counter.value(&labels), Some(2));
+        assert_eq!(counter.value(&[("case", "new series")]), Some(1));
+        let mut entries = Vec::new();
+        counter.0.entries(&mut entries);
+        assert_eq!(entries.len(), 2, "both series are written");
+    }
 
     /// One family as Python's `TokenizerMetricsCollector` registers it.
     #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -1430,7 +1502,7 @@ mod tests {
             let framed =
                 frame_decode_batch_cols(&bytes(&batch["header"]), &[&bytes(&batch["data"])]);
             let mut events = Vec::new();
-            assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+            assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
             for event in events {
                 let rid = event.rid.as_str().to_owned();
                 // Never flushed, so the directory is not written.

@@ -38,7 +38,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _PAGE = 4
 
@@ -155,7 +155,6 @@ def _build(plan, full_tokens=64):
             enable_memory_saver=False,
             need_sort=False,
             max_num_reqs=2,
-            disable_overlap_schedule=True,
         ),
     )
 

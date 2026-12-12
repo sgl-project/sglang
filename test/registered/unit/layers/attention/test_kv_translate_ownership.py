@@ -42,7 +42,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # The attention package is a namespace package (no __init__), so anchor the
 # scan on a concrete module inside it.
@@ -173,6 +173,37 @@ class TestWrapperBackendsForwardTranslator(CustomTestCase):
 
 # Dots wraps MLA / FlashAttention / DSA backends only, which capture one decode
 # graph; MiniMax's dense side is unverified with partition buckets on ROCm.
+
+
+class TestTboMetadataForwarding(CustomTestCase):
+    def test_model_reads_the_primary_live_row_metadata(self):
+        primary = _Inner()
+        child = _Inner()
+        child.forward_metadata = SimpleNamespace(real_num_tokens=1)
+        wrapper = TboAttnBackend(primary, [child])
+
+        # A model sees the wrapper on forwards that do not split into TBO
+        # children. It must still see the primary's current padding metadata.
+        for real_num_tokens in (3, None):
+            with self.subTest(real_num_tokens=real_num_tokens):
+                primary.forward_metadata = SimpleNamespace(
+                    real_num_tokens=real_num_tokens
+                )
+                self.assertIs(wrapper.forward_metadata, primary.forward_metadata)
+
+    def test_metadata_restore_updates_only_the_primary(self):
+        primary = _Inner()
+        child = _Inner()
+        child_metadata = object()
+        child.forward_metadata = child_metadata
+        wrapper = TboAttnBackend(primary, [child])
+
+        restored_metadata = object()
+        wrapper.forward_metadata = restored_metadata
+        self.assertIs(primary.forward_metadata, restored_metadata)
+        self.assertIs(child.forward_metadata, child_metadata)
+        wrapper.forward_metadata = None
+        self.assertIsNone(primary.forward_metadata)
 
 
 if __name__ == "__main__":

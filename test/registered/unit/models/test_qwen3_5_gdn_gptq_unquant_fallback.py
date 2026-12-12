@@ -33,6 +33,7 @@ from sglang.srt.layers.quantization.utils import (
     get_dynamic_override,
     validate_quant_param_compatibility,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     get_quant_config,
     inspect_safetensors_tensor_names,
@@ -45,13 +46,12 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5MoeForConditionalGeneration,
 )
 from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _make_gptq_marlin_config(dynamic=None, packed_modules_mapping=None):

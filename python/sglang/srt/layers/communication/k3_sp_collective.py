@@ -164,6 +164,31 @@ def _symm_buffer(
     )
 
 
+def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
+    """Whether both K3 SP collectives over ``num_tokens`` rows on ``group`` push:
+    push output is stream-ordered and never aliases the SP stage boundary's buffers."""
+    state = _init_state()
+    if state is None or (group is not None and group is not state.group):
+        return False
+    if num_tokens <= 0 or num_tokens % state.group.world_size != 0:
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    for kind in ("all_gather", "reduce_scatter"):
+        dispatch = sp_collective.get_dispatch(
+            kind,
+            state.group.world_size,
+            _HIDDEN_SIZE,
+            num_tokens,
+            device,
+            element_size=2,
+            max_push_size=state.push_slot_bytes,
+        )
+        if dispatch is None or dispatch.strategy != "push":
+            return False
+    return True
+
+
 def requires_symmetric_rs(
     num_tokens: int, device: torch.device, element_size: int
 ) -> bool:

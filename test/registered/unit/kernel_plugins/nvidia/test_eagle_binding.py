@@ -44,7 +44,7 @@ from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _backend(cls, **fields):
@@ -725,16 +725,7 @@ class TestEagleEntries(CustomTestCase):
         with (
             patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
             patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(
-                eagle_worker_v2,
-                "speculative_moe_backend_context",
-                contextlib.nullcontext,
-            ),
-            patch.object(
-                eagle_worker_v2,
-                "speculative_moe_a2a_backend_context",
-                contextlib.nullcontext,
-            ),
+            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
             patch.object(
                 eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
             ),
@@ -941,11 +932,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=draft_input,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_not_called()
         self.assertIsNone(future_map._deferred_relay)
@@ -967,10 +958,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=other,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_called_once_with(indices, payload)
         self.assertIsNone(future_map._deferred_relay)

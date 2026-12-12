@@ -41,7 +41,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=38, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3.5/3.8 GDN head shape (HV / H = 3); DFlash block 8 and the default
 # --linear-replayssm-cache-len.
@@ -139,6 +139,7 @@ class _Arm:
 
             self.pool = SimpleNamespace(
                 replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
                 replayssm_spec_fold=False,
                 replayssm_spec_write_pos=cursor(torch.int32),
                 replayssm_cache_base=cursor(torch.int32),
@@ -154,7 +155,9 @@ class _Arm:
                 intermediate_conv_window=[_conv_window(conv.dtype)],
             )
             self.pool = SimpleNamespace(
-                replayssm_is_kda=False, replayssm_spec_fold=False
+                replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
+                replayssm_spec_fold=False,
             )
         self.dispatcher = dispatcher
         self.lazy = lazy

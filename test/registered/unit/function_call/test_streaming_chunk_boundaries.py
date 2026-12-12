@@ -516,6 +516,10 @@ SAMPLES = {
     ),
     "qwen": _HERMES,
     "qwen3_coder": _QWEN3_CODER,
+    # Qwen4-35B-A3B: calls follow each other with no separator.
+    "qwen4": Sample(
+        calls=_QWEN3_CODER.calls, special_tokens=_QWEN3_CODER.special_tokens
+    ),
     "spark25": Sample(calls=_GLM47.calls),
     # stepfun-ai/step3
     "step3": Sample(
@@ -529,6 +533,7 @@ SAMPLES = {
         suffix="\n<｜tool_calls_end｜>",
     ),
     "step3p5": _QWEN3_CODER,
+    "step5": _QWEN3_CODER,
     # arcee-ai/Trinity-Mini
     "trinity": Sample(calls=_HERMES.calls, separator="\n"),
     # XingChen-AGI/Xing4.0-29B-A4B

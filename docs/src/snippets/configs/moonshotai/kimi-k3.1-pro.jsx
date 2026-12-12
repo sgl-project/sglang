@@ -603,8 +603,9 @@ export const config = {
     ],
   },
 
-  // Verification marks follow the measured rounds: a cell is `verified` only where accuracy
-  // and a serving round exist with this exact shape.
+  // Verification marks: the Ascend A3 cell is verified from its deployment round.
+  // The remaining cells are `verified` only where accuracy and a serving round exist
+  // with this exact shape.
   cells: [
     {
       match: { hw: "b300", pdMode: "unified", strategy: "low-latency" },
@@ -1457,8 +1458,8 @@ export const config = {
       // verbatim; with no --speculative-algorithm it is inert.
       match: { hw: "a3", pdMode: "unified", strategy: "balanced-tp16-pp4-ep16" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "HCCL_BUFFSIZE=300",
         "HCCL_OP_EXPANSION_MODE=AIV",

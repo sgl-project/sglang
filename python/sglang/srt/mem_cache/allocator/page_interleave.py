@@ -44,7 +44,7 @@ aggregate within the bounded skew.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -120,6 +120,8 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         self.free_group = None
         # Grouped free_segment() page ids, released at free_group_end().
         self.free_page_ids_group = []
+        # Grouped free_segment() runs with a host start class, likewise.
+        self.free_rotated_group: List[Tuple[torch.Tensor, int]] = []
         # Neutralize the base single-list attributes: every consumer of this
         # allocator must go through the classed API (or fail loud on None),
         # never a stale flat free list.
@@ -397,13 +399,20 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         # belongs to the same free).
         self._free_pages(torch.unique(free_index.long() // self.page_size))
 
-    def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
+    def free_segment(
+        self,
+        free_index: torch.Tensor,
+        *,
+        start_pos: int,
+        rotation_base: Optional[int] = None,
+    ):
         """Fixed-shape free of ``kv_row[start_pos : start_pos + n]``.
 
         A page's tokens sit consecutively in the row and the start is
         page-aligned, so ``free_index[::ps]`` hits each page once: no
         ``torch.unique``. Contract (base): a page is freed by only one call
-        per group.
+        per group. ``rotation_base`` is the row's host chain rotation base;
+        with it the owners are known without a host sync (see _free_pages).
         """
         if free_index.numel() == 0:
             return
@@ -416,14 +425,30 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
                 torch.sort(page_ids.cpu())[0],
                 torch.unique(free_index.cpu().long() // ps),
             )
+        if rotation_base is not None:
+            start_class = (rotation_base + start_pos // ps) % self.shard_size
+            if self.free_group is not None:
+                self.free_rotated_group.append((page_ids, start_class))
+                return
+            self._free_pages(page_ids, start_class)
+            return
         if self.free_group is not None:
             self.free_page_ids_group.append(page_ids)
             return
         self._free_pages(page_ids)
 
+    def free_segments(self, segments, *, rotation_base: Optional[int] = None):
+        for free_index, start_pos in self._page_disjoint(segments):
+            self.free_segment(
+                free_index, start_pos=start_pos, rotation_base=rotation_base
+            )
+
     def free_group_end(self):
         pending, self.free_group = self.free_group, None
         page_ids, self.free_page_ids_group = self.free_page_ids_group, []
+        rotated, self.free_rotated_group = self.free_rotated_group, []
+        for pages, start_class in rotated:
+            self._free_pages(pages, start_class)
         if pending:
             merged = torch.cat(pending) if len(pending) > 1 else pending[0]
             page_ids.append(torch.unique(merged.long() // self.page_size))
@@ -433,21 +458,35 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             # group, so the union is distinct. One release covers the group.
             self._free_pages(torch.cat(page_ids) if len(page_ids) > 1 else page_ids[0])
 
-    def _free_pages(self, pages: torch.Tensor) -> None:
+    def _free_pages(
+        self, pages: torch.Tensor, start_class: Optional[int] = None
+    ) -> None:
         """Return distinct logical pages to their owner classes.
 
-        A freed page is immediately reusable — nothing strands.
+        A freed page is immediately reusable — nothing strands. With
+        ``start_class``, ``pages`` is one chain's run whose page k is owned by
+        ``(start_class + k) % N``: class r takes the stride slice starting at
+        ``(r - start_class) % N``, with the same closed-form count as an
+        alloc_extend draw, so nothing is read back from the device.
         """
-        owners = pages % self.shard_size
-        # One host sync for all classes (boolean-mask selection syncs once per
-        # class). The stable sort keeps each class in input order, as the
-        # masks did.
-        counts = (
-            torch.zeros(self.shard_size, dtype=torch.int64, device=pages.device)
-            .scatter_add_(0, owners, torch.ones_like(owners))
-            .tolist()
-        )
-        grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
+        shard_size = self.shard_size
+        if start_class is not None:
+            counts = self._class_counts(start_class, len(pages), shard_size)
+            grouped = (
+                pages[(r - start_class) % shard_size :: shard_size] if count else None
+                for r, count in enumerate(counts)
+            )
+        else:
+            owners = pages % shard_size
+            # One host sync for all classes (boolean-mask selection syncs once per
+            # class). The stable sort keeps each class in input order, as the
+            # masks did.
+            counts = (
+                torch.zeros(shard_size, dtype=torch.int64, device=pages.device)
+                .scatter_add_(0, owners, torch.ones_like(owners))
+                .tolist()
+            )
+            grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
         for r, freed in enumerate(grouped):
             if counts[r] == 0:
                 continue

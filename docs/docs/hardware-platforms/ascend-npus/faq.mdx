@@ -406,3 +406,91 @@ docker run -itd --shm-size=16g --name "$NAME" \
 `-e ASCEND_USE_FIA=1` in the 950PR/DT Series command above is required (see the examples in the
 [installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#create-docker-container)).
 </Note>
+
+## 10. How to install sgl-eval in an isolated venv
+
+`pip install sgl-eval` installs into the active Python environment, which is usually the SGLang runtime environment
+inside the container. To keep that environment unchanged, install the evaluation client in a dedicated virtual
+environment. `sgl-eval` only sends HTTP requests to the service, so it does not need SGLang or torch_npu in the same
+environment.
+
+```shell Command
+python3 -m venv .venv-sgl-eval
+source .venv-sgl-eval/bin/activate
+pip install sgl-eval==0.1.3
+```
+
+Run the evaluation from the same shell, for example:
+
+```shell Command
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:6688/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+The venv must be activated again in each new shell (`source .venv-sgl-eval/bin/activate`); run `deactivate` to leave
+it. To remove the venv, delete the `.venv-sgl-eval` directory.
+
+## 11. How to determine `<network-interface>` for `HCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+
+In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
+inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — use the method
+below to find it; on a homogeneous cluster it is usually the same on every node. For single-node deployments, these
+variables can be left unset.
+
+The simplest way is to find the NIC that owns the node IP you set in `P_IP` / `D_IP`:
+
+```bash Command
+# Replace with the node IP used in P_IP / D_IP
+ip -o -4 addr show | grep <your node ip>/ | awk '{print $2}'
+```
+
+This prints the interface name, for example `bond0`. Set it for both variables:
+
+```bash Command
+export GLOO_SOCKET_IFNAME=bond0
+export HCCL_SOCKET_IFNAME=bond0
+```
+
+If you know the peer node IP, you can also ask the routing table which NIC reaches it. This prints only the interface
+name as well:
+
+```bash Command
+ip route get <your peer ip> | grep -o "dev [^ ]*" | awk '{print $2}'
+```
+
+<Note>
+`hostname -I` lists this node's IP addresses. Use the one that you set in `P_IP` / `D_IP`.
+</Note>
+
+## 12. `does not support splitting` error with PyTorch 2.13 (CANN 9.2.0 images)
+
+### Error message
+
+```text
+RuntimeError: No backend for the parent process group or its backend does not support splitting
+```
+
+### Cause
+
+The CANN 9.2.0 images upgrade PyTorch from 2.10 to 2.13. Starting from 2.13, `torch.distributed.device_mesh`
+decides whether to create subgroups through `split_group` with `torch.accelerator.is_available()` instead of
+`torch.cuda.is_available()`
+([pytorch/pytorch@e41371c](https://github.com/pytorch/pytorch/commit/e41371ce3a045f4306e0816921d38060e666b697)).
+On NPU this check now passes, so `init_device_mesh` enters `split_group`, but `ProcessGroupHCCL` does not
+implement splitting (`supports_splitting` is `False`) and `split_group` raises. This mainly affects RL scenarios.
+
+### Solution
+
+This has been raised to the TorchNPU team and is being tracked there. Until it is fixed, use one of the following
+workarounds:
+
+1. Roll back to the PyTorch 2.10 component set — `torch` / `torch_npu` 2.10 with the matching CANN version.
+2. Use the `cann9.1.0-a3-B105` image directly:
+
+   ```bash
+   docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-a3-B105
+   ```
+
+For the exact component versions inside each image build, see the
+[image dependency manifest](https://ascend.github.io/sglang/).

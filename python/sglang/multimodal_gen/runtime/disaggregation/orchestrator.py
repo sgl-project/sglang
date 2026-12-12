@@ -428,7 +428,6 @@ class DiffusionServer:
 
         self._encoder_pushes = self._pools[self._input_role].pushes
         self._denoiser_pushes = self._pools[RoleType.DENOISER].pushes
-        self._decoder_pushes = self._pools[RoleType.DECODER].pushes
         denoiser_monitors: list[zmq.Socket] = []
         for sock in self._denoiser_pushes:
             if self._glm_distributed_state is not None:

@@ -38,7 +38,7 @@ from sglang.srt.rust_server import config as rust_config  # noqa: E402
 from sglang.srt.rust_server.config import request_log_settings  # noqa: E402
 from sglang.srt.utils import log_utils  # noqa: E402
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 RUST_REQUEST_LOG_FIXTURE = os.path.join(
     os.path.dirname(__file__),

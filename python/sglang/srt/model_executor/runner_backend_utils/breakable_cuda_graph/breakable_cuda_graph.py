@@ -42,7 +42,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_is_mlu = is_mlu()
 
 __all__ = [
     "eager_on_graph",
@@ -119,7 +120,7 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
     # use the portable device API. On NVIDIA, keep querying the CUDA runtime
     # directly via cuda-python because torch.cuda.is_current_stream_capturing()
     # has proven unreliable there.
-    if is_npu() or is_hip() or is_musa() or _is_xpu:
+    if is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu:
         with get_device_module().stream(stream):
             return get_device_module().is_current_stream_capturing()
     return (
@@ -129,6 +130,8 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
 
 
 def _device_graph_cls():
+    if _is_mlu:
+        return torch.mlu.MLUGraph
     if is_npu():
         return torch.npu.NPUGraph
     if _is_xpu:
@@ -442,6 +445,7 @@ class BreakableCUDAGraphCapture:
         self._forked_token = None
         self._current_graph = None
         self._current_graph_needs_instantiate = False
+        self._arc_capture_ctx = None
 
     def __enter__(self):
         _install_wait_stream_hook()
@@ -459,7 +463,7 @@ class BreakableCUDAGraphCapture:
 
     def __exit__(self, *args: object):
         try:
-            self._end_current_segment()
+            self._end_current_segment(exc_info=args if args[0] is not None else None)
         finally:
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
@@ -513,13 +517,19 @@ class BreakableCUDAGraphCapture:
         elif _is_xpu:
             # torch.xpu.XPUGraph.capture_begin takes only an optional pool.
             graph.capture_begin(pool=self._pool)
+            from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+                arc_allreduce_graph_capture,
+            )
+
+            self._arc_capture_ctx = arc_allreduce_graph_capture()
+            self._arc_capture_ctx.__enter__()
         else:
             graph.capture_begin(
                 pool=self._pool, capture_error_mode=self._capture_error_mode
             )
         self._current_graph = graph
 
-    def _end_current_segment(self) -> None:
+    def _end_current_segment(self, exc_info=None) -> None:
         # Auto-join any side streams forked during this segment but not joined.
         main_stream = get_current_stream()
         forked = _forked_streams_var.get()
@@ -529,13 +539,20 @@ class BreakableCUDAGraphCapture:
                 if _is_stream_capturing(side):
                     _original_wait_stream(main_stream, side)
             forked.clear()
+        if self._arc_capture_ctx is not None:
+            ctx = self._arc_capture_ctx
+            self._arc_capture_ctx = None
+            if exc_info is not None:
+                ctx.__exit__(*exc_info)
+            else:
+                ctx.__exit__(None, None, None)
         graph = self._current_graph
         assert graph is not None
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
+            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)

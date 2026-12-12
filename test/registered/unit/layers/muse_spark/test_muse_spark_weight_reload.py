@@ -1,0 +1,95 @@
+"""Muse Spark weight reloads must refill the derived tensors CUDA graphs read."""
+
+import unittest
+
+import torch
+from torch import nn
+
+from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+    MuseSpark1xFp4Experts,
+    refresh_post_expert_norms,
+)
+from sglang.srt.layers.muse_spark.muse_spark_layers import (
+    MuseSpark1xNormPreservingResidualConnection,
+    MuseSpark1xRMSNorm,
+    MuseSpark1xRMSNormWithInputScale,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+
+
+class TestMuseSparkWeightReload(CustomTestCase):
+    def test_reload_refills_derived_weights_in_place(self):
+        """A captured graph keeps reading the tensors post_load_weights first built
+        (norm and residual coefficients); a later default-format weight update must
+        write its values there."""
+        torch.manual_seed(0)
+        norm = MuseSpark1xRMSNorm(16, eps=1e-6, zero_centered_gamma=True)
+        residual = MuseSpark1xNormPreservingResidualConnection(16)
+        weights = (norm.weight, residual.gate)
+        with torch.no_grad():
+            for w in weights:
+                w.normal_()
+
+        def post_load():
+            norm.precompute_effective_weight()
+            residual.precompute_coefficients()
+            return (
+                norm._frozen_weight,
+                residual._alpha,
+                residual._beta,
+            )
+
+        captured = post_load()
+        with torch.no_grad():
+            for w in weights:
+                w.add_(1.0)
+        for old, new in zip(captured, post_load()):
+            self.assertIs(new, old)
+        torch.testing.assert_close(
+            norm._frozen_weight, norm.weight.detach() + norm.gain_center
+        )
+
+    def test_reload_refills_the_fp4_experts_post_norm_copies(self):
+        """The W4A16 MoE launch reads the experts' FP32 copy of the post-expert norm
+        weight by address; a weight update of the norm must reach that copy and the
+        BF16 one, in the tensors the first build made."""
+        norm = MuseSpark1xRMSNormWithInputScale(
+            16,
+            eps=1e-8,
+            is_post_norm=True,
+            zero_centered_gamma=True,
+            post_norm_gain_center_type="one",
+        )
+        with torch.no_grad():
+            norm.weight.normal_()
+        norm.precompute_effective_weight()
+        experts = object.__new__(MuseSpark1xFp4Experts)
+        nn.Module.__init__(experts)
+        experts.top_k, experts._fused_finalize_op = 2, None
+        experts.use_fused_w4a16 = True
+        object.__setattr__(experts, "_post_expert_norm", None)
+        experts.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        experts._post_expert_norm_weight_f32 = None
+
+        refresh_post_expert_norms([experts])  # first load: built later
+        self.assertIsNone(experts._post_expert_norm_weight_f32)
+        experts.set_post_expert_norm(norm)  # the quant method's first build
+        first = (experts._post_expert_norm_weight, experts._post_expert_norm_weight_f32)
+
+        with torch.no_grad():
+            norm.weight.add_(1.0)
+        norm.precompute_effective_weight()
+        refresh_post_expert_norms([experts])
+        self.assertIs(experts._post_expert_norm_weight, first[0])
+        self.assertIs(experts._post_expert_norm_weight_f32, first[1])
+        effective = norm._get_effective_weight().detach()
+        torch.testing.assert_close(
+            experts._post_expert_norm_weight_f32, effective.to(torch.bfloat16).float()
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

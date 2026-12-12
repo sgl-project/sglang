@@ -498,6 +498,7 @@ class Ernie5_5Moe(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.alt_stream = alt_stream
         self.layer_id = layer_id
         self.num_experts = config.n_routed_experts
@@ -630,7 +631,7 @@ class Ernie5_5Moe(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
-            if get_moe_a2a_backend().is_none():
+            if self.moe_a2a_backend.is_none():
                 # Every TP rank sees the same (DP-gathered) tokens: all skip together.
                 return hidden_states
             # An all-to-all dispatch still needs this rank, tokens or not.
@@ -656,7 +657,7 @@ class Ernie5_5Moe(nn.Module):
         elif (
             not get_is_capture_mode()
             and not is_in_breakable_cuda_graph()
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
             and get_is_extend_in_batch()
         ):
             in_dispatch = self._shared_experts_in_dispatch(hidden_states)
@@ -667,7 +668,7 @@ class Ernie5_5Moe(nn.Module):
         routed = self._run_experts(latent, topk_output)
         # An all-to-all combine already returns the complete sum, so all-reducing
         # it again would multiply by tp_size.
-        if get_parallel().tp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().tp_size > 1 and self.moe_a2a_backend.is_none():
             routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.fc2_latent_proj(self.latent_norm(routed))
         if in_dispatch:
@@ -704,6 +705,7 @@ class Ernie5_5DecoderLayer(nn.Module):
         alt_streams: Optional[list] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.self_attn = self._build_self_attn(
             config, layer_id, quant_config, add_prefix("self_attn", prefix), alt_streams
@@ -794,13 +796,12 @@ class Ernie5_5DecoderLayer(nn.Module):
             self._dense_replicated
             or get_parallel().attn_dp_size == 1
             or (
-                isinstance(self.mlp, Ernie5_5Moe)
-                and not get_moe_a2a_backend().is_none()
+                isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none()
             )
         )
 
     def _forward_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch):
-        if isinstance(self.mlp, Ernie5_5Moe) and not get_moe_a2a_backend().is_none():
+        if isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none():
             if not _heads_are_split():
                 return self.mlp(x)
             if forward_batch.attn_tp_sequence_sharded:

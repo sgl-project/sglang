@@ -242,6 +242,8 @@ pub struct ServerArgs {
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
     pub allow_auto_truncate: bool,
+    /// An external router picks the encoder; this worker runs no media pipeline.
+    pub external_encoder_handoff: bool,
     /// The resolved `--enable-return-hidden-states`;
     /// decides the mode only when `return_hidden_states_mode` is unset.
     pub enable_return_hidden_states: bool,
@@ -345,6 +347,7 @@ impl ServerArgs {
         limit_mm_data_per_request,
         allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
+        external_encoder_handoff,
         enable_return_hidden_states,
         return_hidden_states_mode,
         num_reserved_tokens,
@@ -421,6 +424,7 @@ impl ServerArgs {
         media_max_file_bytes: u64,
         media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
+        external_encoder_handoff: bool,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
         num_reserved_tokens: u64,
@@ -497,6 +501,7 @@ impl ServerArgs {
                 timeout: media_url_timeout,
             },
             allow_auto_truncate,
+            external_encoder_handoff,
             enable_return_hidden_states,
             return_hidden_states_mode,
             num_reserved_tokens,
@@ -577,6 +582,7 @@ impl Default for ServerArgs {
             limit_mm_data_per_request: Vec::new(),
             media_policy: Default::default(),
             allow_auto_truncate: false,
+            external_encoder_handoff: false,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
             num_reserved_tokens: 0,
@@ -1146,6 +1152,8 @@ pub struct MmSpec {
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
     pub video: Option<sglang_processor::VideoSampling>,
+    /// Resolved WAV decode budget; `None` refuses audio.
+    pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
 
 /// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
@@ -1244,9 +1252,8 @@ impl MmVideoSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Typed configuration for vision families that share the Qwen-VL
+    /// processor geometry. Audio has its own constructor.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -1297,13 +1304,40 @@ impl MmSpec {
             feature_shm,
             pipeline,
             video: video.map(|v| v.sampling),
+            audio: None,
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, audio_token_id, audio_start_id, audio_end_id, max_bytes, max_frames))]
+    pub(crate) fn qwen3_asr(
+        audio_token_id: i32,
+        audio_start_id: i32,
+        audio_end_id: i32,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits;
+        use sglang_processor::dynamo_multimodal::models::qwen3_asr::Qwen3AsrSpec;
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        Self {
+            feature_shm: false,
+            video: None,
+            audio: Some(DecodeLimits {
+                max_bytes,
+                max_frames,
+            }),
+            pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
+                audio_token_id,
+                audio_start_id,
+                audio_end_id,
+            }),
         }
     }
 }
 
-/// Which `dynamo-multimodal` family serves the model — one variant per
-/// `ProcessorSpec` arm. Exposed to Python as an enum
-/// (`MmFamily.QwenVl`); `RustMmFamily.name` maps onto it at handoff.
+/// Vision families accepted by the geometry-based constructor.
+/// Python maps `RustMmFamily.name` to this enum at handoff.
 #[pyo3::pyclass(
     eq,
     frozen,
@@ -1384,6 +1418,8 @@ impl ServerArgs {
             )
             .map_err(|e| format!("invalid preferred_sampling_params: {e}"))?;
         }
+        // A malformed media byte budget stops startup, not the first media request.
+        sglang_mm::driver::max_request_bytes()?;
         Ok(())
     }
 

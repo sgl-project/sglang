@@ -718,6 +718,12 @@ _KEEP_16 = {
     "below_multiple": (16, 992, True),
     "float": (992.0, 512, True),
 }
+_KEEP_32 = {
+    **_UNCHANGED,
+    "unaligned": (992, 512, True),
+    "below_multiple": (32, 992, True),
+    "float": (992.0, 512, True),
+}
 
 
 def _size_alignment_models():
@@ -728,7 +734,16 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+        SanaVideoPipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video2 import (
+        SanaVideo2PipelineConfig,
+    )
     from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+    from sglang.multimodal_gen.configs.sample.sana_video2 import (
+        SanaVideo2SamplingParams,
+    )
 
     diffusers = DiffusersGenericPipelineConfig()
 
@@ -746,6 +761,22 @@ def _size_alignment_models():
             both(_KEEP_16),
         ),
         ("anima-diffusers", "Anima", 16, AnimaSamplingParams, diffusers, unchanged),
+        (
+            "sana-video2",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideo2PipelineConfig(),
+            both(_KEEP_32),
+        ),
+        (
+            "sana-video2-on-sana-video",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideoPipelineConfig(),
+            unchanged,
+        ),
     ]
 
 

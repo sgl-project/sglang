@@ -125,6 +125,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         write_back_staging: torch.Tensor | None = None,
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
         self._is_dummy = isinstance(buffer_info, MLAHostAllocation)
         if _is_xpu and not self._is_dummy:
@@ -133,6 +134,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         self.dtype = buffer_info.dtype
         self.layout = layout
+        self.io_backend = io_backend
         self.page_unified_layout = page_unified_layout
         self.storage_page_align = get_storage_page_align(layout, allocator_type)
         self.kv_lora_rank = buffer_info.kv_lora_rank
@@ -301,9 +303,14 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size,
-            element_size=self.kv_cache_dim * self.dtype.itemsize,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size,
+                element_size=self.kv_cache_dim * self.dtype.itemsize,
+            )
         )
 
         if self.layout == "page_unified":
@@ -686,13 +693,15 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_dim=self.kv_cache_dim,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_per_layer_mla")
                     transfer_kv_per_layer_mla(
                         src=self.kv_buffer[host_layer_id],
                         dst=device_buffer,
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         item_size=self.token_stride_size,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_per_layer_mla", device_is_src=False
+                        ),
                     )
             elif self.layout == "page_first":
                 if self.can_use_jit:
@@ -705,7 +714,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_dim=self.kv_cache_dim,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_per_layer_mla_pf_lf")
                     transfer_kv_per_layer_mla_pf_lf(
                         src=self.kv_buffer,
                         dst=device_buffer,
@@ -714,6 +722,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         layer_id=host_layer_id,
                         item_size=self.token_stride_size,
                         src_layout_dim=self.layout_dim,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_per_layer_mla_pf_lf", device_is_src=False
+                        ),
                     )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_one_layer_mla_page_unified_lf(
@@ -809,13 +820,15 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_dim=self.kv_cache_dim,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_per_layer_mla")
                     transfer_kv_per_layer_mla(
                         src=device_buffer,
                         dst=self.kv_buffer[host_layer_id],
                         src_indices=device_indices,
                         dst_indices=host_indices,
                         item_size=self.token_stride_size,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_per_layer_mla", device_is_src=True
+                        ),
                     )
             elif self.layout == "page_first":
                 if self.can_use_jit:
@@ -1106,7 +1119,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_size=self.kv_cache_dim * self.dtype.itemsize,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_all_layer_mla")
                     transfer_kv_all_layer_mla(
                         src_layers=device_data_ptrs,
                         dst_layers=self.data_ptrs,
@@ -1114,6 +1126,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         dst_indices=host_indices,
                         item_size=self.token_stride_size,
                         num_layers=self.layer_num,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_all_layer_mla", device_is_src=True
+                        ),
                     )
             elif self.layout == "page_first":
                 if self.can_use_write_back_jit:
@@ -1139,7 +1154,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_size=self.kv_cache_dim * self.dtype.itemsize,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_all_layer_mla_lf_pf")
                     transfer_kv_all_layer_mla_lf_pf(
                         src_layers=device_data_ptrs,
                         dst=self.kv_buffer,
@@ -1148,6 +1162,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         item_size=self.token_stride_size,
                         dst_layout_dim=self.layout_dim,
                         num_layers=self.layer_num,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_all_layer_mla_lf_pf", device_is_src=True
+                        ),
                     )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_all_layer_mla_staged_lf_page_unified(

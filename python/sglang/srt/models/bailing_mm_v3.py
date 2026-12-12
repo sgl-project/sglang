@@ -69,6 +69,12 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
     def num_fusable_shared_experts(hf_config) -> int:
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config.text_config)
 
+    @staticmethod
+    def shared_experts_unfused_layers(hf_config):
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(
+            hf_config.text_config
+        )
+
     def __init__(
         self,
         config: PretrainedConfig,

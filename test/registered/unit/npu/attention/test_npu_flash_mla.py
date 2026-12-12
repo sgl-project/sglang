@@ -8,26 +8,12 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-# Load Transformers before mocking torch_npu so package discovery sees a real spec.
-import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
-for name in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-):
-    sys.modules.setdefault(name, MagicMock())
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt.hardware_backend.npu import memory_pool_npu as pool_mod
 from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
@@ -414,7 +400,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         ),
         patch.object(mod.torch, "tensor", side_effect=tensor_on_cpu),
         patch.object(mod, "is_deepseek_dsa", return_value=False),
-        patch.object(mod, "is_sparsity_driven_kv_offload_enabled", return_value=False),
+        patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
         patch.object(mod, "AscendAttnMaskBuilder", return_value=masks),
         patch.object(mod.DllmConfig, "from_server_args", return_value=None),
         patch.object(

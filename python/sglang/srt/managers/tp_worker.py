@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -79,6 +79,7 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -309,6 +310,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -326,11 +328,19 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
+        # The scheduler's, on an overlap target worker whose sample or verify calls it.
+        self.sampling_barrier = sampling_barrier
 
         # MTP model runners
         self.model_runner_list: List[ModelRunner] = []
 
         self._init_model_config()
+        if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
+            from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+                NemotronFastDiffuser,
+            )
+
+            NemotronFastDiffuser.validate_worker_device(self.server_args, self.gpu_id)
         self._init_model_runner()
 
         if is_multi_layer_eagle:
@@ -402,7 +412,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -645,16 +654,21 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
-    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
-        """Whether sampling waits until the last batch's result is processed."""
-        if not self.enable_overlap or self.enable_spec:
+    def _samples_behind_barrier(
+        self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the sample first calls the sampling barrier: a decode row's
+        queued result appends tokens its grammar or custom logit processor reads."""
+        if self.sampling_barrier is None or batch is None:
             return False
         facts = forward_batch.sampling_info.facts
-        if facts.grammar:
-            return True
-        if forward_batch.is_prefill_only:
-            return False
-        return facts.custom_logit_processor or envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
+        if self.enable_spec:
+            # A speculative mixed step's processors sync instead of reading
+            # uncommitted output ids.
+            return batch.forward_mode.is_mixed() and facts.grammar
+        return batch.num_prefill_rows() < len(batch.reqs) and (
+            facts.grammar or facts.custom_logit_processor
+        )
 
     def forward_batch_generation(
         self,
@@ -787,22 +801,19 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            if self._delays_sample(forward_batch):
-
-                def sample_batch_func():
-                    batch_result.next_token_ids = self.model_runner.sample(
-                        logits_output, forward_batch
-                    )
-                    self._maybe_finalize_elastic_cuda_graph_scale()
-                    return batch_result
-
-                batch_result.delay_sample_func = sample_batch_func
-                return batch_result
-
             if not forward_batch.is_prefill_only:
+                uncommitted_output_ids = None
+                if self._samples_behind_barrier(batch, forward_batch):
+                    pending_output_ids = self.sampling_barrier()
+                    if forward_batch.sampling_info.facts.custom_logit_processor:
+                        uncommitted_output_ids = [
+                            pending_output_ids.get(req, []) for req in batch.reqs
+                        ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
+                    logits_output,
+                    forward_batch,
+                    uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU

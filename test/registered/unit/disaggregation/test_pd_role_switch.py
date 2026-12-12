@@ -12,9 +12,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     PdRoleSwitchReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
-from sglang.srt.managers.scheduler_components.prefill_busy_clock import (  # noqa: E402
-    PrefillBusyClock,
-)
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     IndexedReqList,
     ListKind,
@@ -23,9 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
-
-SECOND_NS = 1_000_000_000
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestHandlePdRoleSwitch(unittest.TestCase):
@@ -44,7 +39,6 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
 
     def _scheduler(self, mode, *, enable=True, idle=True):
         s = Scheduler.__new__(Scheduler)
-        s.disaggregation_mode = mode
         sa = ServerArgs(
             model_path="dummy",
             disaggregation_mode=mode.value,
@@ -58,14 +52,11 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
         s.init_disaggregation = MagicMock()
-        s.gc_freezer = MagicMock()
-        s._sync_disaggregation_mode_to_subcomponents = MagicMock()
+        s.gc_controller = MagicMock()
         s._event_loop_should_restart = False
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
-        s.metrics_reporter = SimpleNamespace(prefill_busy_clock=PrefillBusyClock())
-        s.total_prefill_busy_us = 0
         return s
 
     def test_rejected_when_not_idle(self):
@@ -122,73 +113,6 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation.assert_not_called()
         self.assertEqual(rc.get_disagg().disaggregation_mode, "prefill")
 
-    def test_flip_keeps_the_published_prefill_busy_time_continuous(self):
-        s = self._scheduler(DisaggregationMode.DECODE)
-        # Like the real rebuild, re-read the flipped role from the context.
-        s.init_disaggregation = MagicMock(
-            side_effect=lambda: setattr(
-                s,
-                "disaggregation_mode",
-                DisaggregationMode(rc.get_disagg().disaggregation_mode),
-            )
-        )
-        s.total_prefill_busy_us = 7
-        clock = s.metrics_reporter.prefill_busy_clock
-        # An hour of decode work runs the clock, which a decode engine does not publish.
-        clock.mark_busy(0)
-        published = []
-
-        def at(now_s):
-            return patch(
-                "sglang.srt.managers.scheduler.time.monotonic_ns",
-                return_value=now_s * SECOND_NS,
-            )
-
-        def flip(new_role):
-            out = Scheduler.handle_pd_role_switch(
-                s, PdRoleSwitchReqInput(new_role=new_role)
-            )
-            self.assertTrue(out.success, out.message)
-
-        with at(3600):
-            published.append(s._get_total_prefill_busy_us())
-            flip("prefill")
-            published.append(s._get_total_prefill_busy_us())
-        clock.mark_busy(3601 * SECOND_NS)
-        with at(3602):
-            published.append(s._get_total_prefill_busy_us())
-            flip("decode")
-            published.append(s._get_total_prefill_busy_us())
-        with at(4000):
-            published.append(s._get_total_prefill_busy_us())
-            flip("prefill")
-            published.append(s._get_total_prefill_busy_us())
-
-        self.assertEqual(published, [7, 7, 1_000_007, 1_000_007, 1_000_007, 1_000_007])
-
-    def test_failed_rebuild_keeps_the_published_prefill_busy_time(self):
-        s = self._scheduler(DisaggregationMode.DECODE)
-
-        def assign_role_then_fail():
-            s.disaggregation_mode = DisaggregationMode(
-                rc.get_disagg().disaggregation_mode
-            )
-            raise RuntimeError("rebuild failed")
-
-        s.init_disaggregation = MagicMock(side_effect=assign_role_then_fail)
-        s.total_prefill_busy_us = 7
-        # An hour of decode work runs the clock, which a decode engine does not publish.
-        s.metrics_reporter.prefill_busy_clock.mark_busy(0)
-        with patch(
-            "sglang.srt.managers.scheduler.time.monotonic_ns",
-            return_value=3600 * SECOND_NS,
-        ):
-            out = Scheduler.handle_pd_role_switch(
-                s, PdRoleSwitchReqInput(new_role="prefill")
-            )
-            self.assertFalse(out.success)
-            self.assertEqual(s._get_total_prefill_busy_us(), 7)
-
     def test_rejected_when_switch_in_progress(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_in_progress = True
@@ -231,7 +155,8 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Teardown + rebuild attempted exactly once (no rollback).
         self.assertEqual(s.teardown_disaggregation.call_count, 1)
         self.assertEqual(s.init_disaggregation.call_count, 1)
-        s._sync_disaggregation_mode_to_subcomponents.assert_not_called()
+        # The override stands: every reader sees the new role.
+        self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
         # A subsequent switch is rejected because the instance is unhealthy.
         out2 = Scheduler.handle_pd_role_switch(
             s, PdRoleSwitchReqInput(new_role="prefill")
@@ -260,7 +185,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Teardown raised, so rebuild is never attempted.
         self.assertEqual(s.teardown_disaggregation.call_count, 1)
         s.init_disaggregation.assert_not_called()
-        s._sync_disaggregation_mode_to_subcomponents.assert_not_called()
+        self.assertEqual(s.disaggregation_mode, DisaggregationMode.PREFILL)
 
 
 class TestPdRoleSwitchStartupValidation(unittest.TestCase):
@@ -552,25 +477,22 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             scheduler.tp_worker.get_decode_cuda_graph_bs.return_value = (
                 [] if insufficient_memory else [1]
             )
-            scheduler.init_disaggregation.side_effect = lambda s=scheduler: setattr(
-                s,
-                "disaggregation_mode",
-                DisaggregationMode(rc.get_disagg().disaggregation_mode),
-            )
+        # The workers share this process's context, so each one's role is kept
+        # here and published before its handler runs.
+        roles = [DisaggregationMode.PREFILL.value] * len(schedulers)
 
         async def fanout(req):
             results = []
             for index, scheduler in enumerate(schedulers):
                 rc.get_context().set_server_args(scheduler.server_args)
-                rc.get_context().override(
-                    "test.role", disaggregation_mode=scheduler.disaggregation_mode.value
-                )
+                rc.get_context().override("test.role", disaggregation_mode=roles[index])
                 with patch.object(
                     role_switch,
                     "get_available_gpu_memory",
                     return_value=available_memory[index],
                 ):
                     results.append(role_switch.handle_pd_role_switch(scheduler, req))
+                roles[index] = rc.get_disagg().disaggregation_mode
             if req.prepare_only:
                 for scheduler in schedulers:
                     scheduler.init_disaggregation.assert_not_called()
@@ -614,9 +536,7 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_not_called()
                 scheduler.teardown_disaggregation.assert_not_called()
-                self.assertEqual(
-                    scheduler.disaggregation_mode, DisaggregationMode.PREFILL
-                )
+            self.assertEqual(roles, ["prefill"] * len(schedulers))
 
             available_memory[1] = 2.0
             schedulers[1].is_fully_idle.return_value = True
@@ -625,9 +545,7 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.disaggregation_mode, DisaggregationMode.DECODE)
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_called_once()
-                self.assertEqual(
-                    scheduler.disaggregation_mode, DisaggregationMode.DECODE
-                )
+            self.assertEqual(roles, ["decode"] * len(schedulers))
 
 
 class TestStartupDecodeGraphReuse(unittest.TestCase):

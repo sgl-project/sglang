@@ -2,6 +2,7 @@
 title: GPT-OSS
 metatags:
     description: "Deploy GPT-OSS (20B/120B) with SGLang - configurable reasoning, full chain-of-thought, MXFP4 quantization for single GPU deployment."
+modalities: [text]
 ---
 
 ## 1.Model Introduction

@@ -2,6 +2,7 @@
 title: Qwen2.5-VL
 metatags:
     description: "Deploy Qwen2.5-VL vision-language models with SGLang on AMD MI300X - available in 3B to 72B sizes with enhanced visual understanding."
+modalities: [text]
 ---
 
 import { Qwen25VLDeployment } from '/src/snippets/autoregressive/qwen25-vl-deployment.jsx';

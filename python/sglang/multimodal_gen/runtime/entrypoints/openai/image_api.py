@@ -77,6 +77,15 @@ def _resolve_image_output_format(
     return sampling_params_cls.default_image_output_format()
 
 
+def _needs_image_bytes(
+    resp_format: str, sampling_params_cls: type[SamplingParams]
+) -> bool:
+    # GLM reports the actual encoded image dimensions, including for URL responses.
+    return resp_format == "b64_json" or issubclass(
+        sampling_params_cls, GlmImageSamplingParams
+    )
+
+
 def _b64_encode_images(images: list[bytes]) -> list[str]:
     return [pybase64.b64encode(image).decode("utf-8") for image in images]
 
@@ -254,12 +263,16 @@ async def generations(
     _raise_if_url_response_undeliverable(
         resp_format, server_args.output_path is not None
     )
+    generator_device = request.generator_device
+    if "generator_device" not in request.model_fields_set:
+        generator_device = (
+            sampling_params_cls.default_image_generator_device() or generator_device
+        )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
         raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
     )
 
-    # responses carry the encoded bytes; files are written only to persist or upload them
     write_output_files = (
         server_args.output_path is not None or cloud_storage.is_enabled()
     )
@@ -279,10 +292,10 @@ async def generations(
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             save_output=write_output_files,
-            return_image_bytes=True,
+            return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             num_frames=1,
             seed=request.seed,
-            generator_device=request.generator_device,
+            generator_device=generator_device,
             num_inference_steps=request.num_inference_steps,
             guidance_scale=request.guidance_scale,
             true_cfg_scale=request.true_cfg_scale,
@@ -291,12 +304,18 @@ async def generations(
             flow_shift=request_field_value(request, "flow_shift"),
             enable_teacache=request.enable_teacache,
             enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
+            vae_decoder=request_extra_value(request, "vae_decoder"),
             cache_dit_params=request_extra_value(request, "cache_dit_params"),
             cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
             attention_backend_override=request_extra_value(
                 request, "attention_backend_override"
             ),
             skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+            lora=request_field_value(request, "lora"),
+            step_precision=request_extra_value(request, "step_precision"),
+            ulysses_comm_quantization=request_extra_value(
+                request, "ulysses_comm_quantization"
+            ),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,
@@ -327,7 +346,10 @@ async def generations(
             async_scheduler_client, batch
         )
         save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(sampling, result.output_image_bytes[0])
+        response_resize = _get_response_resize(
+            sampling,
+            result.output_image_bytes[0] if result.output_image_bytes else None,
+        )
 
         b64_list = (
             _b64_encode_images(result.output_image_bytes)
@@ -396,7 +418,7 @@ async def edits(
     output_format: Optional[str] = Form(None),
     background: Optional[str] = Form("auto"),
     seed: Optional[int] = Form(None),
-    generator_device: Optional[str] = Form("cuda"),
+    generator_device: Optional[str] = Form(None),
     user: Optional[str] = Form(None),
     negative_prompt: Optional[str] = Form(None),
     guidance_scale: Optional[float] = Form(None),
@@ -407,6 +429,7 @@ async def edits(
     output_compression: Optional[int] = Form(None),
     enable_teacache: Optional[bool] = Form(False),
     enable_cache_dit: Optional[bool] = Form(None),
+    vae_decoder: Optional[str] = Form(None),
     cache_dit_params: Optional[Json[dict]] = Form(None),
     enable_upscaling: Optional[bool] = Form(False),
     upscaling_model_path: Optional[str] = Form(None),
@@ -416,6 +439,7 @@ async def edits(
     num_profiled_timesteps: Optional[int] = Form(None),
     profile_all_stages: Optional[bool] = Form(False),
     num_frames: int = Form(1),
+    lora: Optional[str] = Form(None),
 ):
     if mask is not None:
         raise HTTPException(
@@ -468,7 +492,6 @@ async def edits(
             )
 
         ext = choose_output_image_ext(output_format, background)
-        # responses carry the encoded bytes; files are written only to persist or upload them
         write_output_files = (
             server_args.output_path is not None or cloud_storage.is_enabled()
         )
@@ -490,18 +513,22 @@ async def edits(
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             save_output=write_output_files,
-            return_image_bytes=True,
+            return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             image_path=input_paths,
             seed=seed,
-            generator_device=generator_device,
+            generator_device=generator_device
+            or sampling_params_cls.default_image_generator_device()
+            or "cuda",
             negative_prompt=negative_prompt,
             guidance_scale=guidance_scale,
             true_cfg_scale=true_cfg_scale,
             num_inference_steps=num_inference_steps,
             enable_teacache=enable_teacache,
             enable_cache_dit=enable_cache_dit,
+            vae_decoder=vae_decoder,
             cache_dit_params=cache_dit_params,
             num_frames=num_frames,
+            lora=lora,
             quality=_runtime_sampling_quality(quality),
             output_compression=output_compression,
             output_quality=output_quality,
@@ -524,7 +551,10 @@ async def edits(
             async_scheduler_client, batch
         )
         save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(sampling, result.output_image_bytes[0])
+        response_resize = _get_response_resize(
+            sampling,
+            result.output_image_bytes[0] if result.output_image_bytes else None,
+        )
 
         b64_list = (
             _b64_encode_images(result.output_image_bytes)

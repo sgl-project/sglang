@@ -54,6 +54,18 @@
       }
     }
   },
+  "prompt_logprobs": {
+    "header": "dc001d93a66e6573746564a4666c6174a5706c61696e9382a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e67746801930303039301010193000000930000009090930101009202029303030096000202000202909090909090909090909090c40090c090930404c0",
+    "data": "020000000000000002000000000000000700000000000000000000bf000040bf000000bf000040bf02000000040000000200000004000000cdccccbd000020c0000080ff95bfd6b3cdccccbd000020c0000080ff95bfd6b3050000000900000000000000d84d0200050000000900000000000000d84d02003333333f9a99993e0000803f010000003333333f9a99993e0000803f01000000",
+    "decode_latencies": {},
+    "keys": {
+      "nested": "{\"input_top_logprobs_weights\":[null,[0.699999988079071,0.30000001192092896],[1.0,1.401298464324817e-45]]}",
+      "flat": "{\"input_top_logprobs_val_flat\":[-0.10000000149011612,-2.5,null,-1.0000000116860974e-7],\"input_top_logprobs_idx_flat\":[5,9,0,151000],\"input_top_logprobs_shape\":[2,2],\"input_top_logprobs_null_prefix\":1,\"input_top_logprobs_weights_flat\":[0.699999988079071,0.30000001192092896,1.0,1.401298464324817e-45]}",
+      "b64": "{\"input_top_logprobs_val_flat_b64\":\"zczMvQAAIMAAAID/lb/Wsw==\",\"input_top_logprobs_idx_flat_b64\":\"BQAAAAkAAAAAAAAA2E0CAA==\",\"input_top_logprobs_val_flat_b64_dtype\":\"float32\",\"input_top_logprobs_idx_flat_b64_dtype\":\"int32\",\"input_top_logprobs_shape\":[2,2],\"input_top_logprobs_null_prefix\":1,\"input_top_logprobs_weights_flat_b64\":\"MzMzP5qZmT4AAIA/AQAAAA==\",\"input_top_logprobs_weights_flat_b64_dtype\":\"float32\"}",
+      "flat_output": "{\"input_top_logprobs_val_flat\":[-0.10000000149011612,-2.5,null,-1.0000000116860974e-7],\"input_top_logprobs_idx_flat\":[5,9,0,151000],\"input_top_logprobs_shape\":[2,2],\"input_top_logprobs_null_prefix\":1,\"input_top_logprobs_weights_flat\":[0.699999988079071,0.30000001192092896,1.0,1.401298464324817e-45],\"output_top_logprobs_val_flat\":[-0.5,-0.75],\"output_top_logprobs_idx_flat\":[2,4],\"output_top_logprobs_shape\":[1,2],\"output_top_logprobs_null_prefix\":0}",
+      "b64_output": "{\"input_top_logprobs_val_flat_b64\":\"zczMvQAAIMAAAID/lb/Wsw==\",\"input_top_logprobs_idx_flat_b64\":\"BQAAAAkAAAAAAAAA2E0CAA==\",\"input_top_logprobs_val_flat_b64_dtype\":\"float32\",\"input_top_logprobs_idx_flat_b64_dtype\":\"int32\",\"input_top_logprobs_shape\":[2,2],\"input_top_logprobs_null_prefix\":1,\"input_top_logprobs_weights_flat_b64\":\"MzMzP5qZmT4AAIA/AQAAAA==\",\"input_top_logprobs_weights_flat_b64_dtype\":\"float32\",\"output_top_logprobs_val_flat_b64\":\"AAAAvwAAQL8=\",\"output_top_logprobs_idx_flat_b64\":\"AgAAAAQAAAA=\",\"output_top_logprobs_val_flat_b64_dtype\":\"float32\",\"output_top_logprobs_idx_flat_b64_dtype\":\"int32\",\"output_top_logprobs_shape\":[1,2],\"output_top_logprobs_null_prefix\":0}"
+    }
+  },
   "host_tier": {
     "header": "dc001a96a46d697373a6646576696365a4686f7374a773746f72616765a7756e73706c6974a573686f72749682a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680182a474797065a66c656e677468a66c656e6774680196101010101010960101010101019600040605030596000000000000909090909090909090909090909090909090c40096930000009304000093020400930101039300000093040000",
     "data": "010000000000000001000000000000000100000000000000010000000000000001000000000000000100000000000000",

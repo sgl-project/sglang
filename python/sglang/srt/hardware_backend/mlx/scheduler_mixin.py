@@ -156,7 +156,7 @@ class SchedulerMlxOverlapMixin:
             self._prepare_mlx_launch(batch)
             # As Scheduler.run_batch does before each launch.
             if self.is_generation:
-                self._set_sampling_step_state(batch)
+                self._set_sampling_launch_state(batch)
             # Materialize batch.input_ids from CPU staging (prefill) or the
             # FutureMap relay (decode) before the forward. With deferred input
             # materialization, get_next_batch_to_run leaves input_ids unset; the

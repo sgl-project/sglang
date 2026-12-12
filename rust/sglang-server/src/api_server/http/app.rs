@@ -43,7 +43,7 @@ pub(super) struct AppState {
 /// warms the server, and health stays 503 until the warmup settles. A VLM's
 /// warmup (`vlm`, see [`vlm_warmup`]) generates from its image. A failed
 /// or timed-out warmup takes the server down as Python's does: the error goes
-/// to `startup_failure`, which `Server.wait_startup_failure` hands to the
+/// to `startup_failure`, which `Server.wait_fatal_failure` hands to the
 /// launching process. Python's PD exception holds here too: a warmup the
 /// scheduler answers with an error (Python: a non-200 status) leaves the
 /// server up, and the health probe decides whether it serves.
@@ -92,7 +92,7 @@ async fn startup_warmup(
         };
         if let Some(error) = error {
             tracing::error!("Initialization failed. warmup error: {error}");
-            let _ = startup_failure.try_send(error);
+            let _ = startup_failure.try_send(format!("startup warmup failed: {error}"));
             return;
         }
     }
@@ -348,6 +348,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: false,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -369,7 +370,10 @@ mod tests {
             failure_tx,
         )
         .await;
-        assert_eq!(failure_rx.try_recv().unwrap(), "timed out after 10ms");
+        assert_eq!(
+            failure_rx.try_recv().unwrap(),
+            "startup warmup failed: timed out after 10ms"
+        );
         assert!(!core.is_ready());
     }
 
@@ -403,6 +407,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: skip_warmup,
                     is_disaggregation: pd,
                     mm_limits: Vec::new(),
@@ -499,6 +504,7 @@ mod tests {
                 peer_endpoints: Vec::new(),
                 generate_validator: None,
                 abort_hook: None,
+                thread_panics: Default::default(),
             },
         );
         core.hold_for_custom_warmups();
@@ -569,6 +575,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: false,
                     is_disaggregation: pd,
                     mm_limits: Vec::new(),
@@ -593,7 +600,7 @@ mod tests {
                 warmup.await.unwrap();
                 assert_eq!(
                     failure_rx.try_recv().unwrap(),
-                    "this model has no usable chat template"
+                    "startup warmup failed: this model has no usable chat template"
                 );
                 assert!(intake_rx.is_empty(), "{case}");
                 continue;

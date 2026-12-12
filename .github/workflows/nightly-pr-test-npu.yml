@@ -1,0 +1,27 @@
+# Nightly "fast lane" for NPU: re-runs the whole PR Test (NPU) suite on the
+# default branch. `run_all_tests: true` skips the changed-file paths-filter and
+# the coverage narrowing, so every suite the PR pipeline runs executes in full
+name: Nightly PR Test (NPU)
+
+on:
+  schedule:
+    - cron: '0 8 * * *'  # Run daily at 8:00 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to test. If not provided, uses the default branch.'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: nightly-pr-test-npu-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-test-npu:
+    uses: ./.github/workflows/pr-test-npu.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      run_all_tests: true
+    secrets: inherit

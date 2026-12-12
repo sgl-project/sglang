@@ -24,7 +24,7 @@ The [CPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xeon) en
 The image pulling command is like:
 
 ```bash Command
-docker pull lmsysorg/sglang:v0.5.23-xeon
+docker pull lmsysorg/sglang:v1.0.0-xeon
 ```
 
 #### Build from Dockerfile
@@ -131,11 +131,9 @@ cp pyproject_cpu.toml pyproject.toml
 uv pip install .
 ```
 
-4. Set the required environment variables
+4. Configure the shared library paths
 
 ```bash Command
-export SGLANG_USE_CPU_ENGINE=1
-
 # Set 'LD_LIBRARY_PATH' and 'LD_PRELOAD' to ensure the libs can be loaded by sglang processes
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
 export LD_PRELOAD=${LD_PRELOAD}:/opt/.venv/lib/libiomp5.so:${LD_LIBRARY_PATH}/libtcmalloc.so.4:${LD_LIBRARY_PATH}/libtbbmalloc.so.2
@@ -143,8 +141,12 @@ export LD_PRELOAD=${LD_PRELOAD}:/opt/.venv/lib/libiomp5.so:${LD_LIBRARY_PATH}/li
 
 Notes:
 
-- Note that the environment variable `SGLANG_USE_CPU_ENGINE=1`
-    is required to enable the SGLang service with the CPU engine.
+- Installing with `pyproject_cpu.toml` as shown above (also used by the Xeon
+    and Arm64 Dockerfiles) registers the `sglang-cpu` distribution and enables
+    the CPU engine automatically. Running directly from a checkout (for
+    example, with `PYTHONPATH=python`) without that distribution installed
+    still requires `SGLANG_USE_CPU_ENGINE=1`. An active platform plugin takes
+    precedence over the built-in CPU fallback in either case.
 
 - If you encounter code compilation issues during the `sgl-kernel` building process,
     please check your `gcc` and `g++` versions and upgrade them if they are outdated.
@@ -161,7 +163,6 @@ Notes:
 
     ```bash Command
     source .venv/bin/activate
-    export SGLANG_USE_CPU_ENGINE=1
     export LD_LIBRARY_PATH=<YOUR-SYSTEM-LIBRARY-FOLDER>
     export LD_PRELOAD=<YOUR-LIBS-PATHS>
     ```

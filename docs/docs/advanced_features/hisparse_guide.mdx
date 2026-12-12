@@ -95,17 +95,17 @@ Pass as a JSON string via `--hisparse-config`:
   <tbody>
     <tr>
       <td><code>top_k</code></td>
-      <td>int</td>
+      <td>int / 2048</td>
       <td>Number of topk entries</td>
     </tr>
     <tr>
       <td><code>device_buffer_size</code></td>
-      <td>int</td>
+      <td>int / 2 × <code>top_k</code></td>
       <td>Number of token slots in the per-request GPU device buffer</td>
     </tr>
     <tr>
       <td><code>host_to_device_ratio</code></td>
-      <td>int</td>
+      <td>int / 2</td>
       <td>Ratio of logical pool size to device pool size, determining host memory capacity</td>
     </tr>
     <tr>
@@ -205,7 +205,7 @@ python3 -m sglang.benchmark.serving \
 ### Key Notes
 
 - The prefill instance does not need `--enable-hisparse`; it is unaware of HiSparse.
-- On the decode instance, `--enable-hisparse` and `--hisparse-config` are required for HiSparse.
+- On the decode instance, `--enable-hisparse` is required for HiSparse; `--hisparse-config` is optional and falls back to the defaults listed above.
 - For DSA models, `--kv-cache-dtype bfloat16` uses `flashmla_sparse`, and `--kv-cache-dtype fp8_e4m3` uses `flashmla_kv`.
 - On SM120/SM121 (e.g. RTX PRO 6000, RTX 5090) with GLM DSA models and `--kv-cache-dtype fp8_e4m3`, both DSA backends resolve to `flashinfer_sparse_mla`, which is the only DSA kernel available on that architecture. HiSparse accepts it there; no extra flag is needed.
 - For DeepSeek V4, DSA backend flags are not applicable. DeepSeek V4 uses the `dsv4` attention backend and `fp8_e4m3` KV cache by default.

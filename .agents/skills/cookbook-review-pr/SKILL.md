@@ -174,6 +174,9 @@ than restating.
 - Every new MDX page has `title:` and a **top-level** `description:` (a real one-line value
   prop, not copied from another vendor) — NOT `metatags.description` (non-canonical; the
   top-level field is what renders as the subtitle and SEO meta — see mintlify-authoring).
+- Every model page has `modalities: [...]` (what the model outputs, not its inputs) and,
+  where it applies, `use_cases: [...]`; the browse pages list models from these tags, and
+  `docs/src/snippets/cookbook/model-index.jsx` must be regenerated in the same PR.
 - **No `mode: wide` on a model page** — it hides the right-hand "On this page" ToC that every
   other model page has. Leave `mode` unset (the Deploy/Playground panels self-cap at 900px, so
   the default column holds them fine). `mode: wide` belongs only on category `intro.mdx` grids.
