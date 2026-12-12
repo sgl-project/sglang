@@ -1013,6 +1013,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        backend = getattr(
+            self.attn_backend,
+            "full_attn_backend",
+            self.attn_backend,
+        )
+        if getattr(
+            backend, "primts", None
+        ) is not None and not backend.primts_graph_pages_representable(forward_batch):
+            return False
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)
@@ -2329,7 +2338,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            backend = getattr(
+                self.attn_backend,
+                "full_attn_backend",
+                self.attn_backend,
+            )
+            reader = getattr(backend, "primts", None)
+            if reader is None:
+                output = self.backend.replay(self._replay_graph_key, forward_batch)
+            else:
+                output = reader.replay(
+                    self.backend.replay, self._replay_graph_key, forward_batch
+                )
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

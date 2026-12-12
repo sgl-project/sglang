@@ -167,6 +167,55 @@ def duplicate_prefix_tail_to_draft_branches(
         token_to_kv_pool.move_kv_cache(tgt_slots, src_slots)
 
 
+def defer_primts_eagle_admission(
+    graph_runner, batch, plan_stream, topk, num_draft_tokens, *, draft
+):
+    """Only the opted-in, single-stream QSA chain may defer its preparatory check."""
+    if (
+        graph_runner is None
+        or plan_stream is not None
+        or topk != 1
+        or num_draft_tokens != 2
+    ):
+        return False
+    backend = getattr(
+        graph_runner, "draft_extend_attn_backend" if draft else "attn_backend", None
+    )
+    backend = getattr(backend, "full_attn_backend", backend)
+    reader = getattr(backend, "primts", None)
+    if not getattr(reader, "late_admission", False) or reader.phase == "prefill":
+        return False
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    # The CUDA implementation loads an unstaged FB in execute(). Custom replay
+    # backends, ragged graphs and plan-stream fixups retain their own staging.
+    return (
+        graph_runner.model_runner.spec_algorithm is SpeculativeAlgorithm.EAGLE
+        and graph_runner.speculative_num_steps == 1
+        and type(graph_runner.backend) is FullCudaGraphBackend
+        and not getattr(graph_runner, "ragged_verify_mode", False)
+        and getattr(backend, "_mtp_shared_sparse_indices", None) is None
+        and not batch.forward_mode.is_idle()
+        and not batch.has_grammar
+        and 0 < batch.seq_lens.numel() <= 8
+    )
+
+
+def check_draft_extend_graph(
+    forward_batch, graph_runner, model_runner, *, prepare_eager
+):
+    can_run = bool(graph_runner and graph_runner.can_run_graph(forward_batch))
+    if prepare_eager and not can_run and not forward_batch.forward_mode.is_idle():
+        model_runner.attn_backend.init_forward_metadata(forward_batch)
+        # DSA keeps this pre-pad plan; NPU rebuilds its metadata after padding.
+        if not is_npu():
+            forward_batch.mark_forward_metadata_ready()
+    return can_run
+
+
 def prepare_for_draft_extend(
     draft_extend_input: EagleDraftExtendInput,
     batch: ScheduleBatch,
@@ -179,6 +228,7 @@ def prepare_for_draft_extend(
     widened_out_cache_loc: Optional[torch.Tensor] = None,
     widened_positions: Optional[torch.Tensor] = None,
     iteration_ids: Optional[IterationIds] = None,
+    defer_graph_admission: bool = False,
 ):
     """``iteration_ids``: the iteration's plan, whose window the draft extend
     writes again (the verify window); a widened window plans its own."""
@@ -278,21 +328,10 @@ def prepare_for_draft_extend(
         # Supply CPU mirror (extend_seq_lens are all num_window_tokens) so
         # backend max() reads from list without a per-iter D2H sync.
         forward_batch.extend_seq_lens_cpu = [num_window_tokens] * bs
-    can_run_decode_cuda_graph = cuda_graph_runner and cuda_graph_runner.can_run_graph(
-        forward_batch
-    )
-    if not batch.forward_mode.is_idle() and not can_run_decode_cuda_graph:
-        draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
-        # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
-        # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
-        # (the `_batch_size == batch_size` assertion, see #27091); the
-        # marked pre-pad metadata is used as-is, matching the proven
-        # skip_attn_backend_init=True behavior.
-        # On NPU with --disable-decode-cuda-graph --disable-prefill-cuda-graph, block_table shape won't match
-        # after prepare_mlp_sync_batch padding; defer re-init to
-        # forward_extend (post-pad) instead.
-        if not is_npu() or can_run_decode_cuda_graph:
-            forward_batch.mark_forward_metadata_ready()
+    if not defer_graph_admission:
+        check_draft_extend_graph(
+            forward_batch, cuda_graph_runner, draft_model_runner, prepare_eager=True
+        )
     return forward_batch
 
 
@@ -697,6 +736,16 @@ def run_eagle_verify(
         ),
     )
 
+    # Multi-layer EAGLE and any plan-stream fixups retain early staging.
+    defer_graph_admission = finalize_tree_path and defer_primts_eagle_admission(
+        target_worker.model_runner.decode_cuda_graph_runner,
+        batch,
+        plan_stream,
+        topk,
+        num_draft_tokens,
+        draft=False,
+    )
+
     # Batch 1: Target verify
     # Prepare for target verify in a separate stream
     with plan_stream_ctx:
@@ -709,6 +758,7 @@ def run_eagle_verify(
             req_to_token_pool,
             batch,
             target_worker,
+            defer_graph_admission=defer_graph_admission,
         )
 
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
@@ -764,6 +814,10 @@ def run_eagle_verify(
         is_verify=True,
         pp_proxy_tensors=pp_proxy_tensors,
     )
+    if defer_graph_admission:
+        # Both post-verify and the returned GenerationBatchResult consume the
+        # decision actually made by ModelRunner on the execution stream.
+        can_run_cuda_graph = forward_batch_output.can_run_cuda_graph
     logits_output = forward_batch_output.logits_output
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()

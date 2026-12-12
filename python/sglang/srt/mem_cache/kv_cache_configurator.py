@@ -76,7 +76,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
-from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.hisparse_memory_pool import (
+    HiSparseDSATokenToKVPool,
+    HiSparseMHAMainPool,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -1096,7 +1099,7 @@ class KVCacheConfigurator:
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1856,7 +1859,7 @@ class KVCacheConfigurator:
                 "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -3257,6 +3260,17 @@ class KVCacheConfigurator:
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
+            if (
+                get_memory().enable_hisparse
+                and not self.is_draft_worker
+                and self.kv_cache_dtype_str == "fp4_e4m3_block16"
+            ):
+                from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+                full_pool_class = HiSparseMHAMainPool
+                extra_args["host_to_device_ratio"] = (
+                    parse_hisparse_config().host_to_device_ratio
+                )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
                 full_pool_class,

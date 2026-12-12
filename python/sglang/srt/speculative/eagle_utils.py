@@ -463,6 +463,8 @@ def eagle_prepare_for_verify(
     req_to_token_pool: ReqToTokenPool,
     batch: ScheduleBatch,
     target_worker: TpModelWorker,
+    *,
+    defer_graph_admission: bool = False,
 ):
     # Imports must stay lazy (import-cycle safety) but only need to resolve
     # once, not on every decode cycle of this hot path.
@@ -556,6 +558,11 @@ def eagle_prepare_for_verify(
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
     )
+
+    # Without a separate plan stream, the opted-in QSA runner can stage exactly
+    # once in execute(), after the live batch passes its ordinary graph checks.
+    if defer_graph_admission:
+        return verify_forward_batch, None
 
     # Run attention backend plan and cuda graph preparation
     can_run_cuda_graph = bool(

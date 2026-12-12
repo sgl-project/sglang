@@ -99,6 +99,31 @@ python3 -m sglang.launch_server \
     --kv-cache-dtype int8 \
 ```
 
+### Qwen4 sparse attention with FP4 KV on GB300
+
+For `Qwen/Qwen4-35B-A3B-FP8` on SM103 with TP1, 64-token pages,
+`--disable-prefill-cuda-graph` and `--kv-cache-dtype fp4_e4m3_block16`, FlashInfer 0.7.6 provides an optional
+PrimTS reader. It consumes the indexer's per-query block selection and reads
+packed FP4 KV with BF16 queries and outputs. To enable it only for prefill:
+
+```bash
+export SGLANG_QSA_FP4_PRIMTS=1
+export SGLANG_QSA_FP4_PRIMTS_PHASE=prefill
+```
+
+With this setting, decode and MTP verification keep the native reader. Use
+`all` (the phase default when PrimTS is enabled) for both paths, or `paged`
+for decode, target verification and draft extend. PrimTS is off by default.
+The optional reader requires FlashInfer 0.7.6 with the QToken split-scale API.
+The standard 0.7.6.post1 dependency uses the native reader.
+HiSparse uses its own reader to fetch the selected KV from the host tier;
+enabling PrimTS alongside HiSparse leaves that path active.
+
+For single-step EAGLE with a single planning/execution stream, the optional
+`SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION=1` defers the page check until graph
+execution. Set `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=0` for this mode. The final
+page check and eager fallback remain active.
+
 ### SM100 native NVFP4 recipes
 
 On SM100, prefill can either consume packed NVFP4 directly or dequantize it into an FP8 E4M3 workspace. Select the online dequantization dtype with `--prefill-kv-cache-dequant-dtype`; SGLang chooses the corresponding attention implementation.

@@ -173,8 +173,8 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
 class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
     """MHA KV pool with HiSparse logical-to-device mapping.
 
-    Used by MiniMax M3 HiSparse. The index pools (index_kv_pool, index_k_pool)
-    stay fully resident on the device and do not use this mapping.
+    The MiniMax M3 and Qwen4 QSA index pools remain device-resident and use
+    logical slots independently of the main attention KV mapping.
     """
 
     def __init__(
@@ -189,6 +189,8 @@ class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
         enable_memory_saver: bool,
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
+        enable_kv_cache_copy: bool = False,
+        quant_method=None,
     ):
         super().__init__(
             size=size,
@@ -201,6 +203,8 @@ class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
             enable_memory_saver=enable_memory_saver,
             start_layer=start_layer,
             end_layer=end_layer,
+            enable_kv_cache_copy=enable_kv_cache_copy,
+            quant_method=quant_method,
         )
         self.full_to_hisparse_device_index_mapping: Optional[torch.Tensor] = None
         self.bytes_per_token_k = head_num * head_dim * self.store_dtype.itemsize
