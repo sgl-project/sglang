@@ -22,16 +22,23 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.utils.device import is_float4_e2m1fn_x2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
-    from sglang.srt.mem_cache.memory_pool import KVCache
+    from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
+    # Some composite allocators do not call the base constructor. Keep the
+    # default immutable and register the separate pools after draft allocation.
+    cpu_retraction_draft_pools: tuple[KVCache, ...] = ()
+    # Per draft pool: whether its CPU copy takes the request's Mamba slots.
+    cpu_retraction_draft_owns_state: tuple[bool, ...] = ()
+
     # alloc_decode accepts req_to_token_write (one-launch alloc + req_to_token write).
     supports_fused_decode_write = False
     # Whether every pool takes its rows from one shared memory, so the prefix
@@ -91,6 +98,26 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     @property
     def size_full(self):
         return self.size
+
+    def register_cpu_retraction_draft_pools(self, pools: tuple[KVCache, ...]) -> None:
+        """Separate EAGLE/MTP pools using this allocator's logical token ids.
+
+        Each pool owns its CPU-copy layout, including MLA DCP localization and
+        DSA index keys/scales. Shared target storage must not be copied twice.
+        """
+        target = self.get_kvcache()
+        seen = {id(target)}
+        unique = []
+        for pool in pools:
+            if id(pool) in seen:
+                continue
+            seen.add(id(pool))
+            _check_cpu_copy_support(pool)
+            unique.append(pool)
+        self.cpu_retraction_draft_pools = tuple(unique)
+        self.cpu_retraction_draft_owns_state = tuple(
+            _owns_state(pool, target) for pool in unique
+        )
 
     @property
     def has_window_pool(self) -> bool:
@@ -462,3 +489,64 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
             )
             prev_end = start_pos + n
             yield free_index, start_pos
+
+
+def _check_cpu_copy_support(pool: KVCache) -> None:
+    # Fail at startup rather than on the first CPU retraction.
+    from sglang.srt.mem_cache.memory_pool import KVCache
+
+    cls = type(pool)
+    if (
+        cls.get_cpu_copy is KVCache.get_cpu_copy
+        or cls.load_cpu_copy is KVCache.load_cpu_copy
+    ):
+        raise NotImplementedError(
+            f"{cls.__name__} has no CPU copy, so its draft KV cannot survive "
+            "CPU retraction"
+        )
+    if is_float4_e2m1fn_x2(pool.dtype):
+        raise NotImplementedError(
+            f"{cls.__name__} stores FP4 KV, whose CPU copy drops the per-block "
+            "scales, so its draft KV cannot survive CPU retraction"
+        )
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+    if isinstance(pool, QSATokenToKVPool):
+        raise NotImplementedError(
+            f"{cls.__name__} keeps compressed QSA keys and a pending key/RoPE ring "
+            "that its CPU copy leaves behind, so its draft KV cannot survive "
+            "CPU retraction"
+        )
+    for storage in _kv_storages(pool):
+        if storage.kv_cache_layout != "nhd":
+            raise NotImplementedError(
+                f"{cls.__name__} uses the {storage.kv_cache_layout!r} KV layout, "
+                "whose buffers lead with pages while the CPU copy indexes token "
+                "slots, so its draft KV cannot survive CPU retraction"
+            )
+
+
+def _kv_storages(pool: KVCache) -> tuple[MHATokenToKVPool, ...]:
+    """The MHA pools holding a pool's token KV, which pick a physical layout."""
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    if isinstance(pool, HybridLinearKVPool):
+        members = (pool.full_kv_pool,)
+    elif isinstance(pool, SWAKVPool):
+        members = (pool.full_kv_pool, pool.swa_kv_pool)
+    else:
+        members = (pool,)
+    return tuple(p for p in members if isinstance(p, MHATokenToKVPool))
+
+
+def _owns_state(pool: KVCache, target: KVCache) -> bool:
+    """Whether a draft pool's CPU copy carries recurrent state the target's does not."""
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    if not isinstance(pool, HybridLinearKVPool):
+        return False
+    # A draft sharing the target's Mamba pool has its state backed up with the target.
+    return not (
+        isinstance(target, HybridLinearKVPool) and pool.mamba_pool is target.mamba_pool
+    )
