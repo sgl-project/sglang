@@ -218,6 +218,10 @@ class VideoDecoderWrapper:
                     return f.read()
         return None
 
+    @property
+    def uses_gpu(self) -> bool:
+        return _BACKEND == "torchcodec" and self._tc_kwargs.get("device") == "cuda"
+
     def close(self):
         self._decoder = None
         self._source = None

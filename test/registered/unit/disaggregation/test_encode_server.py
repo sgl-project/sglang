@@ -120,10 +120,48 @@ class TestEncoderDPErrorHandling(CustomTestCase):
 
 
 class TestVideoDecoderCleanup(CustomTestCase):
+    def test_qwen_cpu_video_limit_is_shared_across_requests(self):
+        """Two batches share two CPU workers even if the I/O pool is wider."""
+        from sglang.srt.multimodal.processors import qwen_vl
+
+        async def run(io_executor):
+            loop = asyncio.get_running_loop()
+            started = asyncio.Queue()
+            release = threading.Event()
+
+            def decode(reader, *, video_config):
+                loop.call_soon_threadsafe(started.put_nowait, reader.index)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("timed out waiting to release fake decoder")
+                return reader.index
+
+            readers = [SimpleNamespace(index=i, uses_gpu=False) for i in range(6)]
+            with (
+                patch.object(qwen_vl, "VideoDecoderWrapper", SimpleNamespace),
+                patch.object(qwen_vl, "preprocess_video_sync", decode),
+            ):
+                batches = asyncio.gather(
+                    qwen_vl.preprocess_video(readers[:3], io_executor, video_config={}),
+                    qwen_vl.preprocess_video(readers[3:], io_executor, video_config={}),
+                )
+                try:
+                    for _ in range(2):
+                        await asyncio.wait_for(started.get(), timeout=3)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(started.get(), timeout=0.1)
+                finally:
+                    release.set()
+                    results = await batches
+            self.assertEqual(results, [[0, 1, 2], [3, 4, 5]])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as io_executor:
+            asyncio.run(run(io_executor))
+
     def test_a_failed_qwen_decode_still_closes_the_reader(self):
         preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
         preprocessor.model_type = "qwen3_vl"
         preprocessor.vision_config = {}
+        preprocessor.io_executor = None
         reader = SimpleNamespace(close=Mock())
         loaded = concurrent.futures.Future()
         loaded.set_result(reader)
@@ -132,14 +170,14 @@ class TestVideoDecoderCleanup(CustomTestCase):
             None,
         )
 
-        async def failing_preprocess(video, video_config):
+        async def failing_preprocess(videos, io_executor, *, video_config):
             raise RuntimeError("decode failed")
 
         with patch(
             "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video",
             failing_preprocess,
         ):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "decode failed"):
                 asyncio.run(preprocessor._flatten_and_load_videos([reader]))
         reader.close.assert_called_once_with()
 
