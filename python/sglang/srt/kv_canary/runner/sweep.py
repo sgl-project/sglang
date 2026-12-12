@@ -32,6 +32,13 @@ class SweepOrchestrator:
     event the forward's runner publishes. A tree larger than one chunk takes
     several sweep steps per pass, each walking only to the end of its chunk.
 
+    A step bounds the rows it emits and the device slots it reads, not its host
+    work: each walk starts at the root and enumerates the children of every
+    node it visits up to the chunk's end, so a pass over M one-row children of
+    the root visits about M * ceil(M / chunk) of them. A resumable cursor (a
+    path cursor with lazy child iteration, a visit budget, and a restart when
+    the tree changes under it) would bound that too.
+
     Coverage is best effort: a row that moves behind the cursor during a pass,
     because rows before it left the cache (or the Rust tree core reordered a
     node's children), waits for the next pass."""
