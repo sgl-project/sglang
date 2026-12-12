@@ -27,6 +27,7 @@ import msgspec
 import torch
 
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -514,7 +515,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
-            send_work = torch.distributed.isend(
+            send_work = isend_outside_profiler(
                 copy_of_data,
                 group_dst=self.pp_rank + 1,
                 group=self.pp_group,
