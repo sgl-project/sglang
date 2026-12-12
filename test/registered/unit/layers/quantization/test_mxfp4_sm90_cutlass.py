@@ -20,7 +20,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-large")
 
 flashinfer_fused_moe = pytest.importorskip("flashinfer.fused_moe")
 
@@ -356,6 +356,7 @@ def test_apply_sm90_cutlass_matches_flashinfer_direct(
     here we just verify that ``apply`` calls the kernel with the right
     arguments (incl. input padding + output trim)."""
     import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as fi_cutlass_mod
+    from sglang.srt.runtime_context import get_context
 
     # Bypass symmetric-memory / TP-group in the fused-func module, which is where
     # the kernel call lives.
@@ -380,9 +381,10 @@ def test_apply_sm90_cutlass_matches_flashinfer_direct(
     method = _build_method(num_experts, hidden, inter, layer=layer)
     method._process_weights_for_sm90_cutlass(layer)
 
-    out_sglang = method._apply_sm90_cutlass(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method._apply_sm90_cutlass(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     # ---- FlashInfer-direct reference using the same processed weights ----
     K_pad = method._padded_hidden
@@ -607,6 +609,7 @@ def test_apply_sm90_humming_matches_flashinfer_direct(
 ):
     """SGLang must forward the five Humming scales and enable the new kernel."""
     import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as fi_cutlass_mod
+    from sglang.srt.runtime_context import get_context
 
     monkeypatch.setattr(
         fi_cutlass_mod, "use_symmetric_memory", lambda *a, **kw: nullcontext()
@@ -631,9 +634,10 @@ def test_apply_sm90_humming_matches_flashinfer_direct(
     layer.moe_ep_rank = ep_rank
     method = _build_method(num_experts, hidden, inter, layer=layer, use_humming=True)
     method._process_weights_for_sm90_cutlass(layer)
-    out_sglang = method._apply_sm90_cutlass(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method._apply_sm90_cutlass(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     padded_hidden = method._padded_hidden
     x_ref = (
@@ -790,9 +794,10 @@ def test_dsv4_apply_matches_flashinfer_direct(
 
     method.process_weights_after_loading(layer)
 
-    out_sglang = method.apply(
-        layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
-    ).hidden_states
+    with get_context().override_server_args():
+        out_sglang = method.apply(
+            layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
 
     # ---- Direct FlashInfer reference ----
     w13_s_u8 = w31_s.view(torch.uint8)
@@ -838,14 +843,15 @@ def test_dsv4_apply_matches_flashinfer_direct(
     not HAS_CORRECTED_HUMMING_API,
     reason="requires corrected per-expert Humming API from FlashInfer >= 0.6.18",
 )
-def test_dsv4_process_weights_humming_matches_flashinfer_direct():
+@pytest.mark.parametrize("num_experts", [1, 4, 5])
+def test_dsv4_process_weights_humming_matches_flashinfer_direct(num_experts):
     """DSv4's native [up; gate] layout must use the same #3738 transform."""
     from types import SimpleNamespace
 
     import sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe as ds_mod
     from sglang.srt.runtime_context import get_context
 
-    num_experts, hidden, inter = 4, 256, 256
+    hidden, inter = 256, 256
     w13, w2, w13_s, w2_s = _make_random_dsv4_mxfp4(num_experts, hidden, inter)
     w1, w3 = w13.chunk(2, dim=1)
     w1_s, w3_s = w13_s.chunk(2, dim=1)
@@ -880,6 +886,39 @@ def test_dsv4_process_weights_humming_matches_flashinfer_direct():
     assert torch.equal(layer.w2_weight_scale_inv, ref_w2_s)
     assert torch.equal(layer.w13_humming_residual_scale, ref_w13_residual * 64.0)
     assert torch.equal(layer.w2_humming_residual_scale, ref_w2_residual * 64.0)
+
+
+@pytest.mark.skipif(not HAS_CORRECTED_HUMMING_API, reason="Humming API required")
+@pytest.mark.parametrize("chunk_size", [None, 1, 4, 16])
+def test_humming_expert_chunks_reduce_peak_memory(chunk_size):
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+        _preprocess_humming_in_expert_chunks,
+    )
+
+    weight, _, scale, _ = _make_random_dsv4_mxfp4(9, 512, 512)
+    weight, scale = weight.view(torch.uint8), scale.view(torch.uint8)
+    preprocess_humming(weight[:1], scale[:1])
+
+    def measure(operation):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        initial = torch.cuda.memory_allocated()
+        outputs = operation()
+        torch.cuda.synchronize()
+        return outputs, torch.cuda.max_memory_allocated() - initial
+
+    reference, whole_peak = measure(lambda: preprocess_humming(weight, scale))
+    kwargs = {} if chunk_size is None else {"chunk_size": chunk_size}
+    actual, chunked_peak = measure(
+        lambda: _preprocess_humming_in_expert_chunks(
+            weight, scale, preprocess_humming, **kwargs
+        )
+    )
+    for output, expected in zip(actual, reference):
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    if chunk_size is None or chunk_size < weight.shape[0]:
+        assert chunked_peak < whole_peak * 0.7
 
 
 class _MockDispatchOutput:

@@ -28,9 +28,14 @@ on:
 # Workflow-level env is NOT inherited from the caller in reusable workflows.
 # The github context (including github.event_name) IS inherited from the caller.
 env:
+  # Trial branch: each job installs into its own /tmp venv, removed by the cleanup step.
+  USE_VENV: "1"
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
   SGLANG_CUDA_COREDUMP: "1"
-  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check == true && 'true' || 'false' }}
 
 jobs:
@@ -40,7 +45,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -56,7 +65,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
 
       - uses: ./.github/actions/download-rust-ext
         with:
@@ -72,6 +81,9 @@ jobs:
         run: |
           cd python/sglang/kernels/aot
           pytest tests/
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
   sgl-kernel-benchmark-test:
     runs-on: 1-gpu-h100
@@ -79,7 +91,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -95,7 +111,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
 
       - uses: ./.github/actions/download-rust-ext
         with:
@@ -123,6 +139,9 @@ jobs:
           done
 
           echo "All benchmark tests completed!"
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
   sgl-kernel-b200-test:
     runs-on: ${{ fromJson(inputs.runs_on_map)[inputs.runner_config] }}
@@ -130,7 +149,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -146,7 +169,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
 
       - uses: ./.github/actions/download-rust-ext
         with:
@@ -162,6 +185,9 @@ jobs:
         run: |
           cd python/sglang/kernels/aot
           pytest tests/
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
   # Adding a single CUDA13 build-and-run check for the kernel
   # TODO: Add back this test when it can pass on CI
@@ -181,7 +207,7 @@ jobs:
   #       with:
   #         path: python/sglang/kernels/aot/dist/
   #         merge-multiple: true
-  #         pattern: wheel-python3.10-cuda*
+  #         pattern: wheel-python3.11-cuda*
 
   #     - name: Install dependencies
   #       run: |

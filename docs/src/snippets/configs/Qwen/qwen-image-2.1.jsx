@@ -1,15 +1,18 @@
 export const config = (() => {
 const sm12Hardware = ["rtx5090", "rtxpro6000", "dgx-spark"];
-const platformAttention = (s) => sm12Hardware.includes(s.hw) ? "sdpa" : "fa";
+// One B200 serves the platform default, cuDNN SDPA: 2.22 s against 2.32 s with FlashAttention for
+// 1024px/40-step generation and 2.70 s against 2.89 s for an edit (2026-11-01, sglang 3a01d4cc).
+const platformAttention = (s) => s.hw === "xeon" || sm12Hardware.includes(s.hw) ? "sdpa" : s.hw === "b200" && Number(s.gpus_per_node) === 1 ? "cudnn" : "fa";
 const effectiveAttention = (s) => s.attention === "platform" || (sm12Hardware.includes(s.hw) && s.attention === "fa") ? platformAttention(s) : s.attention;
 
 const config = {
-  modelName: "Qwen-Image 2.1",
-  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark"],
+  modelName: "Qwen-Image 2.1 / Turbo",
+  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark", "xeon"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
   ],
   groupHardware: false,
   matchDims: [],
@@ -19,9 +22,12 @@ const config = {
       id: "weights",
       title: "Checkpoint weights",
       scope: "base",
-      description: "One checkpoint serves generation and editing. Set its Hugging Face repository or local path under Variables.",
+      description: "Both checkpoints serve generation and editing. Turbo uses its preset eight-step sigma grid. Restart the server when changing weights.",
       default: "default",
-      options: [{ id: "default", label: "Qwen-Image 2.1", flags: [] }],
+      options: [
+        { id: "default", label: "Qwen-Image 2.1", description: "Original checkpoint with a configurable step count; defaults to 40 steps." },
+        { id: "turbo", label: "Qwen-Image 2.1 Turbo", description: "Accelerated checkpoint with a fixed eight-step schedule, loaded automatically from model_index.json." },
+      ],
     },
     {
       id: "mode",
@@ -45,14 +51,15 @@ const config = {
       options: [
         {
           id: "resident", label: "Resident",
-          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark"].includes(s.hw),
+          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "xeon"].includes(s.hw),
           disabled: (s) => ["rtx5090", "rtx4090"].includes(s.hw) && Number(s.gpus_per_node) === 1,
           disableReason: "The full resident pipeline exceeds one consumer GPU's memory. Select CPU offload.",
-          flags: ["--performance-mode speed"],
+          flags: (s) => s.hw === "xeon" ? [] : ["--performance-mode speed"],
           description: "Keep all components resident. Recommended for H200, B200, RTX PRO 6000 96GB, and DGX Spark 128GB unified memory. RTX 5090 and RTX 4090 need offload.",
         },
         {
           id: "offload", label: "CPU offload",
+          disabled: (s) => s.hw === "xeon",
           flags: (s) => ["rtx4090", "rtx5090"].includes(s.hw) && Number(s.gpus_per_node) === 1 && effectiveAttention(s) === platformAttention(s) && s.precision === "native" && s.execution === "eager"
             && ["text", "edit"].includes(s.mode) && Number(s.outputs) === 1 && (!s.batching || s.batching === "off")
             ? ["--performance-mode manual", "--component-residency text_encoder=layerwise-offload"]
@@ -64,6 +71,7 @@ const config = {
         },
         {
           id: "all_offload", label: "All components layerwise",
+          disabled: (s) => s.hw === "xeon",
           flags: ["--performance-mode manual", "--layerwise-offload-components all"],
           soft: true, softReason: "Full-checkpoint 512px editing passed on B200, including TP2 with spatial VAE decode; this HTTP recipe is unverified.",
           description: "Streams repeated blocks in the DiT, Qwen3-VL, and VAE. Uses more host-device transfers to reduce device memory.",
@@ -80,10 +88,21 @@ const config = {
       options: [
         {
           id: "platform", label: "Automatic", recommended: true,
-          flags: (s) => s.hw === "b200" ? ["--attention-backend fa"] : [],
-          description: "Uses SDPA on RTX PRO 6000, RTX 5090, and DGX Spark, and FlashAttention on the other listed GPUs.",
+          flags: (s) => s.hw === "b200" && Number(s.gpus_per_node) !== 1 ? ["--attention-backend fa"] : [],
+          description: "Uses cuDNN SDPA on one B200, SDPA on RTX PRO 6000, RTX 5090, DGX Spark, and Intel Xeon CPUs, and FlashAttention on the other listed GPUs.",
         },
-        { id: "fa", label: "FlashAttention", flags: ["--attention-backend fa"], description: "Exact attention with a fused kernel. This runtime falls back to Torch SDPA on RTX PRO 6000, RTX 5090, and DGX Spark." },
+        {
+          id: "fa", label: "FlashAttention", flags: ["--attention-backend fa"],
+          disabled: (s) => s.hw === "xeon",
+          description: "Exact attention with a fused kernel. This runtime falls back to Torch SDPA on RTX PRO 6000, RTX 5090, and DGX Spark.",
+        },
+        {
+          id: "cudnn", label: "cuDNN SDPA", flags: ["--attention-backend dynamic_cudnn_sdpa"],
+          disabled: (s) => s.hw === "xeon",
+          soft: (s) => !config.commandBuilder.resource.verifiedRecipes.some((r) => r.hw === s.hw && r.placement === s.placement && r.attentions.includes("cudnn") && Number(s.gpus_per_node) === r.gpus_per_node),
+          softReason: "This hardware and placement combination has not completed HTTP verification with cuDNN SDPA.",
+          description: "Exact attention through cuDNN on Blackwell. Floating-point reduction order can differ from FlashAttention.",
+        },
         {
           id: "sdpa", label: "Torch SDPA", flags: ["--attention-backend torch_sdpa"],
           soft: (s) => !config.commandBuilder.resource.verifiedRecipes.some((r) => r.hw === s.hw && r.placement === s.placement && r.attentions.includes("sdpa") && Number(s.gpus_per_node) === r.gpus_per_node),
@@ -92,6 +111,7 @@ const config = {
         },
         {
           id: "sage", label: "SageAttention", flags: ["--attention-backend sage_attn"],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "CLI smoke test passed; image and alpha quality need workload-specific validation.",
           description: "Approximate attention; requires the SageAttention dependency.",
         },
@@ -107,38 +127,47 @@ const config = {
         { id: "native", label: "Native BF16 / FP32", recommended: true },
         {
           id: "fp8_dit", label: "Online FP8 DiT", flags: ["--component-quantizations.transformer fp8"],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online FP8 passed 1024px/40-step generation and editing on one resident B200. Other hardware, alpha, and feature combinations remain unverified.",
         },
         {
           id: "fp8_encoder", label: "Online FP8 encoder", flags: ["--component-quantizations.text_encoder fp8"],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online encoder FP8 passed 1024px/40-step generation and editing on one resident B200. It changes conditioning and output pixels.",
         },
         {
           id: "fp8_both", label: "Online FP8 DiT + encoder", flags: ["--component-quantizations.transformer fp8", "--component-quantizations.text_encoder fp8"],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Online FP8 for both components passed generation, editing, and transparent output on one resident B200. Quality depends on the workload.",
         },
         {
           id: "serialized_fp8_dit", label: "Serialized FP8 DiT", flags: ['--component-paths.transformer "{{FP8_DIT_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A tensorwise E4M3FN component export passed 1024px/40-step generation, editing, and transparent output on B200. Validate your exported checkpoint's quality.",
         },
         {
           id: "serialized_fp8_encoder", label: "Serialized FP8 encoder", flags: ['--component-paths.text_encoder "{{FP8_ENCODER_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A tensorwise E4M3FN language encoder export passed generation, editing, and transparent output on B200; vision weights retain native precision.",
         },
         {
           id: "serialized_fp8_both", label: "Serialized FP8 DiT + encoder", flags: ['--component-paths.transformer "{{FP8_DIT_PATH}}"', '--component-paths.text_encoder "{{FP8_ENCODER_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Exported components passed 1024px/40-step generation, editing, and transparent output on B200. All-component offload matched resident pixels after the vision RoPE fix; TP2 changes numerical results. Validate your exported checkpoint's quality.",
         },
         {
           id: "gguf_dit", label: "GGUF DiT", flags: ['--component-weights-paths.transformer "{{GGUF_DIT_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A Q4_0 DiT export passed 1024px/40-step generation, editing, and transparent output on B200. Other exports and hardware need validation.",
         },
         {
           id: "gguf_encoder", label: "GGUF encoder", flags: ['--component-weights-paths.text_encoder "{{GGUF_ENCODER_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "A native-name Q4_0 language encoder export passed generation, editing, and transparent output on B200; vision weights retain native precision.",
         },
         {
           id: "gguf_both", label: "GGUF DiT + encoder", flags: ['--component-weights-paths.transformer "{{GGUF_DIT_PATH}}"', '--component-weights-paths.text_encoder "{{GGUF_ENCODER_PATH}}"'],
+          disabled: (s) => s.hw === "xeon",
           soft: true, softReason: "Combined Q4_0 exports passed 1024px/40-step generation, editing, and transparent output on B200. GGUF reduces weight memory; output quality and speed depend on the export and workload.",
         },
         {
@@ -170,8 +199,8 @@ const config = {
       default: "auto",
       options: [
         { id: "auto", label: "Auto", recommended: true },
-        { id: "replicate", label: "Replicate", flags: ["--encoder-parallel replicate"], soft: true, softReason: "Explicit replication has not been verified for this server recipe." },
-        { id: "fold", label: "Fold", flags: ["--encoder-parallel fold"], soft: true, softReason: "Native encoder TP and full-checkpoint TP2 × SP2 editing passed on B200. Requires node-local P2P; this HTTP recipe is unverified." },
+        { id: "replicate", label: "Replicate", flags: ["--encoder-parallel replicate"], disabled: (s) => s.hw === "xeon", soft: true, softReason: "Explicit replication has not been verified for this server recipe." },
+        { id: "fold", label: "Fold", flags: ["--encoder-parallel fold"], disabled: (s) => s.hw === "xeon", soft: true, softReason: "Native encoder TP and full-checkpoint TP2 × SP2 editing passed on B200. Requires node-local P2P; this HTTP recipe is unverified." },
       ],
     },
     {
@@ -210,6 +239,7 @@ const config = {
         { id: "eager", label: "Eager", recommended: true },
         {
           id: "bcg", label: "Breakable CUDA Graph",
+          disabled: (s) => s.hw === "xeon",
           flags: (s) => ["--enable-breakable-cuda-graph true", `--warmup-resolutions ${s.resolution || "1024"}x${s.resolution || "1024"}`],
           soft: true, softReason: "Unmatched condition-prefix shapes run eagerly. Keep eager execution for the recommended recipes.",
           description: "Captures the selected resolution. Condition-prefix shapes must also match warmup; text buckets alone do not ensure replay.",
@@ -263,8 +293,18 @@ const config = {
       id: "steps",
       title: "Denoising steps",
       scope: "request",
+      showWhen: (s) => s.weights !== "turbo",
       description: "40 is the checkpoint default. Fewer steps trade detail for latency.",
       kind: "number", min: 1, max: 100, unit: "steps", default: 40, options: [],
+    },
+    {
+      id: "schedule",
+      title: "Denoising schedule",
+      scope: "request",
+      showWhen: (s) => s.weights === "turbo",
+      description: "Turbo loads the checkpoint's eight-step sigma grid. A step-count override does not replace this grid.",
+      default: "preset",
+      options: [{ id: "preset", label: "8 steps (checkpoint preset)", recommended: true }],
     },
     {
       id: "outputs",
@@ -281,10 +321,14 @@ const config = {
       tp_size: 1, ulysses_degree: 1, ring_degree: 1,
     },
     resource: {
-      limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 4 } },
+      limits: {
+        nodes: { min: 1, max: 1 },
+        gpus_per_node: { min: 1, max: 4, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
+      },
       verifiedRecipes: [
         { id: "h200-1-resident", hw: "h200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa"], batchSizes: [1, 2, 4], batchAttentions: ["fa"], default: true },
-        { id: "b200-1-resident", hw: "b200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa"], batchSizes: [1, 2, 4], batchAttentions: ["fa"], default: true },
+        { id: "h200-2-tp-turbo", weights: "turbo", hw: "h200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa"], verifiedWhen: (s) => s.weights === "turbo" && (!s.batching || s.batching === "off") },
+        { id: "b200-1-resident", hw: "b200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa", "cudnn"], batchSizes: [1, 2, 4], batchAttentions: ["fa", "cudnn"], default: true },
         { id: "b200-2-tp", hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa"], batchSizes: [1, 2] },
         { id: "b200-2-ulysses", hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto", attentions: ["fa"], batchSizes: [1, 2] },
         { id: "rtxpro6000-1-resident", hw: "rtxpro6000", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], batchSizes: [1, 2, 4], default: true },
@@ -293,7 +337,12 @@ const config = {
         { id: "rtx4090-1-offload", hw: "rtx4090", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa"], batchSizes: [1, 2], batchAttentions: ["fa"], default: true },
         { id: "dgx-spark-1-resident", hw: "dgx-spark", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], batchSizes: [1], default: true },
       ],
-      autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
+      // B200 x2 (b200-2-tp above), 1024x1024 40 steps: TP2 1.43 s vs Ulysses 2
+      // 1.59 s.
+      autoTopology: (s) => Number(s.gpus_per_node) === 2
+        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200")
+        ? { tp_size: 2, ulysses_degree: 1, ring_degree: 1 }
+        : { tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 },
       validateTopology: (s, topology) => {
         const errors = [];
         const nodes = Number(s.nodes);
@@ -305,7 +354,7 @@ const config = {
         if (![tp, ulysses, ring].every((n) => [1, 2, 4].includes(n))) errors.push("TP, Ulysses and Ring must each be 1, 2, or 4.");
         if (nodes * perNode !== tp * ulysses * ring) errors.push(`World size ${nodes * perNode} must equal TP × Ulysses × Ring (${tp * ulysses * ring}).`);
         if (32 % (tp * ulysses) !== 0) errors.push("32 attention heads must be divisible by TP × Ulysses.");
-        if (ring > 1 && effectiveAttention(s) === "sdpa") errors.push("Ring requires FlashAttention or SageAttention; Torch SDPA is unsupported.");
+        if (ring > 1 && ["sdpa", "cudnn"].includes(effectiveAttention(s))) errors.push(`Ring requires FlashAttention or SageAttention; ${effectiveAttention(s) === "sdpa" ? "Torch" : "cuDNN"} SDPA is unsupported.`);
         if (s.precision?.startsWith("nvfp4_") && !["b200", "rtxpro6000", "rtx5090", "dgx-spark"].includes(s.hw)) errors.push("Native NVFP4 requires a Blackwell GPU. Select B200, RTX PRO 6000, RTX 5090, or DGX Spark.");
         if (perNode === 1 && ["rtx5090", "rtx4090"].includes(s.hw) && s.placement === "resident") errors.push("The full resident pipeline exceeds this GPU's memory. Select CPU offload.");
         return errors;
@@ -322,20 +371,27 @@ const config = {
         && entry.placement === s.placement && entry.tp_size === topology.tp_size
         && entry.ulysses_degree === topology.ulysses_degree && entry.ring_degree === topology.ring_degree);
       const serveVerified = !!recipe && !recipe.unverified && errors.length === 0 && s.encoder === "auto"
-        && recipe.attentions.includes(effectiveAttention(s)) && s.precision === "native"
+        && recipe.verifiedWhen(s) && recipe.attentions.includes(effectiveAttention(s)) && s.precision === "native"
         && s.execution === "eager" && s.vae === "full"
         && (!s.batching || s.batching === "off" || ((recipe.batchSizes || [1]).includes(Number(s.batching))
           && (recipe.batchAttentions || recipe.attentions).includes(effectiveAttention(s))));
       // Exact HTTP workloads from the validation matrix, not blanket quality coverage.
-      const requestVerified = serveVerified
-        && ((recipe.batchSizes && (Number(s.outputs) === 1 || (recipe.batchAttentions || recipe.attentions).includes(effectiveAttention(s)))
+      const turboRequestVerified = s.resolution === "1024"
+        && (Number(s.gpus_per_node) === 1
+          ? ((Number(s.outputs) === 1 && (s.mode === "text"
+              || (s.mode === "edit" && (s.background === "scene" || effectiveAttention(s) === "fa"))
+              || (s.mode === "multi" && s.background === "scene" && effectiveAttention(s) === "fa")))
+            || (Number(s.outputs) === 2 && s.mode === "text" && s.background === "scene" && effectiveAttention(s) === "fa"))
+          : Number(s.outputs) === 1 && ["text", "edit"].includes(s.mode) && s.background === "scene");
+      const requestVerified = serveVerified && (s.weights === "turbo" ? turboRequestVerified
+        : ((recipe.batchSizes && (Number(s.outputs) === 1 || (recipe.batchAttentions || recipe.attentions).includes(effectiveAttention(s)))
             && ["text", "edit"].includes(s.mode) && s.resolution === "1024" && Number(s.steps) === 40 && recipe.batchSizes.includes(Number(s.outputs)))
           || (["text", "edit"].includes(s.mode) && s.resolution === "1024" && Number(s.steps) === 40 && Number(s.outputs) === 1
             && (["h200", "rtxpro6000"].includes(s.hw) || s.mode === "text" || s.background === "scene"))
           || (s.hw === "h200" && s.background === "scene" && s.mode === "text" && s.resolution === "512" && Number(s.steps) === 4 && Number(s.outputs) === 2)
-          || (s.hw === "h200" && s.background === "scene" && s.mode === "multi" && s.resolution === "512" && Number(s.steps) === 4 && Number(s.outputs) === 1));
+          || (s.hw === "h200" && s.background === "scene" && s.mode === "multi" && s.resolution === "512" && Number(s.steps) === 4 && Number(s.outputs) === 1)));
       const world = Number(s.nodes) * Number(s.gpus_per_node);
-      const flags = ['--model-path "{{MODEL_PATH}}"'];
+      const flags = [s.weights === "turbo" ? '--model-path "{{TURBO_MODEL_PATH}}"' : '--model-path "{{MODEL_PATH}}"'];
       if (world > 1) flags.push(`--num-gpus ${world}`);
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
       if (world > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
@@ -350,18 +406,19 @@ const config = {
       if (!requestVerified && !errors.length) warnings.push("This request shape is outside the verified HTTP matrix.");
       return {
         match: { hw: s.hw }, nnodes: Number(s.nodes), verified: serveVerified, flags,
+        env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
         builder: {
           topology,
-          topologySummary: `TP ${topology.tp_size} · Ulysses ${topology.ulysses_degree} · Ring ${topology.ring_degree}`,
+          topologySummary: s.hw === "xeon" ? "CPU" : `TP ${topology.tp_size} · Ulysses ${topology.ulysses_degree} · Ring ${topology.ring_degree}`,
           errors, warnings,
           verification: {
             serve: errors.length ? "error" : serveVerified ? "verified" : "unverified",
             request: errors.length ? "error" : requestVerified ? "verified" : "unverified",
           },
           resolvedSettings: {
-            attention: s.attention === "platform" ? `${platformAttention(s) === "sdpa" ? "Torch SDPA" : "FlashAttention"} (auto)`
+            attention: s.attention === "platform" ? `${{ sdpa: "Torch SDPA", cudnn: "cuDNN SDPA" }[platformAttention(s)] || "FlashAttention"} (auto)`
               : sm12Hardware.includes(s.hw) && s.attention === "fa" ? "Torch SDPA (FA fallback)" : undefined,
-            encoder: s.encoder === "auto" && world === 1 ? "Single GPU (auto)" : undefined,
+            encoder: s.encoder === "auto" && world === 1 ? (s.hw === "xeon" ? "CPU (auto)" : "Single GPU (auto)") : undefined,
           },
         },
       };
@@ -370,7 +427,8 @@ const config = {
 
   modelNames: { default: "Qwen-Image-2.1" },
   placeholders: {
-    MODEL_PATH: { target: "command", label: "Checkpoint repository or directory", default: "Qwen/Qwen-Image-2.1" },
+    MODEL_PATH: { target: "command", label: "Base checkpoint repository or directory", default: "Qwen/Qwen-Image-2.1" },
+    TURBO_MODEL_PATH: { target: "command", label: "Turbo checkpoint repository or directory", default: "Qwen/Qwen-Image-2.1-Turbo" },
     FP8_DIT_PATH: { target: "command", label: "Serialized FP8 DiT directory", default: "/models/qwen-image-2.1-fp8/transformer" },
     FP8_ENCODER_PATH: { target: "command", label: "Serialized FP8 encoder directory", default: "/models/qwen-image-2.1-fp8/text_encoder" },
     GGUF_DIT_PATH: { target: "command", label: "GGUF DiT file", default: "/models/qwen-image-2.1-gguf/transformer-Q4_0.gguf" },
@@ -403,7 +461,7 @@ const config = {
     };
     if (Number(s.outputs) !== 1) request.n = Number(s.outputs);
     if (s.resolution !== "1024") request.size = `${s.resolution}x${s.resolution}`;
-    if (Number(s.steps) !== 40) request.num_inference_steps = Number(s.steps);
+    if (s.weights !== "turbo" && Number(s.steps) !== 40) request.num_inference_steps = Number(s.steps);
     if (transparent) request.background = "transparent";
     if (s.mode === "text") {
       return `curl -sS --fail-with-body http://{{CURL_HOST}}:{{CURL_PORT}}/v1/images/generations \\
@@ -421,6 +479,12 @@ ${fields.join(" \\\n")}`;
   showPlaygroundLink: false,
   cells: [],
 };
+
+// Turbo verification is limited to the H200 runs; other base recipes remain unchanged.
+for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
+  recipe.verifiedWhen ??= (s) => s.weights !== "turbo"
+    || (recipe.id === "h200-1-resident" && (!s.batching || s.batching === "off"));
+}
 
 return config;
 })();

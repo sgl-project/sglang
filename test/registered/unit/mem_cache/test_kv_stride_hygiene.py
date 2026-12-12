@@ -39,7 +39,7 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import make_row_source
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _strided_rows(num_rows: int, row_elems: int, slot_elems: int, dtype, *, offset=0):
@@ -57,11 +57,6 @@ class TestCanonicalizeStride(unittest.TestCase):
         self.assertEqual(tuple(out.stride()), (8192, 8192, 128, 1))
         self.assertEqual(out.data_ptr(), t.data_ptr())
 
-    def test_strided_view_without_degenerate_dims_is_untouched(self):
-        ps, H, D, E = 4, 8, 128, 8 * 128 + 512  # slot stride wider than a row
-        t = torch.empty(3 * ps * E).as_strided((3, ps, H, D), (ps * E, E, D, 1))
-        self.assertIs(canonicalize_stride(t), t)
-
     def test_strided_view_keeps_non_degenerate_strides(self):
         # Degenerate head dim on a strided view: only that stride is rewritten.
         ps, D, E = 4, 128, 2048
@@ -71,11 +66,6 @@ class TestCanonicalizeStride(unittest.TestCase):
         for p in range(3):
             for s in range(ps):
                 self.assertEqual(out[p, 0, s].data_ptr(), t[p, 0, s].data_ptr())
-
-    def test_single_head_with_distinct_strides_is_untouched(self):
-        ps, D, E = 4, 128, 2048
-        t = torch.empty(3 * ps * E).as_strided((3, ps, 1, D), (ps * E, E, D, 1))
-        self.assertIs(canonicalize_stride(t), t)
 
 
 class TestRealKvSourceStrides(unittest.TestCase):

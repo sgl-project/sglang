@@ -11,9 +11,11 @@ writable private mapping there turns every page it touches into anonymous
 memory at a fraction of the bandwidth (see readonly_safetensors).
 """
 
-from typing import Callable, ClassVar, Iterator
+from functools import partial
+from typing import Callable, ClassVar, Iterator, TypeVar
 
 import torch
+from safetensors import SafetensorError
 from safetensors.torch import safe_open
 from tqdm.auto import tqdm
 
@@ -58,8 +60,27 @@ class SafetensorsMmapReader:
                         continue
                     yield name, tensor
                 continue
-            with safe_open(path, framework="pt", device=device) as handle:
+            handle, move_to = on_device_or_cpu(
+                partial(safe_open, path, framework="pt"), device=device
+            )
+            with handle:
                 for name in handle.keys():  # noqa: SIM118
                     if key_filter is not None and not key_filter(name):
                         continue
-                    yield name, handle.get_tensor(name)
+                    tensor = handle.get_tensor(name)
+                    yield name, tensor if move_to is None else tensor.to(move_to)
+
+
+T = TypeVar("T")
+
+
+def on_device_or_cpu(load: Callable[..., T], *, device: str) -> tuple[T, str | None]:
+    """Load on ``device``, or on CPU if safetensors rejects it,
+    and return the device the result must still move to, or None."""
+    try:
+        return load(device=device), None
+    except SafetensorError:
+        if device == "cpu":
+            raise
+        # A genuine file error raises again from the CPU attempt.
+        return load(device="cpu"), device

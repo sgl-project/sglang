@@ -4,7 +4,7 @@ import unittest
 from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import msgspec
@@ -31,9 +31,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PrefetchOperation,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.components.base import (
-    ComponentType,
-)
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -45,10 +43,74 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+
+# The pool schema one rank holding only the KV host pool reduces a hit query
+# over: the host pools some rank registers.
+_SCHEMA = [str(PoolName.KV)]
+
+
+def _hit_query_controller(*, entry_map=(PoolName.KV,), **fields):
+    """A controller stand-in that reduces a hit query over the schema of one
+    rank whose host pools are ``entry_map``."""
+    controller = SimpleNamespace(
+        prefetch_hits_sync_groups=[],
+        mem_pool_host=SimpleNamespace(entry_map=dict.fromkeys(entry_map)),
+        _host_pool_schemas=[],
+        **fields,
+    )
+    controller._host_pool_schema = MethodType(
+        HybridCacheController._host_pool_schema, controller
+    )
+    controller._lease_agreed_prefix = MethodType(
+        HybridCacheController._lease_agreed_prefix, controller
+    )
+    controller._storage_read_extra_info = HybridCacheController._storage_read_extra_info
+    return controller
 
 
 class TestBufferModeSidecar(unittest.TestCase):
+    def test_cancelled_query_distinguishes_skipped_query_from_miss(self):
+        for peer_kv_pages in (-1, 0):
+            with self.subTest(peer_kv_pages=peer_kv_pages):
+
+                def reduce(values, *_):
+                    peer = torch.full_like(values, -1)
+                    peer[0] = 0
+                    peer[1 + _SCHEMA.index(PoolName.KV)] = peer_kv_pages
+                    values.copy_(torch.minimum(values, peer))
+
+                controller = _hit_query_controller(
+                    page_size=2,
+                    storage_backend=SimpleNamespace(batch_exists=lambda *_: 2),
+                    _all_reduce=reduce,
+                )
+                operation = PrefetchOperation(
+                    CacheRequestHandle("cancelled", 0), list(range(4))
+                )
+                _, hit_tokens = HybridCacheController._storage_hit_query(
+                    controller, operation
+                )
+                operation.mark_terminate()
+                operation.storage_hit_count = (
+                    HybridCacheController._sync_prefetch_hit_query(
+                        controller, operation, hit_tokens
+                    )
+                )
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache.host_memory_mode = "buffer_only"
+                cache.tree_core = SimpleNamespace(page_size=2)
+                cache.components = {}
+                cache.storage_existence_cache = StorageExistenceCache()
+                beliefs = cache.storage_existence_cache.pool(PoolName.KV)
+                chain = operation.all_hash_values
+                beliefs.add(chain)
+                cache._invalidate_absent_from_hit_query(operation)
+                self.assertEqual(
+                    [beliefs.contains(h) for h in chain],
+                    [peer_kv_pages == -1] * len(chain),
+                )
+
     @staticmethod
     def _swa_component():
         return SimpleNamespace(
@@ -111,10 +173,9 @@ class TestBufferModeSidecar(unittest.TestCase):
                     operation = PrefetchOperation(
                         CacheRequestHandle("repair", 0), token_ids, pool_transfers=[swa]
                     )
-                    controller = SimpleNamespace(
+                    controller = _hit_query_controller(
                         storage_backend=backend,
                         page_size=2,
-                        prefetch_hits_sync_groups=[],
                         _all_reduce=capture,
                     )
                     _, hit_tokens = HybridCacheController._storage_hit_query(
@@ -192,10 +253,9 @@ class TestBufferModeSidecar(unittest.TestCase):
             pool_transfers=[swa],
             assume_stored=True,
         )
-        controller = SimpleNamespace(
+        controller = _hit_query_controller(
             storage_backend=None,
             page_size=2,
-            prefetch_hits_sync_groups=[],
             _all_reduce=lambda values, *_: None,
         )
         _, hit_tokens = HybridCacheController._storage_hit_query(controller, operation)
@@ -276,12 +336,56 @@ class TestBufferModeSidecar(unittest.TestCase):
             }
         )
 
-    def test_stack_accepts_dsv4_full_and_swa_sidecars(self):
-        validate_buffer_only_stack(
-            sidecar_pool_specs=self._dsv4_specs(),
-            host_pool_group=self._pool_group(kv_size=16, swa_size=8),
-            swa_component=self._swa_component(),
+    def test_a_named_window_already_stored_writes_nothing(self):
+        """BUG REGRESSION. A named window keeps its own hit verdict through the
+        hit-query reduction, so pages it already stored are not written again."""
+        snapshot = self._backup_snapshot()
+        token_ids = list(snapshot.key.token_ids)
+        chain = get_storage_hash_str(token_ids, page_size=2)
+        snapshot = msgspec.structs.replace(snapshot, hash_values=chain)
+        stored, short = "window_128", "window_64"
+        transfers = [
+            PoolTransfer(
+                name=name, keys=chain[-1:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+            )
+            for name in (stored, short)
+        ]
+        operation = PrefetchOperation(
+            CacheRequestHandle("windows", 0), token_ids, pool_transfers=transfers
         )
+        operation.all_hash_values = chain
+        # The usable prefix is one page: the short window ends there.
+        operation.pool_storage_result = SimpleNamespace(restorable_prefix_pages=[1])
+        operation.query_pool_hit_pages = {PoolName.KV: 2, stored: 2, short: 1}
+        controller = _hit_query_controller(
+            page_size=2,
+            entry_map=(PoolName.KV, stored, short),
+            _all_reduce=lambda values, *_: None,
+        )
+        operation.storage_hit_count = HybridCacheController._sync_prefetch_hit_query(
+            controller, operation, 2
+        )
+        self.assertEqual(operation.storage_hit_count, 2)
+        self.assertEqual(
+            operation.query_pool_hit_pages, {PoolName.KV: 2, stored: 2, short: 1}
+        )
+
+        tree = MagicMock()
+        tree.build_hicache_transfers.return_value = transfers
+        tree.buffer_backup_pool_keys.return_value = {}
+        pipeline = self._launch_pipeline(tree, [])
+        cache = pipeline._cache
+        cache.host_memory_mode, cache.page_size = "buffer_only", 2
+        cache.components = {
+            ct: SimpleNamespace(buffer_belief_policy=lambda _: None)
+            for ct in (ComponentType.FULL, ComponentType.SWA)
+        }
+        cache._belief_policy = UnifiedRadixCache._belief_policy.__get__(cache)
+        for pool in (PoolName.KV, stored, short):
+            cache.storage_existence_cache.pool(pool).add(chain)
+        UnifiedRadixCache._invalidate_absent_from_hit_query(cache, operation)
+        self.assertTrue(cache.storage_existence_cache.pool(stored).contains_all(chain))
+        self.assertEqual(pipeline._write_intents(snapshot), [(short, chain[-1:])])
 
     def test_stack_rejects_sidecar_smaller_than_source(self):
         with self.assertRaisesRegex(ValueError, "smaller than its index source"):
@@ -392,6 +496,9 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         controller.write.side_effect = _write
         controller.write_storage.side_effect = [98, 99]
+        controller.extend_storage_prefix = (
+            HybridCacheController.extend_storage_prefix.__get__(controller)
+        )
 
         cache = MagicMock()
         cache.cache_controller = controller
@@ -406,7 +513,12 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
-        pipeline._swa_window_pages = 1
+        pipeline._swa_component = SimpleNamespace(
+            pool_name=PoolName.SWA,
+            component_type=ComponentType.SWA,
+            full_window_pages=1,
+        )
+        pipeline._further_window_components = ()
         pipeline.write_backlog_cap = 8
         pipeline.reset()
         pipeline._build_backup_transfers = lambda node_id, *, kv_only=False: (
@@ -463,7 +575,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         # No KV page in the SWA write; the window's keys ride the transfer.
         self.assertEqual(swa_call.args[0].numel(), 0)
         self.assertEqual(swa_call.args[2], [])
-        self.assertEqual(swa_call.args[3], ["page-p"])
+        self.assertEqual(swa_call.args[3], ["page-p", hashes[0]])
         storage_transfers = {
             transfer.name: transfer
             for call in (kv_call, swa_call)
@@ -485,6 +597,73 @@ class TestBufferModeSidecar(unittest.TestCase):
         pipeline.finish_storage_write_ack(99)
         self.assertFalse(pipeline.backup_pending(7))
         self.assertEqual(pipeline.write_staged_tokens_, 0)
+
+    def test_backup_event_metadata_is_captured_at_staging(self):
+        """A publishing backend's page identities are read while the node is
+        pinned and reach the storage write; other backends see no new kwarg."""
+        snapshot = BufferBackupSnapshot(
+            node_id=7,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=["page-0"],
+            key=RadixKey(array("q", [1, 2])),
+            prefix_keys=None,
+        )
+        trailing = PoolTransfer(
+            name=PoolName.SWA,
+            host_indices=torch.arange(2),
+            keys=["page-0"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        all_pages = PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C4, host_indices=torch.arange(2), keys=["page-0"]
+        )
+        for publishes, pool, transfers, carries in (
+            (False, PoolName.KV, [], False),
+            (True, PoolName.KV, [], True),
+            # Trailing-window writes skip identities...
+            (True, PoolName.SWA, [trailing], False),
+            # ...but an all-pages pool beside a logical KV anchor carries them.
+            (True, PoolName.DEEPSEEK_V4_C4, [all_pages], True),
+        ):
+            with self.subTest(publishes=publishes, pool=pool):
+                metadata = {"page-0": object()}
+                cache = MagicMock()
+                cache.builds_storage_kv_event_metadata = publishes
+                cache.storage_kv_event_metadata.return_value = metadata
+                cache.cache_controller.write.return_value = torch.arange(2)
+                cache.cache_controller.write_storage.return_value = 5
+                pipeline = BufferModePipeline.__new__(BufferModePipeline)
+                pipeline._cache = cache
+                pipeline._swa_component = None
+                pipeline._further_window_components = ()
+                pipeline._backup_ack_seq = 0
+                pipeline.ongoing_write_through = {}
+                pipeline.ongoing_backup = {}
+                pipeline.write_staged_tokens_ = 0
+                pipeline._kv_shard_host_pool = lambda: None
+                pipeline.host_allocation_units = lambda host_indices, transfers: 2
+                pipeline._release_queued_span = lambda intent: None
+                intent = SimpleNamespace(snapshot=snapshot, pool=pool)
+
+                self.assertTrue(
+                    pipeline._stage_backup_intent(
+                        intent, torch.arange(2), transfers, {pool: ["page-0"]}
+                    )
+                )
+                (ack_id,) = pipeline.ongoing_write_through
+                if carries:
+                    cache.storage_kv_event_metadata.assert_called_once_with(7)
+                else:
+                    cache.storage_kv_event_metadata.assert_not_called()
+                pipeline.finish_backup_ack(ack_id)
+
+                kwargs = cache.cache_controller.write_storage.call_args.kwargs
+                if carries:
+                    self.assertIs(kwargs["kv_event_metadata"], metadata)
+                else:
+                    self.assertNotIn("kv_event_metadata", kwargs)
 
     def test_completed_prefetch_keeps_dsv4_full_and_swa_sidecars_for_h2d(self):
         swa = PoolTransfer(
@@ -528,7 +707,8 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
-        pipeline._prefetch_prefix_ctx = {req_id: ([], None, None)}
+        pipeline._prefetch_prefix_ctx = {}
+        pipeline.set_prefix_ctx(req_id, [])
         pipeline.staged_prefetches = {}
 
         self.assertTrue(
