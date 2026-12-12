@@ -12,11 +12,9 @@ The attention kernel consumes an explicit per-query-block index list
 chunks and 3D video tiles whose dimensions do not divide the tile shape - mask
 their pad columns exactly.
 
-Two kernels implement the same attention with different load paths: a TMA
-tensor-descriptor kernel for Hopper and newer, and a raw-pointer kernel for
-sm80, where Triton does not lower descriptor loads to TMA. Both compute
-identical results; ``vsa_h3_block_sparse_attn_forward`` picks between them
-from the device compute capability.
+The Triton implementations use TMA descriptors on Hopper and datacenter
+Blackwell, and pointer loads on SM80 and SM120. Native CUDA kernels handle
+eligible BF16 inputs on SM100/103 and SM120.
 
 ``vsa_h3_pack_tiles`` gathers packed ``[T, H, D]`` rows into the head-major
 padded tile layout the attention kernel reads and pools each tile in the same
@@ -54,9 +52,10 @@ def _use_pointer_loads(capability: tuple[int, int]) -> bool:
 
     ``TensorDescriptor`` loads are lowered to TMA only on Hopper and newer. On
     sm80 Triton degrades them to synchronous tile loads without ``cp.async``
-    prefetch, so the pointer kernel is used there instead.
+    prefetch. On SM120 use the two-stage pointer pipeline to stay within
+    the smaller shared memory budget when the native kernel is unavailable.
     """
-    return capability[0] < 9
+    return capability[0] < 9 or capability == (12, 0)
 
 
 @triton.jit
@@ -217,11 +216,14 @@ def vsa_h3_block_sparse_attn_forward(
     variable_block_sizes: torch.Tensor,
     out: torch.Tensor | None = None,
     use_sm100_kernel: bool = False,
+    use_sm120_kernel: bool = False,
+    num_prefix_blocks: int = 0,
 ) -> torch.Tensor:
     """q/k/v: contiguous [B, H, S_pad, D] bf16 with S_pad = n_tiles * 64; pad
     rows zero. q2k_index/q2k_num: contiguous [B, H, n_tiles, max_kv] /
     [B, H, n_tiles] int32. ``use_sm100_kernel`` runs FastVideo's tcgen05 kernel (sm_100a /
-    sm_103a, even n_tiles) instead of the Triton kernel."""
+    sm_103a, even n_tiles). ClusterVSA on SM120 also accepts odd tile counts
+    and splits long prefix queries across a CTA cluster."""
     batch, heads, seq_q, head_dim = q.shape
     seq_kv = k.shape[2]
     if seq_q % VSA_H3_KERNEL_BLOCK or seq_kv % VSA_H3_KERNEL_BLOCK:
@@ -238,6 +240,20 @@ def vsa_h3_block_sparse_attn_forward(
         raise ValueError("q/k/v must be contiguous [B, H, S_pad, D]")
     if out is None:
         out = torch.empty_like(q)
+    if use_sm120_kernel:
+        from sglang.kernels.ops.diffusion import vsa_block_sparse_sm120
+
+        vsa_block_sparse_sm120(
+            q,
+            k,
+            v,
+            q2k_index.view(-1, q2k_index.shape[-1]),
+            q2k_num.view(-1),
+            variable_block_sizes,
+            out,
+            num_prefix_blocks,
+        )
+        return out
     if use_sm100_kernel:
         # Imported lazily: the sm100 tcgen05 kernel is an optional fast path, and
         # the Triton kernel below must stay usable on stacks that do not ship it.

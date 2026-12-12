@@ -1105,19 +1105,19 @@ spatial VAE tiles in one call rather than one at a time (base MiniMax-H3
 batches up to 64 per call), which changes GEMM shapes and so the output at
 rounding level; `"exact"` decodes tile by tile on both.
 
-`video_sparse_attn_h3` (VSA-H3) is the trained sparse policy: in-tree
-block-sparse kernels (FastVideo's native tcgen05 forward on SM100 / SM103, a
-Triton tile-64 kernel on SM90) over segment-pure prefix tiles and (4, 4, 4)
-video tiles, driven by the checkpoint's trained
-`to_gate_compress` compression branch. Select it for the transformer only, as
-with cube sparse attention: the packed DiT blocks run sparse while the token
-refiner falls back to dense FA inside the backend, and the text encoder and
-VAEs keep their own backends. Ulysses sequence parallelism is supported. See
+`video_sparse_attn_h3` (VSA-H3) uses the checkpoint's trained
+`to_gate_compress` branch with segment-pure prefix tiles and (4, 4, 4) video
+tiles. It supports SM80, SM90, SM100, SM103, and SM120. On SM120, it uses
+ClusterVSA for BF16 heads of dimension 128 when the JIT kernel is available.
+Select VSA-H3 for the transformer only. The packed DiT blocks run sparse
+attention, the token refiner runs dense FlashAttention (FA4 on SM120), and
+the text encoder and VAEs keep their own backends. Ulysses sequence
+parallelism is supported. See
 [Attention Backends](/docs/sglang-diffusion/attention_backends) for
 `VSA_sparsity`, `vsa_mode`, `vsa_dense_first_n_steps`, and
-`vsa_dense_layers`. On CUDA, FastH3 selects VSA-H3 for the transformer when no
-transformer backend is given, unless torch.compile, the breakable CUDA graph or
-ring attention is on (VSA-H3 serves none of them). Every dense backend that
+`vsa_dense_layers`. On supported GPUs, FastH3 defaults to VSA-H3 for the
+transformer unless you select another backend or enable `torch.compile`,
+the breakable CUDA graph, or ring attention. Every dense backend that
 runs on base H3 also runs on the FastH3 weights, without the compression
 branch: select it with `--component-attention-backends transformer=fa` (or
 `torch_sdpa`, ...). On 4× H200 dense FA is about 25% slower end to end than
@@ -1188,8 +1188,8 @@ three warmups):
 
 Requests default to `num_inference_steps: 8` and clean references
 (`imgvid_cond_noise_aug_for_inference` and `audio_cond_noise_aug_for_inference`
-of 1.0, the release's target-only flow). On CUDA the transformer selects VSA-H3
-when no backend is given; Ref2VA layouts tile every reference video as its own
+of 1.0, the release's target-only flow). FastH3 Omni follows the same VSA-H3
+selection rules as FastH3. Ref2VA layouts tile each reference video as its own
 region and take a per-region top-k, while text, reference images and audio
 rows stay dense. `--attention-backend-config` keys `vsa_tile_size`,
 `vsa_ref_keep_rate` and `VSA_sparsity` override the trained values.
