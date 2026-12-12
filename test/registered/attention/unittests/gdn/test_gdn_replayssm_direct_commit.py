@@ -192,6 +192,7 @@ class _Arm:
             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
         )
         hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        hybrid.conv_scatter_raw_indices = False
         hybrid.linear_attn_backend = backend
         self.hybrid = hybrid
         return backend

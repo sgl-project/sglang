@@ -97,6 +97,7 @@ class _Forward:
         ):
             setattr(backend, name, [])
         self.hybrid = object.__new__(HybridLinearAttnBackend)
+        self.hybrid.conv_scatter_raw_indices = False
         self.hybrid.linear_attn_backend = backend
 
         self.working_physical = self.translate(self.working)
