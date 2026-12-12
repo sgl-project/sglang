@@ -2417,6 +2417,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
+            if not is_nextn and envs.SGLANG_OPT_MLA_FOLD_UK_Q_B.get():
+                _fold_uk_into_q_b(self.model)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2424,6 +2426,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         DeepseekV2WeightLoaderMixin.post_load_weights(
             self, is_nextn=is_nextn, weight_names=weight_names
         )
+        if not is_nextn and envs.SGLANG_OPT_MLA_FOLD_UK_Q_B.get():
+            _fold_uk_into_q_b(self.model)
         # Loaders that skip load_weights (dummy, sharded state, remote instance)
         # call only this.
         if not is_nextn:
@@ -2468,3 +2472,108 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
 
 EntryClass = [Glm5NextForConditionalGeneration]
+
+
+def _fold_supported() -> bool:
+    """The folded MXFP8 q_b_proj is measured only on SM107; elsewhere the fold stays off."""
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().device_sm == 107:
+        return True
+    log_info_on_rank0(logger, "SGLANG_OPT_MLA_FOLD_UK_Q_B is SM107-only; ignoring it.")
+    return False
+
+
+def _mla_layers(model):
+    for layer in model.layers:
+        if not isinstance(layer, PPMissingLayer) and isinstance(
+            layer.self_attn, DeepseekV2AttentionMLA
+        ):
+            yield layer.self_attn
+
+
+_FOLD_DIRECT_UPDATE_ERROR = (
+    "SGLANG_OPT_MLA_FOLD_UK_Q_B folds q_b_proj at load; direct tensor updates skip that fold, "
+    "so update weights from disk or unset the variable."
+)
+
+
+def _fold_uk_into_q_b(model) -> None:
+    """Sets ``self_attn.q_b_proj_folded`` = MXFP8 (weight, 128x4 scales) of q_b_proj with W_UK folded into each
+    head's nope rows, [H x (kv_lora_rank + rope), q_lora_rank]; refilled in place on reload (graphs hold them)."""
+    if model is None or not _fold_supported():
+        return
+    folded = 0
+    for attn in _mla_layers(model):
+        if (
+            attn.q_lora_rank is None
+            or attn.w_kc is None
+            or attn.w_kc.dtype != torch.bfloat16
+        ):
+            continue
+        w_q = _dequant_fp8_weight(attn.q_b_proj, attn.w_kc.device)
+        if w_q is None:
+            continue
+        heads, nope, _ = attn.w_kc.shape  # w_kc [H, qk_nope_head_dim, kv_lora_rank]
+        w_q = w_q.view(heads, -1, w_q.shape[1])
+        w_f = torch.cat(
+            [
+                torch.cat([attn.w_kc[h].float().T @ w_q[h, :nope], w_q[h, nope:]])
+                for h in range(heads)
+            ]
+        )
+        fresh = _quant_mxfp8_weight(w_f)
+        del w_q, w_f
+        old = attn.q_b_proj_folded
+        attn.q_b_proj_folded = tuple(
+            bind_or_assign(None if old is None else old[i], t)
+            for i, t in enumerate(fresh)
+        )
+        attn._direct_weight_update_error = _FOLD_DIRECT_UPDATE_ERROR
+        folded += 1
+    log_info_on_rank0(
+        logger, f"Folded W_UK into q_b_proj for {folded} attention weights."
+    )
+
+
+def _dequant_fp8_weight(linear, device: torch.device) -> Optional[torch.Tensor]:
+    """fp32 [n, k] of an fp8 linear weight with MXFP8 (one ue8m0 per 32 along k) or 128x128 block (fp32) scales,
+    as loaded; None for other formats, a weight still in bf16 (online quantization) or one on another device."""
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    qm = linear.quant_method
+    if not isinstance(qm, Fp8LinearMethod) or not (qm.use_mxfp8 or qm.block_quant):
+        return None
+    weight = linear.weight.data
+    if weight.dtype != torch.float8_e4m3fn or weight.device != device:
+        return None
+    scale = linear.weight_scale_inv.data
+    n, k = weight.shape
+    w = weight.float()
+    if (
+        scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and scale.numel() == n * k // 32
+    ):
+        s = torch.exp2(scale.view(torch.uint8).reshape(n, k // 32).float() - 127.0)
+        return (w.view(n, k // 32, 32) * s[:, :, None]).view(n, k)
+    if scale.dtype == torch.float32 and tuple(scale.shape) == (
+        -(-n // 128),
+        -(-k // 128),
+    ):
+        s = scale.repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)[:, :k]
+        return w * s
+    return None
+
+
+def _quant_mxfp8_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8 e4m3 [n, k] and its UE8M0 scales in FlashInfer's 128x4 layout."""
+    from flashinfer import block_scale_interleave, mxfp8_quantize
+
+    n = w.shape[0]
+    q, sf = mxfp8_quantize(
+        w.to(torch.bfloat16).contiguous(), is_sf_swizzled_layout=False, alignment=32
+    )
+    return (
+        q.view(n, -1),
+        block_scale_interleave(sf.view(n, -1).contiguous()).contiguous(),
+    )

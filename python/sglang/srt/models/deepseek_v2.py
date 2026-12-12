@@ -2447,6 +2447,10 @@ class DeepseekV2AttentionMLA(
         self.w_kc = None
         self.w_vc = None
         self.w_scale = 1.0
+        # q_b_proj with W_UK folded in (SGLANG_OPT_MLA_FOLD_UK_Q_B): MXFP8 (weight, 128x4 scales), or None.
+        self.q_b_proj_folded = None
+        # Set with the fold: direct tensor updates would skip rebuilding it (weight_updater checks this).
+        self._direct_weight_update_error = None
 
         # Full-head Q/absorb weights for --dcp-replicate-q-proj, gathered once
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.

@@ -308,6 +308,66 @@ class DeepseekMLAForwardMixin:
             return False
         return True
 
+    def _q_b_folded_applies(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        *,
+        q_replicate_active: bool,
+        fuse_bmm_attention: bool,
+        llama_4_scaling: Optional[torch.Tensor],
+    ) -> bool:
+        """Whether this decode/verify call takes q_lat straight from the q_b GEMM with W_UK folded in
+        (SGLANG_OPT_MLA_FOLD_UK_Q_B), skipping the W_UK BMM."""
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        return (
+            get_is_capture_mode()
+            # A LoRA-wrapped q_b_proj may carry an adapter the folded weight does not include.
+            and not isinstance(self.q_b_proj, BaseLayerWithLoRA)
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not q_replicate_active
+            and not fuse_bmm_attention
+            and not self.dsa_decode_absorb_under_indexer
+            and not self.needs_unfused_mla_qkv
+            and llama_4_scaling is None
+            and self.dcp_size == 1
+            and not is_batch_invariant_mode_enabled()
+            and not is_kv_b_lora_active(self)
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and not _ENABLE_DSA_Q8KV8_BORN_FP8_Q
+        )
+
+    def _q_b_proj_folded_forward(
+        self: DeepseekV2AttentionMLA, q_lora: torch.Tensor
+    ) -> torch.Tensor:
+        """[rows, heads, kv_lora_rank + rope]: q_lat and the pre-RoPE q_pe from one MXFP8 GEMM."""
+        from sglang.srt.layers.quantization.fp8_utils import (
+            flashinfer_mxfp8_blockscaled_linear,
+            flashinfer_mxfp8_quantize,
+        )
+
+        weight, weight_scale = self.q_b_proj_folded
+        x_q, x_scale = flashinfer_mxfp8_quantize(
+            q_lora, is_sf_swizzled_layout=True, alignment=32
+        )
+        q = flashinfer_mxfp8_blockscaled_linear(
+            x_q,
+            weight,
+            weight_scale,
+            input_scale=x_scale,
+            output_dtype=torch.bfloat16,
+            backend="cute-dsl",
+            pin_tactic=True,
+        )
+        return q.view(
+            -1, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim
+        )
+
     def _split_q_nope_pe(
         self: DeepseekV2AttentionMLA,
         q: torch.Tensor,
@@ -511,6 +571,12 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
+        q_folded = self.q_b_proj_folded is not None and self._q_b_folded_applies(
+            forward_batch,
+            q_replicate_active=q_replicate_active,
+            fuse_bmm_attention=fuse_bmm_attention,
+            llama_4_scaling=llama_4_scaling,
+        )
         q_lora = None
         topk_indices = None
         q_nope = None
@@ -619,13 +685,19 @@ class DeepseekMLAForwardMixin:
                 else:
                     # Issued after the indexer so the join stays on the main lane at graph replay.
                     with torch.cuda.stream(self.alt_stream):
-                        q = self.q_b_proj_forward(q)
+                        q = (
+                            self._q_b_proj_folded_forward(q)
+                            if q_folded
+                            else self.q_b_proj_forward(q)
+                        )
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
                     q = self.q_b_proj_replicated_forward(q)
+                elif q_folded:
+                    q = self._q_b_proj_folded_forward(q)
                 else:
                     q = self.q_b_proj_forward(q)
 
@@ -710,7 +782,14 @@ class DeepseekMLAForwardMixin:
             )
 
         if q_nope is None:
-            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            if q_folded:
+                # q_nope is already q_lat here: W_UK is in the folded q_b weight.
+                q_nope, q_pe = q.split(
+                    [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+                )
+                k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+            else:
+                q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
 
         _kvb_q = None
         born_q_backend = None
@@ -722,7 +801,9 @@ class DeepseekMLAForwardMixin:
             born_q_backend = self._q8kv8_born_fp8_q_backend(
                 forward_batch, llama_4_scaling
             )
-        if q_nope_out_alt is not None:
+        if q_folded:
+            q_nope_out = q_nope
+        elif q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
             # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
