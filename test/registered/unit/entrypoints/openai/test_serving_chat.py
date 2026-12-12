@@ -593,6 +593,106 @@ class ServingChatTestCase(CustomTestCase):
             ["call-a", "call-b", "call-c", "call-d"],
         )
 
+    def test_qwen4_tool_media_follows_prompt_order_across_turns(self):
+        """Native Qwen4 renders in call order even when results arrive reversed."""
+        # For these fully matched runs, independently render in call order like
+        # RadixArk/Qwen4-35B-A3B-NVFP4@7d83fac3c8f0/encoding_qwen4.py.
+        render = self._render_tool_results_in_call_order
+
+        class Qwen4Tokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, messages, **kwargs):
+                return list(render(messages).encode())
+
+            def decode(self, ids):
+                return bytes(ids).decode()
+
+        self.tm.tokenizer = Qwen4Tokenizer()
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        first = self._tool_round(["a", "b"], ["b", "a"])
+        second = self._tool_round(["b", "a"], ["a", "b"], "video_url")
+        for tool in first[1:] + second[1:]:
+            label = tool["tool_call_id"]
+            tool["content"].insert(0, {"type": "text", "text": label})
+        for tool in first[1:]:
+            tool["content"].append(
+                {"type": "audio_url", "audio_url": {"url": tool["tool_call_id"]}}
+            )
+        first[2]["content"].append({"type": "image_url", "image_url": {"url": "a2"}})
+        request = ChatCompletionRequest(model="x", messages=first + second)
+        original = request.model_dump()
+
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+
+        self.assertEqual(
+            result.prompt, "a<image><audio><image>b<image><audio>b<video>a<video>"
+        )
+        self.assertEqual([image.url for image in result.image_data], ["a", "a2", "b"])
+        self.assertEqual(result.audio_data, ["a", "b"])
+        self.assertEqual(result.video_data, ["b", "a"])
+        self.assertEqual(request.model_dump(), original)
+
+    def test_qwen4_tool_message_id_association(self):
+        canonicalize = self.chat._canonicalize_qwen4_tool_message_order
+        assistant = {"role": "assistant", "tool_calls": [{"id": 0}, None, {"id": "2"}]}
+        first = {"role": "tool", "id": "0"}
+        second = {"role": "tool", "tool_call_id": 2, "id": "0"}
+        self.assertEqual(
+            canonicalize([assistant, second, first]), [assistant, first, second]
+        )
+
+        for calls, results, order in (
+            (["a", "b", "c"], ["c", "a"], [1, 0]),
+            (["a", "b"], ["b", "unknown", "a"], [0, 1, 2]),
+            (["a", "b"], ["b", None, "a"], [0, 1, 2]),
+            (["a", "b"], ["b", "a", "b"], [1, 0, 2]),
+            (["a", "b", "a"], ["b", "a"], [1, 0]),
+            (["a", "b", None], ["b", "a"], [1, 0]),
+        ):
+            with self.subTest(calls=calls, results=results):
+                assistant = {
+                    "role": "assistant",
+                    "tool_calls": [{"id": c} for c in calls],
+                }
+                tools = [
+                    {"role": "tool", "tool_call_id": cid, "content": str(i)}
+                    for i, cid in enumerate(results)
+                ]
+                self.assertEqual(
+                    canonicalize([assistant, *tools]),
+                    [assistant, *(tools[i] for i in order)],
+                )
+
+    def test_qwen4_compat_jinja_keeps_tool_media_in_request_order(self):
+        self.tm.server_args.reasoning_parser = "qwen4"
+        self.tm.model_config.hf_config.model_type = "qwen4_moe"
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        tokenizer = self.tm.tokenizer
+        tokenizer.chat_template = (
+            "{% for m in messages if m.role == 'tool' %}"
+            "{{ m.tool_call_id }}<image>{% endfor %}"
+        )
+        jinja = _compile_jinja_template(tokenizer.chat_template)
+
+        def render(messages, *, tokenize, **kwargs):
+            prompt = jinja.render(messages=messages)
+            return tokenizer.encode(prompt) if tokenize else prompt
+
+        tokenizer.apply_chat_template.side_effect = render
+        tokenizer.encode.side_effect = lambda text: list(text.encode())
+        tokenizer.decode.side_effect = lambda ids: bytes(ids).decode()
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        request = ChatCompletionRequest(
+            model="x", messages=self._tool_round(["a", "b"], ["b", "a"])
+        )
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(result.prompt, "b<image>a<image>")
+        self.assertEqual([image.url for image in result.image_data], ["b", "a"])
+
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
