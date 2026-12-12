@@ -239,7 +239,9 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    DecodeCudaGraphRunner,
     EagerRunner,
+    PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_executor.weight_checker import WeightChecker
@@ -498,6 +500,8 @@ class ModelRunner:
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
+        self.post_capture_transient_bytes = 0
+        self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
 
         self.init_startup_observability()
 
@@ -1224,6 +1228,57 @@ class ModelRunner:
                 else get_spec().speculative_num_draft_tokens or 0
             ),
         )
+
+    def replay_post_capture_shape(self, phase: str) -> None:
+        """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
+        as a served batch."""
+        pp_proxy_tensors = None
+        if phase == "decode":
+            runner = self.decode_cuda_graph_runner
+            if not isinstance(runner, DecodeCudaGraphRunner):
+                return
+            size = runner.max_bs
+            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+        else:
+            runner = self.prefill_cuda_graph_runner
+            if not isinstance(runner, PrefillCudaGraphRunner):
+                return
+            size = max(runner.capture_num_tokens)
+            forward_batch, _ = runner.capture_prepare(size)
+            # A served text batch carries token ids only. The capture batch points
+            # input_embeds at the runner's static slot (multimodal-classified
+            # models), which the replay fills itself and which marks the batch
+            # as not replayable.
+            forward_batch.input_embeds = None
+        if not runner.can_run_graph(forward_batch):
+            # Post-capture sizing assumes every shape replays a graph; this one
+            # does not, so the resize keeps the eager activation reserve.
+            self.post_capture_unreplayable_shapes.append((phase, size))
+            logger.warning(
+                "Post-capture KV sizing: the %s CUDA graph rejected its largest "
+                "captured shape (%d) as a served batch (can_run_graph=False: "
+                "forward_mode=%s, batch_size=%d, num_tokens=%d, input_embeds=%s, "
+                "replace_embeds=%s, return_logprob=%s, dp_global_num_tokens=%s); "
+                "keeping the eager activation reserve",
+                phase,
+                size,
+                forward_batch.forward_mode,
+                forward_batch.batch_size,
+                len(forward_batch.input_ids),
+                forward_batch.input_embeds is not None,
+                forward_batch.replace_embeds is not None,
+                forward_batch.return_logprob,
+                forward_batch.global_num_tokens_cpu,
+            )
+            return
+        output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+        if not output.can_run_graph:
+            logger.warning(
+                "Post-capture KV sizing: %s warmup at size %d ran eagerly; "
+                "the measured transient includes eager activations",
+                phase,
+                size,
+            )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
         resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)

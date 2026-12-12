@@ -521,6 +521,10 @@ class TestHybridSWAConfigurator(CustomTestCase):
         )
         mr.attn_dp_size = 1
         mr._unified_sized = None
+        mr.post_capture_kv_active = False
+        mr._post_capture_decode_graph_max_bs = lambda: (
+            KVCacheConfigurator._post_capture_decode_graph_max_bs(mr)
+        )
         mr.resolve_max_num_reqs = lambda token_capacity: (
             KVCacheConfigurator.resolve_max_num_reqs(mr, token_capacity)
         )
