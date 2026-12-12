@@ -50,6 +50,10 @@ pub use mm::{
     VideoSampling, frame_indices,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
+#[cfg(feature = "openai")]
+pub use openai::beam_tag::{
+    BeamGrammarInput, BeamGrammarPlan, BeamToolChoice, REASONING_IN_GRAMMAR_KEY, plan_beam_grammar,
+};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,

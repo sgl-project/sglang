@@ -48,8 +48,8 @@ pub fn preserved_stop_token_ids(
     }
 }
 
-const TOOL_OPEN_PREFIX: &str = " to=";
-const TOOL_OPEN_SUFFIX: &str = "<|channel|>analysis <|constrain|>xml<|message|>";
+pub(crate) const TOOL_OPEN_PREFIX: &str = " to=";
+pub(crate) const TOOL_OPEN_SUFFIX: &str = "<|channel|>analysis <|constrain|>xml<|message|>";
 const PARAM_OPEN_PREFIX: &str = "<rfl:parameter name=\"";
 const PARAM_OPEN_SUFFIX: &str = "\">\n";
 const PARAM_CLOSE: &str = "\n</rfl:parameter>";
@@ -871,6 +871,11 @@ pub(crate) fn st_one_of(mut elements: Vec<Value>) -> Value {
     }
 }
 
+#[cfg(feature = "openai")]
+pub(crate) fn st_const_strings(values: &[&str]) -> Value {
+    st_one_of(values.iter().map(|v| st_const(v)).collect())
+}
+
 pub(crate) fn st_sequence(elements: Vec<Value>) -> Value {
     json!({"type": "sequence", "elements": elements})
 }
@@ -1430,6 +1435,11 @@ fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
     }
 }
 
+#[cfg(feature = "openai")]
+pub(crate) fn beam_starts_message(prefix: &str) -> bool {
+    prefix.ends_with(START_ANCHOR)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RawRegionState {
     Outside,
@@ -1615,13 +1625,20 @@ pub struct BeamStopSettlementConfig {
     pub prompt_prefix: String,
 }
 
+pub(crate) fn beam_holds_calls(
+    tool_grammar: bool,
+    grammar_start: Option<BeamGrammarStart>,
+) -> bool {
+    tool_grammar || grammar_start == Some(BeamGrammarStart::AtAnswer)
+}
+
 impl BeamStopSettlementConfig {
     pub fn active(&self) -> bool {
         self.tool_grammar || self.grammar_start.is_some()
     }
 
     pub fn holds_calls(&self) -> bool {
-        self.tool_grammar || self.grammar_start == Some(BeamGrammarStart::AtAnswer)
+        beam_holds_calls(self.tool_grammar, self.grammar_start)
     }
 
     pub fn needs_full_output(&self) -> bool {

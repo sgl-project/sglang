@@ -242,7 +242,7 @@ fn contains_definitions(value: &Value) -> bool {
     }
 }
 
-fn is_python_truthy(value: &Value) -> bool {
+pub(crate) fn is_python_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,
