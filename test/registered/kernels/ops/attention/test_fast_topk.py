@@ -9,8 +9,8 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 
 def _check_topk_values(score, lengths, indices, topk, row_starts):
-    """fast_topk leaves order and tie-breaking unspecified,
-    so compare the sorted top-k values rather than index sets."""
+    """Compare the sorted top-k values: rows whose threshold bin overflows the
+    candidate buffer may still pick any of the tied indices."""
     for b in range(score.shape[0]):
         start = int(row_starts[b]) if row_starts is not None else 0
         length = int(lengths[b])
@@ -24,6 +24,7 @@ def _check_topk_values(score, lengths, indices, topk, row_starts):
             assert (row[length:] == -1).all()
             continue
         assert (row >= 0).all(), "long rows must fill every slot"
+        assert (row[1:] > row[:-1]).all(), f"row {b}: indices must be ascending"
         picked = section[row.long()]
         expected = torch.topk(section, topk).values
         assert torch.equal(
@@ -127,6 +128,84 @@ def test_fast_topk_negative_and_zero(topk):
 
     indices = fast_topk(score, lengths, topk)
     _check_topk_values(score, lengths, indices, topk, None)
+
+
+def _reference_topk(score, lengths, topk, row_starts):
+    """Top-k indices in ascending order, ties at the k-th value broken toward lower indices."""
+    out = torch.full((score.shape[0], topk), -1, dtype=torch.int32)
+    for b in range(score.shape[0]):
+        start, length = int(row_starts[b]), int(lengths[b])
+        section = score[b, start : start + length].cpu()
+        if length <= topk:
+            out[b, :length] = torch.arange(length, dtype=torch.int32)
+            continue
+        order = torch.sort(section, descending=True, stable=True).indices[:topk]
+        out[b] = order.sort().values.to(torch.int32)
+    return out
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_fast_topk_deterministic_ties(topk):
+    """Exact ties at the k-th value must resolve the same way on every launch;
+    the sparse attention consumers accumulate in index order."""
+    torch.manual_seed(0)
+    batch, width = 64, 4 * topk
+    # Few distinct levels put many exact ties at the threshold without overflowing
+    # the 4096-entry candidate buffer of the threshold bin.
+    score = torch.randint(0, 64, (batch, width), device="cuda").float() / 8
+    row_starts = torch.randint(0, topk, (batch,), dtype=torch.int32, device="cuda")
+    lengths = (width - row_starts).to(torch.int32)
+    lengths[:4] = torch.tensor([topk - 3, topk, topk + 1, topk + 64], dtype=torch.int32)
+
+    expected = _reference_topk(score, lengths, topk, row_starts)
+    for _ in range(10):
+        indices = fast_topk(score, lengths, topk, row_starts=row_starts)
+        assert torch.equal(indices.cpu(), expected)
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("fill", ["distinct", "tied"])
+def test_fast_topk_threshold_bin_overflow(topk, fill):
+    """More than 4096 entries in the threshold's coarse (fp16) bin must still give
+    the exact top-k, with ties at the k-th value broken toward lower indices."""
+    torch.manual_seed(0)
+    batch, width = 8, 16384
+    # Every value lies in [1, 1.25), a single coarse bin.
+    if fill == "distinct":
+        score = 1.0 + torch.rand(batch, width, device="cuda") * 0.2
+    else:
+        score = 1.0 + torch.randint(0, 64, (batch, width), device="cuda").float() / 512
+    row_starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    lengths = torch.full((batch,), width, dtype=torch.int32, device="cuda")
+    lengths[1] = 4097 + topk
+
+    expected = _reference_topk(score, lengths, topk, row_starts)
+    for _ in range(5):
+        indices = fast_topk(score, lengths, topk, row_starts=row_starts)
+        assert torch.equal(indices.cpu(), expected)
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("fill", ["distinct", "tied", "overflow"])
+@pytest.mark.parametrize("length", [32769, 65537, 131072])
+def test_fast_topk_rows_past_the_bitmap(topk, fill, length):
+    """Rows longer than the 32768-entry bitmap re-read the input tile by tile: the
+    selection and the tie order must stay exact across tiles."""
+    torch.manual_seed(length + topk)
+    batch = 4
+    if fill == "distinct":
+        score = torch.randn(batch, length, device="cuda")
+    elif fill == "tied":
+        score = torch.randint(0, 64, (batch, length), device="cuda").float() / 8
+    else:  # more than 4096 entries in the threshold's coarse bin
+        score = 1.0 + torch.randint(0, 64, (batch, length), device="cuda").float() / 512
+    lengths = torch.full((batch,), length, dtype=torch.int32, device="cuda")
+    lengths[1] = 32768 + 1
+    row_starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    expected = _reference_topk(score, lengths, topk, row_starts)
+    for _ in range(3):
+        indices = fast_topk(score, lengths, topk)
+        assert torch.equal(indices.cpu(), expected)
 
 
 if __name__ == "__main__":
