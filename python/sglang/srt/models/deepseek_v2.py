@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from typing import (
     Any,
     Callable,
@@ -55,6 +55,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 )
 from sglang.srt.configs.model_config import (
     compute_mla_mscale_scaling,
+    dsa_kv_source_layers,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -62,6 +63,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_topk,
     is_deepseek_dsa,
     is_glm_moe_dsa,
+    is_mistral_large_4,
     mla_attention_dcp_size,
 )
 from sglang.srt.distributed import divide
@@ -148,8 +150,9 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -297,6 +300,33 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
+def _silu_and_mul_fp8_quant(
+    gate_up: torch.Tensor, *, swiglu_limit: Optional[float] = None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """silu(gate) * up as per-token-group-128 FP8 (q, scale) in DeepGEMM's scale layout."""
+    num_tokens, width = gate_up.shape
+    use_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    q = gate_up.new_empty((num_tokens, width // 2), dtype=torch.float8_e4m3fn)
+    scale = create_per_token_group_quant_fp8_output_scale(
+        x_shape=(num_tokens, width // 2),
+        device=gate_up.device,
+        group_size=128,
+        column_major_scales=use_ue8m0,
+        scale_tma_aligned=use_ue8m0,
+        scale_ue8m0=use_ue8m0,
+    )
+    silu_and_mul_contig_post_quant(
+        input=gate_up,
+        output=q,
+        output_scale=scale,
+        quant_group_size=128,
+        scale_ue8m0=use_ue8m0,
+        transposed=use_ue8m0,
+        swiglu_limit=swiglu_limit,
+    )
+    return q, scale
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -308,6 +338,7 @@ class DeepseekV2MLP(nn.Module):
         prefix: str = "",
         swiglu_limit: Optional[float] = None,
         allow_fused_down: Optional[bool] = None,
+        enable_silu_fp8_down_fusion: bool = False,
         *,
         parallel_group: LinearParallelGroup = "tp",
     ) -> None:
@@ -352,6 +383,58 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
+
+    @cached_property
+    def _can_fuse_silu_fp8_down(self) -> bool:
+        if (
+            not self._enable_silu_fp8_down_fusion
+            or not _is_cuda
+            or self.swiglu_limit is not None
+            or get_lora().enable_lora
+            or get_lora().lora_paths
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return False
+        qm = self.down_proj.quant_method
+        if not isinstance(qm, Fp8LinearMethod):
+            return False
+        block_linear = qm.w8a8_block_fp8_linear
+        if isinstance(block_linear, partial):
+            block_linear = block_linear.func
+        if (
+            not qm.block_quant
+            or qm.use_mxfp8
+            or qm.use_marlin
+            or qm.block_fp8_as_mxfp8
+            or qm.weight_block_size != [128, 128]
+            or not self.down_proj.input_is_parallel
+            or (
+                not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and isinstance(qm.quant_config, Fp8Config)
+                and qm.quant_config.scale_fmt == "ue8m0"
+            )
+            or block_linear is not deepgemm_w8a8_block_fp8_linear_with_fallback
+        ):
+            return False
+        weight = self.down_proj.weight
+        if (
+            weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or not weight.is_cuda
+            or not weight.is_contiguous()
+            or weight.data_ptr() % 16 != 0
+            or self.down_proj.bias is not None
+        ):
+            return False
+        n, k = weight.shape
+        # n % 64: DeepGEMM's N alignment (as in _compute_moe_quant_once_enabled);
+        # SiluAndMulContigPostQuantKernel launches k / 8 threads/block (warp-aligned, <= 1024).
+        if n % 64 != 0 or k % 256 != 0 or k > 8192:
+            return False
+        if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and k % 512 != 0:
+            return False
+        return True
 
     def forward(
         self,
@@ -427,28 +510,11 @@ class DeepseekV2MLP(nn.Module):
             and self.down_proj.weight.dtype == torch.uint8
             and hasattr(self.down_proj, "weight_scale_inv")
         ):
-            M, N = gate_up.shape
-            down_input_fp8 = gate_up.new_empty((M, N // 2), dtype=torch.float8_e4m3fn)
-            scale_block_size = 128
-            down_input_scale = create_per_token_group_quant_fp8_output_scale(
-                x_shape=(M, N // 2),
-                device=gate_up.device,
-                group_size=scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
-            silu_and_mul_contig_post_quant(
-                input=gate_up,
-                output=down_input_fp8,
-                output_scale=down_input_scale,
-                quant_group_size=scale_block_size,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                swiglu_limit=float(self.swiglu_limit),
+            down_input_fp8, down_input_scale = _silu_and_mul_fp8_quant(
+                gate_up, swiglu_limit=float(self.swiglu_limit)
             )
             down_output = gate_up.new_empty(
-                (M, self.down_proj.output_size), dtype=torch.bfloat16
+                (gate_up.shape[0], self.down_proj.output_size), dtype=torch.bfloat16
             )
             deep_gemm_wrapper.gemm_nt_f8f8bf16(
                 (down_input_fp8, down_input_scale),
@@ -456,6 +522,19 @@ class DeepseekV2MLP(nn.Module):
                 down_output,
             )
             return down_output
+
+        if (
+            self._enable_silu_fp8_down_fusion
+            and self._can_fuse_silu_fp8_down
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+        ):
+            x, _ = self.down_proj(_silu_and_mul_fp8_quant(gate_up))
+            return x
 
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
             _hip_act.resolve_fused_clamp_route(self, gate_up.shape[-1] // 2)
@@ -683,6 +762,11 @@ def _scale_routed_and_add_shared(
     return routed
 
 
+# Picked, not measured: only eager (non-graph) ML4 forwards reach it; larger
+# batches keep the shared expert on the main stream.
+_DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -745,6 +829,9 @@ class DeepseekV2MoE(nn.Module):
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
+        self.is_mistral_large_4 = is_mistral_large_4(config)
+        # ML4's shared-expert overlap and fused silu+FP8 down are validated on SM100 only.
+        self._ml4_sm100_fast_paths = self.is_mistral_large_4 and get_platform().is_sm100
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
 
@@ -802,6 +889,11 @@ class DeepseekV2MoE(nn.Module):
             swiglu_limit=getattr(config, "swiglu_limit", None),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
+            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
+            enable_qwen35_fp8_deferred_finalize=(
+                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+                and self.is_mistral_large_4
+            ),
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
@@ -820,13 +912,21 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
+            # One group, no correction bias (Mistral Large 4) is plain top-k.
+            use_grouped_topk = not (
+                self.is_mistral_large_4
+                and config.n_group == 1
+                and config.topk_group == 1
+                and self.gate.e_score_correction_bias is None
+                and self.num_fused_shared_experts == 0
+            )
             topk_kwargs = dict(
                 top_k=config.num_experts_per_tok,
                 layer_id=self.layer_id,
                 renormalize=config.norm_topk_prob,
-                use_grouped_topk=True,
-                num_expert_group=config.n_group,
-                topk_group=config.topk_group,
+                use_grouped_topk=use_grouped_topk,
+                num_expert_group=config.n_group if use_grouped_topk else None,
+                topk_group=config.topk_group if use_grouped_topk else None,
                 scoring_func=config.scoring_func,
                 correction_bias=self.gate.e_score_correction_bias,
                 quant_config=quant_config,
@@ -930,6 +1030,7 @@ class DeepseekV2MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
@@ -1296,6 +1397,13 @@ class DeepseekV2MoE(nn.Module):
         )
         if should_quant_routed_input_mxfp8:
             self.routed_quant_stream.wait_stream(current_stream)
+        should_quant_routed_input_nvfp4 = (
+            not use_flashinfer_trtllm_bypass
+            and pre_quant_input is None
+            and self._should_quant_routed_input_nvfp4(hidden_states)
+        )
+        if should_quant_routed_input_nvfp4:
+            self.routed_quant_stream.wait_stream(current_stream)
         has_shared_output = (
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
         )
@@ -1342,6 +1450,18 @@ class DeepseekV2MoE(nn.Module):
                 )
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
+        elif should_quant_routed_input_nvfp4:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                Nvfp4RoutedInputPreQuant,
+                quantize_hidden_states_fp4,
+            )
+
+            with torch.cuda.stream(self.routed_quant_stream):
+                x_q, x_sf = quantize_hidden_states_fp4(
+                    hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
+                )
+                ready = self.routed_quant_stream.record_event()
+            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -1567,6 +1687,15 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        overlap_deferred_shared = (
+            defer_shared
+            and not skip_shared_experts
+            and self._can_overlap_deferred_shared(hidden_states)
+        )
+        if overlap_deferred_shared:
+            capturing = torch.cuda.is_current_stream_capturing()
+            self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
+
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
@@ -1587,7 +1716,14 @@ class DeepseekV2MoE(nn.Module):
         ):
             final_hidden_states *= self.routed_scaling_factor
 
-        if (
+        if overlap_deferred_shared:
+            shared_output = self._forward_shared_experts_on_alt_stream(
+                hidden_states,
+                gemm_output_zero_allocator,
+                pre_quant_input,
+                capturing=capturing,
+            )
+        elif (
             defer_shared
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
@@ -1615,6 +1751,52 @@ class DeepseekV2MoE(nn.Module):
             self.routed_scaling_factor,
         )
         return self._finalize_normal_output(final_hidden_states, shared_output)
+
+    def _can_overlap_deferred_shared(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._ml4_sm100_fast_paths
+            and self.alt_stream is not None
+            and self.num_fused_shared_experts == 0
+            and not self._fuse_shared_experts_inside_sbo
+            and 0 < hidden_states.shape[0] <= _DEFERRED_SHARED_OVERLAP_MAX_TOKENS
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.compiler.is_compiling()
+        )
+
+    def _fork_alt_stream(
+        self,
+        hidden_states: torch.Tensor,
+        pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
+    ) -> None:
+        self.alt_stream.wait_stream(torch.cuda.current_stream())
+        if not capturing:
+            hidden_states.record_stream(self.alt_stream)
+            if pre_quant_input is not None:
+                for t in pre_quant_input:
+                    t.record_stream(self.alt_stream)
+
+    def _forward_shared_experts_on_alt_stream(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator,
+        pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
+    ) -> Optional[torch.Tensor]:
+        current_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(self.alt_stream):
+            shared_output = self._forward_shared_experts(
+                hidden_states,
+                gemm_output_zero_allocator,
+                pre_quant_input=pre_quant_input,
+            )
+        if shared_output is not None and not capturing:
+            shared_output.record_stream(current_stream)
+        current_stream.wait_stream(self.alt_stream)
+        return shared_output
 
     def _adds_replicated_output(self) -> bool:
         """Whether this rank adds the replicated TP1 shared-expert output."""
@@ -2093,6 +2275,61 @@ class DeepseekV2MoE(nn.Module):
             and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and self._routed_mxfp8_prequant_static_enabled
+        )
+
+    @cached_property
+    def _routed_nvfp4_prequant_static_enabled(self) -> bool:
+        return self._compute_routed_nvfp4_prequant_enabled()[0]
+
+    def _compute_routed_nvfp4_prequant_enabled(self) -> Tuple[bool, str]:
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        if not _is_cuda:
+            return False, "not CUDA"
+        if not self.is_mistral_large_4:
+            return False, "not Mistral Large 4"
+        if self.routed_quant_stream is None:
+            return False, "no routed_quant_stream"
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False, "a2a MoE or SBO shared-expert fusion"
+        if not self.moe_runner_backend.is_flashinfer_trtllm():
+            return False, "MoE runner backend not flashinfer_trtllm"
+        experts = self.experts
+        if not isinstance(experts, FusedMoE):
+            return False, "experts not FusedMoE"
+        quant_method = experts.quant_method
+        if not isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
+            return False, "experts quant method not ModelOptNvFp4FusedMoEMethod"
+        if not quant_method._moe_runner_backend.is_flashinfer_trtllm():
+            return False, "NVFP4 quant method not on flashinfer_trtllm"
+        if quant_method.quant_config.use_per_token_activation:
+            return False, "per-token activation scales"
+        if getattr(experts, "trtllm_padded_hidden_size", None) is not None:
+            return False, "padded hidden size"
+        if experts._mega_moe_nvfp4:
+            return False, "mega MoE NVFP4"
+        if getattr(experts, "w13_input_scale_quant", None) is None:
+            return False, "no w13_input_scale_quant"
+        # The pre-quant must describe exactly the tensor apply() receives: the
+        # standard dispatcher passes hidden_states through, the fp4 all-gather does not.
+        if not isinstance(experts.dispatcher, StandardDispatcher):
+            return False, "dispatcher not StandardDispatcher"
+        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+            return False, "flashinfer cutlass fp4 all-gather dispatch"
+        return True, "ok"
+
+    def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            # Capture-only: graph-pool tensors need no record_stream.
+            torch.cuda.is_current_stream_capturing()
+            # The piecewise TC graph's MoE op drops pre_quant_input.
+            and not is_in_tc_piecewise_cuda_graph()
+            and hidden_states.shape[0] > 0
+            and hidden_states.dtype == torch.bfloat16
+            and self._routed_nvfp4_prequant_static_enabled
         )
 
     def op_gate(self, state):
@@ -2825,6 +3062,7 @@ def _use_mnnvl_cutedsl_fusion() -> bool:
 
 class DeepseekV2DecoderLayer(nn.Module):
     attention_cls = DeepseekV2AttentionMLA
+    enable_silu_fp8_down_fusion = False
 
     def __init__(
         self,
@@ -2913,6 +3151,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 reduce_results=False,
                 allow_fused_down=False,
+                enable_silu_fp8_down_fusion=self.enable_silu_fp8_down_fusion,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3282,6 +3521,7 @@ class DeepseekV2Model(nn.Module):
                 ),
             ),
             stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
+            kv_source_layers=dsa_kv_source_layers(config) if self.use_dsa else None,
         )
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))

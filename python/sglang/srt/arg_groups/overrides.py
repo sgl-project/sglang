@@ -1162,6 +1162,8 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1190,7 +1192,11 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     )
     if (
         view.flashinfer_allreduce_fusion_backend is None
-        and (is_mimo or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS)
+        and (
+            is_mimo
+            or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS
+            or is_mistral_large_4(hf_config)
+        )
         and not prefer_custom_dsv41
         # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
         # was as fast or faster for the MoE models measured; opt in via the flag.
@@ -1262,6 +1268,7 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
             "DeepseekV3ForCausalLM",
             "DeepseekV32ForCausalLM",
             "MistralLarge3ForCausalLM",
+            "MistralLarge4ForCausalLM",
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "Glm4MoeLiteForCausalLM",

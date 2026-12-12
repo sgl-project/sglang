@@ -870,6 +870,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    ssmax_log1p_positions: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def get_ssmax_log1p_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        cached = self.ssmax_log1p_positions
+        if cached is not None:
+            cached_pos, cached_log1p = cached
+            if cached_pos is positions:
+                return cached_log1p
+            if (
+                not torch.compiler.is_compiling()
+                and cached_pos.device == positions.device
+                and cached_pos.dtype == positions.dtype
+                and cached_pos.ndim == 1
+                and positions.ndim == 1
+                and cached_pos.data_ptr() == positions.data_ptr()
+                and cached_pos.stride(0) == positions.stride(0)
+                and positions.shape[0] <= cached_pos.shape[0]
+            ):
+                # A leading slice of the cached positions (graph-padded rows trimmed off);
+                # positions are never written in place during the forward.
+                return cached_log1p[: positions.shape[0]]
+        return torch.log1p(positions.to(torch.float32))
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.

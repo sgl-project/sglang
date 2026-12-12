@@ -145,6 +145,13 @@ class TestModelOptNvfp4(CustomTestCase):
             ),
             ("shared_expert", (), [], False),
             ("shared_expert", projections, [], True),
+            # A BF16 MTP layer listed module by module does not veto the table's layers.
+            (
+                "shared_experts",
+                projections,
+                [f"model.layers.61.mlp.shared_experts.{proj}" for proj in projections],
+                True,
+            ),
         ):
             with self.subTest(
                 name=shared_name, shared=shared_projections, excluded=excluded
@@ -185,6 +192,31 @@ class TestModelOptNvfp4(CustomTestCase):
         self.assertTrue(config.can_fuse_shared_expert())
         del layers["model.layers.3.mlp.shared_experts.down_proj"]
         self.assertFalse(config.can_fuse_shared_expert())
+
+    def test_mixed_shared_expert_fusion_reads_checkpoint_module_names(self):
+        # The fusion gate runs on Mistral Large 4's checkpoint names, before the
+        # model renames them to model.layers.N.mlp.*.
+        for shared_algo, expected in (("FP8_PB_WO", False), ("NVFP4", True)):
+            with self.subTest(shared_algo=shared_algo):
+                layers = {"layers.1.experts": {"quant_algo": "NVFP4"}}
+                layers.update(
+                    {
+                        f"layers.1.shared_experts.{proj}": {"quant_algo": shared_algo}
+                        for proj in ("w1", "w2", "w3")
+                    }
+                )
+                config = ModelOptMixedPrecisionConfig.from_config(
+                    {"quant_algo": "MIXED_PRECISION", "quantized_layers": layers}
+                )
+                self.assertEqual(config.can_fuse_shared_expert(), expected)
+
+    def test_mixed_nvfp4_routed_experts_reads_the_nested_layer_table(self):
+        """A null "quantization" entry reads as no layer table instead of raising."""
+        has_nvfp4 = ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts
+        experts = {"model.layers.1.mlp.experts": {"quant_algo": "NVFP4"}}
+        nested = {"quantization": {"quantized_layers": experts}}
+        self.assertTrue(has_nvfp4(nested, "modelopt_mixed"))
+        self.assertFalse(has_nvfp4({"quantization": None}, "modelopt_mixed"))
 
 
 if __name__ == "__main__":

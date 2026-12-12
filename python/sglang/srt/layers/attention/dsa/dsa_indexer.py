@@ -849,17 +849,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _apply_ssmax_to_head_gates(
-        self, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         # SSMax scales each query head by log(pos + 1) * s + b. The factor must be
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
-        factor = (
-            torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
-            * self.ssmax_scaling_s
-            + self.ssmax_scaling_b
-        )
+        log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
+        factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
     def _fused_k_weights(
@@ -1232,7 +1232,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
         if weights_raw is not None:
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
 
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
@@ -1398,7 +1400,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1423,7 +1427,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
-        weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+        weights_raw = self._apply_ssmax_to_head_gates(
+            weights_raw, positions, forward_batch
+        )
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):

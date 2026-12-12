@@ -7,6 +7,7 @@
 # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/utils.py
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import dataclasses
+import itertools
 import logging
 import os
 import pickle
@@ -107,6 +108,48 @@ def split_tensor_along_last_dim(
     return tensor_list
 
 
+def _kv_sharing_spans(kv_source_layers: Sequence[int]) -> list[Tuple[int, int]]:
+    """[start, end) layer ranges one stage must own: a KV provider with its consumers."""
+    spans: list[Tuple[int, int]] = []
+    for layer, source in enumerate(kv_source_layers):
+        # The Mistral config validator makes every source precede its consumers.
+        start = source
+        while spans and start < spans[-1][1]:
+            start = min(start, spans.pop()[0])
+        spans.append((start, layer + 1))
+    return spans
+
+
+def _balanced_stage_sizes(span_sizes: Sequence[int], pp_size: int) -> list[int]:
+    """Group consecutive spans into pp_size stages, minimizing the largest stage."""
+    if pp_size > len(span_sizes):
+        raise ValueError(
+            f"Cannot split {len(span_sizes)} KV-sharing layer groups into "
+            f"{pp_size} pipeline stages."
+        )
+    prefix = list(itertools.accumulate(span_sizes, initial=0))
+    # best[k, j]: ((largest stage, sum of squared stages), split) for j spans on k stages.
+    best = {(1, j): ((prefix[j], prefix[j] ** 2), 0) for j in range(1, len(prefix))}
+    for k in range(2, pp_size + 1):
+        for j in range(k, len(prefix)):
+            best[k, j] = min(
+                (
+                    (
+                        max(best[k - 1, i][0][0], prefix[j] - prefix[i]),
+                        best[k - 1, i][0][1] + (prefix[j] - prefix[i]) ** 2,
+                    ),
+                    i,
+                )
+                for i in range(k - 1, j)
+            )
+    sizes, j = [], len(prefix) - 1
+    for k in range(pp_size, 0, -1):
+        i = best[k, j][1]
+        sizes.append(prefix[j] - prefix[i])
+        j = i
+    return sizes[::-1]
+
+
 def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
     """The layer count of each pipeline stage set by SGLANG_PP_LAYER_PARTITION,
     or None for the even split."""
@@ -130,18 +173,37 @@ def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
 
 
 def get_pp_indices(
-    num_hidden_layers: int, pp_rank: int, pp_size: int
+    num_hidden_layers: int,
+    pp_rank: int,
+    pp_size: int,
+    kv_source_layers: Optional[Sequence[int]] = None,
 ) -> Tuple[int, int]:
     """Try to evenly distribute layers across partitions.
     If the number of layers is not divisible by the number of partitions,
     the last N partitions will have one extra layer, where N = remainder.
+    With cross-layer KV sharing, a KV provider and its consumers share one stage.
     """
+    spans = (
+        _kv_sharing_spans(kv_source_layers)
+        if pp_size > 1 and kv_source_layers is not None
+        else []
+    )
+    shares_kv = 0 < len(spans) < num_hidden_layers
     partitions = get_pp_layer_partition(pp_size)
     if partitions is not None:
         if sum(partitions) != num_hidden_layers:
             raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
-        start_layer = sum(partitions[:pp_rank])
-        end_layer = start_layer + partitions[pp_rank]
+        bounds = set(itertools.accumulate(partitions))
+        for start, end in spans:
+            if any(start < bound < end for bound in bounds):
+                raise ValueError(
+                    f"SGLANG_PP_LAYER_PARTITION={partitions} splits the "
+                    f"KV-sharing layers {start}-{end - 1} across pipeline stages."
+                )
+    elif shares_kv:
+        partitions = _balanced_stage_sizes(
+            [end - start for start, end in spans], pp_size
+        )
     else:
         base_layers = num_hidden_layers // pp_size
         remainder = num_hidden_layers % pp_size
@@ -155,7 +217,10 @@ def get_pp_indices(
             # This partition gets only base layers
             start_layer = pp_rank * base_layers
             end_layer = start_layer + base_layers
+        return (start_layer, end_layer)
 
+    start_layer = sum(partitions[:pp_rank])
+    end_layer = start_layer + partitions[pp_rank]
     return (start_layer, end_layer)
 
 
