@@ -2570,22 +2570,29 @@ def build_inner_fb_view(
 class PPProxyTensors:
     # adapted from https://github.com/vllm-project/vllm/blob/d14e98d924724b284dc5eaf8070d935e214e50c0/vllm/sequence.py#L1103
     tensors: Dict[str, torch.Tensor]
+    no_all_gather_keys: tuple[str, ...]
 
-    def __init__(self, tensors):
+    def __init__(self, tensors, no_all_gather_keys=()):
         # manually define this function, so that
         # Dynamo knows `IntermediateTensors()` comes from this file.
         # Otherwise, dataclass will generate this function by evaluating
         # a string, and we will lose the information about the source file.
         self.tensors = tensors
+        self.no_all_gather_keys = tuple(no_all_gather_keys)
 
     def __getitem__(self, key: Union[str, slice]):
         if isinstance(key, str):
             return self.tensors[key]
         elif isinstance(key, slice):
-            return self.__class__({k: v[key] for k, v in self.tensors.items()})
+            return self.__class__(
+                {k: v[key] for k, v in self.tensors.items()}, self.no_all_gather_keys
+            )
 
     def __setitem__(self, key: str, value: torch.Tensor):
         self.tensors[key] = value
+
+    def mark_no_all_gather(self, key: str) -> None:
+        self.no_all_gather_keys += (key,)
 
     def __len__(self):
         return len(self.tensors)

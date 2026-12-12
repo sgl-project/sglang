@@ -1526,15 +1526,47 @@ class DeepseekSparseAttnBackend(
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
 
+    def _uses_dcp_local_topk(self, forward_mode: ForwardMode) -> bool:
+        # Match the sharded paged indexer's supported forward modes.
+        return self.dsa_shards_index_k and (
+            forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        )
+
+    def pp_topk_is_rank_local(self, forward_mode: ForwardMode) -> bool:
+        metadata = getattr(self, "forward_metadata", None)
+        return self._uses_dcp_local_topk(forward_mode) or (
+            metadata is not None and metadata.shard_q_bounds is not None
+        )
+
+    def get_pp_dcp_topk_length(
+        self, forward_mode: ForwardMode
+    ) -> Optional[torch.Tensor]:
+        if self._uses_dcp_local_topk(forward_mode):
+            metadata = getattr(self, "forward_metadata", None)
+            if metadata is not None:
+                return metadata.dcp_topk_length
+        return None
+
+    def copy_pp_dcp_topk_length(
+        self, forward_mode: ForwardMode, lengths: torch.Tensor
+    ) -> None:
+        buffer = self.get_pp_dcp_topk_length(forward_mode)
+        if buffer is not None:
+            # CUDA graph replay reads the metadata buffer at its captured address.
+            rows = min(buffer.shape[0], lengths.shape[0])
+            buffer[:rows].copy_(lengths[:rows])
+            if rows < buffer.shape[0]:
+                buffer[rows:].zero_()
+
     def _dcp_topk_length_buffer(
         self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        # the sharded indexer writes each query row's local top-k count here
-        if not (
-            self.dsa_shards_index_k
-            and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
-        ):
+        # The sharded indexer writes each query row's local top-k count here.
+        if not self._uses_dcp_local_topk(forward_mode):
             return None
+        if forward_mode.is_idle():
+            # An eager idle indexer can return invalid slots without writing counts.
+            return seqlens_expanded.new_zeros(seqlens_expanded.shape[0])
         return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
 
     def _build_topk_v2_plan(

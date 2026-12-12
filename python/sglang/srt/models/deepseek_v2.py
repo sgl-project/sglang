@@ -3372,11 +3372,12 @@ class DeepseekV2Model(nn.Module):
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
-    def _dsa_forward_uses_topk(self, forward_batch: ForwardBatch) -> bool:
-        if not self.use_dsa:
-            return False
-        backend = get_attn_backend().resolve(forward_batch.forward_mode)
-        return not getattr(backend, "use_mha", False)
+    def _dsa_topk_backend(self, forward_batch: ForwardBatch):
+        if self.use_dsa:
+            backend = get_attn_backend().resolve(forward_batch.forward_mode)
+            if not getattr(backend, "use_mha", False):
+                return backend
+        return None
 
     def forward(
         self,
@@ -3387,33 +3388,33 @@ class DeepseekV2Model(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         total_num_layers = self.end_layer - self.start_layer
-        dsa_forward_uses_topk = self._dsa_forward_uses_topk(forward_batch)
+        dsa_backend = self._dsa_topk_backend(forward_batch)
+        initial_topk_indices = None
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
             else:
                 hidden_states = input_embeds
             residual_batch.start(forward_batch)
-            initial_topk_indices = None
         else:
             assert pp_proxy_tensors is not None
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
-            initial_topk_indices = pp_proxy_tensors.tensors.get("topk_indices")
+            if dsa_backend is not None and dsa_layer_skips_topk(
+                self.config, self.start_layer
+            ):
+                initial_topk_indices = pp_proxy_tensors.tensors.get("topk_indices")
+                if not forward_batch.forward_mode.is_idle() and positions.shape[0] != 0:
+                    assert initial_topk_indices is not None, (
+                        f"PP stage starting at layer {self.start_layer} requires DSA "
+                        "topk_indices from the previous stage."
+                    )
+                lengths = pp_proxy_tensors.tensors.get("dcp_topk_length")
+                copy_lengths = getattr(dsa_backend, "copy_pp_dcp_topk_length", None)
+                if copy_lengths is not None and lengths is not None:
+                    copy_lengths(forward_batch.forward_mode, lengths)
         index_topk_share = IndexTopKShareState(forward_batch, initial_topk_indices)
-        if not self.pp_group.is_first_rank:
-            assert not (
-                not forward_batch.forward_mode.is_idle()
-                and positions.shape[0] != 0
-                and self.use_dsa
-                and dsa_forward_uses_topk
-                and dsa_layer_skips_topk(self.config, self.start_layer)
-                and index_topk_share.topk_indices is None
-            ), (
-                f"PP stage starting at layer {self.start_layer} requires DSA "
-                "topk_indices from the previous stage."
-            )
         device = positions.device
         zero_allocator = BumpAllocator(
             buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
@@ -3499,8 +3500,7 @@ class DeepseekV2Model(nn.Module):
         if not self.pp_group.is_last_rank:
             proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
             if (
-                self.use_dsa
-                and dsa_forward_uses_topk
+                dsa_backend is not None
                 and self.end_layer < self.config.num_hidden_layers
                 and dsa_layer_skips_topk(self.config, self.end_layer)
             ):
@@ -3518,7 +3518,23 @@ class DeepseekV2Model(nn.Module):
                     topk_indices = proxy_tensors["hidden_states"].new_empty(
                         (0, get_dsa_index_topk(self.config)), dtype=torch.int32
                     )
-                proxy_tensors.tensors["topk_indices"] = topk_indices
+                proxy_tensors["topk_indices"] = topk_indices
+                mode = forward_batch.forward_mode
+                is_rank_local = getattr(dsa_backend, "pp_topk_is_rank_local", None)
+                if is_rank_local is not None and is_rank_local(mode):
+                    proxy_tensors.mark_no_all_gather("topk_indices")
+                get_lengths = getattr(dsa_backend, "get_pp_dcp_topk_length", None)
+                lengths = get_lengths(mode) if get_lengths is not None else None
+                if lengths is not None:
+                    # Match top-k rows, including padding without metadata rows.
+                    rows = topk_indices.shape[0]
+                    lengths = lengths[:rows]
+                    if lengths.shape[0] < rows:
+                        lengths = torch.nn.functional.pad(
+                            lengths, (0, rows - lengths.shape[0])
+                        )
+                    proxy_tensors["dcp_topk_length"] = lengths
+                    proxy_tensors.mark_no_all_gather("dcp_topk_length")
             return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
