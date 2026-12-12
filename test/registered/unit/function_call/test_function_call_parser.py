@@ -2868,6 +2868,68 @@ null
         grammar = xgr.Grammar.from_structural_tag(structural_tag)
         self.assertIsInstance(grammar, xgr.Grammar)
 
+    def test_streaming_ignores_tool_tags_outside_tool_call_and_flushes_suffix(self):
+        """Tool tags outside <tool_call> stay plain text and trailing prefixes flush on finish."""
+        cases = [
+            "Use </function> to close a block",
+            "See <function=get_current_weather> in docs",
+            "See <parameter=foo> in docs. Rest of the answer.",
+            "Stray </tool_call> in prose",
+            "Check if x <tool",
+        ]
+        for text in cases:
+            for chunk_size in (1, 5, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    detector = Qwen3CoderDetector()
+                    text_parts = []
+                    calls = []
+                    for offset in range(0, len(text), chunk_size):
+                        res = detector.parse_streaming_increment(
+                            text[offset : offset + chunk_size], self.tools
+                        )
+                        if res.normal_text:
+                            text_parts.append(res.normal_text)
+                        calls.extend(res.calls)
+                    end = detector.finish(self.tools)
+                    if end.normal_text:
+                        text_parts.append(end.normal_text)
+                    calls.extend(end.calls)
+                    self.assertEqual("".join(text_parts), text)
+                    self.assertEqual(calls, [])
+
+        text = (
+            "<tool_call><function=get_current_weather>"
+            "<parameter=location>Paris</parameter>"
+            "</function></tool_call>Then </function> ends it."
+        )
+        for chunk_size in (1, 7, len(text)):
+            with self.subTest(trailing=True, chunk_size=chunk_size):
+                detector = Qwen3CoderDetector()
+                text_parts = []
+                calls = []
+                for offset in range(0, len(text), chunk_size):
+                    res = detector.parse_streaming_increment(
+                        text[offset : offset + chunk_size], self.tools
+                    )
+                    if res.normal_text:
+                        text_parts.append(res.normal_text)
+                    calls.extend(res.calls)
+                end = detector.finish(self.tools)
+                if end.normal_text:
+                    text_parts.append(end.normal_text)
+                calls.extend(end.calls)
+                self.assertEqual("".join(text_parts), "Then </function> ends it.")
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)),
+                    {"location": "Paris"},
+                )
+
+        truncated = "<tool_call><function=get_current_weather><parameter=location>Par"
+        detector = Qwen3CoderDetector()
+        res = detector.parse_streaming_increment(truncated, self.tools)
+        end = detector.finish(self.tools)
+        self.assertEqual(res.normal_text + end.normal_text, "")
+
 
 class TestQwen4ToolCallParser(unittest.TestCase):
     def setUp(self):
