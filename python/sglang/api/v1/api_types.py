@@ -4276,6 +4276,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    proto_version: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -12175,6 +12176,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "proto_version":
+            kw["proto_version"] = _expect_str(x, expected="a string")
     return GetServerInfoResponse(**kw)
 
 
@@ -12199,6 +12202,7 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    d["proto_version"] = v.proto_version
     return d
 
 

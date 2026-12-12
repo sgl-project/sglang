@@ -3952,6 +3952,11 @@ pub struct GetServerInfoResponse {
     /// cluster-wide epoch, health check, or request-cleanup proof.
     #[prost(string, tag = "16")]
     pub instance_id: ::prost::alloc::string::String,
+    /// Schema version of the sglang.api.v1 proto (the sglang-api-types crate
+    /// version) the server was built with, independent of the SGLang release in
+    /// `version`.
+    #[prost(string, tag = "17")]
+    pub proto_version: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentInfo {
