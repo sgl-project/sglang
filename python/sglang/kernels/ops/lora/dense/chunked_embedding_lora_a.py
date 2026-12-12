@@ -43,22 +43,33 @@ def _chunked_embedding_lora_a_kernel(
     chunk_end = tl.load(seg_indptr + chunk_idx + 1)
     if chunk_start == chunk_end:
         return
-    # Load LoRA adapter index for this segment, then look up the rank
-    lora_index = tl.load(weight_indices + chunk_idx)
+    # Load LoRA adapter index for this segment, then look up the rank.
+    # int64 cast avoids wrapping negative/invalid indices onto valid adapters.
+    lora_index = tl.load(weight_indices + chunk_idx).to(tl.int64)
+    # Negative adapter slot means "no adapter" - leave output at zero.
+    if lora_index < 0:
+        return
     rank_val = tl.load(lora_ranks + lora_index)
     # If rank is 0, skip
     if rank_val == 0:
         return
     # for each token in chunk, load embedding across rank dimension
     for c in range(chunk_start, chunk_end):
-        s_index = tl.load(permutation + c)
-        # Load the token ID
-        token_id = tl.load(input_ids + s_index)
+        s_index = tl.load(permutation + c).to(tl.int64)
+        # Load the token ID (int64: token ids can exceed int32 range)
+        token_id = tl.load(input_ids + s_index).to(tl.int64)
+        # OOV / multimodal placeholder (>= vocab_size) or sentinel (< 0) tokens
+        # must never index the weight table; they contribute exact zeros,
+        # matching the base VocabParallelEmbedding behaviour.
+        valid_token = (token_id >= 0) & (token_id < vocab_size)
+        safe_token_id = tl.where(valid_token, token_id, 0)
         # Process in chunks of BLOCK_RANK dimensions
         num_blocks = tl.cdiv(rank_val, BLOCK_RANK)
 
         for block_id in range(num_blocks):
-            rank_offset = tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK
+            rank_offset = (tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK).to(
+                tl.int64
+            )
             rank_mask = rank_offset < rank_val
 
             # Use regular LoRA A weights
@@ -68,9 +79,9 @@ def _chunked_embedding_lora_a_kernel(
                 weights
                 + lora_index * w_stride_0
                 + rank_offset * w_stride_1
-                + token_id * w_stride_2
+                + safe_token_id * w_stride_2
             )
-            emb_values = tl.load(weight_ptr, mask=rank_mask, other=0.0)
+            emb_values = tl.load(weight_ptr, mask=rank_mask & valid_token, other=0.0)
 
             # Write to output
             output_ptr = (
@@ -109,10 +120,12 @@ def chunked_embedding_lora_a_forward(
 
     # Block size for rank dimension
     BLOCK_RANK = 128
+    output = torch.zeros((S, rank), device=input_ids.device, dtype=weights.dtype)
+    if S == 0:
+        return output
     segment_grid = csgmv_segment_grid_size(batch_info, num_tokens=S)
     # 1D Grid: one program per chunk of embedding lookup work
     grid = (segment_grid,)
-    output = torch.zeros((S, rank), device=input_ids.device, dtype=weights.dtype)
 
     _chunked_embedding_lora_a_kernel[grid](
         input_ids,
