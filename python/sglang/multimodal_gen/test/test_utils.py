@@ -1498,6 +1498,13 @@ def _official_consistency_gt_candidate_is_declared(case_id: str, filename: str) 
 
 
 def _remote_consistency_gt_base_urls(case_id: str) -> tuple[str, ...]:
+    if case_id in ("vidu_s3_avatar_mini", "vidu_s3_editing_mini"):
+        # The Vidu goldens were merged on a separate ci-data branch.
+        return (
+            "https://raw.githubusercontent.com/"
+            f"{SGL_TEST_FILES_CI_DATA_REPO}/53474c824417ae0af2f9fce0772e5b7d9d5669c7/"
+            "diffusion-ci/consistency_gt/sglang_generated",
+        )
     if case_id in OFFICIAL_CONSISTENCY_GT_SKIP_CASES:
         if _is_ascend_consistency_case(case_id) or current_platform.is_npu():
             return (
