@@ -5,6 +5,12 @@ export const DiffusionModelCatalog = ({ category }) => {
   const MODEL_CATALOG = {
   image: [
     {
+      name: "Kandinsky ImageSR 2.0",
+      modelIds: ["kandinskylab/Kandinsky-ImageSR-2.0"],
+      cookbook: "/cookbook/diffusion/Kandinsky/Kandinsky-ImageSR2.0",
+      note: "Prompt-free image restoration at x1, x2 or x4.",
+    },
+    {
       name: "MiniMax-H3-Image",
       modelIds: ["MiniMaxAI/MiniMax-H3-Image"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3-Image",
