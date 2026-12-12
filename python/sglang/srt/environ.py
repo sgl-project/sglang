@@ -2758,6 +2758,8 @@ class Envs:
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
+    # TP4 gfx950 column-split finalize all-reduce up to 1024 rows (compact A4 + a4w4).
+    SGLANG_ROCM_MUSE_TP4_COLS_FINALIZE_AR = EnvBool(True)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
