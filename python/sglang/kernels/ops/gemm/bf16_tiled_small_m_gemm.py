@@ -47,10 +47,15 @@ ROW_MAJOR = {
     (4608, 8192, 128): (64, 128, 4, 8, 3),
     (8192, 4096, 64): (32, 256, 1, 4, 3),
     (8192, 4096, 128): (64, 128, 2, 8, 3),
-    (8192, 2048, 64): (32, 256, 1, 4, 3),
+    # TP4 O-proj (and the DFlash draft's) at 33-64 rows: five stages over BK 128, rotated K start (12-09, cold
+    # weights, A/B vs (32, 256, 1, 4, 3)): 8.0 vs 9.2 us at 33, 8.9 vs 9.4 at 48, 9.5 vs 9.7 at 64.
+    (8192, 2048, 64): (32, 128, 1, 8, 5),
     (8192, 2048, 128): (32, 128, 1, 8, 3),
-    # TP8 O-proj (tune_tp8_shapes.py, 10-23)
-    (8192, 1024, 32): (32, 256, 1, 8, 3),
+    # TP8 O-proj (tune_tp8_shapes.py, 10-23; deeper pipelines 12-09, cold weights): up to 16 rows (TP8 verify at
+    # batch 2), which had no launch, 4.6-4.8 us vs aiter tgemm 5.3 at 16 rows and 5.2-7.0 at 1-12; 17-32 rows 4.5 vs
+    # 4.8 us at 17, 4.6 vs 4.9 at 24, even at 32.
+    (8192, 1024, 16): (32, 128, 1, 4, 5),
+    (8192, 1024, 32): (32, 64, 1, 4, 6),
     (8192, 1024, 64): (32, 256, 1, 4, 3),
     (8192, 1024, 128): (32, 128, 1, 4, 3),
     # TP4 DFlash draft (10-24, 1.5 GB of rotating weights per replay, vs aiter tgemm / hipBLASLt):
@@ -99,6 +104,7 @@ ROW_MAJOR = {
 ROW_MAJOR_ROT = {
     (8192, 4096, 64): 7,
     (8192, 4096, 128): 5,
+    (8192, 2048, 64): 3,
     (8192, 2048, 128): 5,
     (4096, 8192, 128): 5,
     (4608, 8192, 64): 3,
