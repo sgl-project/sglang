@@ -83,6 +83,7 @@ from sglang.srt.utils import (
     is_shm_available,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
@@ -92,6 +93,8 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
+# Same definition the layer boundary uses to gate the fused AR+quant path.
+_use_aiter = use_aiter()
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
@@ -779,7 +782,55 @@ class GroupCoordinator:
             else:
                 maybe_pymscclpp_context = pymscclpp_comm.change_state(enable=True)
             with maybe_pynccl_context, maybe_pymscclpp_context:
-                yield graph_capture_context
+                # The Gluon TP AR+norm collective publishes each captured call
+                # site's activation buffer over IPC rather than copying into a
+                # staging buffer. That pointer exchange is collective and cannot
+                # run mid-capture, but it does not need to: the kernel reads its
+                # peers out of a table *tensor*, and the captured launch bakes in
+                # that table's address, not its contents. So record sites during
+                # capture and fill the tables here, before any replay.
+                # Only gfx950 with aiter can serve this; everything else keeps
+                # the original path without importing the backend or probing
+                # the device.
+                gluon_eligible = _use_aiter and is_gfx95_supported()
+                gluon_ar = getattr(self, "_gluon_tp_ar_state", None)
+                if gluon_eligible and gluon_ar is None:
+                    # Build it now rather than lazily on first use: first use may
+                    # itself be inside this capture, and a state created then
+                    # would not have its capture bookkeeping armed, silently
+                    # falling back to the staging copy for every captured site.
+                    try:
+                        from sglang.srt.distributed.device_communicators import (
+                            gluon_tp_ar_norm_quant as _g,
+                        )
+
+                        dev = torch.device("cuda", torch.cuda.current_device())
+                        if _g.is_available(self.world_size, dev):
+                            gluon_ar = _g.GluonTpArNormQuantState(
+                                group=self.device_group,
+                                device=dev,
+                                max_rows=max(_g.SUPPORTED_M),
+                            )
+                            self._gluon_tp_ar_state = gluon_ar
+                    except Exception as exc:
+                        logger.warning(
+                            "Gluon TP AR+norm pre-capture setup failed, disabling: %s",
+                            exc,
+                        )
+                        self._gluon_tp_ar_state = False
+                        gluon_ar = None
+                if not gluon_eligible or not gluon_ar:
+                    gluon_ar = None
+                if gluon_ar is not None:
+                    gluon_ar.begin_capture()
+                try:
+                    yield graph_capture_context
+                except BaseException:
+                    if gluon_ar is not None:
+                        gluon_ar.abort_capture()
+                    raise
+                if gluon_ar is not None:
+                    gluon_ar.finish_capture()
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
