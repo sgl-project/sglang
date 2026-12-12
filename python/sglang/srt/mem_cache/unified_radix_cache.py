@@ -587,6 +587,7 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheRequestHandle, int
         ] = {}
         self.storage_prefetch_retries = StoragePrefetchRetries()
+        self._pending_pp_prefetch_decisions: dict[str, bool] = {}
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         # Requested KV tokens of each cache-mode storage write in
         # ongoing_backup: the ack drain settles every write at a rank-agreed
@@ -954,37 +955,156 @@ class UnifiedRadixCache(BasePrefixCache):
             return EvictResult()
         return super().evict_for_alloc(demand)
 
+    def _reclaim_buffer_mode_device_pins(
+        self,
+        result: EvictResult,
+        *,
+        has_shortfall: Callable[[], bool],
+        has_anchor_shortfall: Callable[[], bool],
+        retry_evict: Callable[[], EvictResult],
+    ) -> None:
+        """Reclaim transient buffer-mode GPU pins when normal eviction fell short.
+
+        In ``buffer_only`` mode, two non-running activities can pin otherwise
+        evictable GPU radix chains:
+          1. ``ongoing_write_through`` holds device locks while async D2H
+             backup copies are in flight (drained one ack at a time so
+             remaining copies stay async once room is freed).
+          2. ``anchor_locks`` holds soft FULL pins for queued L3 prefetches
+             (optional optimization; buffer mode recovers unpinned anchors via
+             ``shrunk`` refetch).
+
+        Both structures are rank-identical under ``@rank_consensus``, so
+        reclaiming them deterministically avoids chunked-prefill / decode OOM
+        without diverging TP/PP ranks.
+        """
+        pipeline = self.buffer_pipeline
+        if pipeline is None:
+            return
+
+        def _retry_evict() -> int:
+            if not has_shortfall():
+                return 0
+            extra = retry_evict()
+            result.add(extra)
+            return extra.num_tokens_evicted
+
+        drained_d2h_acks = 0
+        reclaimed_anchors = 0
+        reclaimed_tokens = 0
+
+        drain_one_fn = getattr(pipeline, "drain_one_inflight_write_through_lock", None)
+        if drain_one_fn is not None:
+            while has_shortfall():
+                if not drain_one_fn():
+                    break
+                drained_d2h_acks += 1
+                reclaimed_tokens += _retry_evict()
+
+        release_fn = getattr(pipeline, "release_newest_anchor_lock", None)
+        if release_fn is not None:
+            while has_anchor_shortfall():
+                if release_fn() is None:
+                    break
+                reclaimed_anchors += 1
+                reclaimed_tokens += _retry_evict()
+
+        if drained_d2h_acks > 0 or reclaimed_anchors > 0:
+            logger.info(
+                "HiCache buffer_mode reclaimed device pins during evict_for_alloc: "
+                "drained_d2h_acks=%d released_anchor_locks=%d evicted_tokens=%d",
+                drained_d2h_acks,
+                reclaimed_anchors,
+                reclaimed_tokens,
+            )
+
     def reclaim_jointly(
         self, demand: KVDemand, *, windows_first: bool = False
     ) -> EvictResult:
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
-        return self._reclaim(
-            allocator.page_demands(demand), windows_first=windows_first
+        demands = {n: p for n, p in allocator.page_demands(demand).items() if p > 0}
+        if not demands or allocator.fits_after_frees(demands):
+            return EvictResult()
+        result = self._reclaim(
+            demands, windows_first=windows_first, already_checked_fit=True
         )
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if (
+            pipeline is not None
+            and (pipeline.ongoing_write_through or pipeline.anchor_locks)
+            and not allocator.fits_after_frees(demands)
+        ):
+
+            def _has_shortfall() -> bool:
+                return not allocator.fits_after_frees(demands)
+
+            self._reclaim_buffer_mode_device_pins(
+                result,
+                has_shortfall=_has_shortfall,
+                has_anchor_shortfall=_has_shortfall,
+                retry_evict=lambda: self._reclaim(
+                    demands, windows_first=windows_first, already_checked_fit=True
+                ),
+            )
+        return result
 
     def evict_pool_shortfalls(self, demand: KVDemand) -> EvictResult:
         demand_by_type = {
             ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
         }
-        shortfall = {
-            ct: n - self._pool_available(ct) for ct, n in demand_by_type.items()
-        }
-        short = {ct: n for ct, n in shortfall.items() if n > 0}
-        if not short:
-            return EvictResult()
-        return self._evict(
-            EvictParams(
-                num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
-                window_num_tokens={
-                    name: short[ct]
-                    for ct, name in self._window_sub_pools_by_slot().items()
-                    if ct in short
-                },
-                mamba_num=short.get(self.slot_id(TREE_STATE), 0),
-            ),
-            demand={ct: demand_by_type[ct] for ct in short},
+
+        def _evict_once() -> EvictResult:
+            short: dict[ComponentType, int] = {}
+            for ct, n in demand_by_type.items():
+                avail = self._pool_available(ct)
+                if avail < n:
+                    short[ct] = n - avail
+            if not short:
+                return EvictResult()
+            return self._evict(
+                EvictParams(
+                    num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
+                    window_num_tokens={
+                        name: short[ct]
+                        for ct, name in self._window_sub_pools_by_slot().items()
+                        if ct in short
+                    },
+                    mamba_num=short.get(self.slot_id(TREE_STATE), 0),
+                ),
+                demand={ct: demand_by_type[ct] for ct in short},
+            )
+
+        result = _evict_once()
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if pipeline is None or not (
+            pipeline.ongoing_write_through or pipeline.anchor_locks
+        ):
+            return result
+
+        def _has_shortfall() -> bool:
+            return any(self._pool_available(ct) < n for ct, n in demand_by_type.items())
+
+        if not _has_shortfall():
+            return result
+
+        # anchor_locks only pins FULL via inc_full_pin; on non-shared pools an
+        # independent state or window shortfall cannot be relieved by dropping
+        # queued FULL anchors.
+        full_need = demand_by_type.get(BASE_COMPONENT_TYPE, 0)
+
+        def _has_anchor_shortfall() -> bool:
+            return (
+                full_need > 0 and self._pool_available(BASE_COMPONENT_TYPE) < full_need
+            )
+
+        self._reclaim_buffer_mode_device_pins(
+            result,
+            has_shortfall=_has_shortfall,
+            has_anchor_shortfall=_has_anchor_shortfall,
+            retry_evict=_evict_once,
         )
+        return result
 
     def _demand_by_type(self, demand: KVDemand) -> dict[ComponentType, int]:
         """Per tree component, what an allocation's ``demand`` takes of it."""
@@ -1004,7 +1124,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _reclaim(
-        self, units: dict[str, int], *, windows_first: bool = False
+        self,
+        units: dict[str, int],
+        *,
+        windows_first: bool = False,
+        already_checked_fit: bool = False,
     ) -> EvictResult:
         """Evict cached entries until the allocator can take ``units`` (pages
         per sub-pool, slots for state), and report what was evicted.
@@ -1016,8 +1140,10 @@ class UnifiedRadixCache(BasePrefixCache):
         back first: neither the allocator nor the cache sees them as room."""
         allocator = self.token_to_kv_pool_allocator
         result = EvictResult()
-        demands = {n: d for n, d in units.items() if d > 0}
-        if allocator.fits_after_frees(demands):
+        demands = (
+            units if already_checked_fit else {n: d for n, d in units.items() if d > 0}
+        )
+        if not already_checked_fit and allocator.fits_after_frees(demands):
             return result
         if not allocator.admits(
             self._units_demand(demands), evictable=evictable_by_sub_pool(self)
@@ -1765,6 +1891,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller.pp_prefetch_command_group is not None
             and req.finished()
         ):
+            pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+            if pending is not None:
+                pending.pop(req.rid, None)
             self.cache_controller.release_pp_prefetch(req.rid)
         if self._heals_storage_swa_gap:
             # The request already carries its branch point; a retracted one re-queries.
@@ -3461,6 +3590,50 @@ class UnifiedRadixCache(BasePrefixCache):
                 PPPrefetchDecision.TICKETED if decision else PPPrefetchDecision.SKIPPED
             )
 
+    def queue_pp_prefetch_decision(self, req_id: str, decision: Optional[bool]) -> None:
+        """Buffer PP0's retry ticket verdict for the next batched PP sync."""
+        cc = self.cache_controller
+        if (
+            cc is None
+            or cc.pp_prefetch_command_group is None
+            or self.pp_rank != 0
+            or decision is None
+        ):
+            return
+        pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+        if pending is None:
+            pending = {}
+            self._pending_pp_prefetch_decisions = pending
+        pending[req_id] = bool(decision)
+
+    def sync_pp_prefetch_decisions(self) -> None:
+        """Relay buffered PP0 retry ticket verdicts to downstream PP stages in
+        one exchange at a step every stage enters, even when local retry lists
+        are empty."""
+        cc = self.cache_controller
+        if cc is None or cc.pp_prefetch_command_group is None:
+            return
+        payload = b""
+        if self.pp_rank == 0:
+            pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+            if pending:
+                payload = json.dumps(list(pending.items())).encode("utf-8")
+                pending.clear()
+        header = torch.tensor([len(payload)], dtype=torch.int64, device="cpu")
+        self._pp_sync(header)
+        nbytes = int(header.item())
+        if nbytes == 0:
+            return
+        buf = (
+            torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            if self.pp_rank == 0
+            else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+        )
+        self._pp_sync(buf)
+        if self.pp_rank != 0:
+            for req_id, decision in json.loads(bytes(buf.tolist()).decode("utf-8")):
+                self.bind_prefetch_ticket(req_id, bool(decision))
+
     def _is_pp_ticketed(self, request: CacheRequestHandle) -> bool:
         return (
             self.cache_controller is not None
@@ -3468,29 +3641,60 @@ class UnifiedRadixCache(BasePrefixCache):
             is PPPrefetchDecision.TICKETED
         )
 
-    def _pp_prefetch_ready(self, requests: list[CacheRequestHandle]) -> list[bool]:
-        # PP0 decides; one exchange carries every verdict along the pipeline.
-        ready = torch.tensor(
-            [
-                int(
-                    self.pp_rank == 0
-                    and self.cache_controller.is_pp_prefetch_ready(request.rid)
-                )
-                for request in requests
-            ],
-            dtype=torch.int,
-            device="cpu",
-        )
+    def _pp_prefetch_ready(
+        self, requests: list[CacheRequestHandle]
+    ) -> list[tuple[bool, bool]]:
+        # PP0 decides readiness and fresh anchor-pin headroom; one exchange
+        # carries all verdicts along the pipeline:
+        #   0 = not ready, 1 = ready + pin anchor, 2 = ready + skip anchor pin.
+        verdicts = [0] * len(requests)
+        if self.pp_rank == 0:
+            cc = self.cache_controller
+            pipeline = self.buffer_pipeline
+            min_headroom = getattr(pipeline, "_anchor_min_headroom_tokens", 0)
+            probe_headroom = isinstance(min_headroom, int) and min_headroom > 0
+            temp_pinned: list[NodeId] = []
+            sim_locked_tokens = 0
+            try:
+                for idx, request in enumerate(requests):
+                    if not cc.is_pp_prefetch_ready(request.rid):
+                        continue
+                    pin_anchor = True
+                    if probe_headroom:
+                        state = cc.peek_pp_prefetch_state(request.rid)
+                        if (
+                            state is not None
+                            and state.operation.host_indices is not None
+                            and state.operation.completed_tokens > 0
+                        ):
+                            pin_anchor, pin_node, pin_tokens = (
+                                pipeline.probe_pp_anchor_headroom(
+                                    state.ticket,
+                                    state.operation.completed_tokens,
+                                    extra_locked_tokens=sim_locked_tokens,
+                                )
+                            )
+                            if pin_anchor and pin_node is not None:
+                                temp_pinned.append(pin_node)
+                                sim_locked_tokens += pin_tokens
+                    verdicts[idx] = 1 if pin_anchor else 2
+            finally:
+                for node_id in reversed(temp_pinned):
+                    self.tree_core.dec_full_pin(node_id)
+        ready = torch.tensor(verdicts, dtype=torch.int, device="cpu")
         self._all_reduce(ready, torch.distributed.ReduceOp.MAX)
-        return [bool(flag) for flag in ready.tolist()]
+        return [(flag > 0, flag == 1) for flag in ready.tolist()]
 
     def _check_pp_prefetch_progress(self, request: CacheRequestHandle) -> bool:
-        if not self._pp_prefetch_ready([request])[0]:
+        ready, pin_anchor = self._pp_prefetch_ready([request])[0]
+        if not ready:
             return False
-        self._finish_pp_prefetch(request)
+        self._finish_pp_prefetch(request, pin_anchor=pin_anchor)
         return True
 
-    def _finish_pp_prefetch(self, request: CacheRequestHandle) -> None:
+    def _finish_pp_prefetch(
+        self, request: CacheRequestHandle, *, pin_anchor: bool = True
+    ) -> None:
         req_id = request.rid
         state = self.cache_controller.take_ready_pp_prefetch(req_id)
         if state is None:
@@ -3526,7 +3730,8 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=prefetch_key.cache_salt,
             media_identity=ticket.media_identity,
         )
-        self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
+        if pin_anchor:
+            self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
         self.cache_controller.append_host_mem_release(
             operation.host_indices[operation.completed_tokens :]
         )
@@ -3539,9 +3744,11 @@ class UnifiedRadixCache(BasePrefixCache):
         for request in requests:
             (tickets if self._is_pp_ticketed(request) else others).append(request)
         if tickets:
-            for request, ready in zip(tickets, self._pp_prefetch_ready(tickets)):
+            for request, (ready, pin_anchor) in zip(
+                tickets, self._pp_prefetch_ready(tickets)
+            ):
                 if ready:
-                    self._finish_pp_prefetch(request)
+                    self._finish_pp_prefetch(request, pin_anchor=pin_anchor)
         for request in others:
             self.check_prefetch_progress(request)
 
@@ -3963,6 +4170,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._heals_storage_swa_gap:
             self._storage_swa_gap_end_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
+        pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+        if pending is not None:
+            pending.pop(rid, None)
         if (
             self.buffer_pipeline is not None
             and self.cache_controller.pp_prefetch_command_group is not None

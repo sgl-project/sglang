@@ -457,13 +457,16 @@ class DSV4NPUTokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         *,
         req_pool_indices: Optional[torch.Tensor] = None,
         req_to_token_pool=None,
+        num_new_pages: Optional[int] = None,
     ) -> Optional[DSV4OutCacheLoc]:
         self._cur_req_to_token_pool = req_to_token_pool
         if not self._has_c128_sidecar_capacity(
             (seq_lens_cpu - 1).clamp(min=0), seq_lens_cpu
         ):
             return None
-        out_full_loc = super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        out_full_loc = super().alloc_decode(
+            seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
+        )
         if out_full_loc is None:
             return None
 

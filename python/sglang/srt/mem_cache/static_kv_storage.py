@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -389,8 +390,17 @@ class StaticKVStorage:
         batch: Optional[ScheduleBatch] = None,
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
-        # Over estimate the number of tokens: assume each request needs a new page.
-        make_room(len(seq_lens) * allocator.page_size)
+        page_size = allocator.page_size
+        num_new_pages = (
+            get_num_new_pages(seq_lens=seq_lens_cpu, page_size=page_size, decode=True)
+            if page_size > 1
+            else None
+        )
+        need_tokens = (
+            num_new_pages * page_size if num_new_pages is not None else len(seq_lens)
+        )
+        if need_tokens > 0:
+            make_room(need_tokens)
 
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
@@ -398,6 +408,8 @@ class StaticKVStorage:
         extra_alloc_kwargs = {}
         if req_to_token_write is not None:
             extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
+        if num_new_pages is not None:
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         if is_dsv4:
             c128_num_pages = allocator.c128_num_pages_needed(
                 (seq_lens_cpu - 1).clamp(min=0), seq_lens_cpu

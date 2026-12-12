@@ -858,6 +858,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         cutting a storage prefetch short."""
         return False
 
+    def queue_pp_prefetch_decision(self, req_id: str, decision: Optional[bool]) -> None:
+        """Buffer PP0's retry ticket verdict for the next batched PP sync."""
+        return None
+
+    def sync_pp_prefetch_decisions(self) -> None:
+        """Relay buffered PP0 retry ticket verdicts to downstream PP stages."""
+        return None
+
     def ready_to_load_host_cache(self) -> Any:
         """
         Notify the cache controller to start the KV cache loading

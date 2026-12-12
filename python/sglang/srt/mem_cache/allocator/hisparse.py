@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import weakref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -174,9 +174,10 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
+        num_new_pages: Optional[int] = None,
     ):
         return self.logical_attn_allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, last_loc
+            seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
         )
 
     def _extend_device_buffer(self, hisparse_indices: torch.Tensor, need_size: int):

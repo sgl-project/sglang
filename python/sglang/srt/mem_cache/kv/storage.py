@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.host import page_envelope_pair
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
     SubPoolExternal,
@@ -349,11 +350,24 @@ class KVStorage:
         page only when that request's last page is full; None when they do not
         fit. See `take_extend` for ``tree_cache`` and ``batch``."""
 
-        make_room(len(seq_lens) * self._allocator.page_size)
-        if req_to_token_write is None:
-            return self._allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        page_size = self._allocator.page_size
+        num_new_pages = (
+            get_num_new_pages(seq_lens=seq_lens_cpu, page_size=page_size, decode=True)
+            if page_size > 1
+            else None
+        )
+        need_tokens = (
+            num_new_pages * page_size if num_new_pages is not None else len(seq_lens)
+        )
+        if need_tokens > 0:
+            make_room(need_tokens)
+        extra_alloc_kwargs = {}
+        if req_to_token_write is not None:
+            extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
+        if num_new_pages is not None:
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         return self._allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, last_loc, req_to_token_write=req_to_token_write
+            seq_lens, seq_lens_cpu, last_loc, **extra_alloc_kwargs
         )
 
     def free_tokens(self, ids: torch.Tensor) -> None:
