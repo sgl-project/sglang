@@ -293,10 +293,12 @@ def masked_set_kv_buffer_kernel(
         col = idx % D
 
         key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
-        tl.store(k_row_ptr + row * k_buffer_head_stride + col, key, mask=mask)
+        k_head = head_offset(row, k_buffer_head_stride)
+        tl.store(k_row_ptr + k_head + col, key, mask=mask)
 
         value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
-        tl.store(v_row_ptr + row * v_buffer_head_stride + col, value, mask=mask)
+        v_head = head_offset(row, v_buffer_head_stride)
+        tl.store(v_row_ptr + v_head + col, value, mask=mask)
 
 
 def masked_set_kv_buffer(
