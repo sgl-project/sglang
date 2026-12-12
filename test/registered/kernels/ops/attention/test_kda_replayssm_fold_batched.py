@@ -26,6 +26,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 
+import sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode as kda_fold  # noqa: E402
 from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (  # noqa: E402
     commit_kda_replayssm_spec,
     commit_kda_replayssm_spec_all_layers,
@@ -133,6 +134,58 @@ def test_fold_batched_matches_per_layer(
         f"batched fold != per-layer loop; max abs diff "
         f"{(ref - bat).abs().max().item():.3e}"
     )
+
+
+# (block_v, transposed_tile, num_stages) of every arch's fold launch
+TILE_CONFIGS = [(8, False, 3), (16, False, 3), (16, True, 2), (8, True, 3)]
+TILE_IDS = ["k-major-bv8", "k-major-bv16", "v-major-bv16-hip", "v-major-bv8"]
+
+
+@pytest.mark.parametrize("config", TILE_CONFIGS, ids=TILE_IDS)
+@pytest.mark.parametrize(
+    "num_layers,num_slots,HV,H,K,V,L,has_track", SHAPES, ids=SHAPE_IDS
+)
+def test_fold_tile_layout_is_bit_identical(
+    num_layers, num_slots, HV, H, K, V, L, has_track, config, monkeypatch
+):
+    """Each arch picks its own fold tile (V-major on HIP); the folded checkpoint and
+    track snapshot must not depend on that choice, bit for bit."""
+    if config[1] and torch.version.hip is None:
+        pytest.skip("only HIP launches the V-major tile")
+    r = _rand_rings(num_layers, num_slots, HV, H, K, V, L)
+    B = num_slots - 2
+    slots = torch.arange(1, B + 1, device=DEV, dtype=torch.int32)
+    accept = torch.tensor(
+        [[1, L // 2, L][i % 3] for i in range(B)], device=DEV, dtype=torch.int32
+    )
+    track_idx = track_step = None
+    if has_track:
+        track_idx = torch.full((B,), num_slots - 1, device=DEV, dtype=torch.int32)
+        track_idx[1:] = -1
+        track_step = torch.full((B,), L // 2 - 1, device=DEV, dtype=torch.int32)
+
+    def fold(launch_config):
+        monkeypatch.setattr(kda_fold, "_fold_launch_config", lambda: launch_config)
+        state = r["temporal"].clone()
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=state,
+            rawv_cache=r["rawv"],
+            rawk_cache=r["rawk"],
+            gk_cache=r["gk"],
+            beta_cache=r["beta"],
+            ssm_state_indices=slots,
+            accept_lens=accept,
+            max_cache_len=L,
+            num_k_heads=H,
+            mamba_track_indices=track_idx,
+            mamba_steps_to_track=track_step,
+            null_block_id=-1,
+        )
+        return state
+
+    ref, got = fold((8, False, 3)), fold(config)
+    assert not torch.equal(ref, r["temporal"])
+    assert torch.equal(ref, got), f"max abs diff {(ref - got).abs().max().item():.3e}"
 
 
 if __name__ == "__main__":
