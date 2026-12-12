@@ -28,7 +28,7 @@ from sglang_simulator.simulation.types import SimulationMode
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
-def _local_batch(batch) -> ScheduleBatch:
+def _local_batch(batch, num_proposed_drafts) -> ScheduleBatch:
     if batch.forward_mode.is_extend():
         lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
         if lengths is None or prefixes is None:
@@ -44,7 +44,7 @@ def _local_batch(batch) -> ScheduleBatch:
         lengths = batch.seq_lens_cpu
         if lengths is None:
             lengths = batch.seq_lens.cpu()
-        reqs = [ScheduleRequest(1, int(n) - 1) for n in lengths]
+        reqs = [ScheduleRequest(1 + num_proposed_drafts, int(n) - 1) for n in lengths]
     else:
         reqs = []
     return ScheduleBatch(
@@ -177,9 +177,11 @@ class C_ModelRunnerHook(BaseHook):
 
             model = resolve_model_info(self.model_config)
             ConfigManager.set_model_info(model)
-            ConfigManager.set_scheduler_config(
-                resolve_scheduler_config(self.server_args, self.model_config)
+            scheduler_config = resolve_scheduler_config(
+                self.server_args, self.model_config
             )
+            ConfigManager.set_scheduler_config(scheduler_config)
+            self.simulation_num_proposed_drafts = scheduler_config.num_proposed_drafts
             parallel = get_parallel()
             coordinator = (
                 AttentionDPTimingCoordinator(parallel)
@@ -191,7 +193,7 @@ class C_ModelRunnerHook(BaseHook):
                 self.simulation_predictor = ConfigManager.get_inference_time_predictor(
                     model,
                     ConfigManager.get_accelerator_info(),
-                    ConfigManager.get_scheduler_config(),
+                    scheduler_config,
                     disaggregation_mode=self.server_args.disaggregation_mode,
                 )
             self.simulation_coordinator = coordinator
@@ -220,7 +222,9 @@ class C_ModelRunnerHook(BaseHook):
             if self.simulation_mode == SimulationMode.BLOCKING:
                 launch_time = time.time()
             start = time.perf_counter()
-            local_batch = _local_batch(forward_batch)
+            local_batch = _local_batch(
+                forward_batch, self.simulation_num_proposed_drafts
+            )
             coordinator = self.simulation_coordinator
             load = StateManager.pop_hicache_l2_load_dur()
             batches = coordinator.gather_batches(local_batch)

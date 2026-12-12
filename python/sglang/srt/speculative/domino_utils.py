@@ -138,6 +138,16 @@ def _domino_tp_candidate_state(
     return candidate_ids, candidate_base.transpose(0, 1)
 
 
+def corrector_pool_size(
+    *, num_corrected_slots: int, candidate_pool_size: int, vocab_size: int
+) -> int:
+    """The block-shared candidate pool's size, or 0 when the corrected slots score over
+    the whole vocabulary (no corrected slot, or a pool no smaller than it)."""
+    pool_size = min(candidate_pool_size, vocab_size)
+    pooled = num_corrected_slots > 0 and 0 < pool_size < vocab_size
+    return pool_size if pooled else 0
+
+
 def corrector_unary_scores(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -165,8 +175,12 @@ def corrector_unary_scores(
     local = F.linear(hidden.reshape(batch_size * num_slots, -1), weight)
     local = local.view(batch_size, num_slots, -1)
     num_corrected = num_slots - num_unary_slots
-    pool_size = min(candidate_pool_size, vocab_size)
-    pooled = num_corrected > 0 and 0 < pool_size < vocab_size
+    pool_size = corrector_pool_size(
+        num_corrected_slots=num_corrected,
+        candidate_pool_size=candidate_pool_size,
+        vocab_size=vocab_size,
+    )
+    pooled = pool_size > 0
     if (
         pooled
         and tp_group.world_size > 1
