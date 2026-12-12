@@ -141,6 +141,7 @@ def _quantize_mxfp8(w: torch.Tensor, block: int = 32):
 
 
 def _clear_flashinfer_groupwise_backend():
+    # The getter is only defined on Blackwell with FlashInfer installed.
     getter = getattr(fp8_utils, "_get_flashinfer_groupwise_backend", None)
     if getter is not None:
         getter.cache_clear()
@@ -373,6 +374,8 @@ class TestFp8BlockwisePrequantizedInput(CustomTestCase):
             allowed.append("flashinfer_trtllm")
         if backend not in allowed:
             self.skipTest(f"{backend} not supported on SM{sm}")
+        _clear_flashinfer_groupwise_backend()
+        self.addCleanup(_clear_flashinfer_groupwise_backend)
         torch.manual_seed(7)
         for m, n, k in FP8_BLOCK_SHAPES:
             with (

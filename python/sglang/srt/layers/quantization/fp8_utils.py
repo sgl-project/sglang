@@ -1585,16 +1585,9 @@ def get_fp8_gemm_runner_backend() -> Fp8GemmRunnerBackend:
 
 def _trtllm_block_fp8_prefers_cutlass(m: int, n: int, k: int) -> bool:
     """Whether a block-FP8 GEMM routed to FlashInfer's TRT-LLM groupwise kernel
-    should run FlashInfer's CUTLASS groupwise kernel instead (same FP32 scales).
-
-    - TRT-LLM has no valid tactic for K % 256 != 0 ("unsupported tactic id"),
-      e.g. Qwen3-32B-FP8 down_proj at TP8 (K = 3200).
-    - TRT-LLM is the fastest exact-scale kernel at decode sizes, but it scales
-      poorly with M: above m * n = 2^20 CUTLASS is never slower on B200, and
-      up to 5x faster at prefill sizes (12800 x 5120, M = 4096: 1496 -> 299 us).
-
-    K < 256 is left to the caller's Triton fallback, as before.
-    """
+    should run its CUTLASS groupwise kernel instead (same FP32 scales): TRT-LLM
+    has no tactic for K % 256 != 0, and above m * n = 2^20 CUTLASS was never
+    slower on B200. K < 256 stays on the caller's Triton fallback."""
     return k >= 256 and (k % 256 != 0 or m * n > (1 << 20))
 
 
@@ -1639,12 +1632,11 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
     num_tokens = input_2d.shape[0]
+    pad_rows = None
     if backend == "cutlass" and num_tokens % 4 != 0:
-        # The CUTLASS groupwise kernel needs M to be a multiple of 4.
+        # The CUTLASS groupwise kernel rejects some M % 4 != 0 (e.g. M = 1025).
         pad_rows = (0, 0, 0, -num_tokens % 4)
         input_2d = torch.nn.functional.pad(input_2d, pad_rows)
-        if input_scale is not None:
-            input_scale = torch.nn.functional.pad(input_scale, pad_rows, value=1.0)
 
     # TRTLLM uses the existing SGLang column-major scale layout.
     # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
@@ -1657,11 +1649,13 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
             f"pre-quantized input must be float8_e4m3fn, got {input.dtype}"
         )
         q_input = input_2d
-        expected = (input_2d.shape[0], input_2d.shape[1] // block_size[1])
+        expected = (num_tokens, input_2d.shape[1] // block_size[1])
         assert input_scale.shape == expected, (
             f"pre-quantized input scales must be {expected}, "
             f"got {tuple(input_scale.shape)}"
         )
+        if pad_rows is not None:
+            input_scale = torch.nn.functional.pad(input_scale, pad_rows, value=1.0)
         x_scale = (
             input_scale.t().contiguous().t() if backend == "trtllm" else input_scale
         )
