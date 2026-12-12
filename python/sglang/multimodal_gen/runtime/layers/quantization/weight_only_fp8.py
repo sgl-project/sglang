@@ -14,7 +14,13 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
+    fp8_linear_gemm_supported,
+)
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_unrecoverable_device_error,
+)
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 
 FP8_WEIGHT_DTYPE = torch.float8_e4m3fn
@@ -31,7 +37,8 @@ def _can_apply_fused_w8a8_fp8_linear(
     compute_dtype: torch.dtype,
 ) -> bool:
     return (
-        x.device.type == "cuda"
+        fp8_linear_gemm_supported()
+        and x.device.type == "cuda"
         and weight.device.type == "cuda"
         and weight_scale.device.type == "cuda"
         and not x.is_meta
@@ -101,6 +108,17 @@ def _apply_weight_only_fp8_linear(
             return output
         except (ImportError, NotImplementedError):
             pass
+        except RuntimeError as error:
+            # torch._scaled_mm rejects a device without an FP8 matrix core with
+            # a RuntimeError rather than NotImplementedError; the weight-only
+            # GEMM below is correct there. Allocator and device failures --
+            # an OOM in particular -- must still surface.
+            if (
+                isinstance(error, torch.OutOfMemoryError)
+                or "out of memory" in str(error).lower()
+                or is_unrecoverable_device_error(error)
+            ):
+                raise
 
     dequant_weight = dequantize_rowwise_fp8_weight(weight, weight_scale, compute_dtype)
     return F.linear(x, dequant_weight, bias)
