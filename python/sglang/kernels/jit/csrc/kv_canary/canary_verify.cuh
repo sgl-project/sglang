@@ -157,10 +157,10 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
 //
 // ABI notes:
 // - real_kv_buf_0 .. real_kv_buf_3 are 4 fixed uint8 tensor slots. Unused slots are dummy 1-byte tensors;
-//   the host wrapper sets real_kv_source_params[s, 2] (read_bytes) = 0 for them.
-// - real_kv_source_params is a CPU int32 tensor of shape [kMaxRealKvSources, 3]: per-source (page_size,
-//   num_bytes_per_token, read_bytes). Lives on CPU because the host wrapper materializes it from a tuple
-//   of Python dataclasses.
+//   the host wrapper leaves their parameters zero.
+// - real_kv_source_params is a CPU int32 tensor of shape [kMaxRealKvSources, kRealKvSourceFieldsPerEntry]:
+//   per-source (page_size, num_bytes_per_token, read_bytes, num_segments, segment_stride_bytes). Lives on
+//   CPU because the host wrapper materializes it from a tuple of Python dataclasses.
 // - num_sources is passed as int64 (tvm-ffi scalar convention) but always in [0, kMaxRealKvSources].
 template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool SKIP_UNKNOWN_STORED_TOKEN>
 struct CanaryVerifyKernel {
@@ -280,11 +280,14 @@ struct CanaryVerifyKernel {
     const int32_t* params = static_cast<const int32_t*>(real_kv_source_params.data_ptr());
     tvm::ffi::TensorView source_bufs[kMaxRealKvSources] = {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3};
     for (int s = 0; s < kMaxRealKvSources; ++s) {
+      const int32_t* source_params = params + s * kRealKvSourceFieldsPerEntry;
       p.sources[s].tensor = static_cast<const uint8_t*>(source_bufs[s].data_ptr());
-      p.sources[s].row_stride_bytes = static_cast<int32_t>(source_bufs[s].stride(0));
-      p.sources[s].page_size = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldPageSize];
-      p.sources[s].num_bytes_per_token = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldNumBytesPerToken];
-      p.sources[s].read_bytes = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldReadBytes];
+      p.sources[s].row_stride_bytes = source_bufs[s].stride(0);
+      p.sources[s].segment_stride_bytes = source_params[kRealKvSourceFieldSegmentStrideBytes];
+      p.sources[s].page_size = source_params[kRealKvSourceFieldPageSize];
+      p.sources[s].num_bytes_per_token = source_params[kRealKvSourceFieldNumBytesPerToken];
+      p.sources[s].read_bytes = source_params[kRealKvSourceFieldReadBytes];
+      p.sources[s].num_segments = source_params[kRealKvSourceFieldNumSegments];
     }
     p.num_sources = static_cast<int32_t>(num_sources);
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);

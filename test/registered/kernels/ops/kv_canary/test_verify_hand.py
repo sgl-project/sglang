@@ -999,6 +999,61 @@ class TestRealKvHash:
             f"expected REAL_KV_HASH bit, got {bits:#b}"
         )
 
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            pytest.param(consts.RealKvHashMode.PARTIAL, id="partial"),
+            pytest.param(consts.RealKvHashMode.ALL, id="all"),
+        ],
+    )
+    def test_a_flip_in_a_later_segment_changes_only_its_slot(
+        self, mode: consts.RealKvHashMode
+    ) -> None:
+        """Four slots per page, two 16-byte segments each (two heads): byte 80 of
+        page 1 is head 1 of slot 5. ALL mode reports slot 5 and no neighbour;
+        PARTIAL mode reads the first 16 bytes of the first segment only."""
+        buf_pair = _buf_pair()
+        (source,) = make_real_kv_sources(
+            count=1,
+            page_size=4,
+            num_slots=8,
+            num_segments=2,
+            device=_DEVICE,
+            fill_strategy="random_bytes",
+        )
+        page_slots = [4, 5, 6, 7]
+        _stamp_clean_kv_chain(
+            buf_pair=buf_pair,
+            sources_cuda=(source,),
+            input_ids=torch.tensor([11, 12, 13, 14], dtype=torch.int64, device=_DEVICE),
+            positions=torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=_DEVICE),
+            out_cache_loc=torch.tensor(page_slots, dtype=torch.int64, device=_DEVICE),
+            real_kv_hash_mode=mode,
+        )
+
+        source.tensor[1, 80] ^= 0xFF
+        plan_pair = make_verify_plan_pair(
+            slot_indices=page_slots,
+            positions=[0, 1, 2, 3],
+            prev_slot_indices=[-1, 4, 5, 6],
+            device=_DEVICE,
+        )
+        cuda_log, _ = run_verify_diff(
+            buf_pair=buf_pair,
+            plan_pair=plan_pair,
+            real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+            real_kv_hash_mode=mode,
+        )
+
+        reported = cuda_log.ring[
+            : _n_violations(cuda_log), consts.VIOLATION_FIELD_SLOT_IDX
+        ].tolist()
+        assert reported == ([5] if mode is consts.RealKvHashMode.ALL else [])
+        if reported:
+            assert_only_bits_set(
+                _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
+            )
+
     def test_real_kv_off_does_not_deref_real_kv_sources(self) -> None:
         buf_pair = _buf_pair(num_slots=8)
         _stamp_head(buf_pair, slot_idx=1, token=1)

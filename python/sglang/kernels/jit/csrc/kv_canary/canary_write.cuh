@@ -300,8 +300,8 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
 //
 // ABI notes (same as verify):
 // - real_kv_buf_0 .. real_kv_buf_3 are 4 fixed uint8 tensor slots.
-// - real_kv_source_params is a CPU int32 [kMaxRealKvSources, 3] table of (page_size, num_bytes_per_token,
-//   read_bytes) triplets.
+// - real_kv_source_params is a CPU int32 [kMaxRealKvSources, kRealKvSourceFieldsPerEntry] table of
+//   (page_size, num_bytes_per_token, read_bytes, num_segments, segment_stride_bytes).
 // - out_cache_loc is caller-pre-translated for SWA groups; -1 entries mark skip. The kernel does not
 //   consult any LUT.
 template <bool PAGED, bool SEAL>
@@ -454,11 +454,14 @@ void canary_write_step_cuda(
   const int32_t* params = static_cast<const int32_t*>(real_kv_source_params.data_ptr());
   tvm::ffi::TensorView source_bufs[kMaxRealKvSources] = {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3};
   for (int s = 0; s < kMaxRealKvSources; ++s) {
+    const int32_t* source_params = params + s * kRealKvSourceFieldsPerEntry;
     p.sources[s].tensor = static_cast<const uint8_t*>(source_bufs[s].data_ptr());
-    p.sources[s].row_stride_bytes = static_cast<int32_t>(source_bufs[s].stride(0));
-    p.sources[s].page_size = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldPageSize];
-    p.sources[s].num_bytes_per_token = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldNumBytesPerToken];
-    p.sources[s].read_bytes = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldReadBytes];
+    p.sources[s].row_stride_bytes = source_bufs[s].stride(0);
+    p.sources[s].segment_stride_bytes = source_params[kRealKvSourceFieldSegmentStrideBytes];
+    p.sources[s].page_size = source_params[kRealKvSourceFieldPageSize];
+    p.sources[s].num_bytes_per_token = source_params[kRealKvSourceFieldNumBytesPerToken];
+    p.sources[s].read_bytes = source_params[kRealKvSourceFieldReadBytes];
+    p.sources[s].num_segments = source_params[kRealKvSourceFieldNumSegments];
   }
   p.num_sources = static_cast<int32_t>(num_sources);
   p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
