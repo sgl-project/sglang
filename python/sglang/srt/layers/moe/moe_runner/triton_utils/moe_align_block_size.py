@@ -28,6 +28,11 @@ if _is_cuda:
         moe_align_small_numel,
     )
 
+# The default CUDA kernel scans its buckets with one block of 1024 threads; the JIT
+# kernel handles up to 8192 buckets.
+_CUDA_DEFAULT_MAX_BUCKETS = 1024
+MOE_ALIGN_MAX_BUCKETS = 8192
+
 
 def moe_align_block_size(
     topk_ids: torch.Tensor,
@@ -171,7 +176,16 @@ def moe_align_block_size(
     cumsum_buffer = torch.empty(
         (num_experts + 2,), dtype=torch.int32, device=topk_ids.device
     )
-    if return_inactive_prefix_count or pad_expert_ids or use_lora_jit:
+    if (
+        return_inactive_prefix_count
+        or pad_expert_ids
+        or use_lora_jit
+        or (
+            _is_cuda
+            and not ignore_invalid_expert
+            and num_experts + 1 > _CUDA_DEFAULT_MAX_BUCKETS
+        )
+    ):
         from sglang.kernels.ops.moe.moe_align import (
             moe_align_block_size as jit_moe_align_block_size,
         )

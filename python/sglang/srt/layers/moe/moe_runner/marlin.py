@@ -184,6 +184,7 @@ def fused_experts_none_to_marlin(
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
         apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
+        paged_expert_info=runner_config.paged_expert_info,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

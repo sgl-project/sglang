@@ -324,6 +324,7 @@ def fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -446,6 +447,13 @@ def fused_marlin_moe(
 
     if global_num_experts == -1:
         global_num_experts = E
+    # Paged experts, fused host copy: ids past w1's slots are experts in host memory.
+    w1_info, w2_info = (
+        paged_expert_info.info if paged_expert_info is not None else (None, None)
+    )
+    host_ids = w1_info["expert_slot"].numel() if w1_info else 0
+    if host_ids:
+        global_num_experts = max(global_num_experts, E + host_ids)
 
     has_act_order = g_idx1 is not None or g_idx2 is not None
     skip_inactive_ep = _should_skip_inactive_ep(
@@ -574,6 +582,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        paged_expert_info=w1_info,
     )
 
     if activation == "silu" and is_gated and gemm1_alpha is not None:
@@ -656,6 +665,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        paged_expert_info=w2_info,
     ).view(-1, topk, K)
 
     if no_combine:
