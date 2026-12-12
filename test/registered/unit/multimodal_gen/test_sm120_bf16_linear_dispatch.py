@@ -54,6 +54,7 @@ class TestSm120Bf16Linear(CustomTestCase):
         x = torch.randn(1, m, k, device="cuda", dtype=torch.bfloat16)
         layer = SimpleNamespace(
             weight=torch.randn(n, k, device="cuda", dtype=x.dtype) / k**0.5,
+            weight_transposed=False,
             prefix="gen_layers.0.self_attn.to_qkv",
             tp_size=1,
         )
