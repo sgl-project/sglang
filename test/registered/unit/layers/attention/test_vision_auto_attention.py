@@ -158,7 +158,7 @@ def stubbed(monkeypatch):
         monkeypatch.setattr(vision_auto, name, empty)
     monkeypatch.setattr(vision_auto, "_last_choice", (None,) * 4)
     monkeypatch.setattr(vision_auto, "_WARMUP_LAYOUTS", ())
-    monkeypatch.setattr(vision_auto, "_fits", lambda call, tokens: True)
+    monkeypatch.setattr(vision_auto, "_fits", lambda call, **kwargs: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         measured_choice,
@@ -515,6 +515,39 @@ def test_cached_uniform_tiles_are_measurable(stubbed, tiles):
     assert (probe["bsz"], probe["seq_len"]) == (4, 64)
     assert probe["forward_metadata"].cu_seqlens is vision._get_cu_seqlens_for_shape(
         4, 64, device=device
+    )
+
+
+def test_single_image_with_fresh_offsets_probes_physical_batches(stubbed):
+    call = _call([64], bsz=1, seq_len=64)
+    lengths = [64] * 256
+    probe = vision_auto._synthetic_call(call, lengths=lengths, host_offsets=True)
+    assert (probe["bsz"], probe["seq_len"]) == (256, 64)
+    assert not vision_auto._dense_batch(probe)
+    assert probe["cu_seqlens"].tolist() == list(range(0, 16385, 64))
+    assert (
+        vision_auto._sdpa_mask_bytes(
+            call, lengths, flatten_batch=False, maskless_sdpa=True
+        )
+        == 256 * 64**2
+    )
+
+
+def test_packed_video_only_budgets_a_mask_when_sdpa_needs_one(stubbed):
+    call = _call([8] * 130, bsz=1, seq_len=1040)
+    lengths = [1024] * 256
+    assert vision_auto._probe_shape(call, lengths, True) == (1, 262144)
+    assert (
+        vision_auto._sdpa_mask_bytes(
+            call, lengths, flatten_batch=True, maskless_sdpa=True
+        )
+        == 0
+    )
+    assert (
+        vision_auto._sdpa_mask_bytes(
+            call, lengths, flatten_batch=True, maskless_sdpa=False
+        )
+        == 262144**2
     )
 
 

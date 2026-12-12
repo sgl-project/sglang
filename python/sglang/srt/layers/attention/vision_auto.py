@@ -288,6 +288,11 @@ class VisionAutoAttention(nn.Module):
     ):
         super().__init__()
         self._incumbent = incumbent
+        self._flatten_batch = ctor_kwargs.get("flatten_batch", False)
+        self._maskless_sdpa = (
+            not ctor_kwargs.get("softmax_in_single_precision", False)
+            and ctor_kwargs["num_heads"] == ctor_kwargs["num_kv_heads"]
+        )
         self._layer_id = next(_LAYER_IDS)
         self._layer_shape: Optional[tuple] = None
         self._backends: dict[str, nn.Module] = {
@@ -466,6 +471,9 @@ class VisionAutoAttention(nn.Module):
             call["softmax_scale"],
             self._incumbent,
             self._backend_names,
+            self._flatten_batch,
+            self._maskless_sdpa,
+            _physical_batch(call, self._flatten_batch),
             _dense_batch(call),
             call["cu_seqlens"] is None,
         )
@@ -503,9 +511,16 @@ class VisionAutoAttention(nn.Module):
                 1 << (token_bucket - length_bucket),
                 equal=equal,
             )
-            if lengths is None or (_dense_batch(call) and not equal):
+            if lengths is None or (
+                _physical_batch(call, self._flatten_batch) and not equal
+            ):
                 continue
-            if not _fits(call, tokens=sum(lengths)):
+            if not _fits(
+                call,
+                lengths=lengths,
+                flatten_batch=self._flatten_batch,
+                maskless_sdpa=self._maskless_sdpa,
+            ):
                 logger.info(
                     "vision attention auto: %s does not fit in free memory; "
                     "skipping this layout",
@@ -514,7 +529,10 @@ class VisionAutoAttention(nn.Module):
                 continue
             try:
                 synthetic = _synthetic_call(
-                    call, lengths=lengths, host_offsets=bucket_host_offsets
+                    call,
+                    lengths=lengths,
+                    host_offsets=bucket_host_offsets,
+                    flatten_batch=self._flatten_batch,
                 )
                 decision = _DECISIONS.get(bucket)
                 if decision is None:
@@ -592,9 +610,19 @@ class VisionAutoAttention(nn.Module):
         the first where it is slower."""
         points = []
         for lengths in _edge_layouts(key, state.timed_lengths):
-            if not _fits(call, tokens=sum(lengths)):
+            if not _fits(
+                call,
+                lengths=lengths,
+                flatten_batch=self._flatten_batch,
+                maskless_sdpa=self._maskless_sdpa,
+            ):
                 return []
-            edge = _synthetic_call(call, lengths=lengths, host_offsets=key[-1])
+            edge = _synthetic_call(
+                call,
+                lengths=lengths,
+                host_offsets=key[-1],
+                flatten_batch=self._flatten_batch,
+            )
             _note_lengths(edge, state)
             points.append(self._measure(edge, names=[self._incumbent, name]))
             del edge
@@ -746,12 +774,50 @@ def _note_lengths(call: dict, state: _LayerShapeState) -> None:
         state.timed_lengths.add(int(call["max_seqlen"]))
 
 
-def _fits(call: dict, *, tokens: int) -> bool:
+def _physical_batch(call: dict, flatten_batch: bool) -> bool:
+    # An Idefics2 image can supply fresh offsets even for a batch of one.
+    # Only cached offsets may use the dense FA2 path.
+    cu = call["cu_seqlens"]
+    return (
+        call["seq_len"] > 1
+        and not flatten_batch
+        and (cu is None or cu.numel() == call["bsz"] + 1)
+    )
+
+
+def _probe_shape(
+    call: dict, lengths: list[int], flatten_batch: bool
+) -> tuple[int, int]:
+    tokens = sum(lengths)
+    if call["seq_len"] == 1:
+        return tokens, 1
+    if _physical_batch(call, flatten_batch):
+        return len(lengths), max(lengths)
+    return 1, tokens
+
+
+def _sdpa_mask_bytes(
+    call: dict, lengths: list[int], *, flatten_batch: bool, maskless_sdpa: bool
+) -> int:
+    if call["cu_seqlens"] is None and call["forward_metadata"] is None:
+        return 0
+    bsz, seq_len = _probe_shape(call, lengths, flatten_batch)
+    # Mirror VisionSdpaAttention._maskless_seq_lens for the synthetic offsets.
+    if bsz == 1 and maskless_sdpa and (flatten_batch or len(lengths) == 1):
+        return 0
+    masks = 1 if flatten_batch else len(lengths)
+    return masks * seq_len * seq_len
+
+
+def _fits(
+    call: dict, *, lengths: list[int], flatten_batch: bool, maskless_sdpa: bool
+) -> bool:
     q = call["q"]
+    tokens = sum(lengths)
     needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
-    # A packed SDPA probe can materialize a dense boolean mask.
-    if call["seq_len"] > 1:
-        needed += tokens * tokens
+    needed += _sdpa_mask_bytes(
+        call, lengths, flatten_batch=flatten_batch, maskless_sdpa=maskless_sdpa
+    )
     free, _ = torch.cuda.mem_get_info(q.device)
     idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
     return needed <= free + idle
@@ -826,21 +892,16 @@ def _dense_batch(call: dict) -> bool:
     )
 
 
-def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
+def _synthetic_call(
+    call: dict, *, lengths: list[int], host_offsets: bool, flatten_batch: bool = False
+):
     q = call["q"]
     tokens, max_seqlen = sum(lengths), max(lengths)
     synthetic_q, synthetic_k, synthetic_v = _synthetic_like(
         (q, call["k"], call["v"]), tokens
     )
     ends = list(itertools.accumulate(lengths))
-    if call["seq_len"] == 1:
-        bsz, seq_len = tokens, 1
-    elif (call["bsz"] > 1 or _dense_batch(call)) and tokens == len(
-        lengths
-    ) * max_seqlen:
-        bsz, seq_len = len(lengths), max_seqlen
-    else:
-        bsz, seq_len = 1, tokens
+    bsz, seq_len = _probe_shape(call, lengths, flatten_batch)
     metadata = call["forward_metadata"]
     if _dense_batch(call):
         # A fresh offsets tensor would trigger FA2's padded Triton fallback.
@@ -896,12 +957,16 @@ def _layer_label(layer_shape: tuple) -> str:
         scale,
         incumbent,
         backends,
+        flatten_batch,
+        maskless_sdpa,
+        physical,
         dense,
         implicit,
     ) = layer_shape
     return (
         f"{str(dtype).removeprefix('torch.')} {heads}x{head_dim} "
         f"strides {q_stride},{k_stride},{v_stride} scale {scale!r} {incumbent}"
+        f" flatten={flatten_batch} maskless={maskless_sdpa} physical={physical}"
         f" dense={dense} implicit={implicit} backends {','.join(backends)}"
     )
 
@@ -933,7 +998,7 @@ def _software_stack() -> dict[str, str]:
     _, driver = cuda_driver.cuDriverGetVersion()
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     stack = {
-        "layout_version": "3",
+        "layout_version": "4",
         "gpu": properties.name,
         "sm": f"{properties.major}.{properties.minor}",
         "sms": str(properties.multi_processor_count),
