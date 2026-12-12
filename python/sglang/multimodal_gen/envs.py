@@ -175,6 +175,7 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool = False
     SGLANG_USE_ROCM_AITER_TGEMM: bool = False
     SGLANG_USE_NVENC: bool = False
+    SGLANG_USE_ROCM_TRITON_DENSE_ATTN: bool = False
 
 
 def get_default_cache_root() -> str:
@@ -648,6 +649,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_USE_ROCM_AITER_TGEMM": _lazy_bool("SGLANG_USE_ROCM_AITER_TGEMM"),
     # Use NVENC to accelerate video output encoding on the GPU.
     "SGLANG_USE_NVENC": _lazy_bool("SGLANG_USE_NVENC"),
+    # ROCm: non-causal dense attention on bf16 [B, S, H, D] runs through the
+    # Triton prefill kernel instead of SDPA/AOTriton (gfx1151: 1.6x the TFLOPs)
+    "SGLANG_USE_ROCM_TRITON_DENSE_ATTN": _lazy_bool(
+        "SGLANG_USE_ROCM_TRITON_DENSE_ATTN"
+    ),
 }
 
 # Add cache-dit Secondary Transformer Env Vars via programmatic generation to reduce duplication
