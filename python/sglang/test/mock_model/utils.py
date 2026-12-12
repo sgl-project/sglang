@@ -5,7 +5,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -59,7 +59,7 @@ def mock_model_server_env(*, input_check_enabled: bool = True) -> dict[str, str]
     }
 
 
-def run_mock_model_bench_serving(
+def run_mock_model_bench_server_traffic(
     *,
     extra_server_args: Sequence[str],
     input_check_enabled: bool = True,

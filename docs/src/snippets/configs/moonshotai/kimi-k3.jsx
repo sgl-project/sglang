@@ -500,7 +500,7 @@ export const config = {
   // sweep is 8k-in / 1k-out random, num_prompts = 5 × concurrency, cache-cold.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

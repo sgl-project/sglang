@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.conv import Conv2dLayer
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     attn_tp_allreduce_add_rmsnorm,
     flashinfer_ar_fusion_applies,
@@ -683,6 +684,7 @@ class PixtralHFMLP(nn.Module):
             output_sizes=[config.intermediate_size, config.intermediate_size],
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
             prefix=f"{prefix}.gate_up_proj",
         )
 
@@ -691,6 +693,8 @@ class PixtralHFMLP(nn.Module):
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=f"{prefix}.down_proj",
         )
 
@@ -791,6 +795,7 @@ class PixtralHFTransformerBlock(nn.Module):
             num_dummy_heads=num_dummy_heads,
             qkv_bias=False,
             proj_bias=False,
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=f"{prefix}.attention",
         )
 

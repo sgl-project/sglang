@@ -72,7 +72,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 ## 2. Benchmarks
 
-Accuracy uses `sgl-eval` at temperature 1.0, top-p 0.95, at most 8,192 output tokens and `reasoning_effort` `low`, unless noted. Speed uses `bench_serving` with 1,024-token random prompts and 512 output tokens, 64 requests per concurrency point and a flushed cache; total tok/s/GPU counts input and output tokens. The benchmark card of each recipe carries the full protocol and a ⚡ Reproduce button.
+Accuracy uses `sgl-eval` at temperature 1.0, top-p 0.95, at most 8,192 output tokens and `reasoning_effort` `low`, unless noted. Speed uses `server_traffic` with 1,024-token random prompts and 512 output tokens, 64 requests per concurrency point and a flushed cache; total tok/s/GPU counts input and output tokens. The benchmark card of each recipe carries the full protocol and a ⚡ Reproduce button.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <thead>

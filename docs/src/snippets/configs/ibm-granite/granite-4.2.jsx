@@ -44,7 +44,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python -m sglang.benchmark.serving \\
+`python -m sglang.benchmark.server_traffic \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} --tokenizer {{MODEL_NAME}} \\
