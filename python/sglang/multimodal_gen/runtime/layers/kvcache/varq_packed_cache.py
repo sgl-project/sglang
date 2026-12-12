@@ -8,22 +8,15 @@ from typing import cast
 
 import torch
 
-from sglang.multimodal_gen.configs.quantization.varq_kv import VARQKVQuantArgs
+from sglang.multimodal_gen.configs.quantization.varq_kv import (
+    VARQKVQuantArgs,
+    get_varq_functions,
+)
 from sglang.multimodal_gen.runtime.layers.kvcache.qvg_packed_cache import (
     QVGPackedCausalKVCache,
 )
 
-
-@cache
-def _varq_functions():
-    try:
-        from VAR_Q import dequantize_tensor, quantize_tensor
-    except ImportError as e:
-        raise ImportError(
-            "VAR-Q KV-cache quantization requires the optional VAR_Q package; "
-            "install it and add it to PYTHONPATH before enabling --kv-cache-varq."
-        ) from e
-    return quantize_tensor, dequantize_tensor
+_varq_functions = cache(get_varq_functions)
 
 
 class VARQPackedCausalKVCache(QVGPackedCausalKVCache):

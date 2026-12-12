@@ -340,7 +340,9 @@ end-to-end validation are model-specific:
 | LongLive 2.0 single prompt (one-shot) | Wired | Validated | Not supported |
 | Wan causal (`WanCausalDMDPipeline` / Self-Forcing) | Wired: stage opts in and `forward` installs quantization config | Not validated end to end | Not validated |
 
-Validation was on A100 (SM80). QVG's default `fp8_e4m3` scales do not compile on SM80, so the QVG validation ran with bf16 scales; the default-scale path is untested there. A worker whose denoising stages (by `DenoisingStage` inheritance or a `DENOISER` `role_affinity`) cannot apply the enabled quantizer fails at construction instead of silently running its own cache; this covers SANA-WM, HY-Nomas and image models. Cosmos-Dreams' rollout stage declares no denoiser role upstream, so the check cannot catch it; do not enable either quantizer there.
+Validation used A100 (SM80). QVG's default `fp8_e4m3` scales do not compile on SM80; the comparison used BF16 scales instead. Only native pipelines with a supporting denoising stage can use these caches. Unsupported pipelines, including the Diffusers backend and unsupported ComfyUI steps, reject an enabled quantizer at startup.
+
+The packed window must fit the sink prefix and the entire current chunk. For example, with a three-frame sink and three latent frames per chunk, use at least six latent frames for a multi-chunk stream. A write that would truncate the current chunk raises `ValueError` before changing the cache.
 
 Wan causal is **wired, not validated end to end**: it requires a Self-Forcing checkpoint loader that is outside this change.
 
@@ -364,19 +366,16 @@ Neither backend supports SANA-WM, Cosmos-Dreams, HY-Nomas, pinned/global sinks, 
 
 VAR-Q compresses completed causal KV-cache segments, not checkpoint weights, into `int8`, `int6`, `int4`, `int3`, or `int2`. It uses symmetric scales without zero-points, calibration, or clustering. Defaults (`quant_method=VARQ`, `compression_ratio=1.0`, no `max_scale_seq_len` cap) give one scale per `(generation chunk, head, channel)`; other grouping/sequence settings change the scale groups.
 
-The external codec is not on PyPI or in SGLang extras. For supported paths above, install the pinned commit below, with `nvcc` and flash-attention v2.7.3 sources (including cutlass) at `third_party/flash-attention` in its checkout. Compile once in the importing environment: the extension depends on its Torch ABI. Set `VARQ_CUDA_ARCH_LIST` to your GPU capability; otherwise `build_extension.py` overrides `TORCH_CUDA_ARCH_LIST` with `8.0`. Only A100/SM80 is validated. Install editable (`-e`): the loader locates the extension in the checkout, not a copied site-packages tree.
+From the SGLang repository root, run the installer in the environment that will serve the model. It needs `uv`, `ninja`, `nvcc` and a C++20 compiler. It fetches pinned VAR-Q and FlashAttention 2.7.3 sources, builds with C++20 for PyTorch 2.15 and installs VAR-Q in editable mode. Choose a new directory and keep it after installation. The installer detects the visible GPU; set `VARQ_CUDA_ARCH_LIST` explicitly when cross-compiling (for example, `8.0` for A100). Rebuild in a new directory after changing PyTorch or GPU architecture.
 
 ```bash
-git clone https://github.com/lujiaji/VAR-Q && cd VAR-Q && git checkout 93f7f3f6021f66f10831d26a683b2f8653a91472
-git clone --branch v2.7.3 --recurse-submodules --depth 1 https://github.com/Dao-AILab/flash-attention third_party/flash-attention
-VARQ_CUDA_ARCH_LIST="8.0" python VAR_Q/csrc/fused_flash/build_extension.py --flash-attn-src third_party/flash-attention
-pip install --no-deps -e . && cd ..
+python scripts/install_varq.py "$HOME/.local/share/sglang/varq"
 sglang generate \
   --model-path /path/to/causal-model \
   --kv-cache-varq int4
 ```
 
-The codec loads lazily; a missing package raises an import error with an installation hint. VAR-Q defaults to off and is mutually exclusive with QVG/PRQ: never enable both `--kv-cache-varq` and `--kv-cache-quant`; leave both off for bit-exact BF16.
+For Python, pass `kv_cache_varq_config={"bits": 4}` to `DiffGenerator.from_pretrained` instead of the flat CLI flags. Do not mix nested and flat settings. Enabling VAR-Q checks both codec functions during configuration. A CUDA denoising worker also loads the extension at startup when int32 packing is enabled. The default `off` path does not import VAR-Q. VAR-Q and QVG/PRQ are mutually exclusive.
 
 | Option | Default | Effect |
 | --- | ---: | --- |

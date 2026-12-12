@@ -409,7 +409,7 @@ class CausalDMDDenoisingStage(DenoisingStage):
                     f"{name} must be a quantizer config object, "
                     f"got {type(config).__name__}"
                 )
-        logger.info(
+        logger.debug(
             "Causal KV quant config: qvg=%r varq=%r",
             getattr(self._kv_quant_args, "describe", lambda: self._kv_quant_args)(),
             getattr(self._varq_quant_args, "describe", lambda: self._varq_quant_args)(),

@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import (
 from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
+    get_module_role,
 )
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     is_comfyui_single_file,
@@ -245,7 +246,7 @@ class ComposedPipelineBase(ABC):
             ("kv_cache_varq_config", "varq", "VAR-Q", "--kv-cache-varq"),
         ):
             config = getattr(self.server_args, key, None)
-            if not getattr(config, "enabled", False):
+            if config is None or not config.enabled:
                 continue
             # Many denoisers inherit PipelineStage directly and only declare
             # the role (Nomas, MOVA, Helios, SANA-Video2, ...): go by both.
@@ -255,7 +256,35 @@ class ComposedPipelineBase(ABC):
                 if isinstance(s, DenoisingStage)
                 or getattr(s, "role_affinity", None) == RoleType.DENOISER
             ]
-            if denoisers and not any(
+            # An inherited ENCODER affinity is not proof that a pipeline only
+            # encodes: custom rollouts and ComfyUI steps use that default too.
+            # Exempt only explicitly placed non-denoising workers. Placement
+            # takes precedence over the legacy role, just as stage filtering does.
+            if not denoisers and not getattr(self.server_args, "comfyui_mode", False):
+                if self.deployment_plan is not None:
+                    roles = self.deployment_plan.roles
+                    components = roles[self.server_args.stage_role].components
+                    non_denoising_worker = (
+                        len(roles) > 1
+                        and bool(components)
+                        and all(
+                            get_module_role(component)
+                            in (RoleType.ENCODER, RoleType.DECODER)
+                            for component in components
+                        )
+                    )
+                else:
+                    non_denoising_worker = getattr(
+                        self, "_disagg_role", RoleType.MONOLITHIC
+                    ) in (
+                        RoleType.ENCODER,
+                        RoleType.PROMPT_ENCODER,
+                        RoleType.IMAGE_ENCODER,
+                        RoleType.DECODER,
+                    )
+                if non_denoising_worker:
+                    continue
+            if not any(
                 getattr(
                     stage, f"_supports_{name}_kv_cache_quantization", lambda: False
                 )()
@@ -266,6 +295,8 @@ class ComposedPipelineBase(ABC):
                     f"{label} KV-cache quantization; disable {flag} for "
                     "this pipeline"
                 )
+            if name == "varq" and current_platform.is_cuda():
+                config.validate_cuda()
 
     def _check_light_decoder_support(self) -> None:
         """Refuse a light decoder at startup rather than ignore it per request."""

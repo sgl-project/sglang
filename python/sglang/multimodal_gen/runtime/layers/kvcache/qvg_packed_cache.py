@@ -338,6 +338,19 @@ class QVGPackedCausalKVCache:
             head_slice = slice(cache_head_start, cache_head_start + num_input_heads)
         cend = current_chunk_start + num_new
 
+        # Count only the sink prefix before this write: the first chunk can
+        # overlap the sink. Use actual local tokens (including under SP), not
+        # an inferred chunk size, and reject before changing storage or cursors.
+        sink_prefix = min(self.sink_tokens, current_chunk_start)
+        required_tokens = sink_prefix + num_new
+        if required_tokens > min(self.cache_size, self.attention_window_size):
+            raise ValueError(
+                f"{debug_name}: cache_size={self.cache_size} and "
+                f"attention_window_size={self.attention_window_size} must fit "
+                f"the sink prefix ({sink_prefix}) plus the complete current chunk "
+                f"({num_new}); require at least {required_tokens} local tokens"
+            )
+
         if self._cur is not None and current_chunk_start == self._cur.g0:
             # rewrite current chunk in place (denoise step)
             if cend != self._cur.g1:

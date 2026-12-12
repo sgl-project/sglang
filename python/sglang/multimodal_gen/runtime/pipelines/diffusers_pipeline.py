@@ -377,6 +377,17 @@ class DiffusersPipeline(ComposedPipelineBase):
                 "SGLang diffusion pipelines; use --attention-backend with the "
                 "Diffusers backend"
             )
+        # Both explicit selection and registry fallback arrive here. Reject
+        # before loading weights: vanilla diffusers never installs these caches.
+        for key, label, flag in (
+            ("kv_cache_quant_config", "QVG", "--kv-cache-quant"),
+            ("kv_cache_varq_config", "VAR-Q", "--kv-cache-varq"),
+        ):
+            if getattr(getattr(server_args, key, None), "enabled", False):
+                raise ValueError(
+                    f"Diffusers backend does not support {label} KV-cache quantization; "
+                    f"disable {flag} or use a supported native SGLang pipeline"
+                )
         self.server_args = server_args
         self._disagg_role = server_args.disagg_role
         self.model_path = model_path

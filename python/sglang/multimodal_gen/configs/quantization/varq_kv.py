@@ -5,9 +5,10 @@ by default, one scale per (causal segment/generation chunk, head, channel)."""
 
 from __future__ import annotations
 
-import importlib
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import import_module
 
 _BITS = dict(
     zip(
@@ -30,13 +31,13 @@ def _parse_bits(val: str | int | None) -> int | None:
     return _BITS[key]
 
 
-def _finite_int(value, name: str, *, minimum: int):
-    """Accept None or finite integers at least the minimum, excluding bools."""
-    if value is None:
-        return None
+def _finite_int(value, name: str, *, minimum: int) -> int:
+    """Accept finite integral numbers, excluding bools and None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"kv-cache-varq {name} must be an integer, got {value!r}")
-    if not math.isfinite(float(value)) or int(value) != value:
+    if isinstance(value, float) and (
+        not math.isfinite(value) or not value.is_integer()
+    ):
         raise ValueError(
             f"kv-cache-varq {name} must be a finite integer, got {value!r}"
         )
@@ -47,17 +48,19 @@ def _finite_int(value, name: str, *, minimum: int):
 
 
 def _finite_positive(value):
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0.0
-    ):
-        raise ValueError(
-            "kv-cache-varq compression_ratio must be a finite positive number, "
-            f"got {value!r}"
-        )
-    return float(value)
+    error = (
+        "kv-cache-varq compression_ratio must be a finite positive number, "
+        f"got {value!r}"
+    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(error)
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(error) from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(error)
+    return value
 
 
 def _flag(value, name: str):
@@ -67,6 +70,25 @@ def _flag(value, name: str):
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     raise ValueError(f"kv-cache-varq {name} must be 0/1 or a bool, got {value!r}")
+
+
+def get_varq_functions() -> tuple[Callable, Callable]:
+    try:
+        codec = import_module("VAR_Q")
+        quantize_tensor, dequantize_tensor = (
+            codec.quantize_tensor,
+            codec.dequantize_tensor,
+        )
+    except (ImportError, AttributeError) as exc:
+        raise ImportError(
+            "--kv-cache-varq requires the VAR_Q package with quantize_tensor and "
+            "dequantize_tensor; see docs/docs/sglang-diffusion/quantization.mdx"
+        ) from exc
+    if not callable(quantize_tensor) or not callable(dequantize_tensor):
+        raise ImportError(
+            "VAR_Q must export callable quantize_tensor and dequantize_tensor"
+        )
+    return quantize_tensor, dequantize_tensor
 
 
 @dataclass
@@ -88,45 +110,51 @@ class VARQKVQuantArgs:
         return self.bits is not None
 
     def validate(self) -> VARQKVQuantArgs:
-        if self.bits not in (None, 2, 3, 4, 6, 8):
+        if self.bits is not None and (
+            isinstance(self.bits, bool)
+            or not isinstance(self.bits, int)
+            or self.bits not in (2, 3, 4, 6, 8)
+        ):
             raise ValueError(
                 f"kv-cache-varq bits must be one of 2/3/4/6/8, got {self.bits}"
             )
-        if self.quant_method not in _METHODS:
+        if not isinstance(self.quant_method, str) or self.quant_method not in _METHODS:
             raise ValueError(
                 f"kv-cache-varq quant_method must be one of {sorted(_METHODS)}, "
                 f"got {self.quant_method!r}"
             )
+        self.pack_to_int32 = _flag(self.pack_to_int32, "pack_to_int32")
+        self.sink = _flag(self.sink, "sink")
         if self.bits is not None and not self.pack_to_int32 and self.bits in (2, 3, 6):
             raise ValueError(f"kv-cache-varq bits={self.bits} requires pack_to_int32")
-        if not math.isfinite(float(self.compression_ratio)) or not (
-            0.0 < float(self.compression_ratio)
-        ):
-            raise ValueError(
-                "kv-cache-varq compression_ratio must be a finite positive number"
-            )
+        self.compression_ratio = _finite_positive(self.compression_ratio)
         # Count fields: nested dicts and the Python API bypass the CLI's int()
         # conversion, and NaN/inf would silently disable packing.
-        self.max_scale_seq_len = _finite_int(
-            self.max_scale_seq_len, "max_scale_seq_len", minimum=1
-        )
-        keep_recent = _finite_int(
+        if self.max_scale_seq_len is not None:
+            self.max_scale_seq_len = _finite_int(
+                self.max_scale_seq_len, "max_scale_seq_len", minimum=1
+            )
+        self.keep_recent_chunks = _finite_int(
             self.keep_recent_chunks, "keep_recent_chunks", minimum=0
         )
-        sink_keep = _finite_int(self.sink_keep_chunks, "sink_keep_chunks", minimum=0)
-        assert keep_recent is not None and sink_keep is not None  # non-None inputs
-        self.keep_recent_chunks = keep_recent
-        self.sink_keep_chunks = sink_keep
+        self.sink_keep_chunks = _finite_int(
+            self.sink_keep_chunks, "sink_keep_chunks", minimum=0
+        )
         if self.bits is not None:
-            # Fail at configuration time, not when the first request packs.
-            try:
-                importlib.import_module("VAR_Q")
-            except ImportError as exc:
-                raise ImportError(
-                    "--kv-cache-varq requires the VAR_Q package; see the install "
-                    "section of docs/docs/sglang-diffusion/quantization.mdx"
-                ) from exc
+            get_varq_functions()
         return self
+
+    def validate_cuda(self) -> None:
+        """Check the extension in the worker, not in the CPU launcher."""
+        if not self.enabled or not self.pack_to_int32:
+            return
+        try:
+            import_module("VAR_Q.fused.flash_dequant_cuda").load_extension()
+        except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+            raise ImportError(
+                "VAR-Q CUDA extension unavailable; run scripts/install_varq.py "
+                "in the worker's PyTorch environment"
+            ) from exc
 
     def describe(self) -> str:
         if not self.enabled:
@@ -158,33 +186,17 @@ class VARQKVQuantArgs:
                 )
             return cls()
         inst = cls(bits=_parse_bits(master))
-        # Validate the raw values: a lossy int()/bool() here would silently
-        # turn 1.5 into 1 or True into 1 before validate() ever sees them.
-        for field, key, convert in (
-            ("quant_method", "kv_cache_varq_quant_method", str),
-            ("compression_ratio", "kv_cache_varq_compression_ratio", _finite_positive),
-            (
-                "max_scale_seq_len",
-                "kv_cache_varq_max_scale_seq_len",
-                lambda v: _finite_int(v, "max_scale_seq_len", minimum=1),
-            ),
-            (
-                "pack_to_int32",
-                "kv_cache_varq_pack_to_int32",
-                lambda v: _flag(v, "pack_to_int32"),
-            ),
-            (
-                "keep_recent_chunks",
-                "kv_cache_varq_keep_recent",
-                lambda v: _finite_int(v, "keep_recent_chunks", minimum=0),
-            ),
-            (
-                "sink_keep_chunks",
-                "kv_cache_varq_sink_keep",
-                lambda v: _finite_int(v, "sink_keep_chunks", minimum=0),
-            ),
-            ("sink", "kv_cache_varq_sink", lambda v: _flag(v, "sink")),
+        # Keep raw values so nested objects and flat flags share validate().
+        for field, key in (
+            ("quant_method", "kv_cache_varq_quant_method"),
+            ("compression_ratio", "kv_cache_varq_compression_ratio"),
+            ("max_scale_seq_len", "kv_cache_varq_max_scale_seq_len"),
+            ("pack_to_int32", "kv_cache_varq_pack_to_int32"),
+            ("keep_recent_chunks", "kv_cache_varq_keep_recent"),
+            ("sink_keep_chunks", "kv_cache_varq_sink_keep"),
+            ("sink", "kv_cache_varq_sink"),
         ):
+            # argparse uses None for flags that were not supplied.
             if kwargs.get(key) is not None:
-                setattr(inst, field, convert(kwargs[key]))
+                setattr(inst, field, kwargs[key])
         return inst.validate()
