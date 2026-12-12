@@ -99,6 +99,10 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
+    get_nvfp4_input_scale,
+    maybe_enable_nvfp4_norm_quant_fusion,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -256,7 +260,11 @@ def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
 
 
 def _qwen3_5_stage_facts(
-    config: Qwen3_5TextConfig, layer_id: int, *, attn_read=NORM_QUANT_READOUT
+    config: Qwen3_5TextConfig,
+    layer_id: int,
+    *,
+    attn_read=NORM_QUANT_READOUT,
+    ffn_read=NORM_QUANT_READOUT,
 ):
     """The attention and FFN stages a Qwen3.5 layer of either kind declares:
     the model's shared declaration function (see make_layers), which the
@@ -266,8 +274,31 @@ def _qwen3_5_stage_facts(
     sparse = _qwen3_5_is_moe(config)
     return (
         declare_attn(read=attn_read),
-        declare_ffn(sparse=sparse, next_layer_sparse=sparse),
+        declare_ffn(read=ffn_read, sparse=sparse, next_layer_sparse=sparse),
     )
+
+
+def _qwen3_5_ffn_nvfp4_read(mlp: nn.Module) -> NormQuantReadout:
+    """Build FFN NormQuantReadout fusing post_attention_layernorm with NVFP4 quant."""
+    if isinstance(mlp, Qwen2MoeSparseMoeBlock):
+        if (
+            mlp.shared_expert is not None
+            and not mlp._use_mega_moe
+            and not mlp.moe_a2a_backend.is_deepep_class()
+            and maybe_enable_nvfp4_norm_quant_fusion(mlp.shared_expert.gate_up_proj)
+        ):
+            return NormQuantReadout(
+                nvfp4_consumer=mlp.shared_expert.gate_up_proj,
+                nvfp4_keep_bf16=True,
+            )
+    elif isinstance(mlp, Qwen2MoeMLP) and maybe_enable_nvfp4_norm_quant_fusion(
+        mlp.gate_up_proj
+    ):
+        return NormQuantReadout(
+            nvfp4_consumer=mlp.gate_up_proj,
+            nvfp4_keep_bf16=False,
+        )
+    return NORM_QUANT_READOUT
 
 
 if _is_cuda:
@@ -521,6 +552,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             quant_config=quant_config,
             parallel_group=parallel_group,
             prefix=add_prefix("out_proj", prefix),
+        )
+        self._enable_gated_norm_fp4_fusion = (
+            self.head_v_dim == 128
+            and self.norm.activation in ("silu", "swish")
+            and self.norm.norm_before_gate
+            and maybe_enable_nvfp4_norm_quant_fusion(self.out_proj)
         )
 
         if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
@@ -906,6 +943,35 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if _use_aiter and isinstance(hidden_states, tuple):
             return self._forward_input_proj_fused_quant_amd(hidden_states)
 
+        if not _use_aiter and isinstance(hidden_states, tuple):
+            hs_bf16, hs_qkvz = hidden_states
+            seq_len, _ = hs_bf16.shape
+            dual_threshold = (
+                0
+                if (
+                    _is_cpu
+                    or _is_npu
+                    or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                )
+                else 1024
+            )
+            if (
+                self.alt_stream is not None
+                and get_is_capture_mode()
+                and seq_len < dual_threshold
+                and _gdn_use_alt_stream
+            ):
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
+                with torch.cuda.stream(self.alt_stream):
+                    projected_states_ba, _ = self.in_proj_ba(hs_bf16)
+                current_stream.wait_stream(self.alt_stream)
+            else:
+                projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
+                projected_states_ba, _ = self.in_proj_ba(hs_bf16)
+            return projected_states_qkvz, projected_states_ba
+
         if (
             not _use_aiter
             and self._fused_in_proj_weight is not None
@@ -1112,6 +1178,29 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
+        if (
+            self._enable_gated_norm_fp4_fusion
+            and core_attn_out.dtype == torch.bfloat16
+            and z.dtype == torch.bfloat16
+            and self.norm.weight.dtype == torch.bfloat16
+            and not get_forward().sp_active
+            and not hasattr(self.out_proj, "base_layer")
+        ):
+            from sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant import (
+                fused_gated_rmsnorm_nvfp4_quant,
+            )
+
+            fp4_pair = fused_gated_rmsnorm_nvfp4_quant(
+                core_attn_out,
+                z,
+                self.norm.weight,
+                get_nvfp4_input_scale(self.out_proj),
+                self.norm.eps,
+                num_heads=nv,
+                head_dim=self.head_v_dim,
+            )
+            return self.out_proj(fp4_pair)[0]
+
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
@@ -1185,6 +1274,10 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         # projection) and a quantized tuple only when in_proj_qkvz can consume
         # it. Otherwise, stay on the plain AR+RMSNorm path.
         accepts_fp8_input = _linear_accepts_fp8_tuple(self.linear_attn.in_proj_qkvz)
+        accepts_nvfp4_input = (
+            not accepts_fp8_input
+            and maybe_enable_nvfp4_norm_quant_fusion(self.linear_attn.in_proj_qkvz)
+        )
         boundary_fusions = _layer_fusions(config, is_nextn)
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
@@ -1192,8 +1285,13 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 config,
                 layer_id,
                 attn_read=NormQuantReadout(
-                    fp8_input=Fp8Input.TUPLE_AND_BF16 if accepts_fp8_input else None
+                    fp8_input=Fp8Input.TUPLE_AND_BF16 if accepts_fp8_input else None,
+                    nvfp4_consumer=(
+                        self.linear_attn.in_proj_qkvz if accepts_nvfp4_input else None
+                    ),
+                    nvfp4_keep_bf16=accepts_nvfp4_input,
                 ),
+                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1387,6 +1485,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
+            maybe_enable_silu_fp4_quant_fusion(self.mlp)
         elif _qwen3_5_is_moe(config):
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
@@ -1416,6 +1515,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         # Standard attention layers benefit from a fused quant epilogue only
         # when qkv_proj can consume the returned quantized tuple.
         accepts_fp8_input = _linear_accepts_fp8_tuple(self.qkv_proj)
+        accepts_nvfp4_input = (
+            not accepts_fp8_input
+            and maybe_enable_nvfp4_norm_quant_fusion(self.qkv_proj)
+        )
         boundary_fusions = _layer_fusions(config, is_nextn)
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
@@ -1423,8 +1526,11 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 config,
                 layer_id,
                 attn_read=NormQuantReadout(
-                    fp8_input=Fp8Input.TUPLE if accepts_fp8_input else None
+                    fp8_input=Fp8Input.TUPLE if accepts_fp8_input else None,
+                    nvfp4_consumer=self.qkv_proj if accepts_nvfp4_input else None,
+                    nvfp4_keep_bf16=False,
                 ),
+                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1492,7 +1598,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
         )
-        seq_len = hidden_states.shape[0]
+        seq_len = qkv.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
         gate = gate_out.view(seq_len, -1) if gate_out is not None else None
