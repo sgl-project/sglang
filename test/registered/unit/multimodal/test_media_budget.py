@@ -61,6 +61,14 @@ def test_local_video_is_charged_once_by_each_loader(tmp_path):
         assert budget.remaining == 0
 
 
+def test_wrapped_base64_is_charged_once():
+    data = _png()
+    wrapped = base64.encodebytes(data).decode()
+    # One charge on the raw string (about 1.05x) fits; a second charge would not.
+    with media_budget(int(1.5 * len(data))):
+        assert media_io.get_image_bytes("data:image/png;base64," + wrapped) == data
+
+
 @pytest.mark.parametrize("backend", ["soundfile", "torchcodec"])
 def test_ordinary_pcm_has_a_decoded_sample_budget(monkeypatch, backend):
     import numpy as np
