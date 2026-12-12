@@ -72,7 +72,7 @@ class TestNightlyGptOssPerformanceMI35x(unittest.TestCase):
         cls.runner.setup_result_directory()
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Benchmark every GPT-OSS size."""
         failures = []
         env = os.environ.copy()

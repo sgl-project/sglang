@@ -53,6 +53,7 @@ pub use multi_modality::payload::{
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
+pub use tokenizer_manager::channel::PushedCounters;
 
 use std::sync::Arc;
 
@@ -570,6 +571,13 @@ impl Server {
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
         Ok(Self { rt })
+    }
+
+    /// The generation requests this listener pushed to its scheduler and the
+    /// ones it accepted and has not pushed yet (in media fetch,
+    /// preprocessing or tokenization), which `/v1/loads` reports.
+    pub fn pushed_counters(&self) -> Arc<PushedCounters> {
+        self.rt.pushed.clone()
     }
 
     /// Start the shared worker pool with a processor supplied by an external
