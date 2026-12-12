@@ -356,6 +356,30 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
             )
 
+    def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
+        """A full hit loses the final page at admission, but the preceding
+        pages are still recoverable by replay."""
+        page, replay = 256, 5632
+        tree = RadixCache.create_simulated(page_size=page)
+        tree.swa_recompute_len = replay
+        planner = _make_planner("shortest-prefill-first", tree_cache=tree)
+        hit = self.make_req("hit", 12288)
+        tree.insert(InsertParams(key=RadixKey(hit.origin_input_ids)))
+        match = tree.match_prefix
+
+        def evicted_window(params):
+            result = match(params)
+            return result._replace(
+                device_prefix_len=0, swa_recompute_hit_length=result.device_prefix_len
+            )
+
+        with patch.object(tree, "match_prefix", side_effect=evicted_window):
+            planner.calc_priority([hit])
+        cap = planner.chunked_req_limit(
+            self.make_req("continuation", 16384), [hit], 8192, page, processed_tokens=0
+        )
+        self.assertEqual(cap, 8192 - page - replay)
+
     def test_chunk_limit_reserves_a_recompute_hit_as_its_suffix_and_replay(self):
         """A recompute hit ranks by the suffix past its recoverable prefix plus one
         replay, and reserves the page-rounded suffix plus the replay, as admission does."""

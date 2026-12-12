@@ -494,6 +494,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
     supports_media_prefix = False
+    swa_recompute_len: Optional[int] = None
 
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache

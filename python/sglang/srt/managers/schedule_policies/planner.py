@@ -429,7 +429,19 @@ class SchedulePlanner:
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        # A full match can hide a shorter replayable prefix at admission's limit.
+        key_limit = None
+        if self.tree_cache.swa_recompute_len is not None:
+            key_limit = r._compute_max_prefix_len(
+                len(r.origin_input_ids) + len(r.output_ids)
+            )
+        match_kv_cache(
+            r,
+            self.tree_cache,
+            token_ids,
+            max_prefix_len=key_limit,
+            probe_external=probe,
+        )
         if not self.tree_cache.probes_external_store():
             return
         if probe:

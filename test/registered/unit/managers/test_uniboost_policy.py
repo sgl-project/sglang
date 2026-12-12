@@ -66,6 +66,8 @@ class FakeReq:
 
 
 class FakeTreeCache:
+    swa_recompute_len = None
+
     def __init__(self, disable=True):
         self.disable = disable
 
