@@ -680,12 +680,16 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     fused collective family.
 
     The deferred-finalize handle type carries its own numeric contract (every
-    producer folds the routed scaling; no consumer rescales)."""
+    producer folds the routed scaling; no consumer rescales).
+
+    The lease is checked first because this runs per boundary per forward: a run
+    that never registered the plane is already answered, and the run-mode reads
+    stay off that path."""
     global _fused_all_reduce_registered
-    if not custom_all_reduce_allowed():
-        return False
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
+        return False
+    if not custom_all_reduce_allowed():
         return False
     if not _fused_all_reduce_registered:
         ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)

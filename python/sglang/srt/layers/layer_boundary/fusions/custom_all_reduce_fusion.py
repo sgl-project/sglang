@@ -171,8 +171,6 @@ class CustomAllReduceFusion:
         )
 
     def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
         mode = forward_batch.forward_mode
         return bool(
             (mode.is_decode() or mode.is_target_verify())
@@ -181,11 +179,12 @@ class CustomAllReduceFusion:
             and _bf16_norm_gamma(plan.norm) is not None
             and not forward_batch.can_run_tbo
             and not is_in_breakable_cuda_graph()
-            # The norm's reduction order changes with the launch geometry.
-            and not is_batch_invariant_mode_enabled()
             and not get_attn_tp_context().input_scattered
             and not get_exec().comm.enable_quant_communications
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded
+            # can_fuse_all_reduce refuses batch-invariant mode (the norm's
+            # reduction order changes with the launch geometry), so this path
+            # reads the live mode once.
             and can_fuse_all_reduce(m, self.hidden_size)
         )
 
