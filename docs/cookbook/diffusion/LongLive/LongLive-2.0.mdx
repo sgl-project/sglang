@@ -1,6 +1,7 @@
 ---
 title: LongLive 2.0
 description: "Serve LongLive 2.0 distilled text-to-video and image-to-video models with SGLang-diffusion."
+modalities: [video]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -51,12 +52,6 @@ sglang serve \
 
 `Rabinovich/LongLive-2.0-5B-Diffusers` is the Diffusers-format conversion of the official `Efficient-Large-Model/LongLive-2.0-5B` weights.
 
-Intel Xeon CPU deployment is supported with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu` and the selected LongLive checkpoint.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu sglang serve --model-path Rabinovich/LongLive-2.0-5B-Diffusers
-```
-
 ## 4. Generation
 
 ### 4.1 Single prompt
@@ -79,9 +74,9 @@ sglang generate \
 Multi-shot prompts are sampling parameters, so pass them through the Python API:
 
 ```python Python
-from sglang import DiffGenerator
+from sglang.multimodal_gen import DiffGenerator
 
-gen = DiffGenerator.from_pretrained("Rabinovich/LongLive-2.0-5B-Diffusers")
+gen = DiffGenerator.from_pretrained(model_path="Rabinovich/LongLive-2.0-5B-Diffusers")
 result = gen.generate(sampling_params_kwargs={
     "shot_prompts": [
         "A husky walks down a sunlit hallway.",

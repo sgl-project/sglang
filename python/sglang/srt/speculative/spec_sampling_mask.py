@@ -14,7 +14,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -26,7 +26,6 @@ def validate_spec_sampling_mask_request(
     if not spec_algorithm.is_dflash_family():
         return "return_sampling_mask is not supported with speculative decoding."
 
-    # build_speculative_verify_target_probs applies top-k/top-p only.
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
 
@@ -75,10 +74,10 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     ) -> SpeculativeSamplingMaskCapture | None:
         """Rebuild the verified target policy after acceptance; returns None
         when no request in the batch asked for sampling masks."""
-        if sampling_info is None or sampling_info.sampling_mask_batch_indices is None:
+        if sampling_info.sampling_mask_batch_indices is None:
             return None
         target_probs = None
-        if not sampling_info.is_all_greedy:
+        if not sampling_info.facts.all_greedy:
             target_probs = build_speculative_verify_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
@@ -98,12 +97,12 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     def build_output(
         self,
         *,
-        out_tokens: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
-        output_tokens = out_tokens.index_select(0, batch_indices).clone()
-        num_accept_tokens = commit_lens.index_select(0, batch_indices).clone()
+        output_tokens = accept_tokens.index_select(0, batch_indices).clone()
+        num_accept_tokens = accept_lens.index_select(0, batch_indices).clone()
         greedy_mask = (
             None
             if self.greedy_mask is None

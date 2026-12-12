@@ -17,6 +17,7 @@
 # limitations under the License.
 
 import contextvars
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
@@ -25,6 +26,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen.configs.models.vaes import WanVAEConfig
 from sglang.multimodal_gen.configs.models.vaes.base import (
@@ -56,6 +58,9 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     DiagonalGaussianDistribution,
     ParallelTiledVAE,
     should_run_spatial_shard_parallel_decode,
+)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    approximate_decode_enabled,
 )
 from sglang.multimodal_gen.runtime.models.vaes.resample import AvgDown3D
 from sglang.multimodal_gen.runtime.models.vaes.resample import DupUp3D as DupUp3DBase
@@ -97,6 +102,7 @@ def _channels_last_3d_supported_by_platform() -> bool:
     return (
         current_platform.is_cuda()
         or current_platform.is_rocm()
+        or current_platform.is_cpu()
         or current_platform.is_xpu()
     )
 
@@ -164,6 +170,21 @@ def _run_cached_causal_conv(
     if _fused_conv_cache_supported(conv, x) and (
         payload is None or (payload.device == x.device and payload.dtype == x.dtype)
     ):
+        # The Winograd transform can read the two-frame cache and supply
+        # spatial padding directly. Unsupported layouts take the path below.
+        if conv._padding == (1, 1, 1, 1, 2, 0) and (
+            skip_bias or conv.bias is None or conv_bias_epilogue is not None
+        ):
+            weights = conv._winograd_cache()
+            if weights is not None:
+                from sglang.kernels.ops.diffusion import try_winograd_conv3d
+
+                pair = try_winograd_conv3d(
+                    x, conv.weight, weights, fuse_cache=True, history=payload
+                )
+                if pair is not None:
+                    out, cache_list[idx] = pair
+                    return conv._apply_bias_residual(out, residual, skip_bias)
         # The same kernel pass emits the conv input and the compact
         # next-chunk cache (so the conv-input buffer is freed after the conv
         # instead of being pinned until the next chunk).
@@ -305,6 +326,71 @@ class WanCausalConv3d(nn.Conv3d):
             0,
         )
         self.padding = (0, 0, 0)
+        self._use_winograd = False
+
+    def _apply(self, fn, recurse=True):
+        getattr(self.weight, "_winograd_weights", {}).clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        getattr(self.weight, "_winograd_weights", {}).clear()
+        return super()._load_from_state_dict(*args, **kwargs)
+
+    @staticmethod
+    def _load_winograd_weight(loader, param, loaded_weight, *args, **kwargs):
+        # An in-place refit of an inference tensor can preserve its address and
+        # has no version counter. Invalidate before even a partial write.
+        getattr(param, "_winograd_weights", {}).clear()
+        if callable(loader):
+            return loader(param, loaded_weight, *args, **kwargs)
+        if param.shape != loaded_weight.shape:
+            raise ValueError(
+                f"Shape mismatch for weight: model={param.shape}, loaded={loaded_weight.shape}"
+            )
+        param.data.copy_(loaded_weight)
+
+    def _winograd_cache(self):
+        weight = self.weight
+        if (
+            self._use_winograd
+            and approximate_decode_enabled()
+            and not getattr(weight, "_sglang_layerwise_offloaded", False)
+            and torch.version.cuda is not None
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and not isinstance(weight, DTensor)
+            and self.stride == self.dilation == (1, 1, 1)
+            and self.groups == 1
+            and self.padding == (0, 0, 0)
+            and not torch.is_grad_enabled()
+        ):
+            if not hasattr(weight, "_winograd_weights"):
+                weight.weight_loader = partial(
+                    self._load_winograd_weight,
+                    getattr(weight, "weight_loader", None),
+                )
+                weight._winograd_weights = {}
+            return weight._winograd_weights
+        return None
+
+    def _conv_forward(self, x, weight, bias):
+        if bias is None and not torch.compiler.is_compiling():
+            cache = self._winograd_cache()
+            if cache is not None:
+                from sglang.kernels.ops.diffusion import try_winograd_conv3d
+
+                out = try_winograd_conv3d(x, weight, cache)
+                if out is not None:
+                    return out
+        return super()._conv_forward(x, weight, bias)
+
+    def _apply_bias_residual(self, out, residual, skip_bias):
+        bias = self.bias
+        if not skip_bias and bias is not None:
+            if can_use_conv_bias_epilogue(out, bias, residual):
+                return conv_bias_epilogue(out, bias, residual)
+            out = out.add_(bias.to(out.dtype).view(1, -1, 1, 1, 1))
+        return out if residual is None else out + residual
 
     def _conv_with_epilogue(self, inp, residual=None, skip_bias=False):
         """Convolution plus its bias epilogue.
@@ -330,11 +416,7 @@ class WanCausalConv3d(nn.Conv3d):
             and inp.is_cuda
         ):
             out = self._conv_forward(inp, self.weight, None)
-            if can_use_conv_bias_epilogue(out, bias, residual):
-                return conv_bias_epilogue(out, bias, residual)
-            # Same ops aten runs inside conv3d: bias cast to the activation
-            # dtype (autocast), fp32 add, one rounding.
-            out = out.add_(bias.to(out.dtype).view(1, -1, 1, 1, 1))
+            return self._apply_bias_residual(out, residual, skip_bias)
         else:
             out = self._conv_forward(inp, self.weight, bias)
         return out if residual is None else out + residual
@@ -910,8 +992,6 @@ class WanMidBlock(nn.Module):
         self.attentions = nn.ModuleList(attentions)
         self.resnets = nn.ModuleList(resnets)
 
-        self.gradient_checkpointing = False
-
     def forward(self, x):
         return mid_block_forward(self, x)
 
@@ -1163,7 +1243,6 @@ class WanEncoder3d(nn.Module):
         self.norm_out = WanRMS_norm(out_dim, images=False)
         self.conv_out = CausalConv3d(out_dim, z_dim, 3, padding=1)
 
-        self.gradient_checkpointing = False
         self.world_size = 1
         self.rank = 0
         if dist.is_initialized():
@@ -1281,8 +1360,6 @@ class WanResidualUpBlock(nn.Module):
         else:
             self.upsampler = None
 
-        self.gradient_checkpointing = False
-
     def forward(self, x):
         return residual_up_block_forward(self, x)
 
@@ -1332,8 +1409,6 @@ class WanUpBlock(nn.Module):
         self.upsamplers = None
         if upsample_mode is not None:
             self.upsamplers = nn.ModuleList([resample_cls(out_dim, mode=upsample_mode)])
-
-        self.gradient_checkpointing = False
 
     def forward(self, x):
         return up_block_forward(self, x)
@@ -1497,7 +1572,6 @@ class WanDecoder3d(nn.Module):
         self.norm_out = WanRMS_norm(out_dim, images=False)
         self.conv_out = CausalConv3d(out_dim, out_channels, 3, padding=1)
 
-        self.gradient_checkpointing = False
         self.world_size = 1
         self.rank = 0
         if dist.is_initialized():
@@ -1591,8 +1665,111 @@ class AutoencoderKLWan(ParallelTiledVAE):
     Introduced in [Wan 2.1].
     """
 
-    _supports_gradient_checkpointing = False
     supports_decode_on_frames = True
+
+    # Official Wan2.1_VAE.pth key -> module key. No caller here; the Wan2.2-S2V
+    # overlay's _overlay/materialize.py uses it to convert the official VAE file.
+    @staticmethod
+    def _remap_official_state_key(key: str) -> str:
+        if key == "encoder.conv1.weight":
+            return "encoder.conv_in.weight"
+        if key == "encoder.conv1.bias":
+            return "encoder.conv_in.bias"
+        if key == "decoder.conv1.weight":
+            return "decoder.conv_in.weight"
+        if key == "decoder.conv1.bias":
+            return "decoder.conv_in.bias"
+        if key == "conv1.weight":
+            return "quant_conv.weight"
+        if key == "conv1.bias":
+            return "quant_conv.bias"
+        if key == "conv2.weight":
+            return "post_quant_conv.weight"
+        if key == "conv2.bias":
+            return "post_quant_conv.bias"
+
+        if key.startswith("encoder.downsamples."):
+            key = key.replace("encoder.downsamples.", "encoder.down_blocks.", 1)
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            key = key.replace(".shortcut.", ".conv_shortcut.")
+            return key
+
+        if key.startswith("encoder.middle.0."):
+            key = key.replace("encoder.middle.0.", "encoder.mid_block.resnets.0.", 1)
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            return key
+
+        if key.startswith("encoder.middle.1."):
+            return key.replace(
+                "encoder.middle.1.", "encoder.mid_block.attentions.0.", 1
+            )
+
+        if key.startswith("encoder.middle.2."):
+            key = key.replace("encoder.middle.2.", "encoder.mid_block.resnets.1.", 1)
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            return key
+
+        if key.startswith("encoder.head.0.gamma"):
+            return key.replace("encoder.head.0.gamma", "encoder.norm_out.gamma", 1)
+        if key.startswith("encoder.head.2."):
+            return key.replace("encoder.head.2.", "encoder.conv_out.", 1)
+
+        if key.startswith("decoder.middle.0."):
+            key = key.replace("decoder.middle.0.", "decoder.mid_block.resnets.0.", 1)
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            return key
+
+        if key.startswith("decoder.middle.1."):
+            return key.replace(
+                "decoder.middle.1.", "decoder.mid_block.attentions.0.", 1
+            )
+
+        if key.startswith("decoder.middle.2."):
+            key = key.replace("decoder.middle.2.", "decoder.mid_block.resnets.1.", 1)
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            return key
+
+        if key.startswith("decoder.upsamples."):
+            parts = key.split(".")
+            flat_idx = int(parts[2])
+            block_idx = flat_idx // 4
+            block_offset = flat_idx % 4
+            if block_idx == 3:
+                block_offset = flat_idx - 12
+            prefix = f"decoder.up_blocks.{block_idx}."
+            suffix = ".".join(parts[3:])
+            if block_idx < 3 and block_offset == 3:
+                return prefix + "upsamplers.0." + suffix
+            res_idx = block_offset
+            key = prefix + f"resnets.{res_idx}." + suffix
+            key = key.replace(".residual.0.gamma", ".norm1.gamma")
+            key = key.replace(".residual.2.", ".conv1.")
+            key = key.replace(".residual.3.gamma", ".norm2.gamma")
+            key = key.replace(".residual.6.", ".conv2.")
+            key = key.replace(".shortcut.", ".conv_shortcut.")
+            return key
+
+        if key.startswith("decoder.head.0.gamma"):
+            return key.replace("decoder.head.0.gamma", "decoder.norm_out.gamma", 1)
+        if key.startswith("decoder.head.2."):
+            return key.replace("decoder.head.2.", "decoder.conv_out.", 1)
+
+        return key
 
     def __init__(
         self,
@@ -1654,8 +1831,30 @@ class AutoencoderKLWan(ParallelTiledVAE):
         self.use_feature_cache = config.use_feature_cache
         self._causal_decode_initialized = False
 
+    def enable_conv3d_winograd(self) -> None:
+        if not self.config.load_decoder or not self.config.is_residual:
+            return
+        for block in self.decoder.modules():
+            if isinstance(block, WanResidualBlock):
+                for conv in (block.conv1, block.conv2):
+                    if isinstance(conv, WanCausalConv3d):
+                        conv._use_winograd = True
+
     def _should_use_spatial_parallel_decode(self, z: torch.Tensor) -> bool:
         return should_run_spatial_shard_parallel_decode(self.config, z)
+
+    @property
+    def checkpoint_key_filter(self) -> Callable[[str], bool] | None:
+        # Both quant convolutions are constructed even for a partial VAE.
+        skipped = tuple(
+            prefix
+            for prefix, enabled in (
+                ("encoder.", self.config.load_encoder),
+                ("decoder.", self.config.load_decoder),
+            )
+            if not enabled
+        )
+        return (lambda name: not name.startswith(skipped)) if skipped else None
 
     def clear_cache(self) -> None:
 
@@ -1717,30 +1916,40 @@ class AutoencoderKLWan(ParallelTiledVAE):
         self._causal_decode_initialized = True
         return out
 
+    @staticmethod
+    def causal_prefix_frames(latent_frames: int) -> int:
+        return 1 + 4 * (latent_frames - 1)
+
     @cached_vae_encode
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
+    def encode(self, x: torch.Tensor, latent_frames: int | None = None) -> torch.Tensor:
+        """``latent_frames`` zero-pads the latent to that length, for a clip cut to a causal prefix.
+
+        Padding before ``quant_conv`` keeps its input shape, and with it the conv
+        algorithm, the same as for the full clip.
+        """
         if self.use_feature_cache:
             self.clear_cache()
             if self.config.patch_size is not None:
                 x = patchify(x, patch_size=self.config.patch_size)
-            with forward_context(
-                feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
-            ):
-                t = x.shape[2]
-                iter_ = 1 + (t - 1) // 4
-                for i in range(iter_):
-                    feat_idx.set(0)
-                    if i == 0:
-                        out = self.encoder(x[:, :, :1, :, :])
-                    else:
-                        out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
-                        out = torch.cat([out, out_], 2)
-            enc = self.quant_conv(out)
-            mu, logvar = enc[:, : self.z_dim, :, :, :], enc[:, self.z_dim :, :, :, :]
-            enc = torch.cat([mu, logvar], dim=1)
-            enc = DiagonalGaussianDistribution(enc)
+            iter_ = 1 + (x.shape[2] - 1) // 4
+            out = self._encode_causal_groups(
+                x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                for i in range(iter_)
+            )
+            if latent_frames is not None and latent_frames > out.shape[2]:
+                tail = out.new_zeros(
+                    (*out.shape[:2], latent_frames - out.shape[2], *out.shape[3:])
+                )
+                if out.is_contiguous(memory_format=torch.channels_last_3d):
+                    tail = tail.contiguous(memory_format=torch.channels_last_3d)
+                out = torch.cat([out, tail], 2)
+            enc = self._posterior(out)
             self.clear_cache()
         else:
+            if latent_frames is not None:
+                raise ValueError(
+                    "AutoencoderKLWan.encode(latent_frames=...) needs the cached causal encode."
+                )
             for block in self.encoder.down_blocks:
                 if isinstance(block, WanResample) and block.mode == "downsample3d":
                     _padding = list(block.time_conv._padding)
@@ -1749,6 +1958,71 @@ class AutoencoderKLWan(ParallelTiledVAE):
             enc = ParallelTiledVAE.encode(self, x)
 
         return enc
+
+    def encode_causal_groups(
+        self, groups: Iterable[torch.Tensor]
+    ) -> DiagonalGaussianDistribution:
+        """:meth:`encode` of a clip handed over in its causal groups.
+
+        ``groups`` yields ``[B, C, t, H, W]`` pixels, frame 0 and then four frames
+        at a time. One group is pulled per encoder call, so a producer may block
+        until its next frames exist. Not cached: a clip that is still arriving has
+        no digest to look up.
+        """
+        if not self.use_feature_cache:
+            raise ValueError(
+                "AutoencoderKLWan.encode_causal_groups needs the cached causal encode."
+            )
+        patch_size = self.config.patch_size
+        self.clear_cache()
+        try:
+            out = self._encode_causal_groups(
+                group if patch_size is None else patchify(group, patch_size=patch_size)
+                for group in groups
+            )
+            if out is None:
+                raise ValueError("AutoencoderKLWan.encode_causal_groups got no frames.")
+            return self._posterior(out)
+        finally:
+            self.clear_cache()
+
+    def _encode_causal_groups(
+        self, groups: Iterable[torch.Tensor]
+    ) -> torch.Tensor | None:
+        out = None
+        with forward_context(
+            feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
+        ):
+            for group in groups:
+                feat_idx.set(0)
+                features = self.encoder(group)
+                out = features if out is None else torch.cat([out, features], 2)
+        return out
+
+    def _posterior(self, features: torch.Tensor) -> DiagonalGaussianDistribution:
+        enc = self.quant_conv(features)
+        mu, logvar = enc[:, : self.z_dim, :, :, :], enc[:, self.z_dim :, :, :, :]
+        return DiagonalGaussianDistribution(torch.cat([mu, logvar], dim=1))
+
+    def encode_video(self, x: torch.Tensor) -> torch.Tensor:
+        self.clear_cache()
+        if self.config.patch_size is not None:
+            x = patchify(x, patch_size=self.config.patch_size)
+        with forward_context(
+            feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
+        ):
+            t = x.shape[2]
+            iter_ = 1 + (t - 1) // 4
+            for i in range(iter_):
+                feat_idx.set(0)
+                if i == 0:
+                    out = self.encoder(x[:, :, :1, :, :])
+                else:
+                    out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
+                    out = torch.cat([out, out_], 2)
+        enc = self.quant_conv(out)
+        self.clear_cache()
+        return enc[:, : self.z_dim]
 
     def _encode(self, x: torch.Tensor, first_frame=False) -> torch.Tensor:
         with forward_context(first_frame_arg=first_frame):
@@ -1859,27 +2133,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
         dec = ParallelTiledVAE.parallel_tiled_decode(self, z)
         start_frame_idx = self.temporal_compression_ratio - 1
         dec = dec[:, :, start_frame_idx:]
-        return dec
-
-    def forward(
-        self,
-        sample: torch.Tensor,
-        sample_posterior: bool = False,
-        generator: torch.Generator | None = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            sample (`torch.Tensor`): Input sample.
-            return_dict (`bool`, *optional*, defaults to `True`):
-                Whether or not to return a [`DecoderOutput`] instead of a plain tuple.
-        """
-        x = sample
-        posterior = self.encode(x).latent_dist
-        if sample_posterior:
-            z = posterior.sample(generator=generator)
-        else:
-            z = posterior.mode()
-        dec = self.decode(z)
         return dec
 
 
