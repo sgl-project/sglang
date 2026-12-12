@@ -51,6 +51,7 @@ from typing import (
 )
 
 import fastapi
+import msgspec
 import numpy as np
 import pybase64
 import torch
@@ -72,7 +73,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
@@ -159,6 +160,8 @@ from sglang.srt.managers.multimodal_processor import get_mm_processor, import_pr
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
@@ -769,6 +772,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Init model config
         self.init_model_config()
         self._validate_cuda_vmm_feature_transport_support()
+        self.init_pd_decode_mm_feature_support()
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
@@ -907,6 +911,51 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--mm-feature-transport=cuda_vmm is not supported by model class "
                 f"{model_class.__name__}"
             )
+
+    def init_pd_decode_mm_feature_support(self) -> None:
+        self._pd_decode_metadata_only_mm_inputs = (
+            self._resolve_pd_decode_mm_feature_support()
+        )
+
+    def _resolve_pd_decode_mm_feature_support(self) -> bool:
+        disagg = get_disagg()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not self.model_config.is_multimodal
+            or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+        ):
+            return False
+
+        spec = get_spec()
+        try:
+            from sglang.srt.model_loader.utils import (
+                supports_pd_decode_metadata_only_mm_inputs,
+            )
+
+            if not supports_pd_decode_metadata_only_mm_inputs(self.model_config):
+                return False
+            if spec.speculative_algorithm is None:
+                return True
+            if spec.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+                return False
+
+            draft_config = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+                context_length=self.model_config.context_len,
+            )
+            return supports_pd_decode_metadata_only_mm_inputs(draft_config)
+        except Exception:
+            logger.debug(
+                "Could not resolve PD decode multimodal support", exc_info=True
+            )
+            return False
 
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
@@ -1690,13 +1739,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     attach_mm_routing_labels(
                         mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
                     )
-                if (
-                    envs.SGLANG_MM_PRECOMPUTE_HASH.get()
-                    and mm_inputs
-                    and mm_inputs.mm_items
-                ):
-                    await self.mm_processor.hash_executor.set_pad_values(
-                        mm_inputs.mm_items
+                if mm_inputs and mm_inputs.mm_items:
+                    mm_inputs = await self._prepare_mm_features_for_dispatch(
+                        obj, mm_inputs
                     )
         else:
             mm_inputs = None
@@ -1712,6 +1757,91 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+        )
+
+    async def _prepare_mm_features_for_dispatch(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        mm_inputs: MultimodalProcessorOutput,
+    ) -> MultimodalProcessorOutput:
+        strippable_items = (
+            [
+                item
+                for item in mm_inputs.mm_items
+                if self._can_strip_decode_mm_item(item)
+            ]
+            if self._can_strip_decode_mm_features(obj)
+            else []
+        )
+        if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
+            await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+        elif strippable_items:
+            await self.mm_processor.hash_executor.set_pad_values(strippable_items)
+
+        if not strippable_items:
+            return mm_inputs
+
+        # Padding and the radix namespace still depend on the full media identity.
+        strippable_ids = {
+            id(item)
+            for item in strippable_items
+            if item.identity is not None and item.pad_value is not None
+        }
+        if not strippable_ids:
+            return mm_inputs
+
+        return msgspec.structs.replace(
+            mm_inputs,
+            mm_items=[
+                (
+                    msgspec.structs.replace(
+                        item, feature=None, precomputed_embeddings=None
+                    )
+                    if id(item) in strippable_ids
+                    else item
+                )
+                for item in mm_inputs.mm_items
+            ],
+        )
+
+    def _can_strip_decode_mm_features(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        disagg = get_disagg()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_transfer_backend == "fake"
+            or disagg.language_only
+            or disagg.enable_pd_role_switch
+            or not isinstance(obj, GenerateReqInput)
+            or obj.bootstrap_room in (None, 0)
+            or not obj.bootstrap_host
+            or obj.bootstrap_host == FAKE_BOOTSTRAP_HOST
+            or obj.need_wait_for_mm_inputs
+            or obj.session_id is not None
+            or obj.session_params is not None
+        ):
+            return False
+
+        return (
+            self._pd_decode_metadata_only_mm_inputs
+            and not envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+            and envs.SGLANG_MM_BUFFER_SIZE_MB.get() <= 0
+        )
+
+    @staticmethod
+    def _can_strip_decode_mm_item(item: MultimodalDataItem) -> bool:
+        # Published GPU transports need their normal receiver-side lease cleanup.
+        if (
+            (item.feature is None and item.precomputed_embeddings is None)
+            or item.keep_device_embedding
+            or item.has_cuda_ipc_proxy()
+        ):
+            return False
+        return all(
+            value is None or (isinstance(value, torch.Tensor) and value.is_cpu)
+            for value in (item.feature, item.precomputed_embeddings)
         )
 
     @staticmethod
