@@ -86,7 +86,7 @@ configs/
 ## Adding a New Model
 
 Follow `docs/docs/sglang-diffusion/support_new_models.mdx`; the
-[add-diffusion-model skill](skills/add-diffusion-model/SKILL.md) gives the order
+[add-diffusion-model skill](.agents/skills/add-diffusion-model/SKILL.md) gives the order
 of work and the checks between steps. In short:
 
 1. Create pipeline in `runtime/pipelines/` extending `ComposedPipelineBase`
@@ -116,7 +116,7 @@ python -m pytest python/sglang/multimodal_gen/test/
 
 ## Performance Tuning
 
-For questions about optimal performance, fastest commands, VRAM reduction, or best flag combinations for a given model/GPU setup, **read the [sglang-diffusion-performance skill](skills/sglang-diffusion-performance/SKILL.md)**. It contains tables of output-preserving and approximate optimization flags with trade-offs, generic recipes, and tuning tips; per-model commands are on the cookbook pages.
+For questions about optimal performance, fastest commands, VRAM reduction, or best flag combinations for a given model/GPU setup, **read the [sglang-diffusion-performance skill](.agents/skills/sglang-diffusion-performance/SKILL.md)**. It contains tables of output-preserving and approximate optimization flags with trade-offs, generic recipes, and tuning tips; per-model commands are on the cookbook pages.
 
 ### Perf Measurement
 

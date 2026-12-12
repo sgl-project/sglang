@@ -717,7 +717,7 @@ Benchmarks are `bench_*.py` files under `test/registered/kernels/benchmark/<grou
 
 Marker benchmarks also feed a regression check: CI sets `SGLANG_JIT_BENCHMARK_OUTPUT` so every case writes a record, `kernel-bench-nightly.yml` runs each runner's benchmark suite with full ranges and publishes a per-GPU baseline, and the PR's `kernel-bench-compare` job reports the cases slower than the baseline beyond the benchmark's `tolerance`; its Compare step then fails, but the job does not, so it never blocks a merge. By default every line is checked (`gate=...`); when the benchmark also has reference lines such as torch or flashinfer, list only this repo's own implementations in `@marker.benchmark(..., gate=[...])` (`gate=[]` checks nothing). `tolerance=marker.Tolerance(rel=..., abs_us=...)` sets how much slowdown is allowed.
 
-Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../rules/kernel-benchmark.md).
+Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../../.claude/rules/kernel-benchmark.md).
 
 Benchmarks use the project's own `marker` framework (in `python/sglang/kernels/jit/benchmark/marker/`) — **do not** use `triton.testing.perf_report` / `triton.testing.do_bench` directly. The marker framework provides (public names: `benchmark`, `parametrize`, `do_bench`, `skip`, `BenchResult`, `BenchSkip`):
 

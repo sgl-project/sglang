@@ -151,7 +151,7 @@ retain the host fallback.
 SGLang's Python serving path rendered and tokenized, written by
 `tests/scripts/generate_parity.py`. `tests/parity.rs` checks every fixture. To
 add a model, follow the
-[`processor-model-parity`](../../.claude/skills/processor-model-parity/SKILL.md)
+[`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 skill.
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
 template override with the same checkpoint tokenizer.

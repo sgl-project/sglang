@@ -260,7 +260,7 @@ if __name__ == "__main__":
 
 ## Step 7: Add a benchmark (required)
 
-Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../rules/kernel-benchmark.md).
+Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../../.claude/rules/kernel-benchmark.md).
 
 Create `python/sglang/kernels/aot/benchmark/bench_scale.py`:
 
