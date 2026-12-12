@@ -887,6 +887,8 @@ def _imported_pool_cache_clear() -> None:
 class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
     """Multimodal tensor proxy backed by a shared CUDA VMM pool."""
 
+    uses_ipc_ready_word = False
+
     def __init__(
         self,
         *,

@@ -1,6 +1,6 @@
 import logging
 import threading
-from typing import Any, Optional
+from typing import Any, List, Optional, Sequence
 
 import torch
 
@@ -9,6 +9,7 @@ from sglang.srt.multimodal.transport.memory_pool import (
     DEFAULT_MAX_INFLIGHT_SLICES,
     StreamOrderedMmFeaturePool,
     StreamOrderedPoolConsumerMixin,
+    confirm_published_together,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,6 +205,9 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
     or device-wide synchronization.
     """
 
+    # Subclasses with their own copy protocol (CUDA VMM) have no pool ready word.
+    uses_ipc_ready_word = True
+
     def __init__(
         self,
         data: torch.Tensor,
@@ -253,6 +257,15 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         self._borrowed_storage = None
         self._borrowed_base_address = None
         self._borrowed_device_id = None
+        # (device_id, slice_tensor, storage) from the last open, so the ready
+        # check and the copy share one mapping and one view.
+        self._opened_slice = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # A mapping opened here is local to this process.
+        state["_opened_slice"] = None
+        return state
 
     def _reconstruct_from_ipc_extra(
         self, ipc_extra, *, use_cache: bool, rebuild_device_idx: int
@@ -286,6 +299,16 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         return slice_tensor, storage
 
     def _open_pool_slice(self, rebuild_device_idx: int):
+        if (
+            self._opened_slice is not None
+            and self._opened_slice[0] == rebuild_device_idx
+        ):
+            return self._opened_slice[1:]
+        result = self._open_pool_slice_uncached(rebuild_device_idx)
+        self._opened_slice = (rebuild_device_idx, *result)
+        return result
+
+    def _open_pool_slice_uncached(self, rebuild_device_idx: int):
         ipc_extra = self.proxy_state["ipc_extra"]
         use_cache = ipc_extra["use_pool_handle_cache"]
         try:
@@ -315,6 +338,7 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
             return result
 
     def _retain_storage_until_stream_completes(self, storage, device_id: int) -> None:
+        self._opened_slice = None
         if self.proxy_state["ipc_extra"]["use_pool_handle_cache"]:
             # The process-wide cache owns the mapping after this proxy is
             # replaced by its reconstructed tensor.
@@ -328,18 +352,24 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
     def acknowledge_consumption(
         self, consumer_count: int = 1, consumer_rank: Optional[int] = None
     ) -> None:
-        """Stream-order pool release when a cache hit needs no tensor copy."""
+        """Release a slice this consumer will not read, without waiting for it."""
         if self._consumer_acknowledged:
             return
         device_id = torch.cuda.current_device()
         with torch.cuda.device(device_id):
             _, storage = self._open_pool_slice(device_id)
-            base_address = storage.data_ptr()
-            self._wait_until_ready(base_address, device_id)
+            # No ready wait: the recycler reclaims a slot only once its ready
+            # word also matches, so a late or missing publication stays safe.
             self._acknowledge_on_stream(
-                base_address, device_id, consumer_count, consumer_rank
+                storage.data_ptr(), device_id, consumer_count, consumer_rank
             )
         self._retain_storage_until_stream_completes(storage, device_id)
+
+    def open_base_address(self, device_id: int) -> int:
+        """Open the pool mapping, kept for the later copy; return its base address."""
+        with torch.cuda.device(device_id):
+            _, storage = self._open_pool_slice(device_id)
+        return storage.data_ptr()
 
     def borrow_on_target_device(
         self, rebuild_device_idx: int
@@ -423,3 +453,35 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         self._retain_storage_until_stream_completes(storage, rebuild_device_idx)
         self.reconstruct_tensor = reconstructed_tensor
         return self.reconstruct_tensor
+
+
+def confirm_proxy_groups_published(
+    proxy_groups: Sequence[Sequence[CudaIpcTensorTransportProxy]], device_id: int
+) -> List[Optional[str]]:
+    """Wait for every group's slices under one shared deadline; return each
+    group's error, or None when all its slices were published."""
+    errors: List[Optional[str]] = [None] * len(proxy_groups)
+    consumers, owners = [], []
+    for index, proxies in enumerate(proxy_groups):
+        try:
+            opened = [(proxy, proxy.open_base_address(device_id)) for proxy in proxies]
+        except Exception as error:
+            errors[index] = f"{type(error).__name__}: {error}"
+            continue
+        consumers.extend(opened)
+        owners.extend([index] * len(opened))
+    failure = (
+        "CUDA IPC feature was not published within "
+        f"{envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get():.1f}s"
+    )
+    try:
+        published = confirm_published_together(consumers, device_id)
+    except Exception as error:
+        # Fail the requests, not the rank, so every rank still reaches the vote.
+        logger.exception("Polling CUDA IPC ready words failed")
+        published = [False] * len(consumers)
+        failure = f"{type(error).__name__}: {error}"
+    for index, ok in zip(owners, published, strict=True):
+        if not ok and errors[index] is None:
+            errors[index] = failure
+    return errors

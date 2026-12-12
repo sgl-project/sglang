@@ -46,6 +46,10 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     get_shm_exchange,
 )
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CudaIpcTensorTransportProxy,
+    confirm_proxy_groups_published,
+)
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
     SchedulerStageMetricsRecorder,
@@ -87,6 +91,77 @@ def _shm_consensus_groups(parallel) -> List:
     if parallel.tp_size > 1:
         return [parallel.tp_group.cpu_group]
     return []
+
+
+# Failure codes, all-reduced with MAX across the consensus groups.
+_FEATURE_PREPARE_FAILED = 1
+_CUDA_IPC_UNPUBLISHED = 2
+_FEATURE_ERRORS = {
+    _FEATURE_PREPARE_FAILED: MMInputsProcessError(
+        "Failed to prepare multimodal features on a scheduler rank."
+    ),
+    _CUDA_IPC_UNPUBLISHED: MMInputsProcessError(
+        "A CUDA IPC input was unreadable or not published in time on a scheduler rank."
+    ),
+}
+
+
+def _may_carry_cuda_ipc(req) -> bool:
+    return (
+        isinstance(req.mm_inputs, MultimodalProcessorOutput)
+        or req.positional_embed_overrides is not None
+    )
+
+
+def _cuda_ipc_proxies(req) -> List[CudaIpcTensorTransportProxy]:
+    proxies = []
+    if isinstance(req.mm_inputs, MultimodalProcessorOutput):
+        for item in req.mm_inputs.mm_items:
+            proxies.extend(item.cuda_ipc_proxies())
+    overrides = req.positional_embed_overrides
+    if overrides is not None and isinstance(
+        overrides.embeds, CudaIpcTensorTransportProxy
+    ):
+        proxies.append(overrides.embeds)
+    return proxies
+
+
+def has_cuda_ipc_inputs(recv_reqs: List) -> bool:
+    """Whether any request carries a CUDA IPC slice that must be confirmed."""
+    for req in recv_reqs:
+        if isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            if has_cuda_ipc_inputs(req.batch):
+                return True
+        elif (
+            isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput))
+            and _may_carry_cuda_ipc(req)
+            and _cuda_ipc_proxies(req)
+        ):
+            return True
+    return False
+
+
+def _reject_unprepared_request(req, error: MMInputsProcessError) -> None:
+    """Release the request's features; every PP stage aborts it from mm_inputs."""
+    discard_shm_features(req)
+    if isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
+        for item in req.mm_inputs.mm_items:
+            item.release_transport_proxies()
+    overrides = req.positional_embed_overrides
+    if overrides is not None and isinstance(
+        overrides.embeds, CudaIpcTensorTransportProxy
+    ):
+        try:
+            overrides.embeds.release_without_reconstruction()
+        except Exception:
+            # Best effort: the open that failed the request may fail again here.
+            logger.exception(
+                "Failed to release positional embed overrides for rid=%s", req.rid
+            )
+        req.positional_embed_overrides = None
+    req.mm_inputs = error
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -313,8 +388,9 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:
-        """Prepare features and reject malformed inputs before model collectives."""
-        if not recv_reqs or not self.model_config.is_multimodal:
+        """Prepare features and reject malformed or unpublished inputs before
+        model collectives."""
+        if not recv_reqs:
             return
 
         tokenized_reqs = []
@@ -328,25 +404,34 @@ class SchedulerRequestReceiver:
                 tokenized_reqs.extend(req.batch)
         if not tokenized_reqs:
             return
-        shm = has_shm_features(tokenized_reqs)
-        if not shm and self.mm_input_validator is None:
+        is_multimodal = self.model_config.is_multimodal
+        shm = is_multimodal and has_shm_features(tokenized_reqs)
+        validate = is_multimodal and self.mm_input_validator is not None
+        # Positional embed overrides ride CUDA IPC whatever the MM transport.
+        ipc_proxy_groups = (
+            [_cuda_ipc_proxies(req) for req in tokenized_reqs]
+            if any(_may_carry_cuda_ipc(req) for req in tokenized_reqs)
+            else []
+        )
+        ipc = any(ipc_proxy_groups)
+        if not (shm or validate or ipc):
             return
 
         # Validation reads broadcast metadata, so every rank reaches the same
-        # verdict; only SHM opening can diverge and needs the rank consensus.
-        groups = _shm_consensus_groups(get_parallel()) if shm else []
+        # verdict; SHM opening and CUDA IPC publication can diverge per rank.
+        groups = _shm_consensus_groups(get_parallel()) if shm or ipc else []
 
         # 1. wait until every rank has opened the shared feature segments
-        for group in groups:
+        for group in groups if shm else []:
             barrier(group=group)
 
         # 2. materialize independently so one bad VLM request does not stop the loop
         failed = torch.zeros(len(tokenized_reqs), dtype=torch.int32)
         for index, req in enumerate(tokenized_reqs):
             try:
-                if has_shm_features([req]):
+                if shm and has_shm_features([req]):
                     unwrap_shm_features(req)
-                if self.mm_input_validator is not None and isinstance(
+                if validate and isinstance(
                     req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
                 ):
                     self.mm_input_validator(req.mm_inputs)
@@ -356,24 +441,46 @@ class SchedulerRequestReceiver:
                     req.rid,
                 )
                 discard_shm_features(req)
-                failed[index] = 1
+                failed[index] = _FEATURE_PREPARE_FAILED
+
+        if ipc:
+            self._confirm_cuda_ipc_published(
+                tokenized_reqs=tokenized_reqs,
+                proxy_groups=ipc_proxy_groups,
+                failed=failed,
+            )
 
         # 3. all ranks reject the same requests before entering model collectives
         for group in groups:
             all_reduce(failed, op=ReduceOp.MAX, group=group)
 
-        error = MMInputsProcessError(
-            "Failed to prepare multimodal features on a scheduler rank."
-        )
         for index, req in enumerate(tokenized_reqs):
-            if failed[index].item():
-                discard_shm_features(req)
-                if isinstance(
-                    req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
-                ):
-                    for item in req.mm_inputs.mm_items:
-                        item.release_transport_proxies()
-                req.mm_inputs = error
+            failure = failed[index].item()
+            if failure:
+                _reject_unprepared_request(req, _FEATURE_ERRORS[failure])
+
+    @staticmethod
+    def _confirm_cuda_ipc_published(
+        *, tokenized_reqs: List, proxy_groups: List, failed: torch.Tensor
+    ) -> None:
+        proxy_groups = [
+            proxies if not failed[index] else []
+            for index, proxies in enumerate(proxy_groups)
+        ]
+        if not any(proxy_groups):
+            return
+        # One shared deadline, so a burst of unpublished requests costs one timeout.
+        errors = confirm_proxy_groups_published(
+            proxy_groups, torch.cuda.current_device()
+        )
+        for index, error in enumerate(errors):
+            if error is not None:
+                logger.error(
+                    "CUDA IPC input for rid=%s is unusable: %s",
+                    tokenized_reqs[index].rid,
+                    error,
+                )
+                failed[index] = _CUDA_IPC_UNPUBLISHED
 
     def _split_work_and_control_reqs(self, recv_reqs: List):
         # An AbortReq arrives behind its request on this DP group's own socket;
