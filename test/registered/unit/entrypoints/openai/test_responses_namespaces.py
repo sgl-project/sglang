@@ -367,5 +367,224 @@ def test_minicpm_text_stream_skips_tool_event_translation(minicpm_serving, monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_namespace_tools_reach_a_generic_template(stream):
+    """Namespace tools (Codex's multi-agent tools) must reach a model without its own
+    namespace support as flat tools, and its calls must report the public namespace."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    captured = []
+    raw = (
+        "Spawning.\n<tool_call>\n<function=multi_agent_v1__spawn_agent>\n"
+        "<parameter=message>\ncount files\n</parameter>\n</function>\n</tool_call>"
+    )
+
+    async def generate(adapted, raw_request):
+        for index in range(1, len(raw) + 1) if stream else [len(raw)]:
+            yield engine_chunk(raw[:index], index, finish=index == len(raw))
+
+    def render(chat_request, is_multimodal):
+        captured.append(chat_request)
+        return MessageProcessingResult(
+            prompt="<|im_start|>assistant\n",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    serving.tokenizer_manager.generate_request = generate
+    tools = [
+        {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+        namespace(name="spawn_agent", namespace="multi_agent_v1"),
+    ]
+
+    async def run():
+        response = await serving.create_responses(
+            ResponsesRequest(
+                model="x", stream=stream, store=False, input="Go", tools=tools
+            )
+        )
+        if stream:
+            events = event_payloads([e async for e in response])
+            response = next(
+                e["response"] for e in events if e["type"] == "response.completed"
+            )
+        else:
+            response = response.model_dump()
+        assert [t.function.name for t in captured[-1].tools] == [
+            "exec_command",
+            "multi_agent_v1__spawn_agent",
+        ]
+        call = response["output"][-1]
+        assert call["type"] == "function_call"
+        assert call["name"] == "spawn_agent" and call["namespace"] == "multi_agent_v1"
+        assert json.loads(call["arguments"]) == {"message": "count files"}
+        await serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                tools=tools,
+                input=[
+                    call,
+                    {
+                        "type": "function_call_output",
+                        "call_id": call["call_id"],
+                        "output": "3",
+                    },
+                ],
+            )
+        )
+        replay = next(
+            m for m in captured[-1].messages if getattr(m, "tool_calls", None)
+        )
+        assert replay.tool_calls[0].function.name == "multi_agent_v1__spawn_agent"
+
+    with patch.object(serving, "_apply_conversation_template", side_effect=render):
+        asyncio.run(run())
+
+
+def test_namespace_fallback_skips_native_and_harmony_and_rejects_deferred():
+    """Native-namespace renderers and Harmony skip the Beam flattening fallback;
+    replayed calls with a namespace still flatten when the new turn has only flat
+    tools; deferred namespace tools are rejected on generic renderers."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    tools = [namespace(name="lookup", namespace="crm")]
+
+    # Deferred namespace tool / member is rejected on generic templates.
+    async def check_deferred():
+        for bad in [
+            [
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "defer_loading": True,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "parameters": {"type": "object"},
+                        }
+                    ],
+                }
+            ],
+            [
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "defer_loading": True,
+                            "parameters": {"type": "object"},
+                        }
+                    ],
+                }
+            ],
+        ]:
+            resp = await serving.create_responses(
+                ResponsesRequest(model="x", store=False, input="Go", tools=bad)
+            )
+            assert resp.status_code == 400
+
+        # Harmony and native-namespace renderers skip BeamToolAdapter fallback.
+        serving_harmony = make_serving()
+        serving_harmony.use_harmony = True
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.BeamToolAdapter.from_request"
+        ) as mock_beam:
+            with patch.object(
+                serving_harmony,
+                "_make_request_with_harmony",
+                side_effect=RuntimeError("stop-after-gate"),
+            ):
+                resp = await serving_harmony.create_responses(
+                    ResponsesRequest(model="x", store=False, input="Go", tools=tools)
+                )
+                assert b"stop-after-gate" in resp.body
+            mock_beam.assert_not_called()
+
+        serving_native = make_serving()
+        with patch.object(serving_native, "_renders_natively", return_value=True):
+            with patch(
+                "sglang.srt.entrypoints.openai.serving_responses.BeamToolAdapter.from_request"
+            ) as mock_beam:
+                with patch.object(
+                    serving_native,
+                    "_native_tools_error",
+                    return_value="stop-after-gate",
+                ):
+                    resp = await serving_native.create_responses(
+                        ResponsesRequest(
+                            model="x", store=False, input="Go", tools=tools
+                        )
+                    )
+                    assert resp.status_code == 400
+                mock_beam.assert_not_called()
+
+    asyncio.run(check_deferred())
+
+    # Replay with namespace when the next turn offers only a flat tool.
+    replayed = serving._normalize_response_message_for_chat(
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "lookup",
+            "namespace": "crm",
+            "arguments": "{}",
+        },
+        tool_call_parser="qwen3_coder",
+    )
+    assert replayed["tool_calls"][0]["function"]["name"] == "crm__lookup"
+
+
+def test_namespace_only_streaming_without_tool_parser_does_not_buffer():
+    """With namespace-only tools, tool_choice='auto', and no tool_call_parser,
+    streaming must yield text deltas immediately rather than buffering."""
+    serving = make_serving()
+    serving.tool_call_parser = None
+    tools = [namespace(name="lookup", namespace="crm")]
+
+    async def generate(adapted, raw_request):
+        yield engine_chunk("Hello", 1, finish=False)
+        yield engine_chunk("Hello world", 2, finish=True)
+
+    def render(chat_request, is_multimodal):
+        return MessageProcessingResult(
+            prompt="p",
+            prompt_ids=[1, 2],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    serving.tokenizer_manager.generate_request = generate
+
+    async def run():
+        stream = await serving.create_responses(
+            ResponsesRequest(
+                model="x", stream=True, store=False, input="Hi", tools=tools
+            )
+        )
+        seen = []
+        async for ev in stream:
+            if not ev.strip():
+                continue
+            payload = json.loads(ev.split("data: ", 1)[1])
+            seen.append(payload)
+            if payload["type"] == "response.output_text.delta":
+                assert not any(p["type"] == "response.completed" for p in seen)
+        assert any(p["type"] == "response.output_text.delta" for p in seen)
+
+    with patch.object(serving, "_apply_conversation_template", side_effect=render):
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
