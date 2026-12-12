@@ -54,6 +54,7 @@ class ForwardMetadata:
     # in-place each replay), eager sets the translated decode tensor. The decode
     # track-save reads THIS, never forward_batch.mamba_track_indices.
     mamba_track_indices: Optional[torch.Tensor] = None
+    mamba_track_mask: Optional[torch.Tensor] = None
     # GDN ReplaySSM (slice 1a): per-decode-row snapshot of the ring write
     # cursor for THIS decode step (gathered from the persistent per-slot
     # buffer, then advanced once for the next step). int32, length == batch.
@@ -238,6 +239,7 @@ class Mamba2Metadata(ForwardMetadata):
             query_start_loc=forward_metadata.query_start_loc,
             mamba_cache_indices=forward_metadata.mamba_cache_indices,
             mamba_track_indices=forward_metadata.mamba_track_indices,
+            mamba_track_mask=forward_metadata.mamba_track_mask,
             retrieve_next_token=forward_metadata.retrieve_next_token,
             retrieve_next_sibling=forward_metadata.retrieve_next_sibling,
             retrieve_parent_token=forward_metadata.retrieve_parent_token,

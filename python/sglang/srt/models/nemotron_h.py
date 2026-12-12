@@ -32,7 +32,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.activation import ReLU2
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
-    Mamba2AttnBackend,
+    Mamba2AttnBackendMixin,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.dp_attention import (
@@ -657,7 +657,7 @@ class NemotronHMambaDecoderLayer(NemotronHAttnLikeDecoderLayer):
         """Core Mamba forward logic, called directly or via split op."""
         attn_backend = get_attn_backend()
         assert isinstance(attn_backend, HybridLinearAttnBackend)
-        assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackend)
+        assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackendMixin)
         return attn_backend.linear_attn_backend.forward(
             mixer=self.mixer,
             layer_id=self.layer_id,

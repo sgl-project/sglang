@@ -307,5 +307,8 @@ class FalconH1Config(PretrainedConfig):
             conv_kernel=self.mamba_d_conv,
         )
         return Mamba2CacheParams(
-            shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
+            shape=shape,
+            layers=self.linear_layer_ids,
+            dtype=mamba2_state_dtype(self),
+            is_mamba2_ssd=True,
         )
