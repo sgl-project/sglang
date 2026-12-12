@@ -1563,7 +1563,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # being chunked reqs' prefill is not finished
                 # Still chunking while it holds the chunked slot or has another
                 # step in flight; otherwise it yielded, and this was its last step.
-                still_chunking = self.chunked_req is req or req.inflight_steps > 1
+                still_chunking = (
+                    self.chunked_req is req
+                    or req.has_inflight_step_other_than(batch.forward_iter)
+                )
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):
@@ -2067,7 +2070,7 @@ class SchedulerDisaggregationPrefillMixin:
                         # optimistic request yields to waiting requests; with a step
                         # in flight, it is requeued once its last step is processed.
                         move([req], self.prefill_launched_reqs)
-                        if req.inflight_steps == 0:
+                        if not req.has_inflight_step():
                             self.optimistic_release_and_requeue(req)
                     # else: still bootstrapping, keep computing without sending
                 elif computed and get_schedule().launches_before_result:

@@ -640,7 +640,7 @@ class SchedulerInvariantChecker:
         if not envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.get():
             return
         self._raise_if_any(
-            {req for req in reqs if req.inflight_steps != 0},
+            {req for req in reqs if req.has_inflight_step()},
             "Requests admitted while an older step still carries them",
         )
 
@@ -695,7 +695,7 @@ class SchedulerInvariantChecker:
         # Only a step in flight takes a running request out of every running
         # batch: a mixed step's decode row, or an overlap result that finishes it.
         self._raise_if_any(
-            {req for req in running - in_running_batch if req.inflight_steps <= 0},
+            {req for req in running - in_running_batch if not req.has_inflight_step()},
             "Requests in running but in no running batch or step",
         )
 
@@ -748,7 +748,7 @@ class SchedulerInvariantChecker:
                 f"Step processed with requests {[req.rid for req in batch.reqs]}, "
                 f"launched with {[req.rid for req in launched]}",
             )
-        uncounted = [req.rid for req in batch.reqs if req.inflight_steps <= 0]
+        uncounted = [req.rid for req in batch.reqs if not req.has_inflight_step()]
         if uncounted:
             self.reporter.report(
                 Severity.CORRUPTION,

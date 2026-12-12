@@ -599,8 +599,8 @@ class Req(ReqDllmMixin):
         self.kv_rotation_base: Optional[int] = None
 
         # The launched steps carrying this request whose results are not
-        # processed yet.
-        self.inflight_steps = 0
+        # processed yet, by `ScheduleBatch.forward_iter`, in launch order.
+        self.inflight_forward_iters: Tuple[int, ...] = ()
 
         # For retraction
         self.is_retracted = False
@@ -1088,6 +1088,12 @@ class Req(ReqDllmMixin):
     def finished(self) -> bool:
         # Whether request reached finished condition
         return self.finished_reason is not None
+
+    def has_inflight_step(self) -> bool:
+        return bool(self.inflight_forward_iters)
+
+    def has_inflight_step_other_than(self, forward_iter: int) -> bool:
+        return any(other != forward_iter for other in self.inflight_forward_iters)
 
     def take_request_stats_due(self) -> bool:
         """Whether this output row carries the request's stats, recording the

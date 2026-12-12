@@ -540,8 +540,8 @@ class TestAllocationIntegration(CustomTestCase):
 
     def test_chunked_prefill_does_not_yield_for_decode_admission(self):
         for policy in ("early", "prefill_complete"):
-            for inflight_steps in (0, 1):
-                with self.subTest(policy=policy, inflight_steps=inflight_steps):
+            for in_flight in (False, True):
+                with self.subTest(policy=policy, in_flight=in_flight):
                     override = get_context().override_server_args(
                         disaggregation_decode_allocation_policy=policy
                     )
@@ -553,7 +553,7 @@ class TestAllocationIntegration(CustomTestCase):
                             to_finish=None,
                             prefix_len=0,
                             extend_end=64,
-                            inflight_steps=inflight_steps,
+                            has_inflight_step=Mock(return_value=in_flight),
                         )
                         scheduler = _ChunkedSlot(
                             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
@@ -587,7 +587,7 @@ class TestAllocationIntegration(CustomTestCase):
                             launched = scheduler.prefill_launched_reqs
                             self.assertEqual(
                                 scheduler.optimistic_release_and_requeue.call_args_list,
-                                [] if inflight_steps else [call(req)],
+                                [] if in_flight else [call(req)],
                             )
                             self.assertEqual(list(launched), [req])
                     finally:
