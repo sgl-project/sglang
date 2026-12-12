@@ -504,15 +504,30 @@ class SchedulerPPMixin:
             votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
         )
         early_send = all(votes)
+        when_ready = envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY.get()
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
             self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
             self.disagg_prefill_deferred_frees = {}
+            if when_ready:
+                # The early-send gate admits only the Mooncake manager.
+                self.disagg_prefill_bootstrap_queue.kv_manager.start_last_chunk_relay()
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
-                "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
+                "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)%s.",
+                (
+                    "; the chunk waits for that forward off its transfer worker "
+                    "(SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY)"
+                    if when_ready
+                    else ""
+                ),
+            )
+        elif when_ready:
+            logger.warning(
+                "SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY has no effect: "
+                "this deployment keeps the regular send path."
             )
 
         while True:
