@@ -1,6 +1,6 @@
 import importlib
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -243,3 +243,59 @@ def test_host_offsets_only_split_their_own_cu_seqlens():
             q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens, forward_metadata=metadata
         )
         torch.testing.assert_close(output, expected)
+
+
+# Consumer Blackwell uses SGLang's architecture-owned FA4 kernels. Keep the
+# mapping scoped to known SM12x devices rather than future major versions.
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        ((8, 9), "triton_attn"),  # Ada: the fused kernel stays
+        ((10, 0), "fa4"),  # datacenter Blackwell
+        ((11, 0), "triton_attn"),  # unverified future architecture
+        ((12, 0), "fa4"),  # RTX 50 series / SM120
+        ((12, 1), "fa4"),  # SM121
+        ((13, 0), "triton_attn"),  # unverified future architecture
+    ],
+)
+def test_cuda_default_backend_by_capability(monkeypatch, capability, expected):
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, None)
+
+    assert backend == expected
+
+
+def test_consumer_blackwell_explicit_backend_override(monkeypatch):
+    """The SM120 default must not override an explicitly requested backend."""
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, "sdpa")
+
+    assert backend == "sdpa"
+
+
+def test_consumer_blackwell_keeps_fa4_for_vit_cuda_graph(monkeypatch):
+    """FA4 is supported by the ViT CUDA-graph runner on consumer Blackwell."""
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+    monkeypatch.setattr(
+        vision,
+        "envs",
+        SimpleNamespace(SGLANG_VIT_ENABLE_CUDA_GRAPH=SimpleNamespace(get=lambda: True)),
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, None)
+
+    assert backend == "fa4"
