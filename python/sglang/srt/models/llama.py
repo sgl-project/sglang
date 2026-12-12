@@ -23,20 +23,11 @@ import traceback
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
-from torch import nn
-from transformers import LlamaConfig
-
-from sglang.srt.distributed import (
-    get_pp_indices,
-)
+from sglang.srt.distributed import get_pp_indices
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dual_gemm import DualGemm
-from sglang.srt.layers.layer_boundary import (
-    append_stages,
-    declare_attn,
-    declare_ffn,
-)
+from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_QUANT_READOUT
 from sglang.srt.layers.layernorm import RMSNorm
@@ -44,8 +35,8 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
-    RowParallelLinear,
     resolve_linear_parallel_group,
+    RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.pooler import Pooler, PoolingType
@@ -58,7 +49,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils import get_layer_id, PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -74,6 +65,8 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, is_xpu
+from torch import nn
+from transformers import LlamaConfig
 
 _is_xpu = is_xpu()
 
@@ -501,9 +494,9 @@ class LlamaModel(nn.Module):
                 positions,
                 hidden_states,
                 forward_batch,
-                capture_output=aux_hidden_states.capture
-                if i in self.layers_to_capture
-                else None,
+                capture_output=(
+                    aux_hidden_states.capture if i in self.layers_to_capture else None
+                ),
             )
 
         if not self.pp_group.is_last_rank:
@@ -683,7 +676,10 @@ class LlamaForCausalLM(nn.Module):
         for name, loaded_weight in weights:
             if name.endswith(".activation_scale"):
                 name = name.replace(".activation_scale", ".input_scale")
-            if name.endswith(".weight_scale_inv"):
+            if (
+                name.endswith(".weight_scale_inv")
+                and getattr(self.quant_config, "weight_block_size", None) is None
+            ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 
             layer_id = get_layer_id(name)
