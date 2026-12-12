@@ -383,7 +383,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
         return out.view(*x.shape[:-1], weight.shape[1])
 
 
-@torch.compile
+@torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
