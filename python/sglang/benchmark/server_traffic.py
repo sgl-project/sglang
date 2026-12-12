@@ -21,7 +21,7 @@ import warnings
 from argparse import ArgumentParser
 from dataclasses import asdict, replace
 from datetime import datetime
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Type, Union
 
 import msgspec
 import numpy as np
@@ -209,7 +209,10 @@ async def benchmark(
     mooncake_num_rounds=1,
     profile_prefill_url: Optional[List[str]] = None,
     profile_decode_url: Optional[List[str]] = None,
-    args: Optional["TrafficArgs"] = None,
+    args: Optional[TrafficArgs] = None,
+    *,
+    get_request: Callable = get_request,
+    calculate_metrics: Callable = calculate_metrics,
 ):
     args = args_or_global(args)
     if backend in ASYNC_REQUEST_FUNCS:
@@ -807,7 +810,15 @@ def has_chat_template(tokenizer) -> bool:
     )
 
 
-def run_benchmark(args_: "TrafficArgs"):
+def run_benchmark(
+    args_: TrafficArgs,
+    *,
+    get_request: Callable = get_request,
+    calculate_metrics: Callable = calculate_metrics,
+):
+    """Run the benchmark ``args_`` describes. ``get_request`` paces the requests
+    and ``calculate_metrics`` summarizes their outputs; a caller may pass its own
+    with the same signatures. The Rust client uses neither."""
     if isinstance(args_, TrafficArgs):
         # A copy, so resolving the port, the model and the like leaves the
         # caller's options as they were.
@@ -1007,12 +1018,16 @@ def run_benchmark(args_: "TrafficArgs"):
             profile_prefill_url=args.profile_prefill_url,
             profile_decode_url=args.profile_decode_url,
             args=args,
+            get_request=get_request,
+            calculate_metrics=calculate_metrics,
         )
     )
 
 
-def cli_main():
-    parser = ArgumentParser(description="Benchmark the online serving throughput.")
+def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> TrafficArgs:
+    """Parse and check the command line. A ``parser_class`` subclass may extend
+    the flags' choices or defaults through ``add_argument``."""
+    parser = parser_class(description="Benchmark the online serving throughput.")
     TrafficArgs.add_cli_args(parser)
     args = TrafficArgs.from_cli_args(parser.parse_args())
     if args.rust_worker_threads is not None and not args.rust_client:
@@ -1031,7 +1046,11 @@ def cli_main():
         except UnsupportedByRustClient as error:
             parser.error(str(error))
     validate_parsed_gsp_args(parser, args)
-    run_benchmark(args)
+    return args
+
+
+def cli_main():
+    run_benchmark(parse_cli_args())
 
 
 if __name__ == "__main__":
