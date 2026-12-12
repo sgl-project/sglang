@@ -168,6 +168,9 @@ class ServerBatchArgs(
     dataset_name: str = "random"
     gsp_num_groups: int = 1
 
+    # Accepted for one release; server_batch benchmarks an SGLang server only.
+    backend: str = "sglang"
+
     client_stream_interval: int = 1
     input_len_step_percentage: float = 0.0
     input_len_list: str = ""
@@ -184,11 +187,6 @@ class ServerBatchArgs(
     server_args_for_metrics: Optional[List[str]] = None
     enable_multi_batch: bool = False
 
-    BACKENDS: ClassVar[Tuple[str, ...]] = ("sglang",)
-    BACKEND_HELP: ClassVar[str] = (
-        "Deprecated and will be removed in the next release: server_batch "
-        "benchmarks an SGLang server only."
-    )
     DATASET_NAMES: ClassVar[Tuple[str, ...]] = (
         "mmmu",
         "random",
@@ -206,6 +204,13 @@ class ServerBatchArgs(
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser):
         super().add_cli_args(parser)
+        parser.add_argument(
+            "--backend",
+            type=str,
+            choices=["sglang"],
+            default=cls.backend,
+            help="Deprecated and will be removed in the next release.",
+        )
         parser.add_argument(
             "--client-stream-interval",
             type=int,

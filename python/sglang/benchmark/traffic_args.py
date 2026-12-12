@@ -115,8 +115,20 @@ def validate_parsed_gsp_args(
         )
 
 
+@dataclass
 class _TrafficEndpointArgs(ServerEndpointArgs):
-    BACKENDS = tuple(ASYNC_REQUEST_FUNCS)
+    backend: str = "sglang"
+
+    @classmethod
+    def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--backend",
+            type=str,
+            choices=list(ASYNC_REQUEST_FUNCS),
+            default=cls.backend,
+            help="Backend server type.",
+        )
+        super().add_cli_args(parser)
 
 
 @dataclass

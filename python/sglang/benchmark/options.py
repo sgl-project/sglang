@@ -59,21 +59,10 @@ class BatchRunArgs(OptionGroup):
 
 @dataclasses.dataclass
 class ServerEndpointArgs(OptionGroup):
-    backend: str = "sglang"
     base_url: Optional[str] = None
-
-    BACKENDS: ClassVar[Tuple[str, ...]] = ("sglang", "vllm")
-    BACKEND_HELP: ClassVar[str] = "Backend server type."
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--backend",
-            type=str,
-            choices=list(cls.BACKENDS),
-            default=cls.backend,
-            help=cls.BACKEND_HELP,
-        )
         parser.add_argument(
             "--base-url",
             type=str,
