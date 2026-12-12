@@ -196,6 +196,11 @@ class AttentionBackend(ABC):
         inputs constant per replay key), else the reason it may not."""
         return "the attention backend declares no host-free draft prep"
 
+    def enable_early_verify_metadata(self) -> None:
+        """Called by the target verify runner when it stages verify metadata early
+        on a side stream beside the draft graph. Backends whose out-of-graph prep
+        already builds the full verify metadata need no extra switch."""
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,

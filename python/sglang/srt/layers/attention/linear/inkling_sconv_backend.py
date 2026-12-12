@@ -252,6 +252,16 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         self._prepare_slot_indices(forward_batch)
         self._refresh_sconv_metadata(forward_batch, on_graph_path=False)
 
+    def glue_target_verify_metadata(self) -> str:
+        # When slot gather is recordable and state ids need no v2p translation,
+        # target verify out-of-graph prep runs no device ops (the graph records
+        # slot gather + sconv metadata, and commit reads track_ids directly).
+        if not self._slot_gather_recordable:
+            return "short-conv slot gather is not recordable"
+        if self._state_ids.read_v2p is not None:
+            return "translating unified state pool"
+        return ""
+
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):

@@ -69,7 +69,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
+    RaggedVerifyMode,
     build_ragged_target_verify_geometry,
+    read_ragged_verify_mode,
 )
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
@@ -225,6 +227,8 @@ class FlashAttentionBackend(AttentionBackend):
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    is_dspark_draft: bool = False
+    _metadata_glued: bool = False
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -286,6 +290,10 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self.is_dspark_draft = bool(
+            model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark()
+        )
+        self._metadata_glued = False
 
         self.use_sliding_window_kv_pool = self.kv_layers.routes_to(
             IdSpaceKind.SLIDING_WINDOW
@@ -811,9 +819,65 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             self._init_full_cg_decode_metadata(forward_batch, in_capture)
 
+    def _glue_common_rejection(self) -> str:
+        swa_missing_map = self.use_sliding_window_kv_pool and (
+            getattr(self.token_to_kv_pool, "full_to_swa_index_mapping", None) is None
+            or getattr(self.token_to_kv_pool, "swa_req_ring_size", None) is not None
+            or getattr(self.token_to_kv_pool, "request_window", None) is not None
+        )
+        for bad, why in (
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.topk > 1, "tree verify (topk > 1)"),
+            (self.is_encoder_decoder, "encoder-decoder cross attention"),
+            (self.runner_ids.is_translating, "translating unified KV pool"),
+            (
+                swa_missing_map,
+                "sliding window pool without full-to-SWA index mapping",
+            ),
+            (self.attn_cp_size != 1, "context parallelism"),
+            (self.is_prefill_aware_swa, "prefill-aware SWA"),
+        ):
+            if bad:
+                return why
+        return ""
+
+    def glue_target_verify_metadata(self) -> str:
+        # Static target verify prep reads only the runner's static slots and
+        # persistent pool tensors (normal_decode_set_metadata + full->SWA map).
+        if self.is_draft_runner:
+            return "a draft runner"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return "ragged verify"
+        why = self._glue_common_rejection()
+        if why:
+            return why
+        self._metadata_glued = True
+        return ""
+
+    def glue_draft_metadata(self) -> str:
+        # DSpark draft runners run static TARGET_VERIFY with the same host-free
+        # device prep as target verify (and optional device-only draft KV ring).
+        if not self.is_dspark_draft:
+            return "not the DSpark draft runner"
+        why = self._glue_common_rejection()
+        if why:
+            return why
+        self._metadata_glued = True
+        return ""
+
     def _get_swa_write_locations(self, forward_batch: ForwardBatch):
         """This step's sliding-window write ids: the plan's, sliced per
         draft step the way `out_cache_loc` is."""
+        if (
+            self._metadata_glued
+            and not self.runner_ids.is_translating
+            and forward_batch.out_cache_loc is not None
+        ):
+            # Glued metadata capture must read from the runner's static
+            # out_cache_loc slot rather than the per-step iteration_ids plan.
+            return self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                forward_batch.out_cache_loc
+            )
         locations = self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
         if (
             locations is not None

@@ -703,7 +703,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             logger.info(
                 "Target verify metadata staged on a side stream beside the draft graph "
                 "for variants %s.",
-                sorted(DSV41_EARLY_VERIFY_VARIANTS),
+                (
+                    sorted(DSV41_EARLY_VERIFY_VARIANTS)
+                    if isinstance(
+                        self.attention_graph_variants, Dsv41CandidateGraphVariants
+                    )
+                    else [None]
+                ),
             )
 
         # --- capture --------------------------------------------------
@@ -2097,6 +2103,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
+    def _supports_early_verify_variants(self) -> bool:
+        return self.attention_graph_variants is None or isinstance(
+            self.attention_graph_variants, Dsv41CandidateGraphVariants
+        )
+
+    def _is_early_verify_variant(self, attention_variant) -> bool:
+        if isinstance(self.attention_graph_variants, Dsv41CandidateGraphVariants):
+            return attention_variant in DSV41_EARLY_VERIFY_VARIANTS
+        return self.attention_graph_variants is None and attention_variant is None
+
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
         are shared."""
@@ -2106,6 +2122,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not self.model_runner.is_draft_worker
             and self.model_runner.spec_algorithm.is_dspark()
             and not self.ragged_verify_mode
+            and self._supports_early_verify_variants()
             and torch.device(self.model_runner.device).type == "cuda"
             and not get_parallel().attn_dp_enabled
             and not self.require_gathered_buffer
@@ -2123,7 +2140,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         key = (bs, str(self.capture_forward_mode), actual_mode)
         if self._early_verify_metadata is None:
             return key
-        if attention_variant in DSV41_EARLY_VERIFY_VARIANTS:
+        if self._is_early_verify_variant(attention_variant):
             return key + ("early",)
         return key + (attention_variant,)
 
@@ -2161,7 +2178,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
         if (
             bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
+            or not self._is_early_verify_variant(variant)
             or positions.shape[0] != num_tokens
             or out_cache_loc is None
             or out_cache_loc.shape[0] != num_tokens
