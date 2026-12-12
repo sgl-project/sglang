@@ -121,6 +121,9 @@ class RequestRetirer:
         """Free a retracted request's memory without a checkpoint and reset it
         for re-admission; return whether it can resume. Also evicts tree cache
         for `evict_for_req_count` requests' next decode steps."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().on_retract(self, req)
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.

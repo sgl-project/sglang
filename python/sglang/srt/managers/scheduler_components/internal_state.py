@@ -108,6 +108,9 @@ class SchedulerInternalStateController:
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().internal_state_disaggregation(self, state)
         prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
         if prealloc_queue is not None:
             state["decode_prefix_reuse"] = {

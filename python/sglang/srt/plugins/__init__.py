@@ -139,3 +139,10 @@ def load_plugins():
 
     # Apply all registered hooks (idempotent — already-patched targets are skipped).
     HookRegistry.apply_hooks()
+
+    # The in-tree role-switch layout registers its argument-resolution hooks and
+    # startup gate here, so every process entry that loads plugins installs it
+    # exactly once; ``install()`` applies the startup hooks it adds.
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()

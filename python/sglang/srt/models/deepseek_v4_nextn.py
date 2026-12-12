@@ -70,7 +70,12 @@ class DeepseekV4ModelNextN(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
-            enable_tp=not is_dp_attention_enabled(),
+            # Match the target's retained embedding geometry before sharing its
+            # Parameter: a CP-started worker may later consume rank-local IDs.
+            enable_tp=(
+                not is_dp_attention_enabled()
+                and not get_parallel().requires_rank_local_token_rows()
+            ),
             prefix=add_prefix("embed_tokens", prefix),
         )
 
