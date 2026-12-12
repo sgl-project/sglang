@@ -67,6 +67,8 @@ logger = logging.getLogger(__name__)
 
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _VERDICT_TAG = 1
+# Linker load verdicts sent as host messages; one may be in flight with the above.
+_LINKER_VERDICT_TAG = 2
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
@@ -118,7 +120,7 @@ def _pp_validate_batch_layout(
     )
 
 
-def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
+def _pp_can_skip_output_comm(batch: ScheduleBatch, linker_host_verdict: bool) -> bool:
     """Check if output send/recv can be skipped for this batch."""
     return (
         envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get()
@@ -127,8 +129,9 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and batch is not None
         and batch.forward_mode == ForwardMode.EXTEND
         and len(batch.reqs) == 1
-        # The output trip carries the linker load verdict back to every stage.
-        and not batch.pp_linker_load
+        # The output trip carries the linker load verdict back to every stage,
+        # unless the verdict travels as a host message.
+        and (linker_host_verdict or not batch.pp_linker_load)
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
     )
@@ -170,6 +173,9 @@ class PPBatchMetadata:
     can_run_cuda_graph: bool
     # Rows a linker verdict names, as launched.
     linker_load_reqs: Optional[Tuple[Req, ...]] = None
+    # Host verdict: the rids every stage's verdict fails, set at launch on the
+    # last stage and on receipt elsewhere.
+    linker_failed_rids: Tuple[str, ...] = ()
     # PP+spec: forward-time snapshot of the microbatch (ScheduleBatch.copy()).
     # The live mb object can be merged/filtered in place before its relayed
     # result arrives, so relayed tensors must be applied against the
@@ -198,6 +204,12 @@ class SchedulerPPMixin:
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
     _pp_layout_launch_seq: int = 0
+    # Linker load verdicts travel as host messages, not with the output
+    # (SGLANG_ENABLE_PP_LINKER_HOST_VERDICT); the PP prefill loop sets it.
+    _pp_linker_host_verdict: bool = False
+    # Rids this stage knows failed a load whose verdict it has not applied yet;
+    # they only keep a last chunk off the early-send path. A real set when on.
+    _pp_linker_failed_rids: frozenset = frozenset()
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -354,8 +366,21 @@ class SchedulerPPMixin:
             != "prefill_complete"
             and self.kv_checksum_computer is None
             and not self.enable_staging
-            and not self.enable_unified_cache_external_linker
+            # A linker load's verdict must not need the result either.
+            and (
+                not self.enable_unified_cache_external_linker
+                or self._pp_linker_host_verdict
+            )
             and not self.spec_algorithm.is_eagle()
+            and not _is_npu
+        )
+
+    def _pp_linker_host_verdict_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_LINKER_HOST_VERDICT; the NPU output exchange keeps
+        the verdict on the output."""
+        return (
+            envs.SGLANG_ENABLE_PP_LINKER_HOST_VERDICT.get()
+            and get_parallel().pp_size > 1
             and not _is_npu
         )
 
@@ -370,6 +395,9 @@ class SchedulerPPMixin:
             and req.discard_output_reason is None
             and not is_aborted(req)
             and _may_send_last_chunk_early(req)
+            # Its load failed on this stage or an earlier one. The last stage
+            # knows every failure, so decode never completes a failed row.
+            and req.rid not in self._pp_linker_failed_rids
         )
 
     def _pp_pd_early_send_last_chunks(
@@ -497,6 +525,22 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
 
+        if self.enable_unified_cache_external_linker:
+            # All stages or none: each waits for the verdict the others send on.
+            votes = [None] * get_parallel().pp_size
+            torch.distributed.all_gather_object(
+                votes,
+                self._pp_linker_host_verdict_enabled(),
+                group=self.pp_group.cpu_group,
+            )
+            if all(votes):
+                self._pp_linker_host_verdict = True
+                self._pp_linker_failed_rids = set()
+                logger.info(
+                    "PP PD prefill: the last stage sends each linker load verdict "
+                    "as a host message (SGLANG_ENABLE_PP_LINKER_HOST_VERDICT)."
+                )
+
         # All stages or none: results hold their checkpoint frees alike, even
         # when stages have different settings or unsupported layouts.
         votes = [None] * get_parallel().pp_size
@@ -536,6 +580,7 @@ class SchedulerPPMixin:
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
+                linker_verdict_meta = self._pp_take_linker_host_verdict(next_mb_id)
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
@@ -607,6 +652,10 @@ class SchedulerPPMixin:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
+                    if linker_verdict_meta is not None:
+                        self._pp_apply_linker_host_verdict(
+                            self.mbs[next_mb_id], linker_verdict_meta
+                        )
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
@@ -1005,6 +1054,8 @@ class SchedulerPPMixin:
         ] = defaultdict(deque)
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_verdict_send_work: List[P2PWork] = []
+        # Last stage: the send of each linker load verdict it launched, oldest first.
+        self._pp_linker_verdict_origin_sends: deque[List[P2PWork]] = deque()
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
@@ -1282,7 +1333,7 @@ class SchedulerPPMixin:
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
-        if result.pp_failed_load_rids:
+        if result.pp_failed_load_rids and not self._pp_linker_host_verdict:
             tensor_dict[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
 
         if self._pp_spec_relay and result.accept_lens is not None:
@@ -1516,6 +1567,66 @@ class SchedulerPPMixin:
         for req in linker_load_reqs or ():
             req.pp_linker_verdict_pending = False
 
+    def _pp_start_linker_host_verdict(
+        self: Scheduler, result: GenerationBatchResult, mb_metadata: PPBatchMetadata
+    ) -> None:
+        """At a verdict batch's launch. The last stage holds every stage's
+        failures by now and sends them to the first stage as a host message."""
+        self._pp_linker_failed_rids.update(result.pp_failed_load_rids)
+        if self.pp_group.is_last_rank:
+            mb_metadata.linker_failed_rids = result.pp_failed_load_rids
+            self._pp_linker_verdict_origin_sends.append(
+                self._pp_send_pyobj_to_next_stage(
+                    list(result.pp_failed_load_rids),
+                    async_send=True,
+                    tag=_LINKER_VERDICT_TAG,
+                )
+            )
+
+    def _pp_recv_linker_host_verdict(
+        self: Scheduler, mb_metadata: PPBatchMetadata
+    ) -> None:
+        """Receive a batch's verdict from the stage before this one (for the
+        first stage, the last) and send it on to every stage but the last. It
+        names no batch: the stages agreed at launch which batches have one."""
+        failed_rids = self._pp_recv_pyobj_from_prev_stage(tag=_LINKER_VERDICT_TAG)
+        mb_metadata.linker_failed_rids = tuple(failed_rids)
+        if get_parallel().pp_rank + 2 < get_parallel().pp_size:
+            # Committed with this iteration's requests, like a control verdict.
+            self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
+                failed_rids, async_send=True, tag=_LINKER_VERDICT_TAG
+            )
+
+    def _pp_take_linker_host_verdict(
+        self: Scheduler, mb_id: int
+    ) -> Optional[PPBatchMetadata]:
+        """At the start of an iteration: the metadata of the batch it processes
+        (slot mb_id) if that batch has a host verdict. A middle stage receives
+        the verdict here; the first stage right before the result."""
+        if not self._pp_linker_host_verdict or self.mbs[mb_id] is None:
+            return None
+        mb_metadata = self.mb_metadata[mb_id]
+        if mb_metadata.linker_load_reqs is None:
+            return None
+        if self.pp_group.is_last_rank:
+            # The first stage received it in the iteration whose requests just
+            # arrived, so this send has completed.
+            self._pp_commit_comm_work(self._pp_linker_verdict_origin_sends.popleft())
+        elif not self.pp_group.is_first_rank:
+            self._pp_recv_linker_host_verdict(mb_metadata)
+        return mb_metadata
+
+    def _pp_apply_linker_host_verdict(
+        self: Scheduler, batch: ScheduleBatch, mb_metadata: PPBatchMetadata
+    ) -> None:
+        """Right before the batch's result is processed, the same step on every
+        stage."""
+        if self.pp_group.is_first_rank:
+            self._pp_recv_linker_host_verdict(mb_metadata)
+        failed_rids = mb_metadata.linker_failed_rids
+        self._pp_apply_linker_verdict(batch, mb_metadata, failed_rids)
+        self._pp_linker_failed_rids.difference_update(failed_rids)
+
     def _pp_prep_batch_result(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1528,7 +1639,11 @@ class SchedulerPPMixin:
         routed_experts_rows = pp_outputs.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
         # Not popped: the outputs travel on to the next stage, which applies it too.
         failed_load_rids = pp_outputs.tensors.get(_PP_FAILED_LOAD_KEY, ())
-        if failed_load_rids or mb_metadata.linker_load_reqs is not None:
+        if failed_load_rids or (
+            mb_metadata.linker_load_reqs is not None
+            # A host verdict is applied by the loop, right before the result.
+            and not self._pp_linker_host_verdict
+        ):
             self._pp_apply_linker_verdict(batch, mb_metadata, failed_load_rids)
 
         if (
@@ -1980,7 +2095,9 @@ class SchedulerPPMixin:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if (
                     not target.forward_mode.is_prebuilt()
-                    and not _pp_can_skip_output_comm(target)
+                    and not _pp_can_skip_output_comm(
+                        target, self._pp_linker_host_verdict
+                    )
                 ):
                     pp_output_rows_to_lists(pp_outputs_to_send.tensors, q_event)
                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
@@ -2059,7 +2176,7 @@ class SchedulerPPMixin:
             target = mbs[next_mb_id]
             if target is None or target.forward_mode.is_prebuilt():
                 return
-            if _pp_can_skip_output_comm(target):
+            if _pp_can_skip_output_comm(target, self._pp_linker_host_verdict):
                 next_pp_outputs, batch_result, d2h_event = (
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
@@ -2151,7 +2268,9 @@ class SchedulerPPMixin:
             if target_send is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if not target_send.forward_mode.is_prebuilt():
-                    if _pp_can_skip_output_comm(target_send):
+                    if _pp_can_skip_output_comm(
+                        target_send, self._pp_linker_host_verdict
+                    ):
                         send_dict = {"__msg_type__": "output", "__skip__": True}
                     else:
                         self.device_module.current_stream().wait_event(q_event)
@@ -2230,8 +2349,8 @@ class SchedulerPPMixin:
         mb_metadata: List[Optional[PPBatchMetadata]],
         last_rank_comm_queue: deque,
     ):
-        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
+        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         earlier_failures = ()
         if pp_proxy_tensors is not None:
             earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
@@ -2279,6 +2398,8 @@ class SchedulerPPMixin:
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
                 )
+                if cur_batch.pp_linker_load and self._pp_linker_host_verdict:
+                    self._pp_start_linker_host_verdict(result, mb_metadata[mb_id])
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
                     tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
@@ -2305,6 +2426,10 @@ class SchedulerPPMixin:
             return None
         self._pp_layout_launch_seq += 1
         layout = _pp_batch_layout(cur_batch, self._pp_layout_launch_seq)
+        if self._pp_linker_host_verdict:
+            # Verdict messages match batches by order: a stage that marks another
+            # batch would wait for, or apply, a message that is not its batch's.
+            layout += (cur_batch.pp_linker_load,)
         if not self.pp_group.is_first_rank:
             _pp_validate_batch_layout(pp_proxy_tensors, layout, cur_batch)
         return layout
