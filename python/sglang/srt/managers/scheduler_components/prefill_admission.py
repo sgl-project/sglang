@@ -60,12 +60,18 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_budget import (
+    DecodeProjection,
+    DecodingRequest,
+    PrefillBudget,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -398,6 +404,27 @@ class PrefillAdder:
                 CLIP_MAX_NEW_TOKENS,
             )
             * ratio,
+        )
+
+    def _releasable_private_kv_tokens(self, req: Req) -> int:
+        # Only stock fixed pools reclaim these pages in the same units as the
+        # budget. A streaming session can retain the victim's KV row.
+        if (
+            type(self.memory_budget) is not PrefillBudget
+            or type(self.token_to_kv_pool_allocator)
+            not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator)
+            or is_cp_sharded_padded()
+            or not req.kv.holds_kv
+            or req.session is not None
+        ):
+            return 0
+        # Retraction frees the last private page even when only part of it is
+        # occupied. Exclude pages covered by the protected prefix.
+        round_to_page = self.memory_budget.ceil_paged_tokens
+        return max(
+            0,
+            round_to_page(req.owned_kv_len())
+            - round_to_page(req.kv.cache_protected_len),
         )
 
     def _admitted_decode_tokens(self, req: Req) -> int:
@@ -1605,7 +1632,7 @@ class PrefillAdder:
                 preemptible_reqs.append(running_req)
                 min_tokens_to_remove -= self._get_running_request_total_token_offset(
                     running_req
-                )
+                ) + self._releasable_private_kv_tokens(running_req)
                 if min_tokens_to_remove <= 0:
                     break
             else:

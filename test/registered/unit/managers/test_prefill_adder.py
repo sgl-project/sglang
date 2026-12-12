@@ -18,6 +18,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -621,6 +622,52 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
+
+    def test_preemption_credits_private_kv_pages(self):
+        """Retracting a victim frees its private pages and retains the cached prefix."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for new_tokens, should_preempt in ((40, True), (49, False)):
+            with self.subTest(new_tokens=new_tokens):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=64,
+                    page_size=16,
+                    dtype=torch.float32,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+                # One protected page and two private pages, with the last
+                # private page only partially occupied.
+                kv_indices = allocator.alloc(48)
+                victim = self.create_mock_req("victim", priority=0, max_new_tokens=8)
+                victim.session = None
+                victim.kv = ReqKvInfo(
+                    req_pool_idx=1,
+                    cache_protected_len=16,
+                    kv_committed_len=47,
+                    kv_allocated_len=47,
+                )
+                victim.owned_kv_len.return_value = 47
+                adder = self.create_adder(
+                    self.create_running_batch([victim]),
+                    page_size=16,
+                    token_to_kv_pool_allocator=allocator,
+                )
+                retirer = MagicMock()
+                retirer.retract.side_effect = lambda *_args, **_kwargs: (
+                    allocator.free_segment(kv_indices[16:47], start_pos=16)
+                )
+                new_req = self.create_mock_req(
+                    "new", priority=1, max_new_tokens=new_tokens
+                )
+
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, retirer), should_preempt
+                )
+                self.assertEqual(adder.preempt_list, [victim] if should_preempt else [])
+                self.assertEqual(
+                    allocator.available_size(), 48 if should_preempt else 16
+                )
 
     def test_a_request_is_preempted_at_most_once(self):
         """A request preempted earlier in the pass is not preempted again."""
