@@ -85,6 +85,32 @@ class Schedule(msgspec.Struct):
         int,
         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
     ] = 0
+    long_prefill_kv_quota_ratio: A[
+        Optional[float],
+        (
+            "Maximum fraction of the full KV token pool (in (0, 1]) that active "
+            "cold-long requests (uncached prompt tokens >= "
+            "--long-prefill-token-threshold) may reserve simultaneously across "
+            "chunked prefill, launched prefill, and decoding. Excess cold-long "
+            "requests wait in the queue while short requests and cached "
+            "multi-turn requests continue admitting, protecting radix-cache "
+            "prefixes from eviction storms. When no cold-long request is active, "
+            "at least one is always admitted. Unset (default) disables the guard."
+        ),
+    ] = None
+    long_prefill_token_threshold: A[
+        int,
+        Arg(
+            help=(
+                "Uncached prefill token threshold used with "
+                "--long-prefill-kv-quota-ratio to classify a candidate request as "
+                "cold-long after prefix matching. Requests with fewer uncached "
+                "tokens (including warm long-context turns) bypass the quota."
+                + f"\n\n{human_readable_int.__doc__}"
+            ),
+            type_parser=human_readable_int,
+        ),
+    ] = 65536
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
