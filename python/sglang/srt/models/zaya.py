@@ -24,7 +24,7 @@ import logging
 import re
 import types
 from collections.abc import Iterable, Iterator
-from typing import List, NamedTuple, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -59,7 +59,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
+from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
@@ -68,17 +68,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.lora.layers import BaseLayerWithLoRA
-from sglang.srt.mem_cache.memory_pool import (
-    HybridLinearKVPool,
-    MambaPool,
-    MHATokenToKVPool,
-)
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import (
-    get_attn_backend,
-    get_token_to_kv_pool,
-)
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
 
@@ -149,10 +141,7 @@ class _ResidualMergeRead:
             raise NotImplementedError(
                 f"Zaya read with {quant_format=} or post_residual_addition"
             )
-        hidden_states = _apply_norm_with_fp32_residual(
-            norm, residual, norm.weight.dtype
-        )
-        return hidden_states, residual
+        return norm(residual.to(norm.weight.dtype)), residual
 
     def update_and_read(
         self,
@@ -189,14 +178,6 @@ class _MergedNorm:
             residual = self.read.init_residual(hidden_states)
             return self.read.read(residual, self.norm)[0]
         return self.read.update_and_read(PLAIN_ADD, hidden_states, residual, self.norm)
-
-
-def _apply_norm_with_fp32_residual(
-    norm: nn.Module,
-    residual: torch.Tensor,
-    target_dtype: torch.dtype,
-) -> torch.Tensor:
-    return norm(residual.to(target_dtype))
 
 
 def cca_extend(
@@ -324,69 +305,6 @@ def cca_decode(
         0, mamba_indices, hidden_states.unsqueeze(-1).to(prev_hs_state.dtype)
     )
     return qk_out, prev_hs
-
-
-def _cca_decode_conv(
-    padded: torch.Tensor,
-    conv_qk: nn.Module,
-    decode_conv_weight: Optional[torch.Tensor],
-    decode_conv_groups: Optional[int],
-) -> torch.Tensor:
-    if decode_conv_weight is not None and decode_conv_groups is not None:
-        num_tokens, num_channels = padded.shape[0], padded.shape[1]
-        ch_per_group = num_channels // decode_conv_groups
-        taps_ext = decode_conv_weight.shape[-1] // ch_per_group
-        if padded.shape[-1] != taps_ext:
-            padded = F.pad(padded, (0, taps_ext - padded.shape[-1]), value=1.0)
-        grouped = padded.reshape(num_tokens, decode_conv_groups, -1)
-        qk_out = torch.empty(
-            (num_tokens, num_channels),
-            dtype=torch.result_type(grouped, decode_conv_weight),
-            device=grouped.device,
-        )
-        torch.bmm(
-            grouped.transpose(0, 1),
-            decode_conv_weight.transpose(1, 2),
-            out=qk_out.view(num_tokens, decode_conv_groups, ch_per_group).transpose(
-                0, 1
-            ),
-        )
-        return qk_out
-    return conv_qk(
-        padded[..., : conv_qk[0].kernel_size[0] + conv_qk[1].kernel_size[0] - 1]
-    ).squeeze(-1)
-
-
-class CCARope(NamedTuple):
-    positions: torch.Tensor
-    cos_sin_cache: torch.Tensor
-    rotary_dim: int
-    is_neox_style: bool
-
-    @classmethod
-    def of(cls, rotary_emb: nn.Module, positions: torch.Tensor) -> Optional[CCARope]:
-        if type(rotary_emb) is not RotaryEmbedding:
-            return None
-        if rotary_emb._force_native:
-            return None
-        cache = rotary_emb.cos_sin_cache
-        if cache is None or "sin_cos_cache" in rotary_emb._buffers:
-            return None
-        if positions is None or positions.ndim != 1:
-            return None
-        return cls(
-            positions=positions,
-            cos_sin_cache=cache,
-            rotary_dim=int(rotary_emb.rotary_dim),
-            is_neox_style=bool(rotary_emb.is_neox_style),
-        )
-
-
-class CCAKVStore(NamedTuple):
-    k_cache: torch.Tensor
-    v_cache: torch.Tensor
-    out_cache_loc: torch.Tensor
-    full_to_swa: Optional[torch.Tensor]
 
 
 # ---------------------------------------------------------------------------
@@ -526,13 +444,6 @@ class CCA(nn.Module):
         )
         self.temp = nn.Parameter(torch.zeros(self.num_k_heads))
 
-        # Folded CUDA decode and prefill buffers populated lazily by fold_decode_conv().
-        self.decode_conv_groups = self.num_k_heads + self.num_q_heads
-        self.decode_conv_taps = self.total_padding + 1
-        self.decode_conv_weight: Optional[torch.Tensor] = None
-        self.decode_conv_bias: Optional[torch.Tensor] = None
-        self.fold_conv_w_t: Optional[torch.Tensor] = None
-        self._decode_conv_folded = False
         self._packed_qkv_weight: Optional[torch.Tensor] = None
         self._packed_qk_weight: Optional[torch.Tensor] = None
 
@@ -603,54 +514,6 @@ class CCA(nn.Module):
         )
 
     @torch.no_grad()
-    def fold_decode_conv(self) -> None:
-        """Fold two-stage depthwise + grouped conv into a single 3-tap grouped map."""
-        if not self.conv_qk[0].weight.is_cuda:
-            self.decode_conv_weight = None
-            self.decode_conv_bias = None
-            self.fold_conv_w_t = None
-            self._decode_conv_folded = False
-            return
-        t0, t1 = self.cca_time0, self.cca_time1
-        groups = self.decode_conv_groups
-        cg = self.in_out_ch // groups
-        taps = self.decode_conv_taps
-
-        w0 = self.conv_qk[0].weight.float().view(groups, cg, t0)
-        b0 = self.conv_qk[0].bias.float().view(groups, cg)
-        w1 = self.conv_qk[1].weight.float().view(groups, cg, cg, t1)
-        b1 = self.conv_qk[1].bias.float().view(groups, cg)
-
-        folded = torch.zeros(
-            groups, cg, cg, taps, device=w0.device, dtype=torch.float32
-        )
-        for j in range(t1):
-            for k in range(t0):
-                folded[..., j + k] += w1[..., j] * w0[:, None, :, k]
-
-        bias = b1 + (w1.sum(dim=3) * b0[:, None, :]).sum(dim=2)
-
-        folded_ext = torch.zeros(
-            groups, cg, cg, taps + 1, device=w0.device, dtype=torch.float32
-        )
-        folded_ext[..., :taps] = folded
-        folded_ext[:, :, cg - 1, taps] = bias
-        out_dtype = self.conv_qk[0].weight.dtype
-        dcw = folded_ext.reshape(groups, cg, cg * (taps + 1)).to(out_dtype).contiguous()
-        dcb = bias.reshape(self.in_out_ch).to(out_dtype).contiguous()
-        fcw = folded.permute(0, 3, 2, 1).contiguous().to(out_dtype)
-        self.decode_conv_weight = ZayaRouter._copy_or_alloc_contiguous(
-            self.decode_conv_weight, dcw
-        )
-        self.decode_conv_bias = ZayaRouter._copy_or_alloc_contiguous(
-            self.decode_conv_bias, dcb
-        )
-        self.fold_conv_w_t = ZayaRouter._copy_or_alloc_contiguous(
-            self.fold_conv_w_t, fcw
-        )
-        self._decode_conv_folded = True
-
-    @torch.no_grad()
     def fold_qkv_projections(self) -> None:
         """Pack unquantized native bias-free Q, K, V1, V2 projections into one GEMM."""
         if self.config.checkpoint_format != "native" or self.attention_bias:
@@ -666,41 +529,27 @@ class CCA(nn.Module):
             self._packed_qkv_weight = None
             self._packed_qk_weight = None
             return
-        if self.cache_projected_v2:
-            parts = [
-                self.linear_q.weight.data,
-                self.linear_k.weight.data,
-                self.val_proj1.weight.data,
-                self.val_proj2.weight.data,
-            ]
-            target_shape = (sum(p.shape[0] for p in parts), parts[0].shape[1])
-            existing = self._packed_qkv_weight
-            if (
-                existing is not None
-                and existing.shape == target_shape
-                and existing.dtype == parts[0].dtype
-                and existing.device == parts[0].device
-                and existing.is_contiguous()
-            ):
-                torch.cat(parts, dim=0, out=existing)
-            else:
-                self._packed_qkv_weight = torch.cat(parts, dim=0).contiguous()
-            self._packed_qk_weight = None
+        # preserve the packed buffer address across reloads for CUDA graph replay
+        parts = [
+            layer.weight
+            for layer in (linears if self.cache_projected_v2 else linears[:2])
+        ]
+        existing = (
+            self._packed_qkv_weight
+            if self.cache_projected_v2
+            else self._packed_qk_weight
+        )
+        if (
+            existing is not None
+            and existing.shape == (sum(p.shape[0] for p in parts), parts[0].shape[1])
+            and existing.dtype == parts[0].dtype
+            and existing.device == parts[0].device
+        ):
+            torch.cat(parts, dim=0, out=existing)
+        elif self.cache_projected_v2:
+            self._packed_qkv_weight = torch.cat(parts, dim=0)
         else:
-            parts = [self.linear_q.weight.data, self.linear_k.weight.data]
-            target_shape = (sum(p.shape[0] for p in parts), parts[0].shape[1])
-            existing = self._packed_qk_weight
-            if (
-                existing is not None
-                and existing.shape == target_shape
-                and existing.dtype == parts[0].dtype
-                and existing.device == parts[0].device
-                and existing.is_contiguous()
-            ):
-                torch.cat(parts, dim=0, out=existing)
-            else:
-                self._packed_qk_weight = torch.cat(parts, dim=0).contiguous()
-            self._packed_qkv_weight = None
+            self._packed_qk_weight = torch.cat(parts, dim=0)
 
     def _normalize_qk(
         self,
@@ -762,9 +611,6 @@ class CCA(nn.Module):
         )
         return query_out, key_out
 
-    def _conv_qk_run(self, padded: torch.Tensor) -> torch.Tensor:
-        return self.conv_qk(padded)
-
     def _slice_v_per_rank(self, value_full: torch.Tensor) -> torch.Tensor:
         if self.tp_size == 1:
             return value_full
@@ -785,7 +631,7 @@ class CCA(nn.Module):
 
         qk_perm = qk.permute(1, 2, 0)
         qk_pad = F.pad(qk_perm, (self.total_padding, 0))
-        qk_out = self._conv_qk_run(qk_pad).permute(2, 0, 1).squeeze(1)
+        qk_out = self.conv_qk(qk_pad).permute(2, 0, 1).squeeze(1)
 
         query_conv = qk_out[:, : self.latent_q_dim].view(
             S, self.num_q_heads, self.head_dim
@@ -814,20 +660,8 @@ class CCA(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        *,
-        rope: Optional[CCARope] = None,
-        kv_store: Optional[CCAKVStore] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Project ``hidden_states`` into ``(q, k, v)`` honoring per-request CCA state.
-
-        When ``rope`` (and optionally ``kv_store``) are passed and covered by
-        ``cca_qk_mix``, fused partial NeoX RoPE and KV cache scatter execute
-        inside the mix kernel, setting ``self._last_rope_fused`` and
-        ``self._last_kv_store_fused`` for the caller.
-        """
-        self._last_rope_fused = False
-        self._last_kv_store_fused = False
-
+        """Project QKV using the per-request convolution and delayed-value state."""
         if hidden_states.shape[0] == 0:
             zero = hidden_states.new_zeros((0,))
             return (
@@ -869,42 +703,19 @@ class CCA(nn.Module):
 
         mode = forward_batch.forward_mode
         if mode.is_target_verify():
-            bs = int(meta.cache_indices.shape[0])
-            verify_len = T // max(bs, 1)
-            levels = 0
-            block_size = 0
-            write_snapshots = True
-            inter_windows = (
+            windows = (
                 meta.layer_cache.intermediate_conv_window
                 if isinstance(meta.layer_cache, MambaPool.SpeculativeState)
                 else None
             )
-            inter_conv = (
-                inter_windows[0]
-                if (write_snapshots and inter_windows is not None)
-                else None
-            )
-            inter_lag = (
-                inter_windows[1]
-                if (
-                    write_snapshots
-                    and inter_windows is not None
-                    and len(inter_windows) > 1
-                )
-                else None
-            )
-            fused_value: Optional[torch.Tensor] = None
-            qk_out, lag_prev = self._verify_conv_torch_fallback(
-                qk=qk,
-                lag_now=lag_now,
-                conv_state=conv_state,
-                lag_state=lag_state,
-                slots=meta.cache_indices,
-                verify_len=verify_len,
-                levels=levels,
-                block_size=block_size,
-                inter_conv=inter_conv,
-                inter_lag=inter_lag,
+            qk_out, lag_prev = self._verify_conv(
+                qk,
+                lag_now,
+                conv_state,
+                lag_state,
+                meta.cache_indices,
+                windows,
+                meta.verify_scratch_rows,
             )
         elif mode.is_decode_or_idle():
             qk_out, lag_prev = cca_decode(
@@ -929,19 +740,13 @@ class CCA(nn.Module):
                 self.total_padding,
             )
 
-        if mode.is_target_verify() and fused_value is not None:
-            value = fused_value.view(T, self.num_k_heads, self.head_dim)
-        else:
-            if v1 is None:
-                v1, _ = self.val_proj1(hidden_states)
-            if self.cache_projected_v2:
-                v2 = lag_prev
-            else:
-                v2, _ = self.val_proj2(lag_prev)
-            value_full = torch.cat([v1, v2], dim=-1).view(
-                T, self.num_k_heads_full, self.head_dim
-            )
-            value = self._slice_v_per_rank(value_full)
+        if v1 is None:
+            v1, _ = self.val_proj1(hidden_states)
+        v2 = lag_prev if self.cache_projected_v2 else self.val_proj2(lag_prev)[0]
+        value_full = torch.cat([v1, v2], dim=-1).view(
+            T, self.num_k_heads_full, self.head_dim
+        )
+        value = self._slice_v_per_rank(value_full)
 
         query_pre = q_raw.view(T, self.num_q_heads, self.head_dim)
         key_base = k_raw.view(T, self.num_k_heads, self.head_dim)
@@ -958,71 +763,32 @@ class CCA(nn.Module):
         query, key = self._normalize_qk(query, key, eps_dtype=query_pre.dtype)
         return query, key, value
 
-    def _verify_conv_torch_fallback(
-        self,
-        *,
-        qk: torch.Tensor,
-        lag_now: torch.Tensor,
-        conv_state: torch.Tensor,
-        lag_state: torch.Tensor,
-        slots: torch.Tensor,
-        verify_len: int,
-        levels: int,
-        block_size: int,
-        inter_conv: Optional[torch.Tensor],
-        inter_lag: Optional[torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Reference torch speculative verify + TiDAR fork conv (read-only state).
-        bs = int(slots.shape[0])
-        w_req = verify_len + levels * block_size
-        qk_out = torch.empty_like(qk)
-        lag_prev = torch.empty_like(lag_now)
-        dtype = qk.dtype
-        pad = self.total_padding
-        for b in range(bs):
-            slot = int(slots[b].item())
-            base = b * w_req
-            left = (
-                conv_state[slot].to(dtype)
-                if slot >= 0
-                else qk.new_zeros((self.in_out_ch, pad))
-            )
-            v_qk = qk[base : base + verify_len].transpose(0, 1)
-            padded = torch.cat([left, v_qk], dim=-1).unsqueeze(0)
-            qk_out[base : base + verify_len] = (
-                self.conv_qk(padded).squeeze(0).transpose(0, 1)
-            )
-            if inter_conv is not None:
-                for v in range(verify_len):
-                    inter_conv[b, v].copy_(
-                        padded[0, :, v + 1 : v + 1 + pad].to(inter_conv.dtype)
-                    )
+    def _verify_conv(
+        self, qk, lag_now, conv_state, lag_state, slots, windows, scratch_rows=None
+    ):
+        """Verify a linear draft without advancing the committed request state."""
+        batch = slots.numel()
+        length = qk.shape[0] // batch
+        # padded graph rows have no committed prefix
+        indices = slots.clamp_min(0)
+        invalid = (slots < 0)[:, None, None]
+        left = conv_state.index_select(0, indices).masked_fill_(invalid, 0)
+        first = lag_state.index_select(0, indices).masked_fill_(invalid, 0)
+        padded = torch.cat(
+            [left.to(qk.dtype), qk.view(batch, length, -1).transpose(1, 2)], dim=-1
+        )
+        qk_out = self.conv_qk(padded).transpose(1, 2).reshape_as(qk)
+        lag = lag_now.view(batch, length, -1)
+        prev = torch.cat([first.transpose(1, 2).to(lag.dtype), lag[:, :-1]], dim=1)
 
-            l_init = (
-                lag_state[slot].squeeze(-1).to(dtype)
-                if slot >= 0
-                else lag_now.new_zeros((lag_now.shape[-1],))
-            )
-            v_lag = lag_now[base : base + verify_len]
-            lag_prev[base] = l_init
-            if verify_len > 1:
-                lag_prev[base + 1 : base + verify_len] = v_lag[:-1]
-            if inter_lag is not None:
-                for v in range(verify_len):
-                    inter_lag[b, v, :, 0].copy_(v_lag[v].to(inter_lag.dtype))
-
-            for g in range(levels):
-                anchor_v = min(g, verify_len - 1)
-                fork_left = padded[0, :, anchor_v + 1 : anchor_v + 1 + pad]
-                m_start = base + verify_len + g * block_size
-                m_end = m_start + block_size
-                m_qk = qk[m_start:m_end].transpose(0, 1)
-                m_pad = torch.cat([fork_left, m_qk], dim=-1).unsqueeze(0)
-                qk_out[m_start:m_end] = self.conv_qk(m_pad).squeeze(0).transpose(0, 1)
-                lag_prev[m_start] = v_lag[anchor_v]
-                if block_size > 1:
-                    lag_prev[m_start + 1 : m_end] = lag_now[m_start : m_end - 1]
-        return qk_out, lag_prev
+        if windows is not None:
+            # each draft token owns the state immediately after that token
+            rows = slice(batch) if scratch_rows is None else scratch_rows
+            if self.total_padding:
+                states = padded[:, :, 1:].unfold(-1, self.total_padding, 1)
+                windows[0][rows, :length] = states.transpose(1, 2).to(windows[0].dtype)
+            windows[1][rows, :length, :, 0] = lag.to(windows[1].dtype)
+        return qk_out, prev.reshape_as(lag_now)
 
 
 # ---------------------------------------------------------------------------
@@ -1071,7 +837,7 @@ class ZayaAttention(nn.Module):
         self.sliding_window_size = (layer_window - 1) if self.is_sliding else -1
 
         # Online FP8 on a native BF16 checkpoint keeps CCA projections and o_proj
-        # in BF16 so packed QKV and fused KV-store stay active, matching ZayaRouter.
+        # in BF16 so the projections can still use a single packed GEMM.
         attn_quant_config = (
             None
             if (
@@ -1163,55 +929,6 @@ class ZayaAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
-    def _kv_store(self, forward_batch: ForwardBatch) -> Optional[CCAKVStore]:
-        out_cache_loc = forward_batch.out_cache_loc
-        if out_cache_loc is None:
-            return None
-        if self.attn.k_scale is not None or self.attn.v_scale is not None:
-            return None
-        if forward_batch.dcp_kv_mask is not None:
-            return None
-        if get_parallel().attn_dcp_size > 1 or get_parallel().attn_cp_size > 1:
-            return None
-
-        pool = get_token_to_kv_pool()
-        full_to_swa = None
-        pool_type = type(pool)
-        if pool_type is SWAKVPool:
-            _, is_swa_layer = pool.layers_mapping[self.layer_id]
-            if is_swa_layer != self.is_sliding:
-                return None
-            sub = pool.swa_kv_pool if is_swa_layer else pool.full_kv_pool
-            if is_swa_layer:
-                full_to_swa = pool.full_to_swa_index_mapping
-                if full_to_swa is None:
-                    return None
-                full_rows = pool.full_kv_pool.size + pool.full_kv_pool.page_size
-                if full_to_swa.numel() <= full_rows:
-                    return None
-        elif pool_type is HybridLinearKVPool:
-            if pool.use_mla:
-                return None
-            sub = pool.full_kv_pool
-        elif pool_type is MHATokenToKVPool:
-            sub = pool
-        else:
-            return None
-
-        if type(sub) is not MHATokenToKVPool:
-            return None
-        if sub.is_quantized_kv_cache or sub.store_dtype != sub.dtype:
-            return None
-        if sub.use_hnd or sub.kv_cache_layout != "nhd":
-            return None
-
-        k_cache = pool.get_key_buffer(self.layer_id)
-        v_cache = pool.get_value_buffer(self.layer_id)
-        rows = sub.size + sub.page_size
-        if k_cache.shape[0] != rows or v_cache.shape[0] != rows:
-            return None
-        return CCAKVStore(k_cache, v_cache, out_cache_loc, full_to_swa)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1221,28 +938,16 @@ class ZayaAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
 
-        rope = CCARope.of(self.rotary_emb, positions)
-        kv_store = self._kv_store(forward_batch) if rope is not None else None
-        q, k, v = self.qkv(hidden_states, forward_batch, rope=rope, kv_store=kv_store)
-        target_dtype = hidden_states.dtype
-        q = q.reshape(q.shape[0], -1)
-        k = k.reshape(k.shape[0], -1)
-        v = v.reshape(v.shape[0], -1)
-        if q.dtype != target_dtype:
-            q = q.to(target_dtype)
-        if k.dtype != target_dtype:
-            k = k.to(target_dtype)
-        if v.dtype != target_dtype:
-            v = v.to(target_dtype)
-
-        if not self.qkv._last_rope_fused:
-            q, k = self.rotary_emb(positions, q, k)
-            q = q.contiguous()
-            k = k.contiguous()
-            v = v.contiguous()
-
-        save_kv = not self.qkv._last_kv_store_fused
-        attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv)
+        q, k, v = self.qkv(hidden_states, forward_batch)
+        q, k = self.rotary_emb(
+            positions,
+            q.flatten(1).to(hidden_states.dtype),
+            k.flatten(1).to(hidden_states.dtype),
+        )
+        v = v.flatten(1).to(hidden_states.dtype)
+        attn_output = self.attn(
+            q.contiguous(), k.contiguous(), v.contiguous(), forward_batch
+        )
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1332,57 +1037,6 @@ class ZayaRouter(nn.Module):
         if self.use_mod:
             with torch.no_grad():
                 self.balancing_biases[-1] = -1.0
-        self._w1_t: Optional[torch.Tensor] = None
-        self._b1: Optional[torch.Tensor] = None
-        self._w2_t: Optional[torch.Tensor] = None
-        self._b2: Optional[torch.Tensor] = None
-        self._w3_t: Optional[torch.Tensor] = None
-
-    @staticmethod
-    def _copy_or_alloc_contiguous(
-        existing: Optional[torch.Tensor], src: torch.Tensor
-    ) -> torch.Tensor:
-        if (
-            existing is not None
-            and existing.shape == src.shape
-            and existing.dtype == src.dtype
-            and existing.device == src.device
-            and existing.is_contiguous()
-        ):
-            existing.copy_(src)
-            return existing
-        return src.contiguous()
-
-    @torch.no_grad()
-    def fold_router_weights(self) -> None:
-        fc1, fc2, out_proj = self.router_mlp[0], self.router_mlp[2], self.router_mlp[4]
-        if not (
-            self.topk == 1
-            and isinstance(fc1, ReplicatedLinear)
-            and isinstance(fc2, ReplicatedLinear)
-            and isinstance(out_proj, ReplicatedLinear)
-            and fc1.bias is not None
-            and fc2.bias is not None
-            and out_proj.bias is None
-            and fc1.weight.is_cuda
-            and fc2.weight.is_cuda
-            and out_proj.weight.is_cuda
-            and fc1.weight.dtype in (torch.bfloat16, torch.float16)
-            and fc1.weight.dtype == fc2.weight.dtype == out_proj.weight.dtype
-        ):
-            self._w1_t = None
-            self._b1 = None
-            self._w2_t = None
-            self._b2 = None
-            self._w3_t = None
-            return
-        self._w1_t = self._copy_or_alloc_contiguous(self._w1_t, fc1.weight.detach().t())
-        self._b1 = self._copy_or_alloc_contiguous(self._b1, fc1.bias.detach())
-        self._w2_t = self._copy_or_alloc_contiguous(self._w2_t, fc2.weight.detach().t())
-        self._b2 = self._copy_or_alloc_contiguous(self._b2, fc2.bias.detach())
-        self._w3_t = self._copy_or_alloc_contiguous(
-            self._w3_t, out_proj.weight.detach().t()
-        )
 
     def forward(
         self,
@@ -1685,6 +1339,11 @@ class ZayaDecoderMLPLayer(nn.Module):
         (self.ffn_boundary,) = append_stages((ffn, self.input_norm))
         self.entry_boundary = self.ffn_boundary
 
+    @property
+    def moe(self) -> ZayaBlock:
+        # expose the standard MoE interface without changing checkpoint names
+        return self.zaya_block
+
     @staticmethod
     def stage_facts(*, res_scale: Optional[ResidualScaling] = None):
         return (
@@ -1976,36 +1635,6 @@ class _ZayaLogitsProcessor(LogitsProcessor):
         return logits
 
 
-class _ZayaLogitsProcessor(LogitsProcessor):
-    """Applies unquantized output-head bias when enabled on native Zaya heads."""
-
-    def _compute_lm_head(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head: VocabParallelEmbedding,
-        embedding_bias: Optional[torch.Tensor] = None,
-        *,
-        out: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        bias = (
-            embedding_bias
-            if embedding_bias is not None
-            else (lm_head.bias if isinstance(lm_head, ParallelLMHead) else None)
-        )
-        logits = super()._compute_lm_head(hidden_states, lm_head, bias, out=out)
-        if (
-            bias is not None
-            and isinstance(lm_head, VocabParallelEmbedding)
-            and not isinstance(lm_head, BaseLayerWithLoRA)
-            and not should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
-        ):
-            if out is not None and logits is out:
-                logits.add_(bias.to(dtype=logits.dtype))
-            else:
-                logits = logits + bias.to(dtype=logits.dtype)
-        return logits
-
-
 class ZayaForCausalLM(nn.Module):
     def __init__(
         self,
@@ -2135,6 +1764,10 @@ class ZayaForCausalLM(nn.Module):
         "diffusion_markov_head.w1",
         "diffusion_markov_head.w2",
     )
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # AR-only checkpoints may package the draft heads in a separate shard.
+        return self.diffusion_output_layer is None and name in self._TIDAR_HEAD_PARAMS
 
     @staticmethod
     def _validate_expert_tensor(
@@ -2419,62 +2052,33 @@ class ZayaForCausalLM(nn.Module):
                 weight_loader(param, loaded_weight)
                 loaded_params.add("lm_head.weight")
                 continue
-            if "rotary_emb" in ckpt_name:
+            if "rotary_emb" in ckpt_name or self.is_unused_checkpoint_weight(ckpt_name):
                 continue
 
             match = self._EXPERT_RE.match(ckpt_name)
             if match is not None:
-                experts_prefix = match.group(1)
-                expert_id = int(match.group(2))
-                kind = match.group(3)
+                experts_prefix, expert_id, kind = match.groups()
+                expert_id = int(expert_id)
                 self._validate_expert_tensor(
                     ckpt_name, expert_id, kind, loaded_weight, expected_experts
                 )
                 moe_module = fused_moe_modules.get(experts_prefix)
                 if moe_module is None:
-                    logger.warning(
-                        "FusedMoE module %s missing for %s",
-                        experts_prefix,
-                        ckpt_name,
-                    )
-                    continue
-                weight_loader = moe_module.weight_loader
+                    continue  # layer belongs to another PP stage
+                suffix = "w13_weight" if kind == "linear_fc1" else "w2_weight"
+                param_name = f"{experts_prefix}.{suffix}"
+                param = params_dict[param_name]
                 if kind == "linear_fc1":
-                    param_name = f"{experts_prefix}.w13_weight"
-                    param = params_dict.get(param_name)
-                    if param is None:
-                        continue
-                    half = loaded_weight.shape[0] // 2
-                    weight_loader(
-                        param,
-                        loaded_weight[:half],
-                        ckpt_name,
-                        shard_id="w1",
-                        expert_id=expert_id,
-                    )
-                    weight_loader(
-                        param,
-                        loaded_weight[half:],
-                        ckpt_name,
-                        shard_id="w3",
-                        expert_id=expert_id,
-                    )
-                    self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
-                    loaded_params.add(param_name)
+                    gate, up = loaded_weight.chunk(2, dim=0)
+                    shards = (("w1", gate), ("w3", up))
                 else:
-                    param_name = f"{experts_prefix}.w2_weight"
-                    param = params_dict.get(param_name)
-                    if param is None:
-                        continue
-                    weight_loader(
-                        param,
-                        loaded_weight,
-                        ckpt_name,
-                        shard_id="w2",
-                        expert_id=expert_id,
+                    shards = (("w2", loaded_weight),)
+                for shard_id, shard in shards:
+                    moe_module.weight_loader(
+                        param, shard, ckpt_name, shard_id=shard_id, expert_id=expert_id
                     )
-                    self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
-                    loaded_params.add(param_name)
+                self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
+                loaded_params.add(param_name)
                 continue
 
             if ckpt_name not in params_dict:
@@ -2512,45 +2116,29 @@ class ZayaForCausalLM(nn.Module):
                     f"Incomplete TiDAR diffusion weights: missing {missing}"
                 )
         expected_experts = int(self.config.num_experts)
-        params_dict = dict(self.named_parameters())
-        expected_expert_params: list[str] = []
-        for name, module in self.named_modules():
-            if isinstance(module, ZayaBlock):
-                for suffix in ("w13_weight", "w2_weight"):
-                    param_name = f"{name}.experts.{suffix}"
-                    if param_name in params_dict:
-                        expected_expert_params.append(param_name)
-        seen_names = set(expected_expert_params)
-        for param_name in expected_expert_params:
-            seen_experts = self._loaded_expert_ids.get(param_name, ())
-            if len(seen_experts) != expected_experts:
+        # Include entirely absent projections, not just partially loaded ones.
+        names = set(self._loaded_expert_ids)
+        names.update(
+            name
+            for name, _ in self.named_parameters()
+            if name.endswith(
+                (".zaya_block.experts.w13_weight", ".zaya_block.experts.w2_weight")
+            )
+        )
+        for name in sorted(names):
+            count = len(self._loaded_expert_ids.get(name, ()))
+            if count != expected_experts:
                 raise ValueError(
-                    f"Incomplete expert weights for {param_name!r}: "
-                    f"loaded {len(seen_experts)} of {expected_experts} experts"
-                )
-        for param_name, seen_experts in self._loaded_expert_ids.items():
-            if param_name not in seen_names and len(seen_experts) != expected_experts:
-                raise ValueError(
-                    f"Incomplete expert weights for {param_name!r}: "
-                    f"loaded {len(seen_experts)} of {expected_experts} experts"
+                    f"Incomplete expert weights for {name!r}: "
+                    f"loaded {count} of {expected_experts} experts"
                 )
 
     def post_load_weights(self) -> None:
-        """Refresh folded Zaya decode, conv, QKV, and router buffers after weight load."""
-        self.fold_decode_constants()
-
-    def _refresh_after_direct_weight_update(self) -> None:
-        # Keep folded CCA, QKV, router, and TiDAR buffers live after direct updates.
-        self.post_load_weights()
-
-    def fold_decode_constants(self) -> None:
-        """Precompute load-time constants (folded conv, packed QKV, MOD)."""
         for module in self.modules():
             if isinstance(module, CCA):
-                module.fold_decode_conv()
                 module.fold_qkv_projections()
-            elif isinstance(module, ZayaRouter):
-                module.fold_router_weights()
+
+    _refresh_after_direct_weight_update = post_load_weights
 
 
 EntryClass = ZayaForCausalLM

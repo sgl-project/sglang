@@ -12,25 +12,27 @@ import sglang.srt.models.zaya as zaya_mod
 from sglang.srt.arg_groups.overrides import _zaya_overrides
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.zaya import ZayaConfig
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.model_loader.loader import ShardedStateLoader
 from sglang.srt.models.zaya import (
     ZayaForCausalLM,
     _native_weights_to_legacy,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.layer_ut_utils import init_single_process_dist
+from sglang.test.layer_ut_utils import setup_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestZayaNativeConfigAndWeights(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        setup_single_process_dist(cls)
+
     def test_native_8b_and_76b_config_swa_and_remapper(self):
         cfg8 = ZayaConfig(
             hidden_size=2048,
@@ -122,12 +124,11 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
         )
         self.assertIn("lm_head.bias", mapped)
 
-    def test_lm_head_bias_override_padded_rollback_and_dummy_install(self):
+    def test_lm_head_bias_and_parallelism(self):
         class _NoopModule(torch.nn.Module):
             def __init__(self, *args, **kwargs):
                 super().__init__()
 
-        init_single_process_dist()
         ctx_ov = get_context().override_server_args(tp_size=1)
         ctx_ov.install()
         try:
@@ -151,6 +152,12 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
                     tie_word_embeddings=False,
                 )
                 model = ZayaForCausalLM(cfg)
+            self.assertTrue(
+                model.is_unused_checkpoint_weight("diffusion_markov_head.w1")
+            )
+            self.assertFalse(
+                model.is_unused_checkpoint_weight("model.embed_tokens.weight")
+            )
             self.assertIsNotNone(model.lm_head.bias)
             model.lm_head.weight.data.zero_()
             model.lm_head.bias.data.fill_(2.5)
@@ -164,13 +171,22 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
             )
             self.assertIs(out_res, out_buf)
             self.assertTrue(torch.allclose(out_buf, torch.full_like(out_buf, 2.5)))
-            ov = _zaya_overrides(ServerArgs(model_path="dummy", pp_size=1), cfg)
-            self.assertEqual(ov, {})
+            args = ServerArgs(model_path="dummy", pp_size=1)
+            with override_platform(is_sm100=False):
+                self.assertEqual(_zaya_overrides(args, cfg), {})
+            with override_platform(is_sm100=True):
+                self.assertEqual(
+                    _zaya_overrides(args, cfg), {"attention_backend": "triton"}
+                )
+                args.attention_backend = "fa4"
+                with self.assertRaisesRegex(ValueError, "page size 1"):
+                    _zaya_overrides(args, cfg)
             with self.assertRaises(ValueError):
                 _zaya_overrides(ServerArgs(model_path="dummy", pp_size=2), cfg)
         finally:
             ctx_ov.restore()
 
+    def test_disk_install_and_filtered_rollback(self):
         class _TwoParamModel(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -187,8 +203,7 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             orig_dir = os.path.join(tmp_dir, "orig_st")
             bad_dir = os.path.join(tmp_dir, "bad_pt")
-            padded_dir = os.path.join(tmp_dir, "padded_sharded")
-            for d in (orig_dir, bad_dir, padded_dir):
+            for d in (orig_dir, bad_dir):
                 os.makedirs(d)
             save_file(
                 {"a": torch.tensor([2.0]), "b": torch.tensor([3.0, 3.0])},
@@ -199,57 +214,11 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
                 os.path.join(bad_dir, "weights.pt"),
             )
 
-            # Padded ModelOpt FP8 Triton MoE reload restores both halves cleanly and skips vision keys.
-            src_w13 = torch.arange(2 * 464 * 8, dtype=torch.float32).reshape(2, 464, 8)
-            save_file(
-                {"experts.w13_weight": src_w13, "vision_tower.proj": torch.ones(4)},
-                os.path.join(padded_dir, "model-rank-0-part-0.safetensors"),
-            )
+            runner = SimpleNamespace(load_config=LoadConfig(load_format="dummy"))
 
-            class _FakeTritonBackend:
-                def is_triton(self):
-                    return True
+            def update_model_fields(model, *, load_config, **kwargs):
+                runner.load_config = load_config
 
-            class _FakeModelOptMethod(ModelOptFp8MoEMethod):
-                def __init__(self):
-                    pass
-
-                def get_moe_runner_backend(self, module):
-                    return _FakeTritonBackend()
-
-            class _PaddedExperts(torch.nn.Module):
-                def __init__(self):
-                    super().__init__()
-                    self.w13_weight = torch.nn.Parameter(
-                        torch.full((2, 480, 8), -9.0, dtype=torch.float32)
-                    )
-                    self.quant_method = _FakeModelOptMethod()
-                    self.moe_runner_config = SimpleNamespace(is_gated=True)
-
-            class _PaddedModel(torch.nn.Module):
-                def __init__(self):
-                    super().__init__()
-                    self.experts = _PaddedExperts()
-
-            padded_model = _PaddedModel()
-            ShardedStateLoader(LoadConfig(load_format="sharded_state")).reload_weights(
-                padded_model,
-                SimpleNamespace(
-                    model_path=padded_dir,
-                    revision=None,
-                    dtype=torch.float32,
-                    hf_config=SimpleNamespace(),
-                    quantization=None,
-                    is_lm_only=True,
-                ),
-            )
-            dst = padded_model.experts.w13_weight.data
-            self.assertTrue(torch.equal(dst[:, :232, :], src_w13[:, :232, :]))
-            self.assertTrue(torch.equal(dst[:, 240:472, :], src_w13[:, 232:, :]))
-            self.assertTrue(torch.all(dst[:, 232:240, :] == 0))
-            self.assertTrue(torch.all(dst[:, 472:, :] == 0))
-
-            # First disk install onto a dummy-loaded runner succeeds, and a failed update marks the model invalid.
             dummy_model = _TwoParamModel()
             dummy_model.a.data.fill_(1.0)
             dummy_model.b.data.fill_(1.0)
@@ -268,22 +237,36 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
                 model_config=dummy_cfg,
                 device="cpu",
                 gpu_id=0,
-                get_model_runner=lambda: SimpleNamespace(
-                    load_config=LoadConfig(load_format="dummy")
-                ),
-                update_model_fields=lambda *a, **kw: None,
+                get_model_runner=lambda: runner,
+                update_model_fields=update_model_fields,
             )
-            ok_install, _ = WeightUpdater.update_weights_from_disk(
-                dummy_runner, orig_dir, "safetensors"
-            )
-            self.assertTrue(ok_install)
+            update = WeightUpdater.update_weights_from_disk
+            ok, message = update(dummy_runner, bad_dir, "pt")
+            self.assertFalse(ok)
+            self.assertIn("no disk rollback image", message)
+            self.assertTrue(dummy_model._weights_invalid_error)
+
+            ok, message = update(dummy_runner, orig_dir, "safetensors")
+            self.assertTrue(ok, message)
+            self.assertIsNone(dummy_model._weights_invalid_error)
             self.assertEqual(dummy_model.a.tolist(), [2.0])
             self.assertEqual(dummy_model.b.tolist(), [3.0, 3.0])
-            ok_fail, _ = WeightUpdater.update_weights_from_disk(
-                dummy_runner, bad_dir, "pt"
-            )
-            self.assertFalse(ok_fail)
-            self.assertIsNotNone(dummy_model._weights_invalid_error)
+            # The bad .pt file overwrites a before failing on b. The old
+            # safetensors loader must be used to undo the partial write.
+            for previous_error in (None, "earlier failure"):
+                dummy_model._weights_invalid_error = previous_error
+                ok, message = update(
+                    dummy_runner,
+                    bad_dir,
+                    "pt",
+                    weight_name_filter=lambda name: name in {"a", "b"},
+                )
+                self.assertFalse(ok)
+                self.assertIn("Rolled back", message)
+                self.assertEqual(dummy_cfg.model_path, orig_dir)
+                self.assertEqual(dummy_model.a.tolist(), [2.0])
+                self.assertEqual(dummy_model.b.tolist(), [3.0, 3.0])
+                self.assertEqual(dummy_model._weights_invalid_error, previous_error)
 
 
 if __name__ == "__main__":

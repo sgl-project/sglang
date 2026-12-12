@@ -337,11 +337,6 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True|['\"]hybrid['\"])"
             )
             or ctx.has_pattern(

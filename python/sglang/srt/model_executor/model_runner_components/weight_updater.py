@@ -4,7 +4,7 @@ import contextlib
 import functools
 import gc
 import logging
-from dataclasses import dataclass, field, is_dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,8 +12,10 @@ from typing import (
     ContextManager,
     List,
     Optional,
+    Protocol,
     Tuple,
     Union,
+    runtime_checkable,
 )
 
 import torch
@@ -21,6 +23,7 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
+    ShardedStateLoader,
     _modules_with_quant_method,
     device_loading_context,
     get_model_loader,
@@ -32,7 +35,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -226,33 +229,6 @@ class WeightUpdater:
         )
 
         original_model_path = self.model_config.model_path
-        runner = self.get_model_runner()
-        original_load_config = (
-            runner.load_config
-            if runner is not None and runner.load_config is not None
-            else LoadConfig(
-                load_format=get_model().load_format or "auto",
-                load_group=get_pp_stage_load_group(),
-            )
-        )
-        rollback_load_config = (
-            replace(original_load_config, load_group=get_pp_stage_load_group())
-            if is_dataclass(original_load_config)
-            else original_load_config
-        )
-        from sglang.srt.model_loader.loader import ShardedStateLoader
-
-        rollback_loader_candidate = get_model_loader(
-            rollback_load_config, self.model_config
-        )
-        rollback_loader = (
-            rollback_loader_candidate
-            if isinstance(
-                rollback_loader_candidate, (DefaultModelLoader, ShardedStateLoader)
-            )
-            else None
-        )
-
         target_device = torch.device(self.device)
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
@@ -270,16 +246,13 @@ class WeightUpdater:
             message = f"Failed to get model loader: {loader}."
             return False, message
 
-        def get_weight_iter(config, active_loader):
-            iter = active_loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(config, self.get_model())
+        def get_weight_iter(active_loader):
+            weights = active_loader._get_weights_iterator(
+                DefaultModelLoader.Source.init_new(self.model_config, self.get_model())
             )
-            if weight_name_filter is not None:
-                iter = (
-                    (name, weight) for name, weight in iter if weight_name_filter(name)
-                )
-
-            return iter
+            if weight_name_filter is None:
+                return weights
+            return ((name, w) for name, w in weights if weight_name_filter(name))
 
         def model_load_weights(model, iter, active_loader):
             # A half held by an earlier load (a failed one, say) must not pair
@@ -303,7 +276,7 @@ class WeightUpdater:
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(self.model_config, loader)
+                iter = get_weight_iter(loader)
             except Exception as e:
                 self.model_config.model_path = original_model_path
                 message = f"Failed to get weights iterator: {e}."
@@ -314,26 +287,41 @@ class WeightUpdater:
                 del iter
                 gc.collect()
                 self.model_config.model_path = original_model_path
-                current_model = self.get_model()
-                if rollback_loader is None:
-                    current_model._weights_invalid_error = str(e)
-                    message = (
-                        f"Failed to update weights: {e}.\n"
-                        "Original loader has no disk rollback image."
+                model = self.get_model()
+                previous_error = model.__dict__.get("_weights_invalid_error")
+                model._weights_invalid_error = str(e)
+                message = f"Failed to update weights: {e}."
+
+                # only reconstruct the original loader on failure; it can use a
+                # different format from the attempted update
+                try:
+                    original = self.get_model_runner().load_config
+                    rollback_loader = get_model_loader(
+                        replace(original, load_group=load_config.load_group),
+                        self.model_config,
                     )
+                    if isinstance(rollback_loader, ShardedStateLoader):
+                        _discard_pending_weight_halves(model)
+                        rollback_loader.reload_weights(model, self.model_config)
+                        model._weights_invalid_error = None
+                    elif isinstance(rollback_loader, DefaultModelLoader):
+                        model_load_weights(
+                            model, get_weight_iter(rollback_loader), rollback_loader
+                        )
+                        if weight_name_filter is not None:
+                            # a partial restore cannot repair an earlier invalid load
+                            model._weights_invalid_error = previous_error
+                    else:
+                        return (
+                            False,
+                            f"{message} Original loader has no disk rollback image.",
+                        )
+                except Exception as rollback_error:
+                    message = f"{message} Rollback failed: {rollback_error}."
+                    model._weights_invalid_error = message
+                    logger.exception(message)
                     return False, message
-                message = (
-                    f"Failed to update weights: {e}.\nRolling back to original weights."
-                )
-                current_model._weights_invalid_error = str(e)
-                if isinstance(rollback_loader, ShardedStateLoader):
-                    _discard_pending_weight_halves(current_model)
-                    rollback_loader.reload_weights(current_model, self.model_config)
-                    current_model._weights_invalid_error = None
-                else:
-                    iter = get_weight_iter(self.model_config, rollback_loader)
-                    model_load_weights(current_model, iter, rollback_loader)
-                return False, message
+                return False, f"{message} Rolled back to original weights."
 
         self.update_model_fields(
             model,
@@ -676,6 +664,11 @@ def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
     )
 
 
+@runtime_checkable
+class _DirectWeightUpdateRefreshable(Protocol):
+    def _refresh_after_direct_weight_update(self) -> None: ...
+
+
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
     params_dict = dict(model.named_parameters())
     resolved: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
@@ -693,15 +686,8 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
             default_weight_loader(param, tensor)
             mutated = True
     finally:
-        if mutated:
-            from typing import Protocol, runtime_checkable
-
-            @runtime_checkable
-            class _DirectWeightUpdateRefreshable(Protocol):
-                def _refresh_after_direct_weight_update(self) -> None: ...
-
-            if isinstance(model, _DirectWeightUpdateRefreshable):
-                model._refresh_after_direct_weight_update()
+        if mutated and isinstance(model, _DirectWeightUpdateRefreshable):
+            model._refresh_after_direct_weight_update()
 
 
 def _engine_rank():

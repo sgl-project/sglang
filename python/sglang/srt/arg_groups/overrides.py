@@ -339,7 +339,6 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
 @_register_for("ZayaForCausalLM")
 def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
     from sglang.srt.configs.zaya import ZayaConfig
-    from sglang.srt.runtime_context import attn_dp_enabled_of
 
     cfg = resolving_view(server_args)
     if attn_dp_enabled_of(cfg):
@@ -353,6 +352,20 @@ def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
             "ZayaForCausalLM with EDA routing (zaya_use_eda=True) does not "
             "support pipeline parallelism (--pp-size > 1)."
         )
+    # Zaya's no-buffer convolution state requires unit pages. The SM100
+    # defaults (TRTLLM MHA and FA4) both force larger pages.
+    if get_platform().is_sm100 and not cfg.disable_radix_cache:
+        if "fa4" in (
+            cfg.attention_backend,
+            cfg.prefill_attention_backend,
+            cfg.decode_attention_backend,
+        ):
+            raise ValueError(
+                "Zaya requires page size 1 with radix caching on SM100. "
+                "Use --attention-backend triton instead of fa4."
+            )
+        if cfg.attention_backend is None:
+            return {"attention_backend": "triton"}
     return {}
 
 

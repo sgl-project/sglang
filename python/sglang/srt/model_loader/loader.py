@@ -34,8 +34,10 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Protocol,
     Tuple,
     cast,
+    runtime_checkable,
 )
 
 import huggingface_hub
@@ -475,6 +477,12 @@ def _validate_default_loader_extra_config(
             f"{load_format}: "
             f"{unexpected_keys}"
         )
+
+
+@runtime_checkable
+class _FullWeightLoadValidatedModel(Protocol):
+    def begin_full_weight_load(self) -> None: ...
+    def validate_loaded_weights(self) -> None: ...
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -1194,24 +1202,15 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
-        from typing import Protocol, runtime_checkable
-
-        @runtime_checkable
-        class _FullWeightLoadValidatedModel(Protocol):
-            def begin_full_weight_load(self) -> None: ...
-            def validate_loaded_weights(self) -> None: ...
-
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        validated_model = (
-            model
-            if validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
-            else None
+        validate = validate_complete and isinstance(
+            model, _FullWeightLoadValidatedModel
         )
-        if validated_model is not None:
-            validated_model.begin_full_weight_load()
+        if validate:
+            model.begin_full_weight_load()
         model.load_weights(weights)
-        if validated_model is not None:
-            validated_model.validate_loaded_weights()
+        if validate:
+            model.validate_loaded_weights()
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -1780,7 +1779,6 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
 
         local_model_path = self._prepare_weights(
@@ -1832,37 +1830,12 @@ class ShardedStateLoader(BaseModelLoader):
 
         return model.eval()
 
-    def _infer_padded_weight_specs(
-        self, model: nn.Module
-    ) -> Dict[str, tuple[Optional[torch.Size], int, int]]:
-        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
-
-        recorded = model.__dict__.get("_sharded_padded_weights")
-        if recorded is not None:
-            return recorded
-        specs: Dict[str, tuple[Optional[torch.Size], int, int]] = {}
-        for module_name, module in model.named_modules():
-            quant_method = module.__dict__.get("quant_method")
-            if not (
-                isinstance(quant_method, ModelOptFp8MoEMethod)
-                and quant_method.get_moe_runner_backend(module).is_triton()
-            ):
-                continue
-            num_parts = 2 if module.moe_runner_config.is_gated else 1
-            for name, split_dim, parts in (
-                ("w13_weight", 1, num_parts),
-                ("w2_weight", 2, 1),
-            ):
-                key = f"{module_name}.{name}" if module_name else name
-                specs[key] = (None, split_dim, parts)
-        return specs
-
     def _load_sharded_state_files(
         self,
         model: nn.Module,
         model_config: ModelConfig,
         local_model_path: str,
-        padded_weights: Dict[str, tuple[Optional[torch.Size], int, int]],
+        padded_weights: Dict[str, tuple[torch.Size, int, int]],
     ) -> None:
         from safetensors.torch import safe_open
 
@@ -1888,24 +1861,6 @@ class ShardedStateLoader(BaseModelLoader):
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
                         original_shape, split_dim, num_parts = padded_weights[key]
-                        dst_shape = state_dict[key].shape
-                        if original_shape is None:
-                            if (
-                                len(tensor.shape) == len(dst_shape)
-                                and all(
-                                    tensor.shape[d] == dst_shape[d]
-                                    for d in range(len(dst_shape))
-                                    if d != split_dim
-                                )
-                                and tensor.shape[split_dim] <= dst_shape[split_dim]
-                                and tensor.shape[split_dim] % num_parts == 0
-                            ):
-                                original_shape = tensor.shape
-                            else:
-                                raise ValueError(
-                                    f"Unexpected processed shard shape {tuple(tensor.shape)} "
-                                    f"for padded parameter '{key}' of shape {tuple(dst_shape)}"
-                                )
                         self._copy_padded_shard(
                             destination=state_dict[key],
                             source=tensor,
@@ -1943,9 +1898,10 @@ class ShardedStateLoader(BaseModelLoader):
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
-        padded_weights = self._infer_padded_weight_specs(model)
+        # Only a model loaded from sharded state has a known, safe rollback
+        # layout. Never infer the unpadded dimensions from a replacement file.
         self._load_sharded_state_files(
-            model, model_config, local_model_path, padded_weights
+            model, model_config, local_model_path, model._sharded_padded_weights
         )
 
     @staticmethod

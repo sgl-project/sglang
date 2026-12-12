@@ -60,6 +60,42 @@ class TestZyphraXmlDetector(CustomTestCase):
             _, bad_calls = parser.parse_non_stream(bad_xml)
             self.assertEqual(bad_calls, [])
 
+    def test_incomplete_or_ambiguous_calls_are_not_executed(self):
+        start = "<zyphra_tool_call><function=get_weather>"
+        city = "<parameter=city>LA</parameter>"
+        end = "</function></zyphra_tool_call>"
+        for text in (
+            start + city + "</function>",
+            start + city + "</zyphra_tool_call>",
+            start + "<parameter=city>LA" + end,
+            start + city + city + end,
+        ):
+            with self.subTest(text=text):
+                parser = FunctionCallParser(
+                    tools=self._tools(strict=True), tool_call_parser="zyphra_xml"
+                )
+                self.assertEqual(parser.parse_non_stream(text), (text, []))
+                chunks = [parser.parse_stream_chunk(ch) for ch in text]
+                chunks.append(parser.parse_stream_end())
+                self.assertEqual("".join(t for t, _ in chunks), text)
+                self.assertFalse(any(calls for _, calls in chunks))
+
+    def test_local_schema_refs_and_exact_multiple(self):
+        tools = self._tools(strict=True)
+        schema = tools[0].function.parameters
+        schema["$defs"] = {
+            "rating": {"type": "number", "$anchor": "rating", "multipleOf": 0.1}
+        }
+        for ref in ("#/$defs/rating", "#rating"):
+            schema["properties"]["score"] = {"$ref": ref}
+            parser = FunctionCallParser(tools=tools, tool_call_parser="zyphra_xml")
+            for score, valid in (("0.3", True), ("0.30000000000000001", False)):
+                _, calls = parser.parse_non_stream(
+                    "<zyphra_tool_call><function=get_weather><parameter=city>LA</parameter>"
+                    f"<parameter=score>{score}</parameter></function></zyphra_tool_call>"
+                )
+                self.assertEqual(bool(calls), valid, (ref, score))
+
     def test_streaming_chunk_boundaries_and_unknown_tool_gate(self):
         tools = self._tools(strict=False)
         parser = FunctionCallParser(tools=tools, tool_call_parser="zyphra_xml")
