@@ -115,7 +115,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -222,7 +222,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

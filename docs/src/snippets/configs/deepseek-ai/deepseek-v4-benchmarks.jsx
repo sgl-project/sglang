@@ -373,7 +373,7 @@ export const benchmarks = [
   // 4xGB300, random 8192/1024 with --random-range-ratio 1.0 (a true fixed
   // length; the 0.0 default samples uniformly and averages ~5100 in), 64 warmup
   // requests, cache flushed per point. Each strategy carries its lowest and
-  // highest measured concurrency. TTFT/TPOT are bench_serving means, hence the
+  // highest measured concurrency. TTFT/TPOT are server_traffic means, hence the
   // per-entry latencyPercentile override. Accuracy is GSM8K via sgl-eval, 1319
   // examples at temperature 0.
   //

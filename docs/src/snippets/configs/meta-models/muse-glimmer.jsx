@@ -4,7 +4,7 @@ export const config = {
   supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "mac", "xeon"],
 
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     // RTX 5090 and RTX PRO 6000 are Blackwell-generation but not in the shared
     // HARDWARE_CATALOG (consumer/workstation cards, not the datacenter SKUs
     // that catalog covers), so they need a local vendor override here.
@@ -87,7 +87,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

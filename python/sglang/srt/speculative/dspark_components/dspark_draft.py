@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bisect
 import functools
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -509,6 +509,10 @@ class DraftBlockProposer:
     def noise(self) -> DraftNoise:
         return self._noise
 
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
+
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
 
@@ -527,6 +531,7 @@ class DraftBlockProposer:
         target_model,
         sampling_info,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -547,6 +552,7 @@ class DraftBlockProposer:
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
             anchor_prepared=anchor_prepared,
+            before_forward=before_forward,
         )
         draft_block_ids = fwd.draft_block_ids
 
@@ -677,6 +683,7 @@ class DraftBlockProposer:
         sampling_info,
         draft_sampler=None,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
@@ -726,6 +733,14 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
+            draft_forward_batch.compute_spec_mrope_positions(
+                self.draft_model_runner, batch, seq_positions=draft_positions
+            )
         verify_window.iteration_ids.bind(
             draft_forward_batch,
             self.draft_model_runner.runner_ids,
@@ -738,9 +753,11 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        deferred_draft_kv = self.deferred_draft_kv
-        if deferred_draft_kv is not None:
-            deferred_draft_kv.before_draft_forward(
+        # A megakernel runtime's round passes its own; the stock round's is the store's.
+        if before_forward is None and self.deferred_draft_kv is not None:
+            before_forward = self.deferred_draft_kv.before_draft_forward
+        if before_forward is not None:
+            before_forward(
                 graph_bs=(
                     graph_runner.capture_bs[
                         bisect.bisect_left(graph_runner.capture_bs, bs)
@@ -753,7 +770,7 @@ class DraftBlockProposer:
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
         # before_draft_forward took runs_graph as whether the graph writes the staging.
-        assert deferred_draft_kv is None or draft_out.can_run_graph == runs_graph
+        assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:
@@ -789,6 +806,9 @@ class DraftBlockProposer:
         forward_batch.is_extend_in_batch = batch.is_extend_in_batch
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()

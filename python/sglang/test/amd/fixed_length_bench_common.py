@@ -11,7 +11,7 @@ one after another on one node. For each cell:
 2. gate on GSM8K (sgl-eval, GSM8K_EXAMPLES examples, thinking off, greedy):
    below the model's threshold the cell measures nothing, so a broken build
    never reports numbers;
-3. run ``sglang.benchmark.serving`` on the random dataset for each point,
+3. run ``sglang.benchmark.server_traffic`` on the random dataset for each point,
    ``prompts_per_conc * conc`` prompts after ``warmups_per_conc * conc`` warmup
    requests, at ``--max-concurrency conc``.
 
@@ -356,7 +356,7 @@ def _server_healthy(base_url: str, server: subprocess.Popen) -> bool:
     return False
 
 
-# What a record keeps of a bench_serving result (it also carries server_info).
+# What a record keeps of a server_traffic result (it also carries server_info).
 _RESULT_KEYS = (
     "duration",
     "completed",
@@ -394,7 +394,7 @@ def _run_point(
     with tempfile.TemporaryDirectory(prefix="fixed-length-bench-") as tmp:
         output_file = Path(tmp) / "result.jsonl"
         command = [
-            *(sys.executable, "-m", "sglang.benchmark.serving"),
+            *(sys.executable, "-m", "sglang.benchmark.server_traffic"),
             *("--backend", "sglang-oai", "--base-url", base_url),
             *("--model", model, "--tokenizer", tokenizer),
             *("--dataset-name", "random"),

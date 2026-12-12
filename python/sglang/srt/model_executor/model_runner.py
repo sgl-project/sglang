@@ -470,6 +470,8 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -1869,6 +1871,9 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
@@ -2097,6 +2102,9 @@ class ModelRunner:
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -2280,6 +2288,9 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -2696,6 +2707,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,
