@@ -355,6 +355,115 @@ Settings that matter on this deployment:
 - **Locked memory.** The ionic RDMA driver charges each KV registration against the soft `RLIMIT_MEMLOCK` before it falls back to peer memory. Without `--ulimit memlock=-1` (or, under Slurm containers without `CAP_IPC_LOCK`, raising the soft limit to the hard limit in the shell that starts the worker), Mooncake's 1 GiB registrations fail with `ENOMEM` and the decode exits before it is ready.
 - **GPU driver.** The run used amdgpu-dkms 6.16.13. On DKMS 6.18.4 and later (checked on 6.19.14), KFD charges NIC-pinned VRAM twice, so device allocations fail after the KV cache is registered; the fix is upstream in [torvalds/linux@9131cc85d0de](https://github.com/torvalds/linux/commit/9131cc85d0dedd8ba4cae60dbe5985d081551f30).
 
+### MI355X prefill/decode disaggregation with the SGLang router
+
+MXFP4 checkpoint with EAGLE MTP on MI355X as prefill/decode disaggregation behind SGLang's own router, benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) as `glm5.2-fp4-mi355x-sglang-agentic-disagg-sglrouter` ([InferenceX #5403](https://github.com/SemiAnalysisAI/InferenceX/pull/5403), [validation run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47764613630)). The workers are started with `python3 -m sglang.launch_server` and the router is given their addresses on its command line; no service discovery is involved.
+
+| Shape | Prefill | Decode | GPUs | Concurrency | Decode `--load-balance-method` |
+|---|---|---|---|---|---|
+| 1P1D | 1 × TP1·PP4 | TP8, DP attention 8 | 12 | 32–88 | `total_requests` |
+| 1P + 4-GPU decode | 1 × TP1·PP4 | TP4, DP attention 4 | 8 | 64–80 | `total_tokens` |
+
+Image: `lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261117` (`sha256:e016f33423250be30bde9e0888d159b67b01e00944de1edc11f36dd1f3dd0269`), unpatched. Run every worker with the RDMA NICs passed in (`--device /dev/infiniband`, `--network host`, `--ipc host`, `--cap-add IPC_LOCK`, `--ulimit memlock=-1`) on top of the ROCm device flags from the Install panel.
+
+Start the prefill worker, the decode worker, then the router. `$PREFILL_IP` and `$DECODE_IP` are the workers' routable addresses, `$NIC` a worker's network interface, and `$RDMA_DEVICES` the host's eight RDMA devices as a comma-separated list (for example `ionic_0,ionic_1,...,ionic_7` or `rdma0,rdma1,...,rdma7`, depending on the host's naming).
+
+```bash Environment for both roles
+export GLOO_SOCKET_IFNAME=$NIC NCCL_SOCKET_IFNAME=$NIC NCCL_IB_DISABLE=1 NCCL_IGNORE_CPU_AFFINITY=1
+export HSA_NO_SCRATCH_RECLAIM=1 HIP_FORCE_DEV_KERNARG=1 SAFETENSORS_FAST_GPU=1 PYTHONHASHSEED=0
+export AITER_USE_FLYDSL_MOE_SORTING=1 SGLANG_DP_USE_GATHERV=1
+export SGLANG_OPT_USE_TOPK_V2=true SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK=0
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1800 SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1800
+export SGLANG_TIMEOUT_KEEP_ALIVE=900
+# Mooncake over the ionic NICs: VRAM registered through peer memory in 1 GiB regions.
+export MC_DISABLE_HIP=1 MOONCAKE_DISABLE_HIP_DMABUF=1 MC_MAX_MR_SIZE=1073741824
+export MC_GID_INDEX=1 MC_ENABLE_DEST_DEVICE_AFFINITY=1 RDMAV_FORK_SAFE=1
+```
+
+```bash Prefill (TP1·PP4, layers 20/20/20/18)
+ROCR_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_PP_LAYER_PARTITION=20,20,20,18 \
+SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB=512 \
+python3 -m sglang.launch_server \
+  --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode prefill --disaggregation-bootstrap-port 8998 \
+  --disaggregation-transfer-backend mooncake --disaggregation-ib-device $RDMA_DEVICES \
+  --tp-size 1 --pp-size 4 --ep-size 1 --disable-overlap-schedule \
+  --chunked-prefill-size 8192 --max-prefill-tokens 8192 --mem-fraction-static 0.88 \
+  --schedule-policy shortest-prefill-first --max-running-requests 256 \
+  --enable-hierarchical-cache --hicache-size 250 --hicache-ratio 1.5 \
+  --hicache-write-policy write_back --hicache-io-backend kernel --hicache-mem-layout page_first \
+  --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend triton --dsa-decode-backend triton \
+  --json-model-override-args '{"index_share_for_mtp_iteration":false}' \
+  --disable-custom-all-reduce --enable-aiter-allreduce-fusion --enable-fused-qk-norm-rope \
+  --speculative-algorithm EAGLE --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --enable-metrics --enable-cache-report --watchdog-timeout 3600 --skip-server-warmup
+```
+
+```bash Decode, TP8 + DP attention (1P1D)
+python3 -m sglang.launch_server \
+  --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake --disaggregation-ib-device $RDMA_DEVICES \
+  --tp-size 8 --dp-size 8 --enable-dp-attention --ep-size 1 \
+  --load-balance-method total_requests \
+  --chunked-prefill-size 32768 --mem-fraction-static 0.92 \
+  --max-running-requests 256 --cuda-graph-max-bs-decode 256 --tokenizer-worker-num 4 \
+  --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend triton --dsa-decode-backend triton \
+  --json-model-override-args '{"index_share_for_mtp_iteration":false}' \
+  --disable-custom-all-reduce --enable-aiter-allreduce-fusion --enable-fused-qk-norm-rope \
+  --speculative-algorithm EAGLE --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --enable-metrics --enable-cache-report --watchdog-timeout 3600 --skip-server-warmup
+```
+
+```bash Decode, TP4 + DP attention (1P + 4-GPU decode)
+ROCR_VISIBLE_DEVICES=0,1,2,3 \
+python3 -m sglang.launch_server \
+  --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake --disaggregation-ib-device $RDMA_DEVICES \
+  --tp-size 4 --dp-size 4 --enable-dp-attention --ep-size 1 \
+  --load-balance-method total_tokens \
+  --chunked-prefill-size 32768 --mem-fraction-static 0.92 \
+  --max-running-requests 256 --cuda-graph-max-bs-decode 256 --tokenizer-worker-num 4 \
+  --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend triton --dsa-decode-backend triton \
+  --json-model-override-args '{"index_share_for_mtp_iteration":false}' \
+  --disable-custom-all-reduce --enable-aiter-allreduce-fusion --enable-fused-qk-norm-rope \
+  --speculative-algorithm EAGLE --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --enable-metrics --enable-cache-report --watchdog-timeout 3600 --skip-server-warmup
+```
+
+The router ran from its own image, `lmsysorg/sgl-model-gateway:v0.3.2` (`sha256:83711812e5e7dc706a1b71ba67734be4abb332ab44327544c4af9ab0a20f5d00`), on the prefill worker's host:
+
+```bash Router (OpenAI API on port 8000)
+python -m sglang_router.launch_router --pd-disaggregation \
+  --prefill http://$PREFILL_IP:30000 8998 \
+  --decode http://$DECODE_IP:30000 \
+  --host 0.0.0.0 --port 8000 \
+  --policy cache_aware --request-timeout-secs 3600
+```
+
+Settings that matter on this deployment:
+
+- **Decode rank balancing.** Under DP attention a decode step waits for its busiest rank. The router has no setting for the decode's ranks, so the decode worker balances them itself: `--load-balance-method total_requests` on the 8-GPU decode, and `total_tokens` on the KV-bound 4-GPU decode.
+- **`--policy cache_aware`** routes on a prefix tree over the request text and needs no session header. With one prefill and one decode worker, as here, there is only one worker of each role to choose; the policy matters once more are added.
+- **`--request-timeout-secs 3600`** raises the router's request timeout to one hour for long agentic requests.
+- **Router startup warnings.** The router reports conflicting `tp_size` and `load_balance_method` between the prefill and decode workers. That is this deployment's layout; the validation run completed with these warnings present.
+- **`--disable-custom-all-reduce`.** With the custom all-reduce on, decode output under DP attention with CUDA graphs is garbled.
+- **`--disable-overlap-schedule`** is required by pipeline parallelism on the prefill worker.
+- **MTP on both roles.** The prefill carries the decode's EAGLE flags so the KV transfer includes the draft layer.
+- **HiCache sizing.** `--hicache-size 250` is per PP stage, so the prefill worker pins 1 TB of host memory for KV plus the DSA indexer's host pool (about 23% more).
+- **Locked memory and GPU driver.** The notes on `RLIMIT_MEMLOCK` and the amdgpu-dkms version in the subsection above apply to this deployment as well.
+
 ## 1. Model Introduction
 
 **GLM-5.2** is Z.ai's flagship Mixture-of-Experts model built on **DeepSeek Sparse Attention (DSA)**: a lightning indexer selects a sparse set of key tokens per query (top-2048), so attention cost stays near-constant as context grows. It ships in two precisions — **FP8** (`zai-org/GLM-5.2-FP8`) and full **BF16** (`zai-org/GLM-5.2`) — both with **78 transformer layers**, **256 routed experts** (8 active per token), a **1M-token context window**, and a single **MTP (Multi-Token Prediction)** layer for built-in EAGLE-style speculative decoding. FP8 is the recommended deployment; BF16 (~1.5 TB) needs an 8×B300 node or a multi-node setup. For Blackwell, NVIDIA also publishes an **NVFP4** build (`nvidia/GLM-5.2-NVFP4`) that quantizes only the MoE experts' linear weights and activations to 4-bit (the shared expert stays unquantized), holding accuracy within ~1 point of the FP8 baseline on GPQA Diamond, SciCode, and IFBench. For AMD MI355X (gfx950), AMD publishes an **MXFP4** build (`amd/GLM-5.2-MXFP4`, Quark-quantized) — see the AMD GPUs configuration tip below. The exact AgentX recipes in this page are benchmarked on GLM-5.2; the general-purpose GPU Deploy panel cells remain marked unverified when their batch shapes differ from those measured recipes.
