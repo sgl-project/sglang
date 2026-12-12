@@ -849,6 +849,52 @@ class TestStoredRequestStats(CustomTestCase):
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
 
+    def test_terminal_meta_info_carries_queue_time_without_metrics(self):
+        """With metrics off, a generation request's terminal meta_info
+        carries the scheduler queue_time, as the Rust frontend's terminal
+        response does; a row with no time stats (embedding) carries none."""
+        for time_stats, expected in (
+            (
+                SchedulerReqTimeStats(queue_duration_s=0.125).to_output_time_stats(),
+                0.125,
+            ),
+            (None, None),
+        ):
+            tm = _make_tokenizer_manager(self)
+            self.assertFalse(tm.enable_metrics)
+            rid = "queue_time_rid"
+            state = _make_req_state(rid)
+            tm.rid_to_state[rid] = state
+            batch_output = _make_batch_str_output(rid)
+            batch_output.request_stats = [_request_stats(time_stats=time_stats)]
+            asyncio.run(tm._handle_batch_output(batch_output))
+            meta_info = state.out_list[-1]["meta_info"]
+            if expected is None:
+                self.assertNotIn("queue_time", meta_info)
+            else:
+                self.assertEqual(meta_info["queue_time"], expected)
+
+    def test_streamed_meta_info_omits_queue_time_without_metrics(self):
+        """With metrics off, a non-terminal streamed row does not carry
+        the scheduler timings; they are merged only on the terminal row,
+        so the cached snapshot is not rebuilt and resent on every row."""
+        tm = _make_tokenizer_manager(self)
+        self.assertFalse(tm.enable_metrics)
+        rid = "queue_time_stream_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        tm.rid_to_state[rid] = state
+        batch_output = _make_batch_str_output(rid, _NOT_FINISHED)
+        batch_output.request_stats = [
+            _request_stats(
+                time_stats=SchedulerReqTimeStats(
+                    queue_duration_s=0.125
+                ).to_output_time_stats()
+            )
+        ]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        self.assertNotIn("queue_time", state.out_list[-1]["meta_info"])
+
 
 class TestRequestTpotGating(CustomTestCase):
     """Request TPOT is observed once, only for requests with a real decode
