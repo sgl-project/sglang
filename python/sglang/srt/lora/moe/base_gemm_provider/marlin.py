@@ -220,6 +220,8 @@ class MarlinFp8PairProvider(MarlinPairProvider):
             and capability == (10, 3)
             and torch.cuda.get_device_properties(device).multi_processor_count == 152
         )
+        # Opt in on Blackwell only: the one served measurement is on SM103.
+        self.routes_beside_base = capability[0] == 10
 
     def _block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
         pairs_per_expert = num_tokens * top_k / num_experts

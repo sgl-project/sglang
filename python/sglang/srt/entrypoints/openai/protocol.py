@@ -1061,6 +1061,7 @@ class ChatCompletionRequest(PDRoutingFields):
     # Indices of the messages the client sent a non-empty `tools` on, including
     # user messages, whose model drops the field.
     _message_tools_indices: List[int] = PrivateAttr(default_factory=list)
+    _joined_assistant_indices: frozenset[int] = PrivateAttr(default=frozenset())
     parallel_tool_calls: bool = True
     return_hidden_states: Union[bool, Literal["last"]] = False
     return_routed_experts: bool = False

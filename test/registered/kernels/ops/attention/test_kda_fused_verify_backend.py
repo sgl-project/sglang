@@ -172,6 +172,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
             retrieve_next_sibling=None,
             retrieve_parent_token=None,
             request_units=None,
+            verify_scratch_rows=None,
         )
         backend.verify_intermediate_state_indices = torch.arange(
             slots.numel(), device="cuda", dtype=torch.int32
