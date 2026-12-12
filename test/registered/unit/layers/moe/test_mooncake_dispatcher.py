@@ -241,5 +241,150 @@ class TestMooncakeElasticCombineFaultMask(CustomTestCase):
         self.assertEqual(rebalance_calls, 1)
 
 
+class _FakeLegacyMooncakeBuffer:
+    """Records raw active_ranks references without retaining them across recv_hook."""
+
+    def __init__(self, group_size: int):
+        self.group_size = group_size
+        self.seen_tensors: list[torch.Tensor] = []
+        self.seen_ptrs: list[int] = []
+        self.timeout_rank: int | None = None
+
+    def dispatch(
+        self,
+        hidden_states,
+        topk_ids,
+        active_ranks,
+        num_max_dispatch_tokens_per_rank,
+        num_experts,
+        timeout_us,
+        use_fp8=False,
+        async_finish=False,
+        return_recv_hook=False,
+    ):
+        self.seen_tensors.append(active_ranks)
+        self.seen_ptrs.append(active_ranks.data_ptr())
+        timeout_rank = self.timeout_rank
+
+        def _hook():
+            if timeout_rank is not None:
+                active_ranks[timeout_rank] = 0
+
+        masked_m = torch.ones(num_experts, dtype=torch.int32)
+        return hidden_states, masked_m, ("handle",), None, _hook
+
+    def combine(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        active_ranks,
+        timeout_us,
+        handle,
+        async_finish=False,
+        return_recv_hook=False,
+    ):
+        self.seen_tensors.append(active_ranks)
+        self.seen_ptrs.append(active_ranks.data_ptr())
+        return hidden_states, None, (lambda: None)
+
+
+class TestMooncakeLegacyPersistentActiveRanks(CustomTestCase):
+    def _make_impl(self, group_size: int = 4):
+        return _MooncakeEPDispatcherImpl(
+            group=SimpleNamespace(size=lambda: group_size),
+            router_topk=2,
+            permute_fusion=False,
+            num_experts=8,
+            num_local_experts=2,
+            hidden_size=16,
+            params_dtype=torch.bfloat16,
+            return_recv_hook=True,
+            deepep_mode=DeepEPMode.LOW_LATENCY,
+        )
+
+    def test_legacy_active_ranks_persists_across_hooks_layers_and_timeouts(self):
+        """Non-elastic dispatch/combine must reuse one persistent active_ranks
+        tensor so deferred recv_hook never sees a freed pointer and peer
+        timeout masks propagate across subsequent phases and layers."""
+        resources = SimpleNamespace(buffers={})
+        fake_buffer = _FakeLegacyMooncakeBuffer(group_size=4)
+        fake_mooncake = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=object),
+        }
+
+        with (
+            patch.dict(sys.modules, fake_mooncake),
+            patch.object(ElasticEPStateManager, "_instance", None),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_resources",
+                return_value=resources,
+            ),
+            patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=False),
+            patch.object(
+                _MooncakeEPDispatcherImpl, "_get_buffer", return_value=fake_buffer
+            ),
+        ):
+            layer0 = self._make_impl(group_size=4)
+            layer1 = self._make_impl(group_size=4)
+            hidden = torch.zeros((2, 16), dtype=torch.bfloat16)
+            topk_ids = torch.zeros((2, 2), dtype=torch.int64)
+            topk_weights = torch.ones((2, 2), dtype=torch.float32)
+
+            fake_buffer.timeout_rank = 1
+            _, _, _, hook = layer0._dispatch_core(hidden, topk_ids, use_fp8=False)
+            state_ranks = resources.buffers["mooncake_ep_state"].active_ranks
+            self.assertIsNotNone(state_ranks)
+            self.assertIs(fake_buffer.seen_tensors[0], state_ranks)
+            self.assertEqual(state_ranks.tolist(), [1, 1, 1, 1])
+
+            # Simulate peer timeout write during deferred recv_hook.
+            hook()
+            self.assertEqual(state_ranks.tolist(), [1, 0, 1, 1])
+
+            # Combine on layer0 and dispatch on layer1 reuse the exact same tensor.
+            layer0._combine_core(hidden, topk_ids, topk_weights)
+            fake_buffer.timeout_rank = None
+            layer1._dispatch_core(hidden, topk_ids, use_fp8=False)
+
+            self.assertEqual(len(set(fake_buffer.seen_ptrs)), 1)
+            self.assertIs(layer0._active_ranks, state_ranks)
+            self.assertIs(layer1._active_ranks, state_ranks)
+            self.assertEqual(fake_buffer.seen_tensors[-1].tolist(), [1, 0, 1, 1])
+
+    def test_capture_guardrail_does_not_cache_graph_private_active_ranks(self):
+        """Cold allocation during graph capture must not leak into EPBuffer state."""
+        resources = SimpleNamespace(buffers={})
+        group = SimpleNamespace(size=lambda: 4)
+        fake_mooncake = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=object),
+        }
+        mod = "sglang.srt.layers.moe.token_dispatcher.mooncake"
+
+        with (
+            patch.dict(sys.modules, fake_mooncake),
+            patch.object(ElasticEPStateManager, "_instance", None),
+            patch(f"{mod}.get_resources", return_value=resources),
+            patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=False),
+            patch(f"{mod}.is_device_stream_capturing", return_value=True) as cap,
+        ):
+            impl = self._make_impl(group_size=4)
+            capturing_ranks = impl._get_active_ranks(torch.device("cpu"))
+            self.assertEqual(capturing_ranks.tolist(), [1, 1, 1, 1])
+            self.assertIsNone(resources.buffers["mooncake_ep_state"].active_ranks)
+            self.assertIsNone(impl._active_ranks)
+
+            # Once populated outside capture, subsequent capture calls reuse it.
+            cap.return_value = False
+            warmed = EPBuffer.get_active_ranks(group, torch.device("cpu"))
+            self.assertIs(resources.buffers["mooncake_ep_state"].active_ranks, warmed)
+
+            cap.return_value = True
+            reused = EPBuffer.get_active_ranks(group, torch.device("cpu"))
+            self.assertIs(reused, warmed)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum, auto
+from types import SimpleNamespace
 from typing import NamedTuple, Optional
 
 import torch
@@ -28,6 +29,7 @@ from sglang.srt.runtime_context import (
     should_use_elastic_mooncake_ep,
 )
 from sglang.srt.utils import get_int_env_var
+from sglang.srt.utils.device import is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +71,6 @@ class EPBuffer:
 
     @classmethod
     def _state(cls):
-        from types import SimpleNamespace
-
         buffers = get_resources().buffers
         state = buffers.get("mooncake_ep_state")
         if state is None:
@@ -84,9 +84,32 @@ class EPBuffer:
                 elastic_ep=None,
                 scale_to=None,
                 dispatch_ep_size=None,
+                active_ranks=None,
             )
             buffers["mooncake_ep_state"] = state
         return state
+
+    @classmethod
+    def get_active_ranks(
+        cls,
+        group: dist.ProcessGroup,
+        device: torch.device,
+    ) -> torch.Tensor:
+        elastic_state = ElasticEPStateManager.instance()
+        if elastic_state is not None and elastic_state.active_ranks is not None:
+            return elastic_state.active_ranks
+        state = cls._state()
+        active_ranks = state.active_ranks
+        if (
+            active_ranks is not None
+            and active_ranks.numel() == group.size()
+            and active_ranks.device == device
+        ):
+            return active_ranks
+        active_ranks = torch.ones(group.size(), dtype=torch.int32, device=device)
+        if not is_device_stream_capturing(device):
+            state.active_ranks = active_ranks
+        return active_ranks
 
     @classmethod
     def get_existing_buffer(cls):
@@ -228,6 +251,10 @@ class EPBuffer:
             )
 
         state.buffer = Buffer(group, num_ep_buffer_bytes)
+        if ElasticEPStateManager.instance() is None and torch.cuda.is_available():
+            cls.get_active_ranks(
+                group, torch.device("cuda", torch.cuda.current_device())
+            )
         return state.buffer
 
 
@@ -283,6 +310,7 @@ class _MooncakeEPDispatcherImpl:
         self.timeout_us = 10000000
 
         self.handle = None
+        self._active_ranks: Optional[torch.Tensor] = None
 
     def dispatch_a(
         self,
@@ -370,7 +398,7 @@ class _MooncakeEPDispatcherImpl:
                 return_recv_hook=self.return_recv_hook,
             )
         else:
-            active_ranks = self._get_active_ranks()
+            active_ranks = self._get_active_ranks(hidden_states.device)
             result = buffer.dispatch(
                 hidden_states,
                 topk_ids,
@@ -426,7 +454,7 @@ class _MooncakeEPDispatcherImpl:
                 return_recv_hook=self.return_recv_hook,
             )
         else:
-            active_ranks = self._get_active_ranks()
+            active_ranks = self._get_active_ranks(hidden_states.device)
             combined_hidden_states, event, hook = buffer.combine(
                 hidden_states,
                 topk_ids,
@@ -441,11 +469,26 @@ class _MooncakeEPDispatcherImpl:
         self.handle = None
         return combined_hidden_states, event, hook
 
-    def _get_active_ranks(self) -> torch.Tensor:
+    def _get_active_ranks(self, device: Optional[torch.device] = None) -> torch.Tensor:
         elastic_state = ElasticEPStateManager.instance()
-        if elastic_state is not None:
+        if elastic_state is not None and elastic_state.active_ranks is not None:
             return elastic_state.active_ranks
-        return torch.ones(self.group.size(), dtype=torch.int32, device="cuda")
+        if device is None:
+            device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else torch.device("cuda")
+            )
+        if (
+            self._active_ranks is not None
+            and self._active_ranks.numel() == self.group.size()
+            and self._active_ranks.device == device
+        ):
+            return self._active_ranks
+        active_ranks = EPBuffer.get_active_ranks(self.group, device)
+        if not is_device_stream_capturing(device):
+            self._active_ranks = active_ranks
+        return active_ranks
 
     def _get_buffer(self):
         return EPBuffer.get_ep_buffer(
