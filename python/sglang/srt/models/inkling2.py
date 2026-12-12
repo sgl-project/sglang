@@ -316,7 +316,9 @@ class Inkling2DecoderLayer(nn.Module):
         rows = (
             None
             if forward_batch.forward_mode.is_target_verify() or messages is not None
-            else self.mlp.local_input_rows(tokens, combine=not routed)
+            else self.mlp.local_input_rows(
+                tokens, combine=not routed, forward_batch=forward_batch
+            )
         )
         if fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
