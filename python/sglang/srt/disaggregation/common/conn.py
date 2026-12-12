@@ -27,7 +27,6 @@ import zmq
 from aiohttp import web
 
 from sglang.srt.disaggregation.base.conn import (
-    KV_CANARY_STATE_TYPES,
     BaseKVBootstrapServer,
     BaseKVManager,
     BaseKVReceiver,
@@ -87,6 +86,7 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_REQUEST,
     IncompatiblePrefillError,
     MetadataBuffers,
+    canary_label_entries,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
@@ -258,6 +258,16 @@ class SendRecord:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+
+
+def _paired_stage_wire(info: PrefillServerInfo, *, pp_rank: int):
+    """The state wire of the prefill stage a decode rank at ``pp_rank`` pairs
+    with, for equal PP sizes; None when that stage registers none."""
+    if info.state_wire is not None or not info.state_wires:
+        return info.state_wire
+    if pp_rank < len(info.state_wires):
+        return info.state_wires[pp_rank]
+    return None
 
 
 class CommonKVManager(BaseKVManager):
@@ -1886,22 +1896,34 @@ class CommonKVManager(BaseKVManager):
     def _check_prefill_canary_labels(self, info: PrefillServerInfo) -> None:
         """Refuse a prefill whose KV canary labels cannot reach this server's
         rows: a rank's labels fingerprint its own heads, a stage's its own
-        layers. A prefill with no state entries sends no state wire to check."""
-        decode_wire = state_wire(self.kv_args) or []
-        if not any(entry[0] in KV_CANARY_STATE_TYPES for entry in decode_wire):
+        layers. The prefill stage this rank pairs with must register the same
+        label entries as this server, by state type and wire key; a prefill or
+        stage without a state wire registers none."""
+        decode_labels = canary_label_entries(state_wire(self.kv_args))
+        if not decode_labels:
             return
-        if info.state_wire is None and not info.state_wires:
-            raise IncompatiblePrefillError(
-                "PD with --kv-canary: the prefill server registers no canary "
-                "labels; run both servers with --kv-canary and the same "
-                "--kv-canary-real-data."
-            )
         if info.attn_tp_size != self.attn_tp_size or info.pp_size != self.pp_size:
             raise IncompatiblePrefillError(
                 "PD with --kv-canary needs the same attention TP and PP sizes on "
                 f"both servers: prefill attn_tp_size={info.attn_tp_size}, "
                 f"pp_size={info.pp_size}; decode attn_tp_size={self.attn_tp_size}, "
                 f"pp_size={self.pp_size}."
+            )
+        prefill_labels = canary_label_entries(
+            _paired_stage_wire(info, pp_rank=self.pp_rank)
+        )
+        if not prefill_labels:
+            raise IncompatiblePrefillError(
+                "PD with --kv-canary: the prefill server registers no canary "
+                f"labels for pipeline stage {self.pp_rank}; run both servers with "
+                "--kv-canary and the same --kv-canary-real-data."
+            )
+        if prefill_labels != decode_labels:
+            raise IncompatiblePrefillError(
+                "PD with --kv-canary: the prefill server registers canary labels "
+                f"{prefill_labels} for pipeline stage {self.pp_rank}, this decode "
+                f"server {decode_labels} (state type, label format); run both "
+                "servers with --kv-canary and the same --kv-canary-real-data."
             )
 
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
