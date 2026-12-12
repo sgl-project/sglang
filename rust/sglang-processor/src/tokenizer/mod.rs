@@ -20,7 +20,18 @@ pub trait TextTokenizer: Send + Sync {
         prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
-        let mut ids = self.encode_segments(prompt, false)?;
+        self.encode_chat_with_special_tokens(prompt, continuation, false)
+    }
+
+    /// Like [`Self::encode_chat`], with configurable `add_special_tokens` on the
+    /// rendered prompt while keeping the continuation suffix handling unchanged.
+    fn encode_chat_with_special_tokens(
+        &self,
+        prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
+        continuation: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, Error> {
+        let mut ids = self.encode_segments(prompt, add_special_tokens)?;
         if !continuation.is_empty() {
             let suffix = self.encode(continuation, true)?;
             let bos = self.bos_token_id();
