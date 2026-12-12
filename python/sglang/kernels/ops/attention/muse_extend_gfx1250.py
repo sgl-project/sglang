@@ -59,14 +59,19 @@ def _tile(
     WINDOW: tl.constexpr,
     FP8_DOT: tl.constexpr,
 ):
-    kpos = j * TILE + tl.arange(0, TILE)
-    d = tl.arange(0, D)
+    d = tl.max_contiguous(tl.multiple_of(tl.arange(0, D), 16), D)
     if MASKED:
+        kpos = j * TILE + tl.arange(0, TILE)
         live = (kpos < seq_len) & (kpos >= lo)
         page = tl.load(bt + kpos // PAGE, mask=live, other=0).to(tl.int64)
+        off = kpos % PAGE
     else:
-        page = tl.load(bt + kpos // PAGE).to(tl.int64)
-    off = kpos % PAGE
+        NP: tl.constexpr = TILE // PAGE
+        p_idx = tl.load(bt + j * NP + tl.arange(0, NP)).to(tl.int64)
+        page = tl.reshape(tl.broadcast_to(p_idx[:, None], [NP, PAGE]), [TILE])
+        off = tl.reshape(
+            tl.broadcast_to(tl.arange(0, PAGE)[None, :], [NP, PAGE]), [TILE]
+        )
     kp = K + page[:, None] * k_s0 + off[:, None] * k_s1 + kvh * k_s2 + d[None, :]
     vp = V + page[:, None] * v_s0 + off[:, None] * v_s1 + kvh * v_s2 + d[None, :]
     if MASKED:
@@ -130,7 +135,7 @@ def _muse_extend_gfx1250_kernel(
 ):
     BM: tl.constexpr = BLOCK_Q * GQA
     kvh = tl.program_id(0)
-    qb = tl.program_id(1)
+    qb = tl.num_programs(1) - 1 - tl.program_id(1)
     seq = _find_seq(CU_Q, qb, num_seqs, BLOCK_Q)
     q_start = tl.load(CU_Q + seq)
     q_len = tl.load(CU_Q + seq + 1) - q_start
@@ -142,7 +147,7 @@ def _muse_extend_gfx1250_kernel(
         r = tl.arange(0, BM)
         tok = local * BLOCK_Q + r // GQA
         head = kvh * GQA + r % GQA
-        d = tl.arange(0, D)
+        d = tl.max_contiguous(tl.multiple_of(tl.arange(0, D), 16), D)
         q = tl.load(
             Q
             + (q_start + tok).to(tl.int64)[:, None] * q_stride0
@@ -266,7 +271,7 @@ def _muse_extend_gfx1250_kernel(
 
 
 # (BLOCK_Q, TILE, num_warps, STAGES, waves_per_eu, FP8_DOT)
-CONFIG = dict(BLOCK_Q=16, TILE=64, num_warps=4, STAGES=3, waves_per_eu=2, FP8_DOT=True)
+CONFIG = dict(BLOCK_Q=16, TILE=64, num_warps=4, STAGES=2, waves_per_eu=4, FP8_DOT=True)
 CONFIG_WINDOW = dict(STAGES=2)
 
 
@@ -311,7 +316,7 @@ def _q_fp8_kernel(
     tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
 
 
-def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
+def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 16):
     """Per-tensor FP8 E4M3 of the extend query ``q`` [tokens, heads * head_dim] (rows may be strided): returns
     ([tokens, heads, head_dim] FP8, descale [1] fp32), equal to ``(q.abs().amax().float() / 448).clamp_min(1e-12)``
     and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy."""
@@ -340,6 +345,234 @@ def muse_extend_gfx1250_applies(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
     )
 
 
+try:
+    from triton.experimental import gluon as _gluon
+    from triton.experimental.gluon import language as _gl
+    from triton.experimental.gluon.language.amd.cdna5 import async_copy as _async_copy
+
+    @_gluon.jit
+    def _find_seq_gl(cu_q, q_block, num_seqs, BLOCK_Q: _gl.constexpr):
+        lo = 0
+        hi = num_seqs
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _gl.load(cu_q + mid) // BLOCK_Q + mid <= q_block:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo - 1
+
+    @_gluon.jit
+    def _muse_extend_gluon_gfx1250_kernel(
+        OUT,
+        Q,
+        K,
+        V,
+        BT,
+        SEQ_LENS,
+        CU_Q,
+        QD,
+        KD,
+        VD,
+        scale,
+        num_seqs,
+        bt_stride,
+        q_stride0,
+        o_stride0,
+        k_s0,
+        k_s1,
+        k_s2,
+        v_s0,
+        v_s1,
+        v_s2,
+        GQA: _gl.constexpr,
+        D: _gl.constexpr,
+        PAGE: _gl.constexpr,
+        BLOCK_Q: _gl.constexpr,
+        BLOCK_N: _gl.constexpr,
+        NUM_WARPS: _gl.constexpr,
+    ):
+        BM: _gl.constexpr = BLOCK_Q * GQA
+        NP: _gl.constexpr = BLOCK_N // PAGE
+        kvh = _gl.program_id(0)
+        qb = _gl.num_programs(1) - 1 - _gl.program_id(1)
+        seq = _find_seq_gl(CU_Q, qb, num_seqs, BLOCK_Q)
+        q_start = _gl.load(CU_Q + seq)
+        q_len = _gl.load(CU_Q + seq + 1) - q_start
+        local = qb - (q_start // BLOCK_Q + seq)
+        if local * BLOCK_Q >= q_len:
+            return
+
+        seq_len = _gl.load(SEQ_LENS + seq).to(_gl.int32)
+        ctx = seq_len - q_len
+        c = scale * 1.4426950408889634 * _gl.load(QD) * _gl.load(KD)
+
+        warp_bases: _gl.constexpr = [[1, 0], [2, 0]]
+        wmma_layout: _gl.constexpr = _gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=warp_bases, instr_shape=[16, 16, 64]
+        )
+        q_layout: _gl.constexpr = _gl.DotOperandLayout(0, wmma_layout, 16)
+        k_layout: _gl.constexpr = _gl.DotOperandLayout(1, wmma_layout, 16)
+        p_layout: _gl.constexpr = _gl.DotOperandLayout(0, wmma_layout, 16)
+        v_layout: _gl.constexpr = _gl.DotOperandLayout(1, wmma_layout, 16)
+
+        gmem_layout: _gl.constexpr = _gl.BlockedLayout(
+            size_per_thread=[1, 16],
+            threads_per_warp=[8, 4],
+            warps_per_cta=[NUM_WARPS, 1],
+            order=[1, 0],
+        )
+        smem_layout: _gl.constexpr = _gl.PaddedSharedLayout.with_identity_for(
+            [[D, 16]], [BLOCK_N, D], [1, 0]
+        )
+
+        r = _gl.arange(0, BM, layout=_gl.SliceLayout(1, gmem_layout))
+        d = _gl.arange(0, D, layout=_gl.SliceLayout(0, gmem_layout))
+        tok = local * BLOCK_Q + r // GQA
+        head = kvh * GQA + r % GQA
+        q_ptrs = (
+            Q
+            + (q_start + tok).to(_gl.int64)[:, None] * q_stride0
+            + head[:, None] * D
+            + d[None, :]
+        )
+        q_gmem = _gl.load(q_ptrs, mask=(tok < q_len)[:, None], other=0.0)
+        q = _gl.convert_layout(q_gmem, q_layout)
+
+        row_layout: _gl.constexpr = _gl.SliceLayout(1, wmma_layout)
+        col_layout: _gl.constexpr = _gl.SliceLayout(0, wmma_layout)
+        m_i = _gl.full([BM], float("-inf"), _gl.float32, layout=row_layout)
+        l_i = _gl.zeros([BM], _gl.float32, layout=row_layout)
+        acc = _gl.zeros([BM, D], _gl.float32, layout=wmma_layout)
+
+        k_buf = _gl.allocate_shared_memory(_gl.float8e4nv, [2, BLOCK_N, D], smem_layout)
+        v_buf = _gl.allocate_shared_memory(_gl.float8e4nv, [2, BLOCK_N, D], smem_layout)
+
+        kv_r = _gl.arange(0, BLOCK_N, layout=_gl.SliceLayout(1, gmem_layout))
+        kv_d = _gl.arange(0, D, layout=_gl.SliceLayout(0, gmem_layout))
+        kv_p_off = kv_r // PAGE
+        kv_in_p = kv_r % PAGE
+        bt = BT + seq * bt_stride
+
+        interior = (ctx + local * BLOCK_Q + 1) // BLOCK_N
+        n_tiles = (
+            ctx + _gl.minimum(local * BLOCK_Q + BLOCK_Q, q_len) + BLOCK_N - 1
+        ) // BLOCK_N
+
+        kpos0 = kv_r
+        live0 = kpos0 < seq_len
+        p0 = _gl.load(bt + kv_p_off, mask=live0, other=0).to(_gl.int64)
+        _async_copy.global_to_shared(
+            k_buf.index(0),
+            K
+            + p0[:, None] * k_s0
+            + kv_in_p[:, None] * k_s1
+            + kvh * k_s2
+            + kv_d[None, :],
+            mask=live0[:, None],
+            other=0.0,
+        )
+        _async_copy.global_to_shared(
+            v_buf.index(0),
+            V
+            + p0[:, None] * v_s0
+            + kv_in_p[:, None] * v_s1
+            + kvh * v_s2
+            + kv_d[None, :],
+            mask=live0[:, None],
+            other=0.0,
+        )
+        _async_copy.commit_group()
+
+        for j in range(0, n_tiles):
+            cur = j & 1
+            nxt = (j + 1) & 1
+            if j + 1 < n_tiles:
+                if j + 1 < interior:
+                    p_nxt = _gl.load(bt + (j + 1) * NP + kv_p_off).to(_gl.int64)
+                    _async_copy.global_to_shared(
+                        k_buf.index(nxt),
+                        K
+                        + p_nxt[:, None] * k_s0
+                        + kv_in_p[:, None] * k_s1
+                        + kvh * k_s2
+                        + kv_d[None, :],
+                    )
+                    _async_copy.global_to_shared(
+                        v_buf.index(nxt),
+                        V
+                        + p_nxt[:, None] * v_s0
+                        + kv_in_p[:, None] * v_s1
+                        + kvh * v_s2
+                        + kv_d[None, :],
+                    )
+                else:
+                    kpos_n = (j + 1) * BLOCK_N + kv_r
+                    live_n = kpos_n < seq_len
+                    p_nxt = _gl.load(bt + kpos_n // PAGE, mask=live_n, other=0).to(
+                        _gl.int64
+                    )
+                    _async_copy.global_to_shared(
+                        k_buf.index(nxt),
+                        K
+                        + p_nxt[:, None] * k_s0
+                        + kv_in_p[:, None] * k_s1
+                        + kvh * k_s2
+                        + kv_d[None, :],
+                        mask=live_n[:, None],
+                        other=0.0,
+                    )
+                    _async_copy.global_to_shared(
+                        v_buf.index(nxt),
+                        V
+                        + p_nxt[:, None] * v_s0
+                        + kv_in_p[:, None] * v_s1
+                        + kvh * v_s2
+                        + kv_d[None, :],
+                        mask=live_n[:, None],
+                        other=0.0,
+                    )
+                _async_copy.commit_group()
+                _async_copy.wait_group(1)
+            else:
+                _async_copy.wait_group(0)
+
+            k_cur = k_buf.index(cur).permute([1, 0]).load(layout=k_layout)
+            qk = _gl.amd.cdna5.wmma(
+                q, k_cur, _gl.zeros([BM, BLOCK_N], _gl.float32, layout=wmma_layout)
+            )
+            if j >= interior:
+                q_pos = (
+                    ctx + local * BLOCK_Q + _gl.arange(0, BM, layout=row_layout) // GQA
+                )
+                kpos_w = j * BLOCK_N + _gl.arange(0, BLOCK_N, layout=col_layout)
+                ok = (kpos_w[None, :] <= q_pos[:, None]) & (kpos_w < seq_len)[None, :]
+                qk = _gl.where(ok, qk, float("-inf"))
+            m_new = _gl.maximum(m_i, _gl.max(qk, axis=1) * c)
+            p_f32 = _gl.exp2(qk * c - (m_new - 8.807354922057604)[:, None])
+            alpha = _gl.exp2(m_i - m_new)
+            m_i = m_new
+            l_i = l_i * alpha + _gl.sum(p_f32, axis=1)
+            acc = acc * alpha[:, None]
+            p_fp8 = _gl.convert_layout(p_f32.to(_gl.float8e4nv), p_layout)
+            v_cur = v_buf.index(cur).load(layout=v_layout)
+            acc = _gl.amd.cdna5.wmma(p_fp8, v_cur, acc)
+
+        o = acc * (_gl.load(VD) / l_i)[:, None]
+        o_gmem = _gl.convert_layout(o.to(OUT.dtype.element_ty), gmem_layout)
+        o_ptrs = (
+            OUT
+            + (q_start + tok).to(_gl.int64)[:, None] * o_stride0
+            + head[:, None] * D
+            + d[None, :]
+        )
+        _gl.store(o_ptrs, o_gmem, mask=(tok < q_len)[:, None])
+
+    _HAS_GLUON_CDNA5 = True
+except Exception:
+    _HAS_GLUON_CDNA5 = False
+
+
 def muse_extend_attention_gfx1250(
     q,
     k_cache,
@@ -363,6 +596,46 @@ def muse_extend_attention_gfx1250(
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
+    if (
+        _HAS_GLUON_CDNA5
+        and cfg is None
+        and (not window or window <= 0)
+        and n >= 128
+        and k_cache.shape[1] == 16
+    ):
+        bq_g = 32
+        _muse_extend_gluon_gfx1250_kernel[(hk, n // bq_g + bs)](
+            out,
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            seq_lens,
+            cu_seqlens_q,
+            q_descale,
+            k_descale,
+            v_descale,
+            scale,
+            bs,
+            block_table.stride(0),
+            q.stride(0),
+            out.stride(0),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            GQA=q.shape[1] // hk,
+            D=q.shape[2],
+            PAGE=16,
+            BLOCK_Q=bq_g,
+            BLOCK_N=64,
+            NUM_WARPS=4,
+            num_warps=4,
+            waves_per_eu=2,
+        )
+        return out
     bq = cfg["BLOCK_Q"]
     _muse_extend_gfx1250_kernel[(hk, n // bq + bs)](
         out,
