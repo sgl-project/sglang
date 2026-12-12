@@ -12,15 +12,15 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=400, suite="base-b-test-2-npu-a3")
-register_npu_ci(est_time=400, suite="nightly-2-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=400, suite="nightly-test-2-npu-a3", nightly=True)
 
 
 class TestMoreRunnerBackendTriton(CustomTestCase):
     """Testcase：Verify set --moe-runner-backend, the inference request is successfully processed.
 
     [Test Category] Parameter
-    [Test Target] --ep, --enable-eplb, --moe-runner-backend, --deepep-mode, --ep-num-redundant-experts, --moe-a2a-backend,
+    [Test Target] --ep, --enable-eplb, --moe-runner-backend, --moe-ascend-ops-config, --ep-num-redundant-experts, --moe-a2a-backend,
     --expert-distribution-recorder-buffer-size
     """
 
@@ -37,7 +37,8 @@ class TestMoreRunnerBackendTriton(CustomTestCase):
                 "--trust-remote-code",
                 "--attention-backend",
                 "ascend",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--mem-fraction-static",
                 "0.5",
                 "--tp-size",
@@ -46,9 +47,9 @@ class TestMoreRunnerBackendTriton(CustomTestCase):
                 "2",
                 "--enable-eplb",
                 "--moe-a2a-backend",
-                "deepep",
-                "--deepep-mode",
-                "normal",
+                "ascend_ops",
+                "--moe-ascend-ops-config",
+                '{"prefill": "alltoallv", "decode": "low_latency"}',
                 "--ep-num-redundant-experts",
                 "4",
                 "--expert-distribution-recorder-buffer-size",
@@ -58,7 +59,6 @@ class TestMoreRunnerBackendTriton(CustomTestCase):
             ],
             env={
                 "HCCL_BUFFSIZE": "1024",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
             },
         )
 

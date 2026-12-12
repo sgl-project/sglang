@@ -2,7 +2,7 @@
 
 This test benchmarks Vision-Language Models on AMD MI30x/MI35x with 2 GPUs.
 
-Registry: nightly-amd-perf-vlm-2-gpu suite
+Registry: nightly-perf-vlm-test-2-gpu-amd suite
 
 Example usage:
     python -m pytest test_vlms_perf_amd.py -v
@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
 )
 
 # Register for AMD CI - VLM models benchmark (~120 min)
-register_amd_ci(est_time=7200, suite="nightly-amd-perf-vlm-2-gpu", nightly=True)
+register_amd_ci(est_time=7200, suite="nightly-perf-vlm-test-2-gpu-amd", nightly=True)
 
 RESULT_DIR = "performance_results_vlms_amd"
 
@@ -99,7 +99,7 @@ class TestNightlyVLMsPerfAMD(unittest.TestCase):
         cls.runner.setup_result_directory()
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark for all configured VLM models."""
         all_model_succeed = True
 

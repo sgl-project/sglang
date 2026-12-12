@@ -1,7 +1,7 @@
 ---
 title: "Transformers Fallback in SGLang"
 ---
-`sglang` can fall back to using models that are available in `transformers`. This works for most decoder-style language models and support for vision-language models is coming soon!
+`sglang` can fall back to using models that are available in `transformers`. This works for most decoder-style language models, including multimodal (vision-language), MoE, embedding, and sequence-classification models.
 
 ## Example launch Command
 
