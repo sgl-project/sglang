@@ -136,10 +136,14 @@ class CoordinatedScheduler:
     run, including its warmup; restarting it gives the next run a clean cache.
 
     A server handles a prompt before its scheduler has the request. An admitted
-    request is in handling until then. ``predict_prompt_ms(count, tokens)`` is the
-    time ``count`` equal prompts of ``tokens`` tokens need side by side, so with
-    ``count`` prompts in handling a prompt does ``1 / predict_prompt_ms(count, its
-    tokens)`` of its handling in a millisecond.
+    request is in handling until then, and a server sends the requests of its
+    prompts to the scheduler one after another. ``predict_prompt_ms(count, tokens)``
+    is the time until the last of ``count`` equal prompts of ``tokens`` tokens that
+    arrive together is sent. A prompt that arrives as the ``count``-th in handling is
+    therefore sent ``predict_prompt_ms(count, tokens) - predict_prompt_ms(count - 1,
+    tokens)`` after the prompt before it, or that long after it arrived when the
+    prompt before it has been sent already: of ``count`` prompts that arrive together
+    the ``k``-th is sent after ``predict_prompt_ms(k, tokens)``.
     """
 
     def __init__(
@@ -157,8 +161,8 @@ class CoordinatedScheduler:
         self.scheduler = scheduler
         self._pending_work = pending_work
         self._predict_prompt_ms = predict_prompt_ms
-        # [request, share of its handling still to do, nanoseconds of its whole
-        # handling with the prompts in handling now], counted to the clock's time.
+        # [request, time on the clock at which it is sent to the scheduler], in the
+        # order of arrival, which is the order in which the server sends them.
         self._handling = []
         self.clock = Coordinator()
         self.timeout_s = timeout_s
@@ -438,51 +442,45 @@ class CoordinatedScheduler:
             stats.created_time = stats.queue_start = stats.last_event_time = (
                 self.clock.now_ns / 1e9
             )
-            self._handling.append([req, 1.0, 0])
+            self._handling.append([req, self._sent_ns(req)])
             arrived = True
         if arrived:
-            self._price_handling()
             self._handle_to(self.clock.now_ns)
 
-    def _price_handling(self) -> None:
-        """Ask what the prompts in handling cost now that one arrived or left."""
-        count = len(self._handling)
-        for item in self._handling:
-            duration = self._predict_prompt_ms(count, len(item[0].input_ids))
-            if not math.isfinite(duration) or duration < 0:
-                raise ProtocolError(f"invalid predicted prompt time: {duration}")
-            item[2] = round(duration * 1e6)
+    def _prompt_ms(self, count: int, tokens: int) -> float:
+        duration = self._predict_prompt_ms(count, tokens)
+        if not math.isfinite(duration) or duration < 0:
+            raise ProtocolError(f"invalid predicted prompt time: {duration}")
+        return duration
+
+    def _sent_ns(self, req) -> int:
+        """The time the server sends the request that arrives now to the scheduler.
+
+        The request is the last of the prompts in handling. What it adds to their
+        time is the time of that many prompts less the time of one fewer, and never
+        less than nothing: the rows of two counts are two measurements.
+        """
+        tokens = len(req.input_ids)
+        count = len(self._handling) + 1
+        added_ms = self._prompt_ms(count, tokens)
+        if count > 1:
+            added_ms = max(0.0, added_ms - self._prompt_ms(count - 1, tokens))
+        before_ns = self._handling[-1][1] if self._handling else self.clock.now_ns
+        return max(self.clock.now_ns, before_ns) + round(added_ms * 1e6)
 
     def _next_release_ns(self) -> int | None:
-        """The time the first prompt in handling ends, if none arrives or leaves."""
+        """The time the first prompt in handling is sent."""
         if not self._handling:
             return None
-        return self.clock.now_ns + math.ceil(
-            min(left * cost_ns for _, left, cost_ns in self._handling)
-        )
+        return max(self.clock.now_ns, self._handling[0][1])
 
     def _handle_to(self, now_ns: int) -> None:
-        """Count the handling from the clock's time to ``now_ns``.
-
-        A prompt whose handling ended is schedulable, in the order of arrival
-        among those that end together.
-        """
-        handled_ns = self.clock.now_ns
-        while self._handling:
-            left_ns = [left * cost_ns for _, left, cost_ns in self._handling]
-            step_ns = min(math.ceil(min(left_ns)), now_ns - handled_ns)
-            handled_ns += step_ns
-            kept = []
-            for item, left in zip(self._handling, left_ns, strict=True):
-                if left <= step_ns:
-                    self._pending.append(item[0])
-                else:
-                    item[1] -= step_ns / item[2]
-                    kept.append(item)
-            if len(kept) == len(self._handling):
-                return  # ``now_ns`` comes before the next prompt ends.
-            self._handling = kept
-            self._price_handling()
+        """Make the prompts the server has sent by ``now_ns`` schedulable, in order."""
+        sent = 0
+        while sent < len(self._handling) and self._handling[sent][1] <= now_ns:
+            self._pending.append(self._handling[sent][0])
+            sent += 1
+        del self._handling[:sent]
 
     def _has_native_work(self) -> bool:
         # Cancellation is logically terminal before native decode/chunked cleanup.
@@ -508,10 +506,9 @@ class CoordinatedScheduler:
         self._pending = kept
         for item in self._handling:
             if item[0].rid == rid:
+                # The prompts after it keep their times: the server had begun them.
                 self._abort_payload(item[0])
                 self._handling.remove(item)
-                self._price_handling()
-                self._handle_to(self.clock.now_ns)
                 break
         self._cancel_cleanup.add(rid)
         if self._batch is None:
