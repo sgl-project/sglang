@@ -1424,10 +1424,12 @@ class MambaPool:
             return
         from sglang.srt.mem_cache.mamba_slot_fused import (
             warmup_fused_copy_conv_slots,
+            warmup_fused_copy_temporal_slots,
         )
 
         started = time.perf_counter()
         warmup_fused_copy_conv_slots(self._conv_slot_desc)
+        warmup_fused_copy_temporal_slots(self.mamba_cache.temporal)
         logger.info(
             "Warmed fused Mamba slot copy kernel in %.3f ms",
             (time.perf_counter() - started) * 1000,
@@ -1453,8 +1455,23 @@ class MambaPool:
         self, *, src_indices: torch.Tensor, dst_indices: torch.Tensor
     ) -> None:
         temporal = self.mamba_cache.temporal
-        if temporal.numel() == 0:
+        if temporal.numel() == 0 or dst_indices.numel() == 0:
             return
+        if not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get():
+            from sglang.srt.mem_cache.mamba_slot_fused import (
+                can_fuse_temporal_slot_copy,
+                fused_copy_temporal_slots,
+            )
+
+            if can_fuse_temporal_slot_copy(temporal):
+                if envs.SGLANG_DEBUG_MEMORY_POOL.get():
+                    overlap = set(src_indices.tolist()) & set(dst_indices.tolist())
+                    assert not overlap, (
+                        "fused temporal copy requires disjoint src/dst slots; "
+                        f"overlap={sorted(overlap)}"
+                    )
+                fused_copy_temporal_slots(temporal, src_indices, dst_indices)
+                return
         num_slots = dst_indices.shape[0]
         slot_bytes = temporal.element_size() * (temporal.numel() // temporal.shape[1])
         step = max(1, _MAMBA_TEMPORAL_COPY_CHUNK_BYTES // slot_bytes)
@@ -1492,6 +1509,16 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
+        self._copy_conv_slots(src_indices=src_indices, dst_indices=dst_indices)
+        self._copy_temporal_slots(src_indices=src_indices, dst_indices=dst_indices)
+        if self.replayssm_write_pos is not None:
+            self.replayssm_write_pos[dst_indices] = 0
+        for sibling in self._slot_siblings:
+            sibling.copy_slots(src_indices, dst_indices)
+
+    def _copy_conv_slots(
+        self, *, src_indices: torch.Tensor, dst_indices: torch.Tensor
+    ) -> None:
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
@@ -1502,13 +1529,17 @@ class MambaPool:
                     f"overlap={sorted(overlap)}"
                 )
             fused_copy_conv_slots(self._conv_slot_desc, src_indices, dst_indices)
-            self._copy_temporal_slots(src_indices=src_indices, dst_indices=dst_indices)
         else:
             for i in range(len(self.mamba_cache.conv)):
                 self.mamba_cache.conv[i][:, dst_indices] = self.mamba_cache.conv[i][
                     :, src_indices
                 ]
-            self._copy_temporal_slots(src_indices=src_indices, dst_indices=dst_indices)
+
+    def copy_conv_from(
+        self, src_indices: torch.Tensor, dst_indices: torch.Tensor
+    ) -> None:
+        """Clone only conv state (skipping temporal SSM state) for read-only SSM extends."""
+        self._copy_conv_slots(src_indices=src_indices, dst_indices=dst_indices)
         if self.replayssm_write_pos is not None:
             self.replayssm_write_pos[dst_indices] = 0
         for sibling in self._slot_siblings:

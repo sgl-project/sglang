@@ -191,6 +191,10 @@ class MambaAttnBackendBase(AttentionBackend):
         state = self.state_layer(layer_id)
         return state.view.mamba2_layer_cache(state.view_layer_id)
 
+    def supports_readonly_ssm_extend(self, forward_batch: ForwardBatch) -> bool:
+        """Whether extend can read pinned source SSM slots without copying them."""
+        return False
+
     def supports_prefill_graph_extend(self) -> bool:
         """Whether breakable prefill CUDA graphs can capture this backend's
         extend on static per-bucket tables instead of breaking at each layer."""
@@ -1631,6 +1635,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     @property
     def plans_padded_extend_rows(self) -> bool:
         return self.full_attn_backend.plans_padded_extend_rows
+
+    def supports_readonly_ssm_extend(self, forward_batch: ForwardBatch) -> bool:
+        return self.linear_attn_backend.supports_readonly_ssm_extend(forward_batch)
 
     @property
     def supports_ragged_verify_graph(self) -> bool:

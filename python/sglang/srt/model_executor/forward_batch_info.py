@@ -569,6 +569,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
+    mamba_readonly_ssm_indices: Optional[torch.Tensor] = None
     mamba_clear_indices: Optional[torch.Tensor] = None
 
     # For input embeddings
@@ -1154,6 +1155,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ),
             mamba_cow_src_indices=batch.mamba_cow_src_indices,
             mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
+            mamba_readonly_ssm_indices=batch.mamba_readonly_ssm_indices,
             mamba_clear_indices=batch.mamba_clear_indices,
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,

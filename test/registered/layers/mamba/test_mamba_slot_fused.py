@@ -19,7 +19,9 @@ from sglang.srt.mem_cache.mamba_slot_fused import (
     build_conv_slot_descriptor,
     fused_clear_conv_slots,
     fused_copy_conv_slots,
+    fused_copy_temporal_slots,
     warmup_fused_copy_conv_slots,
+    warmup_fused_copy_temporal_slots,
 )
 from sglang.srt.utils import get_device
 from sglang.srt.utils.device import get_device_module
@@ -241,6 +243,67 @@ class TestMambaSlotFused(CustomTestCase):
         get_device_module().synchronize()
         for r, g in zip(ref, got):
             self.assertTrue(torch.equal(r, g))
+
+    def test_temporal_copy_matches_reference(self):
+        dev = DEVICE
+        for dtype, shape in (
+            (torch.float32, (4, 32, 8, 64, 64)),
+            (torch.bfloat16, (6, 24, 16, 128, 64)),
+            # Qwen3.5 / GDN per-layer slot size (32 * 128 * 128 = 524,288 fp32 elems).
+            (torch.float32, (2, 10, 32, 128, 128)),
+        ):
+            with self.subTest(dtype=dtype, shape=shape):
+                g = torch.Generator(device=dev).manual_seed(11)
+                base = torch.randn(shape, dtype=dtype, device=dev, generator=g)
+                pool = shape[1]
+                perm = torch.randperm(pool, device=dev)
+                n = max(1, pool // 3)
+                src = perm[:n].to(torch.int32)
+                dst = perm[n : 2 * n].to(torch.int32)
+                ref = base.clone()
+                ref[:, dst.long()] = ref[:, src.long()]
+                got = base.clone()
+                fused_copy_temporal_slots(got, src, dst)
+                get_device_module().synchronize()
+                self.assertTrue(torch.equal(ref, got))
+
+    def test_temporal_copy_broadcasts_shared_source_slot(self):
+        dev = DEVICE
+        g = torch.Generator(device=dev).manual_seed(12)
+        base = torch.randn(
+            (4, 40, 8, 64, 64), dtype=torch.float32, device=dev, generator=g
+        )
+        src = torch.full((32,), 3, dtype=torch.int32, device=dev)
+        dst = torch.arange(8, 40, dtype=torch.int32, device=dev)
+        ref = base.clone()
+        ref[:, dst.long()] = ref[:, src.long()]
+        got = base.clone()
+        fused_copy_temporal_slots(got, src, dst)
+        get_device_module().synchronize()
+        self.assertTrue(torch.equal(ref, got))
+
+    def test_temporal_copy_strided_envelope_and_empty(self):
+        dev = DEVICE
+        num_layers, pool, feat = 2, 16, 2048
+        stride_slot = feat + 256
+        buf = torch.randn(
+            (num_layers, pool, stride_slot), dtype=torch.float32, device=dev
+        )
+        view_ref = buf[:, :, :feat].clone()
+        ref_buf = buf.clone()
+        got_buf = buf.clone()
+        src = torch.tensor([1, 4], dtype=torch.int64, device=dev)
+        dst = torch.tensor([9, 13], dtype=torch.int64, device=dev)
+        ref_buf[:, dst, :feat] = view_ref[:, src]
+        fused_copy_temporal_slots(got_buf[:, :, :feat], src, dst)
+        # Empty indices are a no-op and warmup runs cleanly.
+        empty = torch.empty(0, dtype=torch.int32, device=dev)
+        fused_copy_temporal_slots(got_buf[:, :, :feat], empty, empty)
+        warmup_fused_copy_temporal_slots(got_buf[:, :, :feat])
+        # Warmup copied slot 0 -> slot 1 on got_buf; compare only untouched slots + dst.
+        ref_buf[:, 1, :feat] = ref_buf[:, 0, :feat]
+        get_device_module().synchronize()
+        self.assertTrue(torch.equal(ref_buf, got_buf))
 
 
 if __name__ == "__main__":
