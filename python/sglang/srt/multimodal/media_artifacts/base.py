@@ -54,6 +54,7 @@ from sglang.srt.multimodal.media_io import (
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.shared_feature import share_on_dispatch
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -292,6 +293,7 @@ class MediaArtifactCacheMixin:
             )
             if not self.artifact_usable(artifact, allow_featureless=allow_featureless):
                 return None
+            self._share_on_dispatch(key, artifact)
         return artifact
 
     def _snapshot_checked(
@@ -486,6 +488,7 @@ class MediaArtifactCacheMixin:
         for key, result in zip(keys, cache_results):
             if isinstance(result, CacheLookup):
                 resolved_by_key[key] = result.value
+                self._share_on_dispatch(key, result.value)
             elif result.should_compute:
                 misses_to_compute.append(result)
 
@@ -587,6 +590,27 @@ class MediaArtifactCacheMixin:
             return artifact
         owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
         return replace(artifact, feature=owned)
+
+    def _share_on_dispatch(self, key: str, artifact: MediaArtifact) -> None:
+        """Let a hit's dispatch leave the cached feature in shared memory for later hits."""
+        if self._feature_transport.shares_cached_features and isinstance(
+            artifact.feature, torch.Tensor
+        ):
+            share_on_dispatch(
+                artifact.feature, key=key, on_shared=self._use_shared_feature
+            )
+
+    def _use_shared_feature(
+        self, key: str, feature: torch.Tensor, shared: torch.Tensor
+    ) -> None:
+        self.mm_preprocess_cache.update_if_present(
+            key,
+            lambda artifact: (
+                replace(artifact, feature=shared)
+                if artifact.feature is feature
+                else None
+            ),
+        )
 
     async def _compute_cache_misses(
         self,
