@@ -126,10 +126,17 @@ def handle_moe_kernel_config(server_args: Any):
         ), (
             f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
         )
-        assert view.ep_size in [
-            1,
-            cfg.tp_size,
-        ], "The expert parallel size must be 1 or the same as the tensor parallel size"
+        if view.moe_a2a_backend == "none":
+            # The standard runner uses both the local expert range and the
+            # per-partition intermediate size for tensor-sharded experts.
+            assert view.ep_size > 0 and cfg.tp_size % view.ep_size == 0, (
+                f"flashinfer_cutedsl requires --ep-size ({view.ep_size}) to be "
+                f"a positive divisor of --tp-size ({cfg.tp_size})."
+            )
+        else:
+            assert view.ep_size in (1, cfg.tp_size), (
+                "The expert parallel size must be 1 or the same as the tensor parallel size"
+            )
         assert view.moe_a2a_backend in [
             "none",
             "deepep",

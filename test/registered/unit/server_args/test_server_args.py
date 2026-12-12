@@ -1240,6 +1240,26 @@ class TestPrepareServerArgs(CustomTestCase):
             )
         )
 
+    def test_flashinfer_cutedsl_hybrid_ep_tp(self):
+        def resolve(ep_size, a2a="none"):
+            args = ServerArgs(
+                model_path="dummy",
+                quantization="modelopt_fp4",
+                moe_runner_backend="flashinfer_cutedsl",
+                moe_a2a_backend=a2a,
+                tp_size=4,
+                ep_size=ep_size,
+            )
+            handle_missing_default_values(args)
+            handle_moe_kernel_config(args)
+            return resolution_result(args, "ep_size")
+
+        self.assertEqual(resolve(2), 2)
+        with self.assertRaisesRegex(AssertionError, "positive divisor"):
+            resolve(3)
+        with self.assertRaisesRegex(AssertionError, "expert parallel size"):
+            resolve(2, "deepep")
+
     def test_moe_runner_backend_explicitness_ignores_resolved_defaults(self):
         # NVFP4 MoE layers refuse what FlashInfer CUTLASS cannot run yet only
         # when the user did not pick it, so the modelopt_fp4 default on SM120,

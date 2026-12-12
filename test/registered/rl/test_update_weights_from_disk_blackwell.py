@@ -287,8 +287,6 @@ class TestServerUpdateWeightsFromDiskNVFP4W4A16CuteDSL(
     launch_env = {
         "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1",
         "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0",
-        "SGLANG_MOE_NVFP4_DISPATCH": "0",
-        "SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "4096",
     }
     backend_test_suites = (
         {
@@ -299,7 +297,9 @@ class TestServerUpdateWeightsFromDiskNVFP4W4A16CuteDSL(
                 "--attn-dp-size",
                 "4",
                 "--ep-size",
-                "4",
+                "2",
+                "--moe-a2a-backend",
+                "none",
                 "--fp4-gemm-backend",
                 "flashinfer_cutedsl",
                 "--moe-runner-backend",
