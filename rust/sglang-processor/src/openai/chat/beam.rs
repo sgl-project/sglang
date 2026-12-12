@@ -18,7 +18,11 @@ pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice
         Some(Value::String(s)) if s == "auto" => Ok(BeamToolChoice::Auto),
         Some(Value::String(s)) if s == "none" => Ok(BeamToolChoice::None),
         Some(Value::String(s)) if s == "required" => Ok(BeamToolChoice::Required),
-        Some(Value::Object(obj)) if obj.get("type").and_then(Value::as_str) == Some("function") => {
+        Some(Value::Object(obj))
+            if obj
+                .get("type")
+                .is_none_or(|t| t.as_str() == Some("function")) =>
+        {
             let Some(name) = obj
                 .get("function")
                 .and_then(|f| f.get("name"))
@@ -72,20 +76,30 @@ pub(super) fn request_tools(
     Ok(!tools.is_empty() && !matches!(beam_choice, BeamToolChoice::None))
 }
 
+pub(super) fn validate_tool_choice_msg(
+    choice: &BeamToolChoice,
+    tool_names: Option<&[String]>,
+) -> Result<(), String> {
+    let names = tool_names.unwrap_or(&[]);
+    match choice {
+        BeamToolChoice::Required if names.is_empty() => {
+            Err("Tools cannot be empty if tool choice is set to required.".into())
+        }
+        BeamToolChoice::Named(_) if names.is_empty() => {
+            Err("Tools cannot be empty if tool choice is set to a specific tool.".into())
+        }
+        BeamToolChoice::Named(name) if !names.iter().any(|n| n == name) => {
+            Err(format!("Tool '{name}' not found in tools list."))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_tool_choice(
     choice: &BeamToolChoice,
     tool_names: Option<&[String]>,
 ) -> Result<(), Unsupported> {
-    match (choice, tool_names) {
-        (BeamToolChoice::Required, None) | (BeamToolChoice::Required, Some([])) => {
-            Err(Unsupported("tool_choice"))
-        }
-        (BeamToolChoice::Named(_), None) => Err(Unsupported("tool_choice")),
-        (BeamToolChoice::Named(name), Some(names)) if !names.iter().any(|n| n == name) => {
-            Err(Unsupported("tool_choice"))
-        }
-        _ => Ok(()),
-    }
+    validate_tool_choice_msg(choice, tool_names).map_err(|_| Unsupported("tool_choice"))
 }
 
 pub(super) struct BeamLowerContext<'a> {

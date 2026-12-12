@@ -102,7 +102,7 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
 /// parse to a JSON object. Nesting beyond serde_json's recursion limit, which
 /// orjson parses, is left to the engine.
-pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
+pub(crate) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
     if message["role"] != "assistant" {
         return Ok(());
     }
@@ -170,19 +170,5 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
 
 /// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
 pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
-    let parsed = match value {
-        Value::Bool(value) => Some(*value),
-        Value::Number(number) => match number.as_f64() {
-            Some(0.0) => Some(false),
-            Some(1.0) => Some(true),
-            _ => None,
-        },
-        Value::String(text) => match text.to_lowercase().as_str() {
-            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
-            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    };
-    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
+    crate::py::parse_pydantic_bool(value).ok_or_else(|| format!("expected a boolean, got {value}"))
 }

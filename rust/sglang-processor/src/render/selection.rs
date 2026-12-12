@@ -76,6 +76,8 @@ pub fn select_chat_formatter(
                     formatter,
                     thinking: ThinkingTemplates::always(),
                     developer_errors: DeveloperErrors::default(),
+                    message_context: None,
+                    content_parts: None,
                 }),
                 None,
             );
@@ -120,12 +122,16 @@ pub fn select_chat_formatter(
                 && let ChatFormatter::HuggingFace {
                     formatter: inner,
                     thinking,
+                    message_context,
+                    content_parts,
                     ..
                 } = formatter
             {
                 formatter = ChatFormatter::KimiK25 {
                     formatter: inner,
                     thinking,
+                    message_context,
+                    content_parts,
                 };
             }
             tracing::info!(
@@ -152,6 +158,8 @@ fn native_fallback(
             formatter: PromptFormatter::OAI(Arc::new(DeepSeekV32Formatter::new_chat())),
             thinking: ThinkingTemplates::native(false, false),
             developer_errors: DeveloperErrors::default(),
+            message_context: None,
+            content_parts: None,
         });
     }
     Some(ChatFormatter::HuggingFace {
@@ -160,6 +168,8 @@ fn native_fallback(
         // their thinking mode enabled.
         thinking: ThinkingTemplates::native(true, false),
         developer_errors: DeveloperErrors::default(),
+        message_context: None,
+        content_parts: None,
     })
 }
 

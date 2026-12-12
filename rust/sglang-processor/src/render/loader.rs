@@ -1,4 +1,5 @@
-//! Resolve the `--chat-template` argument and the tokenizer config to a formatter.
+//! Resolve the `--chat-template` argument and the tokenizer config to a formatter
+//! (`jinja_template_utils.detect_jinja_template_content_format`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -122,6 +123,30 @@ fn set_chat_template(config: &mut Value, chat_template: Value) -> Result<(), Tem
     Ok(())
 }
 
+fn detect_content_parts(config: &Value) -> Option<bool> {
+    match &config["chat_template"] {
+        Value::String(template) => super::content_format::takes_content_parts(template),
+        Value::Array(entries) => {
+            let mut format: Option<bool> = None;
+            for template in entries
+                .iter()
+                .filter_map(Value::as_object)
+                .flat_map(|map| map.values())
+                .filter_map(Value::as_str)
+            {
+                let detected = super::content_format::takes_content_parts(template)?;
+                match format {
+                    None => format = Some(detected),
+                    Some(prev) if prev != detected => return None,
+                    Some(_) => {}
+                }
+            }
+            format
+        }
+        _ => None,
+    }
+}
+
 impl ChatFormatter {
     /// Build the HuggingFace formatter from parsed `tokenizer_config.json`
     /// contents, which must carry a `chat_template`; GLM-5.3's, MiniMax-M3's,
@@ -161,6 +186,8 @@ impl ChatFormatter {
             preserve_messages(&mut render_config, "__sglang_step3p5_messages")
         } else if qwen38.is_none() && beam {
             preserve_messages(&mut render_config, "__sglang_beam_messages")
+        } else if qwen38.is_none() {
+            preserve_messages(&mut render_config, "__sglang_hf_messages")
         } else {
             String::new()
         };
@@ -217,6 +244,8 @@ impl ChatFormatter {
                 formatter,
                 thinking,
                 developer_errors,
+                message_context: Some(message_context),
+                content_parts: detect_content_parts(config),
             }
         })
     }

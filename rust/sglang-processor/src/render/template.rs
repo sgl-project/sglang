@@ -1,6 +1,7 @@
 //! The kwargs SGLang's `_process_messages` hands a template without an SGLang
-//! request path (Jinja, Dynamo's encoders, legacy conversations), and its
-//! `_handle_last_assistant_message`.
+//! request path (Jinja, Dynamo's encoders, legacy conversations), along with
+//! `_handle_last_assistant_message`, `process_content_for_template_format`, and
+//! `normalize_tool_content`.
 
 use std::collections::HashMap;
 
@@ -8,10 +9,21 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
-use super::{
-    ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
+use super::models::{
+    continues_final_message, function_dump, parse_tool_arguments, pydantic_bool, split_continuation,
 };
+use super::{
+    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, requested_effort,
+    requested_thinking,
+};
+
+#[derive(Debug, Clone)]
+struct MessageOverride {
+    index: usize,
+    role: Option<String>,
+    tools: Option<Value>,
+    requires_preserved_context: bool,
+}
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
@@ -19,6 +31,7 @@ pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
     continuing: Result<bool, String>,
     tools: Option<Value>,
+    message_overrides: Vec<MessageOverride>,
 }
 
 impl TemplateArgs {
@@ -43,10 +56,40 @@ impl TemplateArgs {
         if let Some(effort) = effort {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
+        let message_overrides = body["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, msg)| {
+                        let role = msg.get("role").and_then(Value::as_str)?;
+                        let is_root = role.eq_ignore_ascii_case("root");
+                        let is_dev = role.eq_ignore_ascii_case("developer");
+                        let is_sys = role.eq_ignore_ascii_case("system");
+                        let tools = (is_root || is_dev || is_sys)
+                            .then(|| {
+                                msg.get("tools").and_then(Value::as_array).map(|items| {
+                                    Value::Array(items.iter().filter_map(tool_model_dump).collect())
+                                })
+                            })
+                            .flatten();
+                        let requires_preserved_context = is_root || (is_dev && tools.is_some());
+                        (is_root || tools.is_some()).then(|| MessageOverride {
+                            index,
+                            role: is_root.then(|| role.to_ascii_lowercase()),
+                            tools,
+                            requires_preserved_context,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             kwargs,
             continuing: continues_final_message(body),
             tools: jinja_tools(body),
+            message_overrides,
         }
     }
 }
@@ -59,14 +102,37 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        self.render_template_with_generation_prompt(request, args, None)
+    }
+
+    pub fn render_template_with_generation_prompt(
+        &self,
+        request: &CreateChatCompletionRequest,
+        args: &TemplateArgs,
+        add_generation_prompt: Option<bool>,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         let continuing = args
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
-        let (messages, continuation) = match self {
+        if continuing && add_generation_prompt == Some(false) {
+            return Err(TemplateError::Renderer {
+                message:
+                    "continue_final_message needs add_generation_prompt to open the assistant turn."
+                        .into(),
+            });
+        }
+        let (mut messages, continuation) = match self {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
+            _ if add_generation_prompt.is_some() && !continuing => None,
             _ => last_assistant_message(request, continuing)?,
         }
         .unzip();
@@ -78,15 +144,110 @@ impl ChatFormatter {
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
+        let mut kwargs = args.kwargs.clone();
+        if let Some(context_key) = self.message_context() {
+            kwargs.remove(context_key);
+        }
+        if jinja && !args.message_overrides.is_empty() {
+            if let Some(context_key) = self.message_context() {
+                let mut list = match messages.take() {
+                    Some(list) => list,
+                    None => serde_json::to_value(&request.messages)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default(),
+                };
+                let mut dynamo_list = list.clone();
+                for msg in &mut dynamo_list {
+                    if let Some(map) = msg.as_object_mut() {
+                        map.remove("tools");
+                    }
+                }
+                for ov in &args.message_overrides {
+                    if let Some(Value::Object(map)) = list.get_mut(ov.index) {
+                        if let Some(role) = &ov.role {
+                            map.insert("role".into(), Value::String(role.clone()));
+                        }
+                        if let Some(tools) = &ov.tools {
+                            map.insert("tools".into(), tools.clone());
+                        }
+                    }
+                }
+                let content_parts = self.content_parts();
+                for msg in &mut list {
+                    normalize_preserved_message(msg, content_parts)?;
+                }
+                kwargs.insert(context_key.to_owned(), Value::Array(list));
+                messages = Some(dynamo_list);
+            } else if args
+                .message_overrides
+                .iter()
+                .any(|ov| ov.requires_preserved_context)
+            {
+                return Err(TemplateError::NeedsRenderFallback {
+                    message: "message-level overrides require a preserved-message Jinja context"
+                        .into(),
+                });
+            }
+        }
         let request = TemplateArgsRequest {
             request,
-            args: args.kwargs.clone(),
-            messages,
+            args: kwargs,
+            messages: messages.map(|m| minijinja::Value::from_serialize(&m)),
             tools: jinja.then(|| args.tools.clone()),
+            add_generation_prompt,
         };
-        let prompt = self.render_prompt(&request)?;
+        let prompt = self.render_prompt_inner(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
     }
+}
+
+fn normalize_preserved_message(
+    msg: &mut Value,
+    content_parts: Option<bool>,
+) -> Result<(), TemplateError> {
+    if let Some(map) = msg.as_object_mut()
+        && map.get("content").is_none_or(Value::is_null)
+    {
+        map.insert("content".into(), Value::String(String::new()));
+    }
+    parse_tool_arguments(msg).map_err(|error| match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    })?;
+    let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let Some(takes_parts) = content_parts else {
+        return Err(TemplateError::NeedsRenderFallback {
+            message: "cannot determine the template's content format".into(),
+        });
+    };
+    let all_text = parts.iter().all(|part| {
+        matches!(part["type"].as_str(), Some("text" | "input_text")) && part["text"].is_string()
+    });
+    if !takes_parts {
+        if !all_text {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "non-text multipart content is not supported with message overrides"
+                    .into(),
+            });
+        }
+        let joined = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        msg["content"] = Value::String(joined);
+    } else if msg["role"] == "tool" && all_text {
+        let joined = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        msg["content"] = Value::String(joined);
+    }
+    Ok(())
 }
 
 /// The tools Python's Jinja path hands the template: the request's (only the
@@ -129,7 +290,7 @@ fn tool_model_dump(tool: &Value) -> Option<Value> {
 fn last_assistant_message(
     request: &CreateChatCompletionRequest,
     continuing: bool,
-) -> Result<Option<(minijinja::Value, String)>, TemplateError> {
+) -> Result<Option<(Vec<Value>, String)>, TemplateError> {
     if !matches!(
         request.messages.last(),
         Some(ChatCompletionRequestMessage::Assistant(_))
@@ -151,7 +312,7 @@ fn last_assistant_message(
             message: "no messages to render".into(),
         });
     }
-    Ok(Some((minijinja::Value::from_serialize(&messages), prefix)))
+    Ok(Some((messages, prefix)))
 }
 
 #[cfg(test)]
