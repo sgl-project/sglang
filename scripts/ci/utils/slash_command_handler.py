@@ -669,6 +669,7 @@ def _rerun_workflow_run(run):
 
 
 RUN_CI_REPLY_WORKFLOW = "run-ci-reply.yml"
+RUN_CI_REPLY_DISPATCH_DELAYS_SEC = [0, 5, 15]
 
 
 def _awaiting_result(line, run, attempt):
@@ -836,19 +837,29 @@ def _dispatch_reply_writer(gh_repo, pr, reply):
     """
     if not _run_ci_reply.waiting_attempts(reply.body) or pr.head.repo is None:
         return
-    try:
-        # Dispatched with the PR's head so it queues behind the completion
-        # writers in the workflow's concurrency group.
-        gh_repo.get_workflow(RUN_CI_REPLY_WORKFLOW).create_dispatch(
-            ref=gh_repo.default_branch,
-            inputs={
-                "pr": str(pr.number),
-                "head_repo": pr.head.repo.full_name,
-                "head_branch": pr.head.ref,
-            },
-        )
-    except Exception as e:
-        print(f"WARNING: could not dispatch {RUN_CI_REPLY_WORKFLOW}: {e}")
+    # Dispatched with the PR's head so it queues behind the completion writers
+    # in the workflow's concurrency group.
+    inputs = {
+        "pr": str(pr.number),
+        "head_repo": pr.head.repo.full_name,
+        "head_branch": pr.head.ref,
+    }
+    error = None
+    for delay in RUN_CI_REPLY_DISPATCH_DELAYS_SEC:
+        time.sleep(delay)
+        try:
+            # create_dispatch returns False rather than raising on most errors.
+            if gh_repo.get_workflow(RUN_CI_REPLY_WORKFLOW).create_dispatch(
+                ref=gh_repo.default_branch, inputs=inputs
+            ):
+                return
+            error = "GitHub did not accept the dispatch"
+        except Exception as e:
+            error = e
+    print(
+        f"::error::Could not dispatch {RUN_CI_REPLY_WORKFLOW}; runs that finished "
+        f"before the reply was posted stay at the hourglass: {error}"
+    )
 
 
 MULTIMODAL_TEST_DIR = "python/sglang/multimodal_gen/test"

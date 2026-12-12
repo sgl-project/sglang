@@ -22,7 +22,15 @@ REPLY = (
 class FakeGitHub:
     """The comment, PR and run-attempt endpoints the writer calls."""
 
-    def __init__(self, bodies, attempts, author=reply.REPLY_AUTHOR, jobs=(), prs=()):
+    def __init__(
+        self,
+        bodies,
+        attempts,
+        author=reply.REPLY_AUTHOR,
+        jobs=(),
+        prs=(),
+        deleted_runs=(),
+    ):
         self.comments = [
             {
                 "url": f"https://api.github.com/repos/o/r/issues/comments/{i}",
@@ -32,8 +40,10 @@ class FakeGitHub:
             }
             for i, body in enumerate(bodies)
         ]
-        # (run id, attempt) -> (status, conclusion)
+        # (run id, attempt) -> (status, conclusion), an HTTP error code, or a
+        # list of those served one per read.
         self.attempts = attempts
+        self.deleted_runs = set(deleted_runs)
         self.jobs = list(jobs)
         self.prs = list(prs)
         self.patches = 0
@@ -46,8 +56,15 @@ class FakeGitHub:
             return comment
         if "/pulls?" in path:
             return [{"number": n} for n in self.prs]
-        run_id, attempt = path.split("/runs/")[1].split("/attempts/")
+        run_path = path.split("/runs/")[1]
+        if "/attempts/" not in run_path:
+            if int(run_path) in self.deleted_runs:
+                raise urllib.error.HTTPError(path, 404, "error", None, None)
+            return {"id": int(run_path)}
+        run_id, attempt = run_path.split("/attempts/")
         state = self.attempts[(int(run_id), int(attempt))]
+        if isinstance(state, list):
+            state = state.pop(0) if len(state) > 1 else state[0]
         if isinstance(state, int):
             raise urllib.error.HTTPError(path, state, "error", None, None)
         status, conclusion = state
@@ -61,7 +78,12 @@ def run_main(fake, run=None, dispatch_pr=None):
     if dispatch_pr is None:
         event_name, event = "workflow_run", {"workflow_run": run}
     else:
-        event_name, event = "workflow_dispatch", {"inputs": {"pr": str(dispatch_pr)}}
+        inputs = {
+            "pr": str(dispatch_pr),
+            "head_repo": "fork-owner/sglang",
+            "head_branch": "feature",
+        }
+        event_name, event = "workflow_dispatch", {"inputs": inputs}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(event, f)
     env = {
@@ -75,6 +97,7 @@ def run_main(fake, run=None, dispatch_pr=None):
         patch.object(reply, "_gh", fake.gh),
         patch.object(reply, "_paginate", fake.paginate),
         patch.object(reply, "FIND_DELAYS_SEC", [0]),
+        patch.object(reply, "READ_DELAYS_SEC", [0, 0, 0]),
         redirect_stdout(io.StringIO()),
     ):
         code = reply.main()
@@ -169,16 +192,41 @@ class TestUpdateRunCiReply(unittest.TestCase):
         self.assertIn("<!--run-ci-reply:11:2:done-->", fake.comments[0]["body"])
 
     def test_a_deleted_run_does_not_block_the_other_lines(self):
-        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 404})
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "success"), (22, 2): 404},
+            deleted_runs=[22],
+        )
         run_main(fake, mlu_run())
         body = fake.comments[0]["body"]
         self.assertIn("✅ success <!--run-ci-reply:11:2:done-->", body)
         self.assertIn("❔ run not found <!--run-ci-reply:22:2:done-->", body)
 
-    def test_an_unreadable_run_stays_waiting(self):
-        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 502})
-        run_main(fake, mlu_run())
+    def test_a_predicted_attempt_not_yet_visible_stays_waiting(self):
+        # The run exists, but the re-run's attempt does not show up yet.
+        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 404})
+        self.assertEqual(run_main(fake, mlu_run()), 0)
         self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
+
+    def test_a_transient_read_error_is_retried(self):
+        fake = FakeGitHub(
+            [REPLY],
+            {
+                (11, 2): ("completed", "success"),
+                (22, 2): [502, ("completed", "failure")],
+            },
+        )
+        self.assertEqual(run_main(fake, mlu_run()), 0)
+        self.assertIn(
+            "❌ failure <!--run-ci-reply:22:2:done-->", fake.comments[0]["body"]
+        )
+
+    def test_an_unreadable_run_stays_waiting_and_fails_the_job(self):
+        fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 502})
+        self.assertEqual(run_main(fake, mlu_run()), 1)
+        body = fake.comments[0]["body"]
+        self.assertIn("✅ success <!--run-ci-reply:11:2:done-->", body)
+        self.assertEqual(reply.waiting_attempts(body), {(22, 2)})
 
     def test_a_dispatch_finishes_the_completed_lines_on_its_pr(self):
         # The handler dispatches this after posting, for runs that completed
@@ -190,6 +238,21 @@ class TestUpdateRunCiReply(unittest.TestCase):
         self.assertEqual(run_main(fake, dispatch_pr=5), 0)
         self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
         self.assertIn("<!--run-ci-reply:11:2:done-->", fake.comments[0]["body"])
+
+    def test_a_dispatch_also_covers_other_prs_from_the_same_head(self):
+        # It shares the concurrency group with their writers and may replace one.
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "success"), (22, 2): ("in_progress", None)},
+            prs=[5, 6],
+        )
+        paths = []
+        paginate = fake.paginate
+        fake.paginate = lambda path, token, key=None: (
+            paths.append(path) or paginate(path, token, key)
+        )
+        run_main(fake, dispatch_pr=5)
+        self.assertIn("/repos/o/r/issues/6/comments", paths)
 
     def test_main_ignores_a_reply_someone_else_wrote(self):
         fake = FakeGitHub([REPLY], {}, author="someone")

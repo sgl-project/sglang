@@ -37,6 +37,8 @@ API = "https://api.github.com"
 # The handler posts its reply after the re-run calls, so a run the gate skips
 # can finish first.
 FIND_DELAYS_SEC = [0, 10, 20, 30]
+# Retries for a GitHub API read that fails with anything but 404.
+READ_DELAYS_SEC = [0, 5, 15]
 REPLY_AUTHOR = "github-actions[bot]"
 WAITING_ICON = "⏳"
 WAITING = re.compile(r"<!--run-ci-reply:(\d+):(\d+)-->")
@@ -122,15 +124,13 @@ def _paginate(path, token, key=None):
         page += 1
 
 
-def _pr_numbers(run, repo, token):
-    """The open PRs a workflow_run's branch belongs to."""
-    prs = {pr["number"] for pr in run.get("pull_requests") or []}
-    # pull_requests is empty for fork PRs, so also look the PRs up by their
-    # head. No SHA check: the PR may have moved on since the run started, and
-    # its reply still waits for the run.
-    head_repo, branch = run.get("head_repository"), run.get("head_branch")
-    if head_repo and branch:
-        head = urllib.parse.quote(f"{head_repo['owner']['login']}:{branch}")
+def _pr_numbers(repo, token, head_owner, head_branch, known=()):
+    """The open PRs whose head is head_owner:head_branch, plus known."""
+    prs = set(known)
+    # No SHA check: the PR may have moved on since the run started, and its
+    # reply still waits for the run.
+    if head_owner and head_branch:
+        head = urllib.parse.quote(f"{head_owner}:{head_branch}")
         prs.update(
             pr["number"]
             for pr in _gh("GET", f"/repos/{repo}/pulls?state=open&head={head}", token)
@@ -149,27 +149,50 @@ def _waiting_replies(repo, prs, token):
     ]
 
 
+def _read(path, token):
+    """GET path, retrying failures other than 404, which is raised at once."""
+    for delay in READ_DELAYS_SEC:
+        time.sleep(delay)
+        try:
+            return _gh("GET", path, token)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise
+            error = e
+        except urllib.error.URLError as e:
+            error = e
+    raise error
+
+
 def _attempt_result(repo, run_id, attempt, token):
     """The result text of a completed run attempt, or None while it runs."""
     path = f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}"
     try:
-        run = _gh("GET", path, token)
+        run = _read(path, token)
     except urllib.error.HTTPError as e:
-        # A deleted run never completes; finish its line so it stops waiting.
-        if e.code == 404:
-            return "❔ run not found"
-        print(f"WARNING: could not read run {run_id} attempt {attempt}: {e}")
-        return None
+        if e.code != 404:
+            raise
+        # The handler predicts a re-run's attempt number, which can 404 until
+        # the re-run shows up; only a deleted run never completes.
+        if _run_exists(repo, run_id, token):
+            return None
+        return "❔ run not found"
     if run["status"] != "completed":
         return None
-    jobs = _paginate(
-        f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
-        token,
-        key="jobs",
-    )
+    jobs = _paginate(f"{path}/jobs", token, key="jobs")
     return result_text(
         conclusion=run["conclusion"], skipped_at_gate=skipped_at_gate(list(jobs))
     )
+
+
+def _run_exists(repo, run_id, token):
+    try:
+        _read(f"/repos/{repo}/actions/runs/{run_id}", token)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+    return True
 
 
 def main():
@@ -181,7 +204,16 @@ def main():
         event = json.load(f)
 
     if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
-        prs = [int(event["inputs"]["pr"])]
+        inputs = event["inputs"]
+        # Other PRs from the same head share the concurrency group, so this
+        # writer may have replaced one of theirs.
+        prs = _pr_numbers(
+            repo=args.repo,
+            token=token,
+            head_owner=inputs["head_repo"].split("/")[0],
+            head_branch=inputs["head_branch"],
+            known=[int(inputs["pr"])],
+        )
         replies = _waiting_replies(repo=args.repo, prs=prs, token=token)
     else:
         prs, replies = _replies_for_run(
@@ -190,8 +222,10 @@ def main():
     if not replies:
         print(f"No reply on {prs} has a line waiting; nothing to update.")
         return 0
-    _finish_replies(repo=args.repo, replies=replies, token=token)
-    return 0
+    unread = _finish_replies(repo=args.repo, replies=replies, token=token)
+    for (run_id, attempt), error in sorted(unread.items()):
+        print(f"::error::Could not read run {run_id} attempt {attempt}: {error}")
+    return 1 if unread else 0
 
 
 def _replies_for_run(run, repo, token):
@@ -200,7 +234,15 @@ def _replies_for_run(run, repo, token):
     the reply that holds the run's own line.
     """
     trigger = (run["id"], run["run_attempt"])
-    prs = _pr_numbers(run=run, repo=repo, token=token)
+    head_repo = run.get("head_repository") or {}
+    # pull_requests is empty for fork PRs, hence the lookup by head.
+    prs = _pr_numbers(
+        repo=repo,
+        token=token,
+        head_owner=(head_repo.get("owner") or {}).get("login"),
+        head_branch=run.get("head_branch"),
+        known=[pr["number"] for pr in run.get("pull_requests") or []],
+    )
     replies = []
     if not prs:
         return prs, replies
@@ -214,12 +256,17 @@ def _replies_for_run(run, repo, token):
 
 def _finish_replies(repo, replies, token):
     """
-    Finish each waiting line in replies whose attempt has completed. replies
+    Finish each waiting line in replies whose attempt has completed, and
+    return the attempts that could not be read, which stay waiting. replies
     are issue comments as the REST API returns them: url, html_url and body.
     """
-    results = {}
+    results, unread = {}, {}
     for key in set().union(*(waiting_attempts(c["body"]) for c in replies)):
-        text = _attempt_result(repo, *key, token)
+        try:
+            text = _attempt_result(repo, *key, token)
+        except urllib.error.URLError as e:
+            unread[key] = e
+            continue
         if text is not None:
             results[key] = text
     for comment in replies:
@@ -229,6 +276,7 @@ def _finish_replies(repo, replies, token):
             print(f"Updated {comment['html_url']}")
     for (run_id, attempt), text in sorted(results.items()):
         print(f"Run {run_id} attempt {attempt}: {text}")
+    return unread
 
 
 if __name__ == "__main__":
