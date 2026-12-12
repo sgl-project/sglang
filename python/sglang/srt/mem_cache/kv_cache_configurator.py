@@ -3652,49 +3652,74 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        slack_floor_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
-            slack_gb = max(
-                slack_gb,
+            slack_floor_gb = (
                 pre_capture_activation_reserve_mb(
                     get_device_memory_capacity(self.device)
                 )
-                / 1024,
+                / 1024
             )
+            slack_gb = max(slack_gb, slack_floor_gb)
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        mamba_reservation_gb = 0.0
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+            before_mamba = rest_memory
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            mamba_reservation_gb = before_mamba - rest_memory
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= draft_kv_ring_gb
 
-        # Loaded weights (target + draft) can exceed the static budget
+        # Loaded weights (target + draft) and fixed reservations can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation and the draft KV ring come out of the
-            # budget at any fraction, so the fraction has to leave room for them
-            # as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb
+            # Fixed reservations (multimodal, explicit/fixed Mamba state cache, and the
+            # draft KV ring) come out of the budget at any fraction, so the fraction has
+            # to leave room for them as well as for the weights.
+            reserved_gb = mm_reservation_gb + mamba_reservation_gb + draft_kv_ring_gb
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
+            if (
+                minimum_mem_fraction_static >= 1.0
+                or available_gpu_memory - reserved_gb <= slack_floor_gb
+            ):
+                raise ValueError(
+                    f"Loaded weights and static reservations leave no GPU memory for "
+                    f"the KV cache under --mem-fraction-static="
+                    f"{get_schedule().mem_fraction_static} "
+                    f"(available={available_gpu_memory:.2f} GB, "
+                    f"reserved={reserved_gb:.2f} GB including "
+                    f"{mamba_reservation_gb:.2f} GB Mamba state cache, "
+                    f"activation_reserve_floor={slack_floor_gb:.2f} GB). "
+                    f"Raising --mem-fraction-static alone cannot fit this budget; "
+                    f"reduce --max-mamba-cache-size or --max-running-requests."
+                )
             suggested_mem_fraction_static = (
                 math.ceil(minimum_mem_fraction_static * 1000) / 1000
+            )
+            suggested_str = (
+                f"{suggested_mem_fraction_static:.3f}"
+                if suggested_mem_fraction_static < 1.0
+                else f"{minimum_mem_fraction_static:.4f}"
             )
             raise ValueError(
                 f"Loaded weights leave no GPU memory for the KV cache under "
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
                 f"Raise --mem-fraction-static above "
-                f"{suggested_mem_fraction_static:.3f} "
+                f"{suggested_str} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations and the draft KV ring). "
+                f"reserved for multimodal allocations, Mamba state cache, and "
+                f"the draft KV ring). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 
