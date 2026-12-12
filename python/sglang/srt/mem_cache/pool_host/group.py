@@ -90,12 +90,14 @@ class HostPoolGroup:
     @contextmanager
     def layout_lease(self):
         domains = shared_host_layout_domains(entry.host_pool for entry in self.entries)
-        for domain in domains:
-            domain.acquire_layout()
+        acquired = []
         try:
+            for domain in domains:
+                domain.acquire_layout()
+                acquired.append(domain)
             yield
         finally:
-            for domain in reversed(domains):
+            for domain in reversed(acquired):
                 domain.release_layout()
 
     def get_page_buffer_element_size(self, split_factor: int = 1):

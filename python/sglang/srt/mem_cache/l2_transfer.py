@@ -166,8 +166,16 @@ class L2TransferEngine:
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         completion = TransferCompletion(ack_start, ack_finish, timing_enabled)
         domains = shared_host_layout_domains(t.host_pool for t in transfers)
-        for domain in domains:
-            domain.acquire_layout()
+        acquired = []
+        try:
+            for domain in domains:
+                domain.acquire_layout()
+                acquired.append(domain)
+        except BaseException:
+            # No copies were submitted; return only the leases acquired so far.
+            for domain in reversed(acquired):
+                domain.release_layout()
+            raise
         finish_recorded = False
         own_stream = stream in (
             self.host_to_device_stream,
