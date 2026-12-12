@@ -2346,7 +2346,7 @@ class DeepseekV4HipRadixBackend(
             token_indices=token_indices,
             contiguous_start=contiguous_start,
         )
-        tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, device=device)
+        tail_lens = self._move_to_device(tail_lens_cpu)
         num_tokens = sum(tail_lens_cpu)
         metadata = self.init_forward_metadata_prefill(
             max_seq_len=(

@@ -67,6 +67,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     _as_int_list,
 )
 from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
@@ -553,7 +554,7 @@ def _extend_k_slots(req_to_token, *, ratio, lc_per_req, req_pool_indices, device
     starts = [0, *itertools.accumulate(lc_per_req)][:-1]
     total = sum(lc_per_req)
     num_reqs = len(lc_per_req)
-    bounds = torch.tensor([*lc_per_req, *starts], dtype=torch.int64, device=device)
+    bounds = async_h2d([*lc_per_req, *starts], dtype=torch.int64, device=device)
     counts, start_offsets = bounds[:num_reqs], bounds[num_reqs:]
     req_rows = torch.repeat_interleave(
         req_pool_indices.to(torch.int64), counts, output_size=total
