@@ -2543,7 +2543,10 @@ class ModelConfig:
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            get_platform_quantization_config,
+        )
 
         supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
@@ -2645,14 +2648,33 @@ class ModelConfig:
             if self.quantization not in REQUANTIZATION_METHODS:
                 # Detect which checkpoint is it
                 if not preserve_online_draft_quantization:
-                    for _, method in QUANTIZATION_METHODS.items():
-                        quantization_override = method.override_quantization_method(
-                            quant_cfg, self.quantization
-                        )
-                        if quantization_override:
-                            quant_method = quantization_override
-                            self.quantization = quantization_override
-                            break
+                    platform_override_applied = False
+                    candidate = (
+                        self.quantization
+                        if self.quantization is not None
+                        else (quant_method or None)
+                    )
+                    if candidate:
+                        platform_cls = get_platform_quantization_config(candidate)
+                        if platform_cls is not None:
+                            quantization_override = (
+                                platform_cls.override_quantization_method(
+                                    quant_cfg, self.quantization
+                                )
+                            )
+                            if quantization_override:
+                                quant_method = quantization_override.lower()
+                                self.quantization = quant_method
+                                platform_override_applied = True
+                    if not platform_override_applied:
+                        for _, method in QUANTIZATION_METHODS.items():
+                            quantization_override = method.override_quantization_method(
+                                quant_cfg, self.quantization
+                            )
+                            if quantization_override:
+                                quant_method = quantization_override
+                                self.quantization = quantization_override
+                                break
 
             # Verify quantization configurations.
             if self.quantization is None:
@@ -2700,17 +2722,28 @@ class ModelConfig:
                     )
 
         if self.quantization is not None:
-            if self.quantization not in supported_quantization:
+            platform_quant_cls = get_platform_quantization_config(self.quantization)
+            if (
+                platform_quant_cls is None
+                and self.quantization not in supported_quantization
+            ):
                 raise ValueError(
                     f"Unknown quantization method: {self.quantization}. Must "
                     f"be one of {supported_quantization}."
                 )
-            if is_hip() and self.quantization not in rocm_supported_quantization:
+            if (
+                platform_quant_cls is None
+                and is_hip()
+                and self.quantization not in rocm_supported_quantization
+            ):
                 raise ValueError(
                     f"{self.quantization} quantization is currently not "
                     f"supported in ROCm."
                 )
-            if self.quantization not in optimized_quantization_methods:
+            if (
+                platform_quant_cls is None
+                and self.quantization not in optimized_quantization_methods
+            ):
                 # Don't warn for MXFP4/MXFP8 on SM100 since they have optimized kernels
                 if not (
                     self.quantization in ["mxfp4", "mxfp8"] and get_platform().is_sm100

@@ -284,9 +284,17 @@ class SRTPlatform(DeviceMixin):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
-        """Return hardware-specific quantization config for the specific
-        quantization scheme, raise an error if not supported or return None
-        to use the default config."""
+        """Return a platform-specific ``QuantizationConfig`` class for ``quantization``.
+
+        ``quantization`` is always passed in lowercase. Consulted before
+        SGLang's built-in ``QUANTIZATION_METHODS`` lookup (both during
+        ``ModelConfig`` validation and at model load time), so a platform can
+        serve schemes omitted from the built-in registry on its device (for
+        example ``mxfp4``) or custom lowercase schemes registered with
+        ``sglang.srt.server_args.add_quantization_method_choices``. Return
+        ``None`` to fall back to the built-in registry, or raise an error if
+        the scheme is unsupported on this platform.
+        """
         return None
 
     # ------------------------------------------------------------------
