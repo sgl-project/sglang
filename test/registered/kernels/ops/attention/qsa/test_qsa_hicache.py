@@ -68,7 +68,7 @@ def make_device_pool(layers, start_layer=0):
 
 
 @pytest.fixture
-def pools(request):
+def pools(request, monkeypatch):
     layout, backend = request.param
     publish(ServerArgs(model_path="dummy"), role="test")
     device = make_device_pool([7, 11], start_layer=4)
@@ -84,7 +84,17 @@ def pools(request):
         start_layer=device.full_kv_pool.start_layer,
         end_layer=device.full_kv_pool.end_layer,
         write_back_staging=device.full_kv_pool.hicache_write_back_staging,
+        io_backend=backend,
     )
+    if backend == "direct":
+
+        def reject_page_row_jit(**kwargs):
+            pytest.fail("Direct IO tried to compile the page-row kernel")
+
+        monkeypatch.setattr(
+            "sglang.srt.mem_cache.memory_pool_host.warmup_page_row_transfer",
+            reject_page_row_jit,
+        )
     host = build_indexer_host(device, anchor)
     assert isinstance(host, QSAIndexerPoolHost)
     try:

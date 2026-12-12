@@ -381,18 +381,20 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def test_l2_transfer_maps_global_layers(self):
         host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
         host_pool.load_to_device_per_layer = mock.Mock()
+        mapper = mock.Mock(wraps={1: 0, 3: 1}.get)
         transfer = L2Transfer(
             host_pool=host_pool,
             device_pool=mock.sentinel.device_pool,
             host_indices=_indices(0, 2),
             device_indices=_indices(2, 4),
-            layer_mapper={1: 0, 3: 1}.get,
+            layer_mapper=mapper,
         )
         with mock.patch.object(transfer_module, "device_module", _FakeDeviceModule):
             L2TransferEngine("kernel").submit_host_to_device(
                 [transfer], transfer_layer_id_max=4
             )
 
+        self.assertEqual(mapper.call_count, 4)
         self.assertEqual(
             [
                 call.args[3]
