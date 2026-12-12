@@ -136,6 +136,10 @@ pub trait OpenAiTokenizer: Send + Sync {
     /// The bytes of `tokenizer.convert_ids_to_tokens(id)` for a byte-level
     /// BPE tokenizer, else `None`.
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>>;
+    /// Single-token ID for a special token string (`tokenizer.encode(tok, add_special_tokens=False)`).
+    fn token_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Why a request is left to the engine's own OpenAI route.

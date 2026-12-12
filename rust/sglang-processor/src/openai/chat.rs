@@ -619,6 +619,13 @@ pub fn lower_chat_with_prompt(
             thinking,
             continuation_message,
             rendered_prompt,
+            no_stop_trim: request.no_stop_trim,
+            caller_stop_token_ids: request
+                .stop_token_ids
+                .as_ref()
+                .map(|l| l.items.clone())
+                .unwrap_or_default(),
+            tokenizer: tokenizer.as_ref(),
         },
         sampling,
     )?;
@@ -681,7 +688,7 @@ pub fn lower_chat_with_prompt(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
-                rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
+                rendered_prefix: Some(beam_lowered.prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
                 beam: BeamReasoningOptions {
@@ -727,8 +734,7 @@ pub fn lower_chat_with_prompt(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
-        beam_prompt_prefix: beam_lowered.prompt_prefix,
-        beam_constrained: beam_lowered.constrained,
+        beam: beam_lowered.stream_state,
     };
     Ok((lowered, responder))
 }
@@ -1221,8 +1227,7 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
-    beam_prompt_prefix: String,
-    beam_constrained: bool,
+    beam: beam::BeamStreamState,
 }
 
 impl ChatResponder {
@@ -1246,8 +1251,9 @@ impl ChatResponder {
             let logprobs = self.logprobs.then(|| {
                 json!({"content": self.token_logprobs(meta.output_token_logprobs.as_ref().map_or(&[], |p| &p.entries), &meta.output_top_logprobs)})
             });
-            let (reasoning, text, calls) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
+            let (reasoning, text, calls) =
+                self.parse_output(item, finish_type.as_deref(), &matched_stop);
             let mut tool_calls = Value::Null;
             if !calls.is_empty() {
                 let calls = calls
@@ -1289,12 +1295,20 @@ impl ChatResponder {
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
-    fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    fn parse_output(
+        &self,
+        item: &GenerateResponse,
+        finish_type: Option<&str>,
+        matched_stop: &Value,
+    ) -> (String, String, Vec<ToolCallItem>) {
         if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
             return deepseek.unary(item);
         }
         let (reasoning_config, tools) = self.parsing.text_parsers();
         let mut text = item.text.clone();
+        let tool_defs = tools.map_or(&[][..], |(_, defs)| defs.as_slice());
+        self.beam
+            .settle_unary(&mut text, finish_type, matched_stop, tool_defs);
         let mut reasoning = String::new();
         let mut answer_opened = false;
         if let Some(config) = reasoning_config {
@@ -1308,8 +1322,8 @@ impl ChatResponder {
             && let Some(detector) = tool_detector_with_prefix(
                 parser,
                 tools,
-                self.beam_constrained,
-                &self.beam_prompt_prefix,
+                self.beam.holds_calls(),
+                self.beam.prompt_prefix(),
             )
             && detector.has_tool_call(&text)
         {
@@ -1389,7 +1403,7 @@ impl ChatResponder {
                 return vec![event];
             }
             self.finish_reasons
-                .push((index, finish_type.clone(), matched_stop));
+                .push((index, finish_type.clone(), matched_stop.clone()));
         }
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
@@ -1432,6 +1446,18 @@ impl ChatResponder {
             }
         };
         let mut remaining_logprobs = logprobs;
+        let tool_defs = self
+            .parsing
+            .text_parsers()
+            .1
+            .map_or(&[][..], |(_, defs)| defs.as_slice());
+        self.beam.settle_stream(
+            index,
+            &mut delta,
+            finish_type.as_deref(),
+            &matched_stop,
+            tool_defs,
+        );
         let mut answer_opened = false;
         if let Some(config) = reasoning_config {
             let detector = self
@@ -1460,8 +1486,8 @@ impl ChatResponder {
         if let Some(tools) = tools.filter(|_| !answer_opened) {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
-            let constrained = self.beam_constrained;
-            let prefix = self.beam_prompt_prefix.as_str();
+            let constrained = self.beam.holds_calls();
+            let prefix = self.beam.prompt_prefix();
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
                 tool_detector_with_prefix(&tools.0, &tools.1, constrained, prefix)
                     .expect("checked when lowering")
