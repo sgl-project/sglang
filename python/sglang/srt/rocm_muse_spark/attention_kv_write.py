@@ -124,6 +124,30 @@ def _note(name: str, rows: int) -> None:
         logger.info("Muse fast path: %s, rows=%d", name, rows)
 
 
+def qkv_proj_norm_rope_kv_write_applies(
+    attention, x: torch.Tensor, forward_batch: ForwardBatch
+) -> bool:
+    """Whether ``qkv_proj_norm_rope_kv_write`` will run for ``x`` (consuming BF16 and ignoring ``x_fp8``)."""
+    projection = attention.qkv_proj
+    if not (
+        x.ndim == 2
+        and 0 < x.shape[0] <= 32
+        and x.shape[1] == 8192
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and projection.weight.shape
+        == ((2 * attention.num_heads + 2 * attention.num_kv_heads) * 64, 8192)
+        and projection.weight.dtype == torch.bfloat16
+        and projection.weight.is_contiguous()
+        and projection.bias is None
+        and not projection.gather_output
+        and attention.use_o_gate
+        and _attention_shape_ok(attention, forward_batch)
+    ):
+        return False
+    return _kv_write_target(attention, forward_batch) is not None
+
+
 def qkv_proj_norm_rope_kv_write(
     attention, positions: torch.Tensor, x: torch.Tensor, forward_batch: ForwardBatch
 ):

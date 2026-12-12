@@ -97,6 +97,7 @@ from sglang.srt.rocm_muse_spark.attention_kv_write import (
     QK_ROPE_CACHE,
     qk_norm_rope_kv_write,
     qkv_proj_norm_rope_kv_write,
+    qkv_proj_norm_rope_kv_write_applies,
 )
 from sglang.srt.rocm_muse_spark.expert_placement import ExpertPlacement
 from sglang.srt.rocm_muse_spark.fp4_moe import MuseSpark1xFp4Experts
@@ -1770,10 +1771,19 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_output.shape[0] <= _FP8_MAX_ROWS
+                    and 17 <= ffn_output.shape[0] <= _FP8_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()
+                    )
+                    and not (
+                        FUSED_QKV_CACHE
+                        and QK_ROPE_CACHE
+                        and _USE_FUSED_QK_NORM
+                        and ffn_output.shape[0] <= 32
+                        and qkv_proj_norm_rope_kv_write_applies(
+                            self.self_attn, ffn_output, forward_batch
+                        )
                     )
                 )
                 or (
