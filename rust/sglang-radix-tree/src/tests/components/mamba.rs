@@ -150,6 +150,9 @@ fn set_mamba_device(tc: &mut UnifiedTreeCore<Vec<i64>>, node: NodeIdx_, slot: i6
 }
 
 fn set_mamba_host(tc: &mut UnifiedTreeCore<Vec<i64>>, node: NodeIdx_, slot: i64) {
+    if tc.arena.has_device_value(node, MAMBA) && !tc.arena.has_host_value(node, MAMBA) {
+        tc.mamba_host_duplicates += 1;
+    }
     tc.arena
         .set_host_value(node, MAMBA, Tensor::from_slice(&[slot]));
 }

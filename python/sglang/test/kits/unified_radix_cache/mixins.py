@@ -16,7 +16,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.components.base import EvictLayer
+from sglang.srt.mem_cache.unified_cache.components.base import (
+    CacheTransferPhase,
+    EvictLayer,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
     ServerArgs,
@@ -160,7 +163,19 @@ class UnifiedRadixCacheFixtures:
                 if ct not in self.cfg.components:
                     continue
                 value = node_device_value(cache, ancestor, ct)
-                if value is not None and node_host_value(cache, ancestor, ct) is None:
+                if value is None or node_host_value(cache, ancestor, ct) is not None:
+                    continue
+                if ct == ComponentType.MAMBA:
+                    # Attaching a host slot also records the duplicate.
+                    phase = CacheTransferPhase.BACKUP_HOST
+                    transfers = cache.tree_core.build_hicache_transfers(
+                        ct, ancestor, phase
+                    )
+                    transfers[0].host_indices = value.clone()
+                    cache.tree_core.commit_hicache_transfers(
+                        ancestor, phase, {ct: transfers}, cache_actions=[]
+                    )
+                else:
                     cache.tree_core.set_component_host_value_raw(
                         ancestor, ct, value.clone()
                     )

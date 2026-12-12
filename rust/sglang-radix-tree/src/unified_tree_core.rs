@@ -648,6 +648,7 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) evictable_host_leaves: NodeSet,
     /// Full has no device LRU; track host/device duplicates in insertion order.
     pub(crate) full_coexisting_host_nodes: NodeSet,
+    pub(crate) mamba_host_duplicates: usize,
     pub(crate) write_back_coexist_reclaim_digest: i64,
     write_back_queued_count: usize,
     /// Present only during a device-eviction step, including its cascades.
@@ -1052,6 +1053,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             evictable_device_leaves: NodeSet::new(),
             evictable_host_leaves: NodeSet::new(),
             full_coexisting_host_nodes: NodeSet::new(),
+            mamba_host_duplicates: 0,
             write_back_coexist_reclaim_digest: 0,
             write_back_queued_count: 0,
             tracked_unbacked_tokens: None,
@@ -1104,6 +1106,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.evictable_device_leaves = NodeSet::new();
         self.evictable_host_leaves = NodeSet::new();
         self.full_coexisting_host_nodes = NodeSet::new();
+        self.mamba_host_duplicates = 0;
         self.write_back_coexist_reclaim_digest = 0;
         self.write_back_queued_count = 0;
         self.tracked_unbacked_tokens = None;
@@ -3378,11 +3381,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             && node.has_device_value(component_type)
             && node.has_host_value(component_type)
             && if component_type == FULL {
-                self.is_full_host_value_settled_(node)
+                self.is_full_host_value_settled_(node) && !node.is_load_back_pending()
             } else {
+                // Full load-back pins may include ancestors outside the Mamba transfer.
                 node.write_through_pending_id.is_none()
             }
-            && !node.is_load_back_pending()
             && node.host_lock_ref(component_type) == 0
     }
 
@@ -5536,6 +5539,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             component_type != BASE_COMPONENT_TYPE,
             "set_component_device_value: auxiliary components only"
         );
+        if component_type == MAMBA && self.arena.has_host_value(node_id, MAMBA) {
+            self.mamba_host_duplicates += 1;
+        }
         self.arena.set_device_value(node_id, component_type, value);
         let tokens = self.component_reclaimable_value_len_(node_id, component_type);
         let host_lru = self.host_lru_list_mut(component_type);
@@ -5757,6 +5763,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let mut expected_dev_leaves: HashSet<NodeIdx_> = HashSet::new();
         let mut expected_hst_leaves: HashSet<NodeIdx_> = HashSet::new();
         let mut expected_full_coexisting_host_nodes: HashSet<NodeIdx_> = HashSet::new();
+        let mut expected_mamba_duplicates = 0;
 
         for &node_id in &all_nodes {
             if self.arena.node(node_id).is_root() {
@@ -5771,6 +5778,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 let ct = self.components[i].component_type();
                 if ct == BASE_COMPONENT_TYPE {
                     continue;
+                }
+                if ct == MAMBA && node.has_device_value(ct) && node.has_host_value(ct) {
+                    expected_mamba_duplicates += 1;
                 }
                 if node.values[ct.idx()].value.is_some() && !full_dev {
                     errors.push(format!(
@@ -5881,6 +5891,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if !missing.is_empty() {
                 errors.push(format!("H-leaf missing: {missing:?}"));
             }
+        }
+
+        if self.mamba_host_duplicates != expected_mamba_duplicates {
+            errors.push(format!(
+                "Mamba duplicate count mismatch: {} != {expected_mamba_duplicates}",
+                self.mamba_host_duplicates
+            ));
         }
 
         // Lazy tracking permits stale entries, but not missing or recycled ones.

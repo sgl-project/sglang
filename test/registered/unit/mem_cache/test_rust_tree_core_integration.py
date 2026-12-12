@@ -3595,10 +3595,18 @@ def test_internal_eviction_cleanup_discards_the_pending_request(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-@pytest.mark.parametrize("pin_ancestor", [False, True])
+@pytest.mark.parametrize(
+    "component, pin_ancestor, restore_parent",
+    [
+        (ComponentType.MAMBA, False, False),
+        (ComponentType.MAMBA, True, False),
+        (ComponentType.MAMBA, False, True),
+        (ComponentType.SWA, False, False),
+        (ComponentType.SWA, True, False),
+    ],
+)
 def test_aux_host_reclaim_uses_its_own_load_back_sources(
-    backend, component, pin_ancestor
+    backend, component, pin_ancestor, restore_parent
 ):
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -3667,6 +3675,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     extra_lock = (
         core.inc_host_lock_ref(parent).to_dec_params() if pin_ancestor else None
     )
+    if restore_parent:
+        # Another request restores the checkpoint while Full is still in flight.
+        _mamba_insert(core, [1, 2], [301, 302], 203)
     core.sanity_check([], [(child, child)])
 
     tracker, host_frees = {}, {}
@@ -3677,6 +3688,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     assert [value.tolist() for value in host_frees.get(component, [])] == (
         [] if pin_ancestor else [expected_free]
     )
+    if restore_parent:
+        assert core.get_component_device_value(parent, component).tolist() == [203]
+        assert core.write_back_duplicate_reclaim_digest == (parent + 1) * 3 + component
     assert core.is_backuped(parent) and core.is_backuped(child)
     core.sanity_check([], [(child, child)])
 
