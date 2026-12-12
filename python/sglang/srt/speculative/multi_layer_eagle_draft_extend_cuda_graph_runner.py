@@ -1128,9 +1128,7 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
                 shape_key,
                 multi_step_fn,
                 capture_inputs=None,
-                post_warmup_hook=getattr(
-                    first.attn_backend, "on_after_cuda_graph_warmup", None
-                ),
+                post_warmup_hook=first.attn_backend.on_after_cuda_graph_warmup,
             )
 
         buffers.input_ids.copy_(input_ids_orig)

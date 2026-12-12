@@ -8,6 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
@@ -261,6 +263,67 @@ class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
             with draft.model_context():
                 raise RuntimeError("draft forward failed")
         self.assertEqual(current_moe_backends(), ambient)
+
+
+class TestDraftExtendStaging(CustomTestCase):
+    def test_no_staging_while_a_canary_checks_any_runner(self):
+        """Staged draft-extend metadata makes the target's read-done event the
+        scheduler's last fence, but each draft step's KV canary reads the
+        request table in its draft extend after it: with a canary on any
+        runner, nothing is staged and the barrier stays coarse."""
+        staged = []
+        worker = multi_layer.MultiLayerEagleDraftWorker.__new__(
+            multi_layer.MultiLayerEagleDraftWorker
+        )
+        worker.cuda_graph_runner_for_draft_extend = SimpleNamespace(
+            require_mlp_tp_gather=False,
+            max_bs=8,
+            disable_padding=False,
+            capture_bs=[1, 2],
+            stage_shared_reads=lambda **kwargs: staged.append(kwargs),
+        )
+        worker.draft_extend_attn_backend_list = [
+            SimpleNamespace(
+                supports_draft_extend_metadata_staging=True,
+                draft_extend_metadata_captured_in_graph=lambda: False,
+            )
+        ]
+        worker.topk = 1
+        worker.speculative_num_draft_tokens = 4
+        worker._compute_boundary_kv_locs_positions = lambda batch: (
+            torch.zeros(8, dtype=torch.int64),
+            None,
+        )
+        target = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(
+                in_graph_metadata_prep_done=object()
+            ),
+            canary_manager=None,
+        )
+        worker.target_worker = SimpleNamespace(model_runner=target)
+        worker.draft_runner_list = [
+            SimpleNamespace(
+                canary_manager=None,
+                runner_ids=SimpleNamespace(
+                    is_translating=False, plan=lambda **kwargs: None
+                ),
+            )
+            for _ in range(3)
+        ]
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=torch.tensor([3, 4]),
+            req_pool_indices=torch.tensor([1, 2]),
+        )
+        self.assertTrue(worker._draft_extend_plan_for_decode(batch))
+        self.assertEqual(len(staged), 1)
+        for runner in (target, *worker.draft_runner_list):
+            with self.subTest(runner=runner):
+                staged.clear()
+                runner.canary_manager = object()
+                self.assertFalse(worker._draft_extend_plan_for_decode(batch))
+                self.assertEqual(staged, [])
+                runner.canary_manager = None
 
 
 def _choices_of(backends):

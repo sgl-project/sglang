@@ -792,9 +792,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             "Draft graphs require initialized attention backends"
         )
         target_graph = self.target_worker.model_runner.decode_cuda_graph_runner
+        # Staging hands the target's read-done event out as the last fence, but
+        # each draft step's KV canary reads the request table in its draft extend.
+        canary_on = any(
+            runner.canary_manager is not None
+            for runner in (self.target_worker.model_runner, *self.draft_runner_list)
+        )
         # In-graph mapping reads still require the final draft fence.
         if (
-            batch.forward_mode.is_idle()
+            canary_on
+            or batch.forward_mode.is_idle()
             or getattr(target_graph, "in_graph_metadata_prep_done", None) is None
             or not all(
                 b.supports_draft_extend_metadata_staging
