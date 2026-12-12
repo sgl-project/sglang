@@ -229,6 +229,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 raise TokenizerNotSupportedError(
                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
                 )
+            if get_bitmask_shape(1, tokenizer_info.vocab_size) != get_bitmask_shape(
+                1, vocab_size
+            ):
+                raise TokenizerNotSupportedError(
+                    f"Tokenizer type {type(tokenizer).__name__} registers "
+                    f"{tokenizer_info.vocab_size} tokens with XGrammar but the model "
+                    f"has {vocab_size}; grammar bitmasks would not match"
+                )
         else:
             # Create TokenizerInfo with model's EOS tokens as the authoritative stop tokens
             # This ensures consistency between what the model considers EOS and what XGrammar uses

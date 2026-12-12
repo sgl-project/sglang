@@ -775,6 +775,47 @@ class StaticKVStorage:
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
+    def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
+        """Raise before PD sends KV in the per token (FP4) scale layout without
+        its scales. MXFP8 and ModelSlim layouts are not checked."""
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+
+        def views_of(pool):
+            # A plain pool is its own only view; another wraps at most one.
+            router = pool.layer_router
+            if isinstance(router, PlainPoolRouter):
+                return [pool]
+            wrapped = router.wrapped_view()
+            return [pool] if wrapped is None else [pool, wrapped]
+
+        if draft_token_to_kv_pool is not None and any(
+            has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
+        ):
+            raise ValueError(
+                "PD disaggregation does not transfer the FP4 KV scales of a "
+                "speculative draft pool. Set --speculative-draft-kv-cache-dtype "
+                "to auto, bf16, fp8_e4m3 or fp8_e5m2."
+            )
+        states = self._states()
+        registered = {
+            ptr
+            for entry in states.wire_entries
+            if entry.state_type in (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA)
+            for ptr in states.regions[entry.sub_pool].ptrs
+        }
+        pool = self._allocator.get_kvcache()
+        for view in views_of(pool):
+            if has_per_token_kv_scales(view) and not registered.issuperset(
+                view.get_kv_scale_buf_infos()[0]
+            ):
+                raise ValueError(
+                    "PD disaggregation does not transfer the FP4 KV scales of "
+                    f"{type(pool).__name__}"
+                    + ("" if view is pool else f" (its {type(view).__name__} layers)")
+                    + "; the decode server would read the KV without them."
+                )
+
     def entry_sub_pool(self, entry: WireEntry) -> Optional[str]:
         """See `KVStorage.entry_sub_pool`: a static pool's entries are slices
         of its pools, not sub-pools."""
@@ -919,6 +960,30 @@ def _is_dsv4_npu(pool) -> bool:
     return isinstance(pool, DSV4NPUTokenToKVPool)
 
 
+def has_per_token_kv_scales(kv_cache) -> bool:
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) layout."""
+    from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    if not isinstance(kv_cache, MHATokenToKVPool):
+        return False
+    # Read the layout the host pool validates; a subclass such as the NPU
+    # ModelSlim pool reports it here, not in _mha_scale_buffers().
+    scales = kv_cache._mha_buffer_info().scales
+    return scales is not None and scales.layout == KVScaleLayout.TOKEN
+
+
+def registers_plain_block_scales(token_to_kv_pool) -> bool:
+    """Whether a plain MHA pool registers its scales as one BLOCK_SCALE entry,
+    sent and checksummed as the pages past the decode prefix."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+
+    return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
+        type(token_to_kv_pool) is MHATokenToKVPool
+        and token_to_kv_pool.k_scale_buffer is not None
+    )
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -980,7 +1045,9 @@ def _static_state_entries(
             )
         )
 
-    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
+    if registers_plain_block_scales(token_to_kv_pool):
+        # Block scales travel with the quantized payload they describe
+        # (MXFP8 and the per-token FP4 recipes).
         add(
             StateType.BLOCK_SCALE,
             *token_to_kv_pool.get_kv_scale_buf_infos(),
