@@ -61,15 +61,6 @@ class NotNaN(Property):
         return ~torch.isnan(value)
 
 
-class NotInf(Property):
-    """Not +-Inf (e.g. fp16 overflow), tolerating NaN."""
-
-    name = "not_inf"
-
-    def ok(self, value: torch.Tensor) -> torch.Tensor:
-        return ~torch.isinf(value)
-
-
 class Finite(Property):
     """Neither NaN nor Inf -- use when inf is also a bug for this tensor."""
 
@@ -101,15 +92,6 @@ class InClosedRange(Property):
 
     def ok(self, value: torch.Tensor) -> torch.Tensor:
         return (value >= self.lo) & (value <= self.hi)
-
-
-class PageAligned(Property):
-    def __init__(self, page_size: int):
-        self.page_size = page_size
-        self.name = f"page_aligned[{page_size}]"
-
-    def ok(self, value: torch.Tensor) -> torch.Tensor:
-        return value % self.page_size == 0
 
 
 class IsTrue(Property):

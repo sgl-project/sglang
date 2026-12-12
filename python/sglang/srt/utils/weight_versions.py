@@ -9,7 +9,7 @@ import msgspec
 from sglang.srt.utils.msgspec_utils import msgspec_struct_pydantic_core_schema
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 # ======================================================================

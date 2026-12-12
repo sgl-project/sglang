@@ -35,6 +35,9 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
@@ -63,6 +66,11 @@ def get_dsa_token_shard_plan(
     Extend only: decode is already fast under graph capture. Every refusal is
     logged once, because a silent refusal looks the same as the feature running.
     """
+    # The graph fixes the query layout at capture; replay padding can
+    # otherwise make the eager attention break reject that layout.
+    if is_in_prefill_graph_scope():
+        print_info_once("DSA token-shard is off: prefill graph uses full queries")
+        return None
     cached = getattr(forward_batch, "npu_dsa_token_shard_plan", _MISSING)
     if cached is not _MISSING:
         return cached

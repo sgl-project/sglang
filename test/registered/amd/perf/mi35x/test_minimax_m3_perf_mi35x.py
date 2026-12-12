@@ -16,10 +16,10 @@ throughput on a build that got the tokens wrong.
 1K-input / 1K-output is the workload shape the cookbook publishes for MI355X, and
 it weights decode heavily, which is what matters for a reasoning model that
 spends most of its tokens inside `<mm:think>`. That published row is a tp8
-bench_serving run (~1678 output tok/s at concurrency 64) while this sweep is tp4
-under bench_one_batch_server, so treat it as a shape reference, not a target.
+server_traffic run (~1678 output tok/s at concurrency 64) while this sweep is tp4
+under server_batch, so treat it as a shape reference, not a target.
 
-Registry: nightly-perf-4-gpu-mi35x-minimax-m3 suite
+Registry: nightly-perf-test-4-gpu-amd-mi35x-minimax-m3 suite
 """
 
 import os
@@ -32,7 +32,7 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 register_amd_ci(
     est_time=5400,
-    suite="nightly-perf-4-gpu-mi35x-minimax-m3",
+    suite="nightly-perf-test-4-gpu-amd-mi35x-minimax-m3",
     nightly=True,
 )
 
@@ -49,7 +49,7 @@ class TestNightlyMiniMaxM3PerformanceMI35x(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
-        # bench_one_batch_server already warms every unique batch size before it
+        # server_batch already warms every unique batch size before it
         # times anything, but only at output_len 16. The repeated leading 1 buys
         # one throwaway full-length decode -- the report helper drops it -- so
         # whatever is first touched over 1024 output tokens lands there instead

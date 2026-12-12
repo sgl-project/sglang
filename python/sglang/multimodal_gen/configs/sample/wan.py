@@ -365,6 +365,39 @@ class Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
     )
 
 
+# Wan2.2-S2V's default negative prompt (Chinese, as in the Wan2.2 reference).
+WAN_S2V_NEGATIVE_PROMPT = "画面模糊，最差质量，画面模糊，细节模糊不清，情绪激动剧烈，手快速抖动，字幕，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+
+
+@dataclass
+class Wan2_2_S2V_14B_SamplingParam(Wan2_2_Base_SamplingParams):
+    """Sampling parameters for Wan2.2 S2V 14B model."""
+
+    height: int = 704
+    width: int = 1024
+    num_frames: int = 81
+    fps: int = 16
+    negative_prompt: str | None = WAN_S2V_NEGATIVE_PROMPT
+    guidance_scale: float = 4.5
+    num_inference_steps: int = 40
+
+    supported_resolutions: list[tuple[int, int]] | None = field(
+        default_factory=lambda: [
+            (1024, 704),
+            (704, 1024),
+        ]
+    )
+
+    def __post_init__(self) -> None:
+        # The S2V DiT is not a CachableDiT, so the denoising stage would accept both
+        # flags and never consult them.
+        if self.enable_teacache or self.enable_spectrum:
+            raise ValueError(
+                "Wan2.2-S2V does not support enable_teacache or enable_spectrum."
+            )
+        super().__post_init__()
+
+
 @dataclass
 class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
     """Sampling defaults for Wan-Animate-2 14B."""
@@ -436,7 +469,6 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
     ) -> None:
         """Give the synthetic warmup request the driving video the generic builder does not
         supply, sized so the request denoises exactly one clip."""
-        del server_args
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_animate_2.preprocess import (
             single_clip_reference_video_len,
             write_reference_video,
@@ -454,13 +486,19 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         # the stage reads clip_len and the compiled attention is specialized per clip
         # geometry, so warm up at the production clip length unless more frames were asked.
         clip_len = _round_clip_len(max(int(req.num_frames), self.clip_len))
+        req.clip_len = clip_len
+        req.num_frames = clip_len
+        if req.video_path:
+            # Keep the operator's representative aspect ratio and audio selection.
+            return
         num_video_frames = single_clip_reference_video_len(clip_len)
         fps = int(req.fps)
 
-        # Same directory and lifetime as the warmup image; the name carries the frame count
-        # because every warmup request is built before the first one runs.
+        # Don't write next to a supplied reference: it can be read-only.
+        from sglang.multimodal_gen.runtime.server_warmup import _warmup_uploads_dir
+
         video_path = os.path.join(
-            os.path.dirname(image_path),
+            _warmup_uploads_dir(server_args),
             f"warmup_driving_video_{num_video_frames}f_{fps}fps.mp4",
         )
         write_reference_video(
@@ -470,8 +508,6 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         )
 
         req.video_path = video_path
-        req.clip_len = clip_len
-        req.num_frames = clip_len
         # The synthetic driving video has no audio track.
         req.enable_audio = False
 
@@ -546,11 +582,3 @@ class Turbo_Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
     guidance_scale_2: float = 3.5  # low_noise
     num_inference_steps: int = 4
     fps: int = 16
-
-
-# =============================================
-# ============= Causal Self-Forcing =============
-# =============================================
-@dataclass
-class SelfForcingWanT2V480PConfig(WanT2V_1_3B_SamplingParams):
-    pass

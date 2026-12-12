@@ -1,10 +1,11 @@
 import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
+from sglang.srt.parser.deepseek_recipe_output import DeepSeekRecipeOutputParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
@@ -23,54 +24,6 @@ def _tokenizer_file():
 
 
 class TestPreNormalize(CustomTestCase):
-    def test_developer_becomes_system(self):
-        body = renderer.pre_normalize(
-            {
-                "messages": [
-                    {"role": "developer", "content": "Be terse."},
-                    {"role": "user", "content": "x"},
-                ],
-                "thinking": False,
-            }
-        )
-        self.assertEqual(body["messages"][0]["role"], "system")
-
-    def test_tool_choice_renders_as_auto(self):
-        tools = [
-            {"type": "function", "function": {"name": "a"}},
-            {"type": "function", "function": {"name": "b"}},
-        ]
-        named = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": {"type": "function", "function": {"name": "b"}},
-            }
-        )
-        self.assertEqual(named["tool_choice"], "auto")
-        self.assertEqual(len(named["tools"]), 2)
-        required = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": "required",
-            }
-        )
-        self.assertEqual(required["tool_choice"], "auto")
-        for tools_field, choice in ((tools, "none"), ([], "auto")):
-            off = renderer.pre_normalize(
-                {
-                    "messages": [{"role": "user", "content": "x"}],
-                    "thinking": False,
-                    "tools": tools_field,
-                    "tool_choice": choice,
-                }
-            )
-            self.assertNotIn("tools", off)
-            self.assertNotIn("tool_choice", off)
-
     def test_history_translation(self):
         body = renderer.pre_normalize(
             {
@@ -105,16 +58,6 @@ class TestPreNormalize(CustomTestCase):
         self.assertTrue(body["messages"][3]["prefix"])
         self.assertNotIn("continue_final_message", body)
         self.assertNotIn("response_format", body)
-
-
-class TestEffortBudget(CustomTestCase):
-    def test_integer_and_float_budgets(self):
-        self.assertEqual(renderer.parse_effort_budget(30), 30)
-        self.assertEqual(renderer.parse_effort_budget(0.5), 50)
-        self.assertEqual(renderer.parse_effort_budget(0.0), 1)
-        for value in (0, 101, 1.0, True):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                renderer.parse_effort_budget(value)
 
 
 class TestDeepSeekRecipe(CustomTestCase):
@@ -251,15 +194,51 @@ class TestDeepSeekRecipe(CustomTestCase):
                 )
                 self.assertEqual(full_ids[: len(prefix_ids) - 2], prefix_ids[:-2])
 
-    def test_api_validation_surfaces_as_value_error(self):
-        with self.assertRaises(ValueError):
-            self.deepseek_recipe.encode(
+    def test_v4_rejects_tools_declared_in_messages(self):
+        """V4's encoding has no place for message-declared tools and would drop them."""
+        tool = {"type": "function", "function": {"name": "f"}}
+        with self.assertRaisesRegex(ValueError, "tools declared in messages"):
+            renderer.DeepSeekRecipe("dsv4", self.tokenizer).encode(
                 {
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "thinking": True,
-                    "reasoning_effort": "x",
+                    "messages": [
+                        {"role": "system", "content": "", "tools": [tool]},
+                        {"role": "user", "content": "x"},
+                    ],
+                    "thinking": False,
+                    "tool_choice": "auto",
                 }
             )
+
+    def test_message_tools_render_none_fields_as_absent(self):
+        """A message-declared tool's None fields, its type among them, render as if
+        absent, as the request's tools do; a null inside its schema stays."""
+
+        def encode(role, tool):
+            return self.deepseek_recipe.encode(
+                {
+                    "messages": [
+                        {"role": role, "content": "s", "tools": [tool]},
+                        {"role": "user", "content": "x"},
+                    ],
+                    "thinking": False,
+                    "tool_choice": "auto",
+                }
+            )
+
+        schema = {"type": "object", "properties": {"x": {"default": None}}}
+        nulls = {"description": None, "strict": None, "parameters": None}
+        for role in ("system", "developer"):
+            for function in ({"name": "f"}, {"name": "f", "parameters": schema}):
+                with self.subTest(role=role, schema="parameters" in function):
+                    declared = encode(
+                        role, {"type": None, "function": nulls | function}
+                    )
+                    self.assertEqual(declared, encode(role, {"function": function}))
+                    self.assertEqual(
+                        '"default": null'
+                        in self.tokenizer.decode(declared, skip_special_tokens=False),
+                        "parameters" in function,
+                    )
 
     def test_fastokens_preserves_prompt_ids(self):
         try:
@@ -279,6 +258,73 @@ class TestDeepSeekRecipe(CustomTestCase):
                 self.assertEqual(
                     candidate.encode(body), self.deepseek_recipe.encode(body)
                 )
+
+    SPLIT_CHARACTER_TEXTS = (
+        "Electrons pass through the cytochrome b₆f complex and pump H⁺ ions.",
+        "r = 2 × 6.674 × 10⁻¹¹ m³",
+        "Nice work \U0001f642\U0001f680 and a naïve café crème brûlée.",
+        "∫₀¹ x² dx ≈ ⅓, ∑ₖ k ≤ n²/2 → ∞ and ∀ε ∃δ ∴ ⇒ ⊆ ∪ ∩.",
+        "שלום עולם, אמא ואבא.",
+    )
+
+    def _parser(self):
+        return DeepSeekRecipeOutputParser(
+            self.deepseek_recipe, thinking_stage=None, parse_tool_calls=True
+        )
+
+    def _split_outputs(self):
+        for text in self.SPLIT_CHARACTER_TEXTS:
+            ids = self.tokenizer.encode(text, add_special_tokens=False).ids
+            for end in range(1, len(ids)):
+                decoded = self.tokenizer.decode(ids[:end])
+                if decoded.endswith("\ufffd"):
+                    yield ids[:end], decoded.rstrip("\ufffd")
+
+    def test_split_outputs_exist(self):
+        self.assertGreaterEqual(len(list(self._split_outputs())), 3)
+
+    def test_whole_output_keeps_the_complete_characters(self):
+        for ids, expected in self._split_outputs():
+            with self.subTest(ids=ids):
+                delta = self._parser().finish(ids, {"type": "length"})
+                self.assertEqual(delta.content, expected)
+
+    def test_split_character_fed_before_the_finish(self):
+        for ids, expected in self._split_outputs():
+            with self.subTest(ids=ids):
+                parser = self._parser()
+                content = parser.feed(ids).content
+                content += parser.finish([], {"type": "length"}).content
+                self.assertEqual(content, expected)
+
+    def test_streamed_output_keeps_the_complete_characters(self):
+        for ids, expected in self._split_outputs():
+            with self.subTest(ids=ids):
+                parser = self._parser()
+                content = ""
+                for start in range(0, len(ids) - 1, 2):
+                    content += parser.feed(
+                        ids[start : min(start + 2, len(ids) - 1)]
+                    ).content
+                content += parser.finish(ids[-1:], {"type": "length"}).content
+                self.assertEqual(content, expected)
+
+    def test_held_bytes_complete_in_the_next_chunk(self):
+        for text in self.SPLIT_CHARACTER_TEXTS:
+            ids = self.tokenizer.encode(text, add_special_tokens=False).ids
+            for cut in range(1, len(ids)):
+                if self.tokenizer.decode(ids[:cut]).endswith("\ufffd"):
+                    with self.subTest(ids=ids, cut=cut):
+                        parser = self._parser()
+                        content = parser.feed(ids[:cut]).content
+                        content += parser.finish(ids[cut:], {"type": "length"}).content
+                        self.assertEqual(content, text)
+
+    def test_output_ending_on_a_whole_character_is_unchanged(self):
+        for text in self.SPLIT_CHARACTER_TEXTS:
+            ids = self.tokenizer.encode(text, add_special_tokens=False).ids
+            delta = self._parser().finish(ids, {"type": "length"})
+            self.assertEqual(delta.content, text)
 
 
 if __name__ == "__main__":

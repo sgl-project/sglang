@@ -48,6 +48,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     _cached_latent_mean_std,
     minimax_h3_scoped_encode_rng,
 )
+from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
+from sglang.srt.multimodal.media_budget import MAX_DECODED_BYTES, check_decoded_bytes
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
@@ -355,16 +357,20 @@ def _load_waveform(
         "-ac",
         str(MINIMAX_H3_AUDIO_CHANNELS),
     ]
-    if material_chain != "audio":
-        command += ["-ar", str(source_rate)]
-    if max_duration_seconds is not None:
-        command += ["-t", f"{max_duration_seconds:.9g}"]
+    frame_bytes = MINIMAX_H3_AUDIO_CHANNELS * torch.float32.itemsize
+    # Decode one extra frame so an over-budget reference is rejected, not shortened.
+    duration_limit = (MAX_DECODED_BYTES // frame_bytes + 1) / source_rate
+    duration = min(max_duration_seconds or duration_limit, duration_limit)
+    command += ["-ar", str(source_rate)]
+    command += ["-t", str(duration)]
     command += ["-f", "f32le", "pipe:1"]
-    decoded = subprocess.run(command, check=True, capture_output=True)
+    decoded = subprocess.run(
+        command, env=local_media_subprocess_env(), check=True, capture_output=True
+    )
     payload = decoded.stdout
     if not isinstance(payload, bytes):
         raise TypeError("ffmpeg float PCM output must be bytes")
-    frame_bytes = MINIMAX_H3_AUDIO_CHANNELS * torch.float32.itemsize
+    check_decoded_bytes(len(payload))
     if len(payload) % frame_bytes:
         raise ValueError(
             "ffmpeg returned a partial reference-audio sample frame: "
@@ -413,6 +419,10 @@ def minimax_h3_encode_reference_audio_rows(
     if waveform.numel() == 0:
         raise ValueError(f"reference audio is empty: {audio_path}")
     if int(source_rate) != MINIMAX_H3_AUDIO_SAMPLE_RATE:
+        samples = (
+            waveform.shape[-1] * MINIMAX_H3_AUDIO_SAMPLE_RATE + source_rate - 1
+        ) // source_rate
+        check_decoded_bytes(samples * waveform.shape[0] * waveform.element_size())
         waveform = _audio_resampler(int(source_rate))(waveform)
     waveform = waveform.to(device)
 
@@ -514,6 +524,7 @@ def minimax_h3_decode_reference_video_frames(
         "rgb24",
     ]
     frame_bytes = target_width * target_height * 3
+    check_decoded_bytes(frame_bytes * target_frame_count)
     if share_across_replicas:
         payload, payload_size = _decode_reference_video_shared(command)
     else:
@@ -568,6 +579,7 @@ def _decode_reference_video_local(command: list[str]) -> tuple[Any, int]:
     else:
         decoded = subprocess.run(
             [*command, "pipe:1"],
+            env=local_media_subprocess_env(),
             check=True,
             capture_output=True,
         )
@@ -581,6 +593,7 @@ def _decode_reference_video_local(command: list[str]) -> tuple[Any, int]:
 def _write_reference_video_to_fd(command: list[str], output_fd: int) -> int:
     subprocess.run(
         [*command, f"pipe:{output_fd}"],
+        env=local_media_subprocess_env(),
         check=True,
         pass_fds=(output_fd,),
         stdout=subprocess.DEVNULL,

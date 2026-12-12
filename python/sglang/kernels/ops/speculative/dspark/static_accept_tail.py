@@ -4,7 +4,7 @@
 Per row, from the target's argmax ids: the leading draft matches and the bonus
 (AcceptGreedy; ``bonus_parts`` replaces the bonus with the in-graph simulated
 bonus's per-split maxima reduced here),
-the simulated correct length override (build_accept_outs), commit / new seq lens and
+the simulated correct length override (build_block_accept), accept / new seq lens and
 a zero cap trim (FinalizeAcceptLens), the output tokens (BuildOutTokens), and the
 gated commit lengths the static epilogue's draft-KV commit reads. Every output equals
 the separate ops' bit for bit. With a simulated length and ``bonus_parts`` the argmax
@@ -103,13 +103,13 @@ def static_accept_tail(
     seq_lens: torch.Tensor,
     verify_lens: torch.Tensor,
     gate: torch.Tensor,
-    correct_len_out: torch.Tensor,
+    num_correct_drafts_out: torch.Tensor,
     bonus_out: torch.Tensor,
     cap_trim_lens_out: torch.Tensor,
-    commit_lens_out: torch.Tensor,
+    accept_lens_out: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
     out_tokens_out: torch.Tensor,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
 ) -> None:
@@ -126,13 +126,13 @@ def static_accept_tail(
         seq_lens=seq_lens,
         verify_lens=verify_lens,
         gate=gate,
-        correct_len_out=correct_len_out,
+        num_correct_drafts_out=num_correct_drafts_out,
         bonus_out=bonus_out,
         cap_trim_lens_out=cap_trim_lens_out,
-        commit_lens_out=commit_lens_out,
+        accept_lens_out=accept_lens_out,
         new_seq_lens_out=new_seq_lens_out,
         out_tokens_out=out_tokens_out,
-        simulated_correct_len=simulated_correct_len,
+        simulated_num_correct_drafts=simulated_num_correct_drafts,
         bonus_parts=bonus_parts,
         gated_commit_lens_out=gated_commit_lens_out,
     )
@@ -144,7 +144,7 @@ def _static_accept_tail_triton(**kw) -> None:
     assert candidates.stride(1) == 1 and kw["out_tokens_out"].stride(1) == 1
     dummy = kw["seq_lens"]
     sim, parts, gated = (
-        kw["simulated_correct_len"],
+        kw["simulated_num_correct_drafts"],
         kw["bonus_parts"],
         kw["gated_commit_lens_out"],
     )
@@ -157,10 +157,10 @@ def _static_accept_tail_triton(**kw) -> None:
         sim if sim is not None else dummy,
         parts[0] if parts is not None else dummy,
         parts[1] if parts is not None else dummy,
-        kw["correct_len_out"],
+        kw["num_correct_drafts_out"],
         kw["bonus_out"],
         kw["cap_trim_lens_out"],
-        kw["commit_lens_out"],
+        kw["accept_lens_out"],
         kw["new_seq_lens_out"],
         kw["out_tokens_out"],
         gated if gated is not None else dummy,
@@ -186,13 +186,13 @@ def static_accept_tail_torch(
     seq_lens: torch.Tensor,
     verify_lens: torch.Tensor,
     gate: torch.Tensor,
-    correct_len_out: torch.Tensor,
+    num_correct_drafts_out: torch.Tensor,
     bonus_out: torch.Tensor,
     cap_trim_lens_out: torch.Tensor,
-    commit_lens_out: torch.Tensor,
+    accept_lens_out: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
     out_tokens_out: torch.Tensor,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
 ) -> None:
@@ -203,8 +203,8 @@ def static_accept_tail_torch(
     matches = (candidates[:, 1:] == target[:, :gamma]).to(torch.int32)
     num_correct = matches.cumprod(dim=1).sum(dim=1).to(torch.int32)
     rows = torch.arange(bs, device=candidates.device)
-    if simulated_correct_len is not None:
-        correct = simulated_correct_len.repeat(bs).to(torch.int32)
+    if simulated_num_correct_drafts is not None:
+        correct = simulated_num_correct_drafts.repeat(bs).to(torch.int32)
     else:
         correct = num_correct
     if bonus_parts is not None:
@@ -214,12 +214,12 @@ def static_accept_tail_torch(
         )
     else:
         bonus = target[rows, correct.long()].to(torch.int64)
-    commit = correct + 1
-    new_seq = seq_lens[:bs] + commit.to(seq_lens.dtype)
-    correct_len_out[:bs].copy_(correct)
+    accept = correct + 1
+    new_seq = seq_lens[:bs] + accept.to(seq_lens.dtype)
+    num_correct_drafts_out[:bs].copy_(correct)
     bonus_out[:bs].copy_(bonus)
     cap_trim_lens_out[:bs].zero_()
-    commit_lens_out[:bs].copy_(commit)
+    accept_lens_out[:bs].copy_(accept)
     new_seq_lens_out[:bs].copy_(new_seq)
     tokens = torch.zeros((bs, T), dtype=torch.int64, device=candidates.device)
     keep = torch.arange(gamma, device=candidates.device)[None, :] < correct[:, None]
@@ -227,5 +227,5 @@ def static_accept_tail_torch(
     tokens.scatter_(1, correct.long()[:, None], bonus[:, None])
     out_tokens_out[:bs].copy_(tokens)
     if gated_commit_lens_out is not None:
-        gated = torch.minimum(commit, verify_lens[:bs].to(torch.int32)) * gate
+        gated = torch.minimum(accept, verify_lens[:bs].to(torch.int32)) * gate
         gated_commit_lens_out[:bs].copy_(gated)

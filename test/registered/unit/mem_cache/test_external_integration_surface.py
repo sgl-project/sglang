@@ -7,7 +7,7 @@ mamba_value.view(-1))`. A static hybrid table answers with the same ids."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 
@@ -33,7 +33,7 @@ class TestExternalIntegrationSurface(CustomTestCase):
             size=4,
             mamba_size=8,
             mamba_spec_state_size=4,
-            max_context_len=32,
+            row_width=32,
             device="cpu",
             enable_memory_saver=False,
             cache_params=Mamba2CacheParams(shape=shape, layers=[0]),

@@ -20,7 +20,7 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 # Register for AMD CI - DeepSeek-V3.1 benchmark (basic + MTP, ~300 min)
 register_amd_ci(
     est_time=18000,
-    suite="nightly-perf-8-gpu-deepseek-v31",
+    suite="nightly-perf-test-8-gpu-amd-deepseek-v31",
     nightly=True,
     disabled="Older model generation; AMD nightly keeps the latest two per family",
 )
@@ -119,7 +119,7 @@ class TestNightlyDeepseekV31Performance(unittest.TestCase):
         # Set the report header for this test
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark across all configured variants."""
         failed_variants = []
 
