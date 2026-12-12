@@ -143,6 +143,76 @@ class TestRegionSwap(unittest.TestCase):
             swap = verify_region_swap(RegionSwap(region="pair"), pair, fn, [(self.x,)])
             self.assertIn(reason, str(swap.mismatches))
 
+    def test_unordered_rows_require_the_same_permutation_for_payloads(self):
+        ids = torch.tensor([[1, 2, -1], [4, 3, -1]], device="cuda", dtype=torch.int32)
+        values = torch.arange(12, device="cuda").view(2, 3, 2)
+        perm = torch.tensor([1, 0, 2], device="cuda")
+
+        def original(i, v, p):
+            return i.neg().neg(), v.neg().neg()
+
+        def reordered(i, v, p, *, out):
+            torch.index_select(i, 1, p, out=out[0])
+            torch.index_select(v, 1, p, out=out[1])
+
+        def check(fn, group=(0, 1)):
+            return verify_region_swap(
+                RegionSwap(region="pairs"),
+                original,
+                fn,
+                [(ids, values, perm)],
+                unordered_rows=group,
+            ).mismatches
+
+        reordered(ids, values, perm, out=(ids.clone(), values.clone()))
+        self.assertFalse(check(reordered))
+        self.assertIn("output mismatch", str(check(reordered, ())))
+        self.assertIn("output mismatch", str(check(reordered, (0,))))
+        self.assertIn("invalid unordered", str(check(reordered, (0, 0))))
+
+        for reason, fault in (
+            ("duplicate", lambda t: t[:, 0].copy_(t[:, 1])),
+            ("padding", lambda t: t[:, 0].fill_(-1)),
+            ("output mismatch", lambda t: t[:, 0].add_(8)),
+        ):
+
+            def broken(*args, out):
+                reordered(*args, out=out)
+                fault(out[0])
+
+            self.assertIn(reason, str(check(broken)))
+
+    def test_stateful_region_checks_all_bytes_and_keeps_fixture_isolated(self):
+        initial = self.x.clone()
+
+        def original(x):
+            x[:8].add_(1)
+            return x.neg()
+
+        def launch(x, *, out):
+            x[:8].add_(1)
+            torch.neg(x, out=out[0])
+
+        def corrupt(x, *, out):
+            launch(x, out=out)
+            x[-1:].add_(1)
+
+        def check(fn, mutable=(0,)):
+            result = verify_region_swap(
+                RegionSwap(region="mutable"),
+                original,
+                fn,
+                [(self.x,)],
+                mutable_inputs=mutable,
+            )
+            self.assertTrue(torch.equal(self.x, initial))
+            return result.mismatches
+
+        self.assertFalse(check(launch))
+        self.assertIn("state mismatch", str(check(corrupt)))
+        self.assertIn("modified inputs", str(check(launch, ())))
+        self.assertIn("invalid mutable", str(check(launch, (1,))))
+
     def test_same_kernels_wrong_output_order_refused(self):
         def pair(x):
             return x.abs(), x.neg()

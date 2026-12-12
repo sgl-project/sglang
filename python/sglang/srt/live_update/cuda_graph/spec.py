@@ -271,7 +271,7 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
-    """Replace a recorded pure tensor function by an allocation-free out launcher.
+    """Replace a recorded tensor function by an allocation-free out launcher.
 
     ``verify_region_swap`` fills in the rank-local launch fingerprint for each tested I/O signature.
     The callable is supplied separately at apply time, never serialized with the plan.
@@ -282,6 +282,9 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     mismatches: tuple[str, ...] = ()
     covered_functions: tuple[str, ...] = ()
     covered_kernel_paths: tuple[str, ...] = ()
+    # Reproduce only the new launcher's verified kernel-to-kernel edges
+    # inside the region. Both external boundaries remain full dependencies.
+    preserve_internal_pdl: bool = False
 
     def refusal(self, signatures: Sequence[str]) -> Optional[str]:
         if self.mismatches:

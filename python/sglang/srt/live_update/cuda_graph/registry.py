@@ -157,7 +157,7 @@ def stage_signature(site: OpSite, k: driver.KernelNode, args: driver.OwnedArgs) 
 
 
 def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
-    """Freeze a static, pure tensor region. No argument or return storage is retained."""
+    """Freeze a static tensor region. No argument or return storage is retained."""
     outputs = result if isinstance(result, tuple) else (result,)
     if not args or not outputs:
         raise ValueError("empty region boundary")
@@ -580,7 +580,7 @@ def recorded_op(op_id: str):
 
 
 def recorded_region(name: str):
-    """Opt in a pure tensor function to RegionSwap before the original capture."""
+    """Opt in a tensor function before capture; declare any mutable inputs at verification."""
 
     def deco(fn):
         @functools.wraps(fn)

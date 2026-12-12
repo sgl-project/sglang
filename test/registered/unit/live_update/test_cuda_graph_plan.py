@@ -114,6 +114,7 @@ class TestCudaGraphPlan(CustomTestCase):
             region="rk",
             verified={"small": "fn1", "large": "fn2"},
             covered_functions=("f.py::f",),
+            preserve_internal_pdl=True,
         )
         gp = plan_graph_update(
             plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[swap]

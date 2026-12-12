@@ -233,6 +233,7 @@ class CudaGraphUpdater:
                 warmup=not region and not stage and not swap.collective_verified,
                 allow_collective=not region and swap.collective_verified,
                 strict_stage=stage,
+                preserve_internal_pdl=region and swap.preserve_internal_pdl,
             )
             keep_graphs.extend(tmp_gs)
             for (e, site), chain in zip(pairs, chains, strict=True):
