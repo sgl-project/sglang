@@ -40,6 +40,8 @@ pub struct ToSchedulerTx {
 pub struct PushedCounters {
     reqs: AtomicU64,
     tokens: AtomicU64,
+    /// The requests accepted and not pushed yet, also counted in `reqs`.
+    unpushed_reqs: AtomicU64,
 }
 
 impl PushedCounters {
@@ -52,10 +54,16 @@ impl PushedCounters {
         )
     }
 
+    /// The generation requests the frontend accepted and has not pushed yet.
+    pub fn unpushed_requests(&self) -> u64 {
+        self.unpushed_reqs.load(Ordering::SeqCst)
+    }
+
     /// Count a generation request the frontend accepted, with the
     /// `input_tokens` it has so far, until the returned [`Unpushed`] is
     /// dropped.
     pub fn accept(self: &Arc<Self>, input_tokens: u64) -> Unpushed {
+        self.unpushed_reqs.fetch_add(1, Ordering::SeqCst);
         self.add(1, input_tokens);
         Unpushed {
             counters: self.clone(),
@@ -90,6 +98,7 @@ pub struct Unpushed {
 impl Drop for Unpushed {
     fn drop(&mut self) {
         self.counters.sub(1, self.tokens);
+        self.counters.unpushed_reqs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
