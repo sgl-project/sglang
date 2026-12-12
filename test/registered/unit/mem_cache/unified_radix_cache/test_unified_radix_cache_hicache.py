@@ -571,6 +571,66 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self._release_ongoing_load_back_locks(cache)
         cache.sanity_check()
 
+    def _host_state_with_overlapping_window(self):
+        page = self.cfg.page_size
+        cache, allocator, pool = build_fixture(
+            replace(self.cfg, sliding_window_size=2 * page)
+        )
+        parent = self._insert(cache, allocator, pool, range(2 * page)).last_device_node
+        child = self._insert(cache, allocator, pool, range(3 * page)).last_device_node
+        self._init_hicache(cache, write_policy="write_back")
+        cache.tree_core.set_component_host_value_raw(
+            parent, ComponentType.MAMBA, cache.mamba_pool_host.alloc(1)
+        )
+        self._evict_device_component(cache, parent, ComponentType.MAMBA)
+        return cache, parent, child
+
+    @requires_swa_and_mamba
+    def test_host_state_reclaim_only_counts_host_slots(self):
+        """Dropping the last host state returns the unused device page and keeps
+        the suffix needed by the next checkpoint."""
+        cache, parent, child = self._host_state_with_overlapping_window()
+        page = self.cfg.page_size
+        available = cache.window_available_size(
+            cache.window_sub_pool_of_slot(ComponentType.SWA)
+        )
+        self.assertEqual(cache.evict_host(1, ComponentType.MAMBA), 1)
+        self.assertEqual(len(node_device_value(cache, parent, ComponentType.SWA)), page)
+        self.assertEqual(
+            cache.window_available_size(
+                cache.window_sub_pool_of_slot(ComponentType.SWA)
+            ),
+            available + page,
+        )
+        self.assertEqual(
+            match_prefix(cache, list(range(3 * page))).best_match_node, child
+        )
+        cache.sanity_check()
+
+    @requires_swa_and_mamba
+    def test_host_reclaim_preserves_uncommitted_window_backup(self):
+        """A host allocation that evicts a state must copy every planned SWA row."""
+        cache, parent, child = self._host_state_with_overlapping_window()
+        page = self.cfg.page_size
+        host_pool = cache.mamba_pool_host
+        held = host_pool.alloc(host_pool.available_size())
+        try:
+            self.assertIsNotNone(
+                cache._execute_and_commit_kv_backup(
+                    BackupKV(node_ids=[child]), write_back=True
+                )
+            )
+        finally:
+            host_pool.free(held)
+        self.assertIsNone(node_host_value(cache, parent, ComponentType.MAMBA))
+        cache.writing_check(write_back=True)
+        self.assertEqual(
+            len(node_host_value(cache, parent, ComponentType.SWA)), 2 * page
+        )
+        self.assertEqual(len(node_host_value(cache, child, ComponentType.SWA)), page)
+        self.assertEqual(node_device_lock_ref(cache, parent, ComponentType.SWA), 0)
+        cache.sanity_check()
+
     @requires_swa_and_mamba
     def test_hicache_internal_mamba_backup_waits_for_pending_swa(self):
         page = self.cfg.page_size

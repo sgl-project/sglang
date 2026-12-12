@@ -3827,6 +3827,41 @@ fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
 }
 
 #[test]
+fn host_state_eviction_frees_the_window_rows_only_it_read() {
+    // a holds no state, and its row is read only by b's state, last kept on host.
+    let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
+    let (full, mut transfers) = tc.build_backup_spec(b).unwrap();
+    transfers.remove(&SWA);
+    for transfer in transfers.values_mut().flatten() {
+        transfer.host_indices = Some(transfer.device_indices.as_ref().unwrap() + 1000);
+    }
+    tc.commit_backup(b, full + 1000, transfers).unwrap();
+    let nodes = tc.mark_write_through_pending(vec![b], b).unwrap();
+    tc.finish_write_through(nodes, b).unwrap();
+    let (a, b) = (tc.arena.resolve(a).unwrap(), tc.arena.resolve(b).unwrap());
+    for node in [a, b] {
+        tc.evict_component_and_detach_lru_(
+            node,
+            MAMBA,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            EvictLayer::Device,
+            /* tracker = */ None,
+        );
+    }
+    assert!(tc.arena.has_host_value(b, MAMBA));
+    assert!(tc.arena.has_device_value(a, SWA));
+
+    let result = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert!(!tc.arena.has_host_value(b, MAMBA));
+    assert!(!tc.arena.has_device_value(a, SWA));
+    // The host walk counts the host state it freed, not a's device row.
+    assert_eq!(result.tracker.get(&SWA), None);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
 fn evict_walk_advances_one_allocator_mutation_per_call() {
     let mut tc = swa_core(/* window = */ 2, /* page_size = */ 1);
     let [a, b, c] = swa_evict_chain(&mut tc);

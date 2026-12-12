@@ -1195,6 +1195,68 @@ class TestDeclaredParts(CustomTestCase):
                 a.state_slots.free(incoming_state)
                 self.assertEqual(storage.accounting_violations(), [])
 
+    def test_state_eviction_preserves_each_windows_live_suffix(self):
+        """A capped checkpoint must release unused rows in both window pools."""
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            InsertParams,
+            MatchPrefixParams,
+        )
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            DenseDraftRegion,
+            DraftBand,
+            FusedDraftPlacement,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        placement = FusedDraftPlacement.from_counts(
+            counts={"draft_swa": [1]},
+            regions={
+                "draft_swa": DenseDraftRegion(
+                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                )
+            },
+            new_bands={"draft_swa": DraftBand(kind="window", window=24)},
+        )
+        storage, _, _ = _build(
+            state=True, window_with_state=True, fused_draft=placement
+        )
+        allocator = storage.allocator
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                enable_mamba_extra_buffer=True,
+                req_to_token_pool=storage.requests,
+                token_to_kv_pool_allocator=allocator,
+                page_size=4,
+                tree_slots=tuple(
+                    msgspec.structs.replace(slot, checkpoint_interval=4)
+                    if slot.family == "state"
+                    else slot
+                    for slot in storage.tree_slots()
+                ),
+                tree_core_backend="python",
+            )
+        )
+        for depth in (16, 32):
+            key = RadixKey(list(range(depth)))
+            cache.insert(
+                InsertParams(
+                    key=key,
+                    value=allocator.alloc(depth),
+                    mamba_value=allocator.alloc_state_slots(1),
+                )
+            )
+        # The path cap evicts the depth-16 state when depth 32 is inserted.
+        self.assertEqual(cache.mamba_evictable_size(), 1)
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=key)).device_prefix_len, 32
+        )
+        for name, live in (("window_16", 16), ("draft_swa", 24)):
+            self.assertEqual(cache.window_evictable_size(name), live)
+        self.assertEqual(storage.accounting_violations(), [])
+
     def test_multi_window_reclaim_uses_unlocked_state_checkpoints(self):
         from unittest.mock import patch
 

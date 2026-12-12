@@ -540,6 +540,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
         )
 
+        self._state_window_spans = {}
+        if TREE_STATE in self._family_slot_ids and params.swa_gates_prefix_match:
+            for slot in params.tree_slots:
+                if slot.family == TREE_WINDOW:
+                    ct = slot_ids[slot.component]
+                    self._state_window_spans[ct] = (
+                        components[ct].full_window_pages * self.page_size
+                    )
+
         self.kv_events = KVCacheEventRecorder(
             enabled=params.enable_kv_cache_events,
             page_size=self.page_size,
@@ -2453,6 +2462,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ):
         """Cascade eviction from trigger to lower-or-equal priority components."""
 
+        state = self.component_of(TREE_STATE)
+        # The trigger has already left the node, on the layer being evicted.
+        had_state = self._state_window_spans and (
+            trigger is state or self._holds(node=node, component=state)
+        )
         is_leaf = self._is_cascade_evict_leaf(node, target) and (
             target != EvictLayer.DEVICE or trigger.collapses_leaves()
         )
@@ -2487,6 +2501,105 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node.component_data[BASE_COMPONENT_TYPE].value = None
 
         self._update_evictable_leaf_sets(node)
+        if had_state and not self._holds(node=node, component=state):
+            for window, span in self._state_window_spans.items():
+                self._release_stateless_windows(
+                    node=node,
+                    window=window,
+                    span=span,
+                    tracker=tracker if EvictLayer.DEVICE in target else None,
+                    device_frees=device_frees,
+                    host_frees=host_frees,
+                    cache_actions=cache_actions,
+                )
+
+    def _release_stateless_windows(
+        self,
+        node: UnifiedTreeNode,
+        window: ComponentType,
+        span: int,
+        tracker: Optional[dict[ComponentType, int]],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        state = self.component_of(TREE_STATE)
+        covered = 0
+        scanned = None
+        nearest = span
+        while node is not self.root_node and covered < span:
+            parent = node.parent
+            width = len(node.key)
+            covered += width
+            cd = node.component_data[window]
+            if (
+                cd.value is not None
+                and cd.lock_ref == 0
+                and cd.session_ref == 0
+                and node.write_through_pending_id is None
+                and node not in self.evictable_device_leaves
+            ):
+                nearest = self._nearest_window_reader(
+                    node=node, state=state, span=span, scanned=scanned, cached=nearest
+                )
+                scanned = node
+                dead = max(0, width + nearest - span)
+                dead -= dead % self.page_size
+                # Splitting also changes the source range of every other slot.
+                if 0 < dead < width and any(
+                    node.component_data[other].lock_ref
+                    for other in self._state_window_spans
+                ):
+                    dead = 0
+                if dead:
+                    head = node
+                    if dead < width:
+                        head, action = self._split_node(node.key, node, dead)
+                        if action is not None:
+                            cache_actions.append(action)
+                    self._evict_component_and_detach_lru(
+                        node=head,
+                        comp=self.components_by_type[window],
+                        device_frees=device_frees,
+                        host_frees=host_frees,
+                        cache_actions=cache_actions,
+                        target=EvictLayer.DEVICE,
+                        tracker=tracker,
+                    )
+            node = parent
+
+    def _nearest_window_reader(
+        self,
+        node: UnifiedTreeNode,
+        state: TreeComponent,
+        span: int,
+        scanned: Optional[UnifiedTreeNode],
+        cached: int,
+    ) -> int:
+        # Distance from the end of this segment to a stored state, capped at span.
+        # A split keeps the original node id on the suffix, at the same depth.
+        # Its nearest reader is still valid when the next ancestor reaches it.
+        nearest = span
+        stack = [(node, 0)]
+        while stack:
+            current, distance = stack.pop()
+            if distance >= nearest:
+                continue
+            if current is scanned:
+                nearest = min(nearest, distance + cached)
+            elif self._holds(node=current, component=state):
+                nearest = distance
+            else:
+                for child in current.children.values():
+                    child_distance = distance + len(child.key)
+                    if child_distance < nearest:
+                        stack.append((child, child_distance))
+        return nearest
+
+    @staticmethod
+    def _holds(node: UnifiedTreeNode, component: TreeComponent) -> bool:
+        cd = node.component_data[component.component_type]
+        return cd.value is not None or cd.host_value is not None
 
     def _is_cascade_evict_leaf(self, node: UnifiedTreeNode, target: EvictLayer) -> bool:
         if target == EvictLayer.DEVICE:

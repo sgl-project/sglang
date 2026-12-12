@@ -4463,6 +4463,7 @@ def test_internal_mamba_write_back_preserves_state_until_ack(backend, backup):
     # allocation and DMA completion are simulated so this also runs on CPU.
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.enable_session_radix_cache = False
+    cache.is_swa_enabled = False
     cache.token_to_kv_pool_allocator = None
     params = CacheInitParams(
         disable=False,

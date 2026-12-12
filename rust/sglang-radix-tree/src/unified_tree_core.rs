@@ -706,6 +706,9 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
+    /// Tokens of window a state reads behind it, page-aligned; 0 unless a
+    /// match resumes only at a state through a window the tree gates.
+    pub(crate) state_window_span: usize,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1086,9 +1089,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             joint_lru: params.joint_lru.then(JointLRU::default),
             joint_walk: None,
+            state_window_span: 0,
         };
         for component in components {
             tree_core.register_component_(component);
+        }
+        if tree_core.slot_of_family(Family::Window).is_some()
+            && tree_core.slot_of_family(Family::State).is_some()
+            && !params.swa_req_ring
+        {
+            let window = params
+                .swa_sliding_window_size
+                .expect("the window slot requires swa_sliding_window_size");
+            tree_core.state_window_span = window.div_ceil(params.page_size) * params.page_size;
         }
         tree_core
     }
@@ -3556,6 +3569,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) {
+        // The trigger has already left the node, on the layer being evicted.
+        let had_state = self.state_window_span > 0 && {
+            let state = self.family_slot_(Family::State);
+            trigger_component_type == state || self.holds_(node_id, state)
+        };
         let is_leaf = match target {
             EvictLayer::Device => {
                 self.evictable_device_leaves.contains(node_id)
@@ -3608,6 +3626,101 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
 
         self.update_evictable_leaf_sets_(node_id);
+        if had_state && !self.holds_(node_id, self.family_slot_(Family::State)) {
+            let tracker = target.contains(EvictLayer::Device).then_some(tracker);
+            self.release_stateless_windows_(
+                node_id,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+        }
+    }
+
+    fn release_stateless_windows_(
+        &mut self,
+        mut node_id: NodeIdx_,
+        mut tracker: Option<&mut HashMap<ComponentType, usize>>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        let window = self.family_slot_(Family::Window);
+        let span = self.state_window_span;
+        let mut covered = 0;
+        let mut scanned = None;
+        let mut nearest = span;
+        while !self.arena.node(node_id).is_root() && covered < span {
+            let node = self.arena.node(node_id);
+            let parent = node.parent();
+            let width = node.key.atom_len();
+            covered += width;
+            if node.has_device_value(window)
+                && node.device_lock_ref(window) == 0
+                && node.write_through_pending_id.is_none()
+                && !self.evictable_device_leaves.contains(node_id)
+            {
+                nearest = self.nearest_window_reader_(node_id, scanned, nearest);
+                scanned = Some(node_id);
+                let dead = width.saturating_sub(span - nearest) / self.page_size * self.page_size;
+                if dead > 0 {
+                    let mut head = node_id;
+                    if dead < width {
+                        let (prefix, action) = self.split_node_(node_id, dead);
+                        head = prefix;
+                        if let Some(action) = action {
+                            cache_actions.push(Box::new(action));
+                        }
+                    }
+                    self.evict_component_and_detach_lru_(
+                        head,
+                        window,
+                        device_frees,
+                        host_frees,
+                        cache_actions,
+                        EvictLayer::Device,
+                        tracker.as_deref_mut(),
+                    );
+                }
+            }
+            node_id = parent;
+        }
+    }
+
+    fn nearest_window_reader_(
+        &self,
+        node_id: NodeIdx_,
+        scanned: Option<NodeIdx_>,
+        cached: usize,
+    ) -> usize {
+        // A split leaves the scanned suffix at the same depth.
+        let state = self.family_slot_(Family::State);
+        let mut nearest = self.state_window_span;
+        let mut stack = vec![(node_id, 0)];
+        while let Some((current, distance)) = stack.pop() {
+            if distance >= nearest {
+                continue;
+            }
+            if Some(current) == scanned {
+                nearest = nearest.min(distance + cached);
+            } else if self.holds_(current, state) {
+                nearest = distance;
+            } else {
+                for &child in self.arena.node(current).children.values() {
+                    let child_distance = distance + self.arena.node(child).key.atom_len();
+                    if child_distance < nearest {
+                        stack.push((child, child_distance));
+                    }
+                }
+            }
+        }
+        nearest
+    }
+
+    fn holds_(&self, node_id: NodeIdx_, component_type: ComponentType) -> bool {
+        self.arena.has_device_value(node_id, component_type)
+            || self.arena.has_host_value(node_id, component_type)
     }
 
     /// Decide whether one component participates in a cascade eviction.
