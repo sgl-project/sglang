@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -55,12 +56,14 @@ class _FakeInnerCache:
     """Stands in for UnifiedRadixCache: owns the session and tries it first."""
 
     free_kv_row = BasePrefixCache.free_kv_row
+    window_sub_pools = BasePrefixCache.window_sub_pools
 
     def __init__(self, req_to_token_pool, allocator, page_size, match_results=None):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = allocator
         self.logical_page_size = allocator.page_size
         self.page_size = page_size
+        self.disable = False
         self.match_results = list(match_results or [])
         self.session = StreamingSession(self)
 
@@ -83,6 +86,7 @@ class _FakeInnerCache:
 
 
 class _FakeReq:
+    finished = Req.finished
     release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
 
     def __init__(
@@ -297,6 +301,137 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+def test_retracted_turn_cannot_certify_a_private_tail(monkeypatch):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
+    cache = _FakeInnerCache(pool, _FakeAllocator(page_size=128), page_size=128)
+    cache.disable = True
+    cache.session.partial_page_append = True
+    req = _FakeReq("session-a", 0, 129, 129)
+    req.output_ids = [7]
+    req.finished_len = 1
+    req.sampling_params = SimpleNamespace(max_new_tokens=1)
+    # Retraction parks the row before the request increments this counter.
+    req.retraction_count = 0
+    cache.session.take(req)
+    assert cache.session.try_cache_finished_req(req)
+    assert cache.session.slots["session-a"].single_token_commit_len is None
+
+
+@pytest.mark.parametrize("already_borrowed", [False, True])
+def test_paged_npu_mamba_rewind_drops_state_before_prefix_rematch(
+    monkeypatch, already_borrowed
+):
+    """Replaying a KV tail must not start from the state after that tail."""
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
+    allocator = _FakeAllocator(page_size=128)
+    allocator.state = SimpleNamespace(slots=Mock())
+    cache = _FakeInnerCache(pool, allocator, page_size=128)
+    previous = _FakeReq("session-a", 0, 129, 129)
+    previous.kv.mamba_pool_idx = torch.tensor(1)
+    cache.session.take(previous)
+    slot = cache.session.slots["session-a"]
+    req = _FakeReq("session-a", None, 130, 0)
+    if already_borrowed:
+        req.kv = slot.kv
+
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=req, key=list(range(129)))
+    )
+
+    assert result is None  # Let the cache rematch a compatible KV + Mamba checkpoint.
+    assert not req.kv.holds_kv and not req.kv.holds_mamba
+    assert not cache.session.slots
+    assert pool.free_slots == [0]
+    allocator.state_slots.free.assert_called_once()
+
+
+@pytest.mark.parametrize("cursor,miss", [(65, False), (66, True)])
+def test_rewind_checks_each_windows_required_history(monkeypatch, cursor, miss):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
+    cache = _FakeInnerCache(pool, _FakeAllocator(page_size=128), page_size=128)
+    cache.window_sub_pools = lambda: (("wide", 63), ("narrow", 16))
+    previous = _FakeReq("session-a", 0, 193, 193)
+    cache.session.take(previous)
+    slot = cache.session.slots["session-a"]
+    slot.kv.set_evicted_seqlen("wide", cursor)
+    slot.kv.set_evicted_seqlen("narrow", 112)
+    req = _FakeReq("session-a", 0, 194, 0)
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=req, key=list(range(193)))
+    )
+    if miss:
+        assert result is None
+        assert not cache.session.slots
+        assert cache.req_to_token_pool.free_slots == [0]
+    else:
+        assert result.device_prefix_len == 128
+        assert req.kv is slot.kv
+        assert cache.req_to_token_pool.free_slots == []
+
+
+@pytest.mark.parametrize(
+    "enabled, committed, added, expected",
+    [
+        (False, 129, 1, 0),
+        (True, 129, 1, 129),
+        (True, 129, 2, 0),
+        (True, 128, 2, 128),
+        (False, 128, 2, 128),
+        (True, 256, 4, 256),
+    ],
+)
+def test_npu_private_mamba_continuation(
+    monkeypatch, enabled, committed, added, expected
+):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        streaming_session, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    pool = _FakeReqToTokenPool(torch.arange(256).reshape(1, 256))
+    allocator = _FakeAllocator(page_size=128)
+    allocator.state = SimpleNamespace(slots=Mock())
+    cache = _FakeInnerCache(pool, allocator, page_size=128)
+    cache.disable = cache.is_mamba_enabled = True
+    cache.session.partial_page_append = enabled
+    previous = _FakeReq("session-a", 0, committed, committed)
+    previous.kv.mamba_pool_idx = torch.tensor(1)
+    previous.output_ids = [7]
+    previous.finished_reason = object()
+    previous.finished_len = 1
+    previous.sampling_params = SimpleNamespace(max_new_tokens=1)
+    previous.retraction_count = 0
+    cache.session.take(previous)
+    assert cache.session.try_cache_finished_req(previous)
+    slot = cache.session.slots["session-a"]
+    assert slot.single_token_commit_len == (committed if enabled else None)
+
+    req = _FakeReq("session-a", None, committed + added, 0)
+    req.full_untruncated_fill_ids = req.origin_input_ids
+    req.sampling_params = SimpleNamespace(max_new_tokens=1)
+    req.retraction_count = 0
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=req, key=req.origin_input_ids[:-1])
+    )
+    if expected:
+        assert result.device_prefix_len == expected
+        assert req.kv is slot.kv and req.kv.holds_mamba
+        allocator.state_slots.free.assert_not_called()
+    else:
+        assert result is None and not cache.session.slots
+        allocator.state_slots.free.assert_called_once()
 
 
 if __name__ == "__main__":
