@@ -328,6 +328,226 @@
       }
     },
     {
+      "name": "thinking_object_enabled",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"type": "enabled"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 3085, 344, 223, 1002, 982,
+          223, 1349, 33, 9361, 24752, 16, 128804, 128821
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796904753,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "", "reasoning_content": "391"},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
+    },
+    {
+      "name": "thinking_object_disabled",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"type": "disabled"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [0, 128803, 3085, 344, 223, 1002, 982, 223, 1349, 33, 9361, 24752, 16, 128804, 128822],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796904754,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "391", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
+    },
+    {
+      "name": "thinking_object_effort",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"effort": "low"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 1328, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 3085, 344, 223, 1002, 982,
+          223, 1349, 33, 9361, 24752, 16, 128804, 128821
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796904754,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "", "reasoning_content": "391"},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
+    },
+    {
       "name": "chat_stream",
       "endpoint": "chat",
       "request": {
@@ -2989,10 +3209,391 @@
         "temperature": 0,
         "tool_choice": "required"
       },
-      "unsupported": true
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 24486,
+          3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 1133, 20035, 1760, 582, 20855,
+          3362, 582, 6287, 270, 3277, 1014, 295, 260, 1014, 16448, 66910, 582, 46172, 3362, 28612,
+          4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 8322, 16448, 3362, 28612, 4611,
+          3362, 582, 4463, 4, 55695, 582, 24486, 3362, 20584, 8322, 16448, 13747, 33236, 3476,
+          74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105,
+          10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111, 1748, 1928, 33, 128804, 128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_time\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": [\"timezone\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796835352,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_26214c40333c4d53920bb322",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_named",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 24486,
+          3362, 20584, 37399, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329,
+          305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295,
+          11111, 1748, 1928, 33, 128804, 128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796835352,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_8208ab2e244a4f158a2e2dfa",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
     },
     {
       "name": "tools_strict",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city", "unit"],
+                "additionalProperties": false
+              },
+              "strict": true
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 102970,
+          34520, 3362, 5062, 14, 582, 24486, 3362, 20584, 37399, 1760, 582, 15165, 13747, 33236,
+          3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756,
+          4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111, 1748, 1928, 33, 128804,
+          128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"triggered_tags\", \"triggers\": [\"<\\uff5cDSML\\uff5c calls>\"], \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c calls>\\n\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"</\\uff5cDSML\\uff5c calls>\"}], \"at_least_one\": false, \"stop_after_first\": true, \"excludes\": []}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796835353,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_539d743486a448c687392bbb",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_strict_optional_property",
       "endpoint": "chat",
       "request": {
         "model": "deepseek-ai/DeepSeek-V4.1-Flash",
@@ -3019,6 +3620,1001 @@
         "temperature": 0
       },
       "unsupported": true
+    },
+    {
+      "name": "tools_required_no_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {"name": "get_weather", "description": "Get the current weather for a city."}
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 26102, 1778, 24313, 2852,
+          3362, 582, 1133, 20035, 1760, 582, 20855, 3362, 582, 6287, 270, 3277, 1014, 295, 260,
+          1014, 16448, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838,
+          3362, 28612, 8322, 16448, 3362, 28612, 4611, 3362, 582, 4463, 4, 55695, 582, 24486, 3362,
+          20584, 8322, 16448, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329,
+          305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295,
+          11111, 1748, 1928, 33, 128804, 128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": true, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_time\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": [\"timezone\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796855518,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_2fbb3c96c8fd4cdea577c8e4",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_required_empty_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {}
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": "required"
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_empty_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {}
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_strict_mixed",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city", "unit"],
+                "additionalProperties": false
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_required_strict_false",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city"]
+              },
+              "strict": false
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              },
+              "strict": false
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 24486,
+          3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 1133, 20035, 1760, 582, 20855,
+          3362, 582, 6287, 270, 3277, 1014, 295, 260, 1014, 16448, 66910, 582, 46172, 3362, 28612,
+          4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 8322, 16448, 3362, 28612, 4611,
+          3362, 582, 4463, 4, 55695, 582, 24486, 3362, 20584, 8322, 16448, 13747, 33236, 3476,
+          74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105,
+          10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111, 1748, 1928, 33, 128804, 128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": true, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_time\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": true, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796902253,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_11fbc33748544260beece711",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_strict_nested_defs",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"$ref": "#/$defs/City", "$defs": {"City": {"type": "string"}}}},
+                "required": ["city"],
+                "additionalProperties": false
+              },
+              "strict": true
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_named_other_empty_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {}
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 24486,
+          3362, 20584, 37399, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329,
+          305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295,
+          11111, 1748, 1928, 33, 128804, 128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796902253,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_7657d3f5a548438e82c0029c",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_named_other_non_strict",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city", "unit"],
+                "additionalProperties": false
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 30, 128825, 10699, 1018, 30,
+            128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399,
+            4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018,
+            1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 49,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694,
+          3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825,
+          10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756,
+          2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729,
+          35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825,
+          10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896,
+          35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252,
+          1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915,
+          4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295,
+          26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104,
+          343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223,
+          128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14,
+          5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249,
+          13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582,
+          6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582,
+          10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 1760,
+          582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165, 3362, 28612, 4611, 3362, 582, 4463,
+          1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582, 72, 37988, 13747, 55695, 582, 102970,
+          34520, 3362, 5062, 14, 582, 24486, 3362, 20584, 37399, 1760, 582, 15165, 13747, 33236,
+          3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756,
+          4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111, 1748, 1928, 33, 128804,
+          128822
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796902254,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "I'll check the current weather in Paris for you.",
+                "reasoning_content": null,
+                "tool_calls": [
+                  {
+                    "id": "call_e33cea4331f34c34b56a051c",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 402,
+            "completion_tokens": 49,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 49}]
+          }
+        }
+      }
+    },
+    {
+      "name": "thinking_enabled",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "thinking": {"type": "enabled"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 128822, 30, 128825, 10699,
+            1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329,
+            1281, 37399, 4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825,
+            34756, 1018, 1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 12,
+            "completion_tokens": 50,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 50}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 86262, 372, 27193, 271, 3476, 611, 3278,
+          304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756,
+          6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825,
+          10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767,
+          2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630,
+          4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30,
+          128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018,
+          1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463,
+          1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939,
+          14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4,
+          108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366,
+          5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469,
+          4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469,
+          4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65,
+          50219, 1760, 582, 20855, 3362, 582, 6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582,
+          46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362,
+          28612, 4611, 3362, 582, 4463, 1760, 582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165,
+          3362, 28612, 4611, 3362, 582, 4463, 1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582,
+          72, 37988, 13747, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362,
+          582, 1133, 20035, 1760, 582, 20855, 3362, 582, 6287, 270, 3277, 1014, 295, 260, 1014,
+          16448, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362,
+          28612, 8322, 16448, 3362, 28612, 4611, 3362, 582, 4463, 4, 55695, 582, 24486, 3362, 20584,
+          8322, 16448, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305,
+          10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111,
+          1748, 1928, 33, 128804, 128821
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 256, "skip_special_tokens": false},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796987326,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "I'll check the current weather in Paris for you.",
+                "tool_calls": [
+                  {
+                    "id": "call_b9127278d2364814b8ff2993",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 403,
+            "completion_tokens": 50,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 12,
+            "completion_tokens_details": {"reasoning_tokens": 12}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 50}]
+          }
+        }
+      }
+    },
+    {
+      "name": "tools_required_thinking_enabled",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What's the weather in Paris right now?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                },
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Get the local time in a timezone.",
+              "parameters": {
+                "type": "object",
+                "properties": {"timezone": {"type": "string"}},
+                "required": ["timezone"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 256,
+        "temperature": 0,
+        "tool_choice": "required",
+        "thinking": {"type": "enabled"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "I'll check the current weather in Paris for you.\n\n</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+          "output_ids": [
+            43, 5922, 4085, 270, 2573, 9670, 295, 11111, 362, 440, 339, 128822, 30, 128825, 10699,
+            1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329,
+            1281, 37399, 4, 3418, 1281, 11476, 3320, 51119, 1718, 128825, 10767, 1018, 1718, 128825,
+            34756, 1018, 1718, 128825, 10699, 32, 1
+          ],
+          "meta_info": {
+            "id": "82ee48dc6f7c472eba023581cded5c41",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 353,
+            "weight_version": "default",
+            "reasoning_tokens": 12,
+            "completion_tokens": 50,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 50}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270,
+          4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 86262, 372, 27193, 271, 3476, 611, 3278,
+          304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756,
+          6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825,
+          10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767,
+          2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630,
+          4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30,
+          128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018,
+          1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463,
+          1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939,
+          14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4,
+          108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366,
+          5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469,
+          4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469,
+          4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65,
+          50219, 1760, 582, 20855, 3362, 582, 6287, 270, 2573, 9670, 362, 260, 4593, 66910, 582,
+          46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362,
+          28612, 4611, 3362, 582, 4463, 1760, 582, 20855, 3362, 582, 31060, 2329, 87928, 582, 15165,
+          3362, 28612, 4611, 3362, 582, 4463, 1760, 582, 47002, 3362, 20584, 69, 33030, 1760, 582,
+          72, 37988, 13747, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362,
+          582, 1133, 20035, 1760, 582, 20855, 3362, 582, 6287, 270, 3277, 1014, 295, 260, 1014,
+          16448, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362,
+          28612, 8322, 16448, 3362, 28612, 4611, 3362, 582, 4463, 4, 55695, 582, 24486, 3362, 20584,
+          8322, 16448, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305,
+          10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 734, 270, 9670, 295, 11111,
+          1748, 1928, 33, 128804, 128821
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 256,
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"const_string\", \"value\": \"\\n\\n<\\uff5cDSML\\uff5c calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}, {\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5c invoke name=\\\"get_time\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": [\"timezone\"]}, \"style\": \"deepseek_v4_1_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5c invoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5c calls>\"}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "82ee48dc6f7c472eba023581cded5c41",
+          "object": "chat.completion",
+          "created": 1796987326,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "I'll check the current weather in Paris for you.",
+                "tool_calls": [
+                  {
+                    "id": "call_9c2450d46f364aab927934b8",
+                    "index": 0,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+                  }
+                ]
+              },
+              "logprobs": null,
+              "finish_reason": "tool_calls",
+              "matched_stop": null
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 353,
+            "total_tokens": 403,
+            "completion_tokens": 50,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 12,
+            "completion_tokens_details": {"reasoning_tokens": 12}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 50}]
+          }
+        }
+      }
     },
     {
       "name": "tools_varchar",
@@ -3545,6 +5141,146 @@
           }
         }
       }
+    },
+    {
+      "name": "thinking_object_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"effort": "off"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [0, 128803, 3085, 344, 223, 1002, 982, 223, 1349, 33, 9361, 24752, 16, 128804, 128822],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796920719,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "391", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
+    },
+    {
+      "name": "reasoning_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "reasoning_effort": "off"
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [0, 128803, 3085, 344, 223, 1002, 982, 223, 1349, 33, 9361, 24752, 16, 128804, 128822],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796920719,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "391", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
     }
   ],
   "chat_model": {"context_length": 1048576, "generation_config": {}, "chat_encoding_spec": "dsv41"},
@@ -3558,6 +5294,7 @@
     "video_data": null,
     "audio_data": null,
     "mm_hashes": null,
+    "mm_routing_labels": null,
     "mm_content_hashes": null,
     "use_audio_in_video": false,
     "video_config": null,
@@ -3567,12 +5304,15 @@
     "logprob_start_len": null,
     "top_logprobs_num": null,
     "token_ids_logprob": null,
+    "token_ids_logprob_rows": null,
     "return_sampling_mask": null,
     "sampling_logprobs_mode": null,
     "return_text_in_logprobs": false,
     "return_flat_raw_top_logprobs": false,
     "return_flat_raw_output_top_logprobs": false,
     "return_flat_raw_top_logprobs_b64": false,
+    "return_flat_raw_sampling_mask": false,
+    "return_flat_raw_sampling_mask_b64": false,
     "stream": false,
     "log_metrics": true,
     "return_hidden_states": false,
@@ -3609,6 +5349,7 @@
     "need_wait_for_mm_inputs": null,
     "num_items_assigned": null,
     "encoder_urls": null,
+    "encoder_handoff": null,
     "max_dynamic_patch": null,
     "min_dynamic_patch": null,
     "image_max_dynamic_patch": null,
@@ -3618,7 +5359,8 @@
     "multi_item_delimiter_indices": null,
     "token_indices_to_pool": null,
     "cache_salt": null,
-    "kv_hints": null
+    "kv_hints": null,
+    "bidir_prefix_len": null
   },
   "sampling_defaults": {
     "completions": {
