@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    LookupCoverage,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
@@ -445,6 +446,50 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         restorable = result.restorable_prefix_pages or []
         self._record_lookup(rid, restorable)
         return restorable
+
+    def lookup_coverage(
+        self,
+        transfers: list[PoolTransfer],
+        hashes: list[str],
+        rid: str = "",
+    ) -> LookupCoverage:
+        children = self.pool_group.resolve_transfers(transfers, allow_partial=True)
+        keys, pools = [], []
+        for child in children:
+            object_keys, width = self.storage._get_hybrid_page_component_keys(
+                hashes, child
+            )
+            pools.append((child, len(keys), width))
+            keys.extend(self.storage._tag_keys(object_keys))
+        exists = self.storage._batch_exist(keys) if keys else []
+        prefix_lengths = range(1, len(hashes) + 1)
+        available = set(prefix_lengths) if pools else set()
+        valid_ends = available.copy()
+        for child, offset, width in pools:
+            pages = {
+                page + 1
+                for page in range(len(hashes))
+                if all(
+                    exists[offset + page * width + part] == 1 for part in range(width)
+                )
+            }
+            if child.hit_policy == PoolHitPolicy.ALL_PAGES:
+                available &= pages
+            elif child.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                trailing = len(child.keys)
+                run = 0
+                for page in prefix_lengths:
+                    run = run + 1 if page in pages else 0
+                    if run < min(page, trailing):
+                        valid_ends.discard(page)
+            else:
+                raise ValueError(
+                    f"Unsupported mixed prefetch policy: {child.hit_policy}"
+                )
+        return LookupCoverage(
+            available_pages=sorted(available),
+            valid_end_pages=sorted(available & valid_ends),
+        )
 
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]

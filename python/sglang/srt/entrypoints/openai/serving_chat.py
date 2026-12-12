@@ -253,6 +253,7 @@ def _inject_supernode_peer_hint(
     raw_request: Optional[Request], sampling_params: dict[str, Any]
 ) -> None:
     peer_hint = raw_request.headers.get("x-sgl-supernode-peer") if raw_request else None
+    # Arbitrary cap to bound untrusted header length.
     if peer_hint and len(peer_hint) <= 256:
         sampling_params["custom_params"] = {
             **(sampling_params.get("custom_params") or {}),
