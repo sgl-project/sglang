@@ -412,8 +412,22 @@ def build_table_from_summaries(
         by_batch_tokens.setdefault(summary["batch_tokens"], []).append(
             summary["steps_per_sec"]
         )
+    # Static probes measure whole verify blocks. The planner does a floor
+    # lookup, so key each measurement at the first token of its last block.
+    # E.g. width 8, bs 2 covers 9..16. Keep floor interpolation for skipped
+    # batch sizes, which may have their own unmeasured graph tiers.
+    if not summaries:
+        raise ValueError("Cannot fit an SPS table without any rounds.")
+    width = summaries[0]["batch_tokens"] // summaries[0]["batch_size_per_rank"]
+    if any(r["batch_tokens"] != width * r["batch_size_per_rank"] for r in summaries):
+        raise ValueError("Diagonal SPS rounds must have the same verify width.")
+    largest = max(by_batch_tokens)
+    if max_batch_tokens is None:
+        max_batch_tokens = largest
+    elif max_batch_tokens < largest:
+        raise ValueError("max_batch_tokens must cover the largest measured batch.")
     probes = [
-        (batch_tokens, statistics.median(values))
+        (batch_tokens - width + 1, statistics.median(values))
         for batch_tokens, values in sorted(by_batch_tokens.items())
     ]
     return profile_sps_table(probes=probes, max_batch_tokens=max_batch_tokens)
@@ -1194,6 +1208,14 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
         )
     bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells)
+    # With the default width of 64, even M=32 rounds to zero. A single
+    # theta makes the predicted step time independent of the verify budget.
+    # Keep the measured lengths when binning erased all variation in M.
+    if len(theta) == 1 and len({cell["M"] for cell in cells}) > 1:
+        logger.warning(
+            "All verify lengths fell in one M bin. Refitting at token resolution."
+        )
+        bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells, mbin_w=1)
     bs_probes = sorted(alpha)
     m_probes = sorted(theta)
     return SpsAdditiveCostTable(
