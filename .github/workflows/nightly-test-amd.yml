@@ -1311,7 +1311,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          # --skip-test-time-deps: GSM8K + bench_one_batch_server don't need lmms-eval / human-eval.
+          # --skip-test-time-deps: GSM8K + server_batch don't need lmms-eval / human-eval.
           bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
           bash scripts/ci/amd/amd_ci_exec.sh pip install tabulate
 
@@ -1367,7 +1367,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          # --skip-test-time-deps: GSM8K + bench_one_batch_server don't need lmms-eval / human-eval.
+          # --skip-test-time-deps: GSM8K + server_batch don't need lmms-eval / human-eval.
           bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
           bash scripts/ci/amd/amd_ci_exec.sh pip install tabulate
 

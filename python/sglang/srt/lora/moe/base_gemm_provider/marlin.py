@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
-    prepare_buffer,
+    stage_buffers,
 )
 from sglang.srt.lora.moe.base_gemm_provider.pair_row_domain import (
     PairRowDomainProvider,
@@ -18,6 +18,7 @@ from sglang.srt.lora.moe.quant_info import (
     MoeLoraMxfp4MarlinQuantInfo,
     MoeLoraNvFp4MarlinQuantInfo,
 )
+from sglang.srt.lora.workspace import MoeStageGroup, MoeStageSpec
 
 
 class MarlinRowState(PairRowState, kw_only=True):
@@ -57,6 +58,29 @@ class MarlinPairProvider(PairRowDomainProvider):
                 break
         return block_size_m
 
+    def stage_specs(
+        self, lead: tuple[int, ...], *, fused_act: bool
+    ) -> tuple[MoeStageSpec, ...]:
+        """Padded copies: the gate/up one is dead once copied out, the down input
+        lives beside the activation."""
+        padded = self._padded_intermediate_size
+        if padded == self.intermediate_size:
+            return ()
+        return (
+            MoeStageSpec(
+                group=MoeStageGroup.INPUT,
+                name="marlin:padded_gateup",
+                shape=(*lead, self._gate_up_slices * padded),
+                dtype=torch.bfloat16,
+            ),
+            MoeStageSpec(
+                group=MoeStageGroup.ACT,
+                name="marlin:padded_act",
+                shape=(*lead, padded),
+                dtype=torch.bfloat16,
+            ),
+        )
+
     def prepare(
         self,
         hidden_states: torch.Tensor,
@@ -72,35 +96,16 @@ class MarlinPairProvider(PairRowDomainProvider):
         rows = self._sorted_rows(
             hidden_states, topk_ids, top_k, block_size_m, workspace
         )
-        num_pairs = rows["num_pairs"]
         device = hidden_states.device
-        padded = self._padded_intermediate_size != self.intermediate_size
+        padded_gateup, padded_act = stage_buffers(
+            workspace, self.stage_specs((rows["num_pairs"],), fused_act=False), device
+        ) or (None, None)
         return MarlinRowState(
             **rows,
             lock_workspace=marlin_make_workspace(device, max_blocks_per_sm=4),
             block_size_m=block_size_m,
-            padded_gateup=(
-                prepare_buffer(
-                    workspace,
-                    "marlin:padded_gateup",
-                    (num_pairs, self._gate_up_slices * self._padded_intermediate_size),
-                    dtype=hidden_states.dtype,
-                    device=device,
-                )
-                if padded
-                else None
-            ),
-            padded_act=(
-                prepare_buffer(
-                    workspace,
-                    "marlin:padded_act",
-                    (num_pairs, self._padded_intermediate_size),
-                    dtype=hidden_states.dtype,
-                    device=device,
-                )
-                if padded
-                else None
-            ),
+            padded_gateup=padded_gateup,
+            padded_act=padded_act,
         )
 
     def _invoke(
@@ -215,6 +220,8 @@ class MarlinFp8PairProvider(MarlinPairProvider):
             and capability == (10, 3)
             and torch.cuda.get_device_properties(device).multi_processor_count == 152
         )
+        # Opt in on Blackwell only: the one served measurement is on SM103.
+        self.routes_beside_base = capability[0] == 10
 
     def _block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
         pairs_per_expert = num_tokens * top_k / num_experts
