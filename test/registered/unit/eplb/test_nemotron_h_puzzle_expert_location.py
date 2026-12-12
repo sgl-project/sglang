@@ -22,7 +22,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.configs.nemotron_h import NemotronHPuzzleConfig
+from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.eplb.expert_location import compute_initial_expert_location_metadata
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -288,10 +288,14 @@ class TestPuzzleExpertLocation(CustomTestCase):
         return ModelConfig(model_path=checkpoint.name)
 
     def server_args_for(self, config, **kwargs):
-        """The ServerArgs resolution a launch of this checkpoint performs."""
+        """The ServerArgs resolution and startup checks a launch performs."""
         checkpoint = TemporaryDirectory()
         self.addCleanup(checkpoint.cleanup)
-        config.save_pretrained(checkpoint.name)
+        if isinstance(config, dict):
+            with open(os.path.join(checkpoint.name, "config.json"), "w") as file:
+                json.dump(config, file)
+        else:
+            config.save_pretrained(checkpoint.name)
         server_args = ServerArgs(
             model_path=checkpoint.name,
             device="cpu",
@@ -377,6 +381,64 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 "dtype": "bfloat16",
             },
         }
+
+    def omni_wrapper_config(self, llm_config):
+        """The published Bolt wrapper fields around a language config."""
+        config = self.bolt_wrapper_config()
+        config["llm_config"] = llm_config
+        return config
+
+    def labs3_wrapper_config(self):
+        """The published Labs-3 layout inside the published omni wrapper shape."""
+        return self.omni_wrapper_config(puzzle_config(block_configs()).to_dict())
+
+    def homogeneous_wrapper_config(self, num_experts_per_tok=8):
+        """A wrapper whose inner layout shares one width and one top-k."""
+        return self.omni_wrapper_config(
+            puzzle_config(
+                homogeneous_block_configs(
+                    moe_intermediate_size=1280,
+                    num_experts_per_tok=num_experts_per_tok,
+                ),
+                moe_intermediate_size=1280,
+                num_experts_per_tok=num_experts_per_tok,
+            ).to_dict()
+        )
+
+    def plain_omni_wrapper_config(self):
+        """The published omni wrapper fields around a plain NemotronHConfig."""
+        inner = NemotronHConfig(
+            architectures=["NemotronHForCausalLM"],
+            layers_block_type=LAYER_TYPES,
+            hidden_size=4096,
+            intermediate_size=21504,
+            num_attention_heads=32,
+            num_key_value_heads=2,
+            head_dim=128,
+            vocab_size=131072,
+            mamba_num_heads=128,
+            mamba_head_dim=64,
+            ssm_state_size=96,
+            conv_kernel=4,
+            expand=2,
+            n_group=1,
+            topk_group=1,
+            n_routed_experts=128,
+            num_experts_per_tok=2,
+            moe_intermediate_size=1280,
+            moe_shared_expert_intermediate_size=5376,
+            moe_latent_size=1024,
+            n_shared_experts=1,
+            routed_scaling_factor=5.0,
+            mlp_hidden_act="relu2",
+            max_position_embeddings=262144,
+            dtype="bfloat16",
+        ).to_dict()
+        inner["model_type"] = "nemotron_h"
+        inner["architectures"] = ["NemotronHForCausalLM"]
+        inner.pop("block_configs", None)
+        inner.pop("mtp_block_configs", None)
+        return self.omni_wrapper_config(inner)
 
     def reloaded(self, config):
         """What from_pretrained gives back for this config's own save."""
@@ -465,7 +527,12 @@ class TestPuzzleExpertLocation(CustomTestCase):
     def test_lora_startup_rejects_a_layout_the_pool_cannot_size(self):
         """The routed pool reads one top-level width for every layer."""
         with self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"):
-            self.server_args_for(puzzle_config(block_configs()), enable_lora=True)
+            self.server_args_for(
+                puzzle_config(block_configs()),
+                enable_lora=True,
+                max_lora_rank=16,
+                lora_target_modules=["down_proj"],
+            )
         # A dense-only target set never allocates the routed-expert buffers.
         self.server_args_for(
             puzzle_config(block_configs()),
@@ -511,6 +578,185 @@ class TestPuzzleExpertLocation(CustomTestCase):
             ),
             expert_distribution_recorder_mode="per_token",
         )
+
+    def test_the_published_bolt_wrapper_loads_the_puzzle_language_config(self):
+        """The nested object the new gates read is the actual Puzzle class."""
+        model_config = self.model_config_from_config_json(self.bolt_wrapper_config())
+        outer = model_config.hf_config
+        text = model_config.hf_text_config
+        self.assertEqual(outer.architectures[0], "NemotronH_Omni_Reasoning_V3")
+        self.assertIsInstance(text, NemotronHPuzzleConfig)
+        self.assertIs(text, outer.llm_config)
+        self.assertEqual(text.max_n_routed_experts, 496)
+        widths = {
+            text.get_nemotron_h_config_for_layer(layer_idx).moe_intermediate_size
+            for layer_idx, block in enumerate(text.block_configs)
+            if block["block_type"] == "moe"
+        }
+        top_ks = {
+            text.get_nemotron_h_config_for_layer(layer_idx).num_experts_per_tok
+            for layer_idx, block in enumerate(text.block_configs)
+            if block["block_type"] == "moe"
+        }
+        self.assertEqual(widths, {1536, 2048, 2304, 2560})
+        self.assertEqual(top_ks, {9})
+
+    def test_the_omni_wrapper_rejects_heterogeneous_eplb(self):
+        """The rebalance scratch is sized from one inner layer; the wrapper shares it."""
+        with self.assertRaisesRegex(
+            ValueError, r"same routed expert count.*\[240, 304, 368, 432, 496\]"
+        ):
+            self.server_args_for(
+                self.bolt_wrapper_config(),
+                enable_eplb=True,
+                tp_size=2,
+                ep_size=2,
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"same moe_intermediate_size.*\[1280, 1536, 1792, 2048, 2688\]"
+        ):
+            self.server_args_for(
+                self.labs3_wrapper_config(),
+                enable_eplb=True,
+                tp_size=2,
+                ep_size=2,
+            )
+        # A wrapper whose inner layout shares width and count still launches.
+        self.server_args_for(
+            self.homogeneous_wrapper_config(),
+            enable_eplb=True,
+            tp_size=2,
+            ep_size=2,
+        )
+
+    def test_the_omni_wrapper_rejects_routed_lora(self):
+        """The routed pool reads the inner top-level width for every layer."""
+        with self.assertRaisesRegex(
+            ValueError,
+            r"top-level moe_intermediate_size \(7688\).*\[1536, 2048, 2304, 2560\]",
+        ):
+            self.server_args_for(
+                self.bolt_wrapper_config(),
+                enable_lora=True,
+                max_lora_rank=16,
+                lora_target_modules=["down_proj"],
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"top-level moe_intermediate_size \(7688\).*\[1280, 1536, 1792, 2048, 2688\]",
+        ):
+            self.server_args_for(
+                self.labs3_wrapper_config(),
+                enable_lora=True,
+                max_lora_rank=16,
+                lora_target_modules=["down_proj"],
+            )
+        # A wrapper whose inner blocks share the top-level width still launches.
+        self.server_args_for(
+            self.homogeneous_wrapper_config(),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["down_proj"],
+        )
+
+    def test_the_omni_wrapper_rejects_a_per_layer_top_k(self):
+        """The capturer allocates one top-k width for the inner layers too."""
+        with self.assertRaisesRegex(ValueError, r"select \[9\] experts"):
+            self.server_args_for(
+                self.bolt_wrapper_config(), enable_return_routed_experts=True
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"select \[4, 8, 10, 12, 14, 16, 18\] experts"
+        ):
+            self.server_args_for(
+                self.labs3_wrapper_config(), enable_return_routed_experts=True
+            )
+        # A wrapper whose inner blocks select the top-level width still launches.
+        self.server_args_for(
+            self.homogeneous_wrapper_config(num_experts_per_tok=8),
+            enable_return_routed_experts=True,
+        )
+
+    def test_the_omni_wrapper_per_token_recorder_limit(self):
+        """The detail gatherer's eight columns apply to the inner layers too."""
+        with self.assertRaisesRegex(ValueError, "up to 9 experts"):
+            self.server_args_for(
+                self.bolt_wrapper_config(),
+                expert_distribution_recorder_mode="per_token",
+            )
+        with self.assertRaisesRegex(ValueError, "up to 18 experts"):
+            self.server_args_for(
+                self.labs3_wrapper_config(),
+                expert_distribution_recorder_mode="per_token",
+            )
+        # A wrapper whose inner blocks select at most 8 fits the columns.
+        self.server_args_for(
+            self.homogeneous_wrapper_config(num_experts_per_tok=4),
+            expert_distribution_recorder_mode="per_token",
+        )
+
+    def test_a_plain_language_config_is_not_gated(self):
+        """A non-Puzzle config has no block layout; the gates must skip it."""
+        config = NemotronHConfig(
+            architectures=["NemotronHForCausalLM"],
+            layers_block_type=LAYER_TYPES,
+            hidden_size=4096,
+            intermediate_size=21504,
+            num_attention_heads=32,
+            num_key_value_heads=2,
+            head_dim=128,
+            vocab_size=131072,
+            mamba_num_heads=128,
+            mamba_head_dim=64,
+            ssm_state_size=96,
+            conv_kernel=4,
+            expand=2,
+            n_group=1,
+            topk_group=1,
+            n_routed_experts=128,
+            num_experts_per_tok=2,
+            moe_intermediate_size=1280,
+            moe_shared_expert_intermediate_size=5376,
+            moe_latent_size=1024,
+            n_shared_experts=1,
+            routed_scaling_factor=5.0,
+            mlp_hidden_act="relu2",
+            max_position_embeddings=262144,
+            dtype="bfloat16",
+        )
+        self.server_args_for(
+            config,
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["qkv_proj", "o_proj"],
+        )
+        self.server_args_for(
+            config,
+            enable_return_routed_experts=True,
+        )
+        self.server_args_for(
+            config,
+            expert_distribution_recorder_mode="per_token",
+        )
+
+        # The omni wrapper branch must not read block_configs from a plain inner.
+        wrapper = self.plain_omni_wrapper_config()
+        model_config = self.model_config_from_config_json(wrapper)
+        self.assertEqual(
+            model_config.hf_config.architectures[0], "NemotronH_Omni_Reasoning_V3"
+        )
+        self.assertIsInstance(model_config.hf_text_config, NemotronHConfig)
+        self.assertNotIsInstance(model_config.hf_text_config, NemotronHPuzzleConfig)
+        self.assertFalse(hasattr(model_config.hf_text_config, "block_configs"))
+        self.server_args_for(wrapper)
+        self.server_args_for(
+            wrapper,
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["qkv_proj", "o_proj"],
+        )
+        self.server_args_for(wrapper, enable_return_routed_experts=True)
+        self.server_args_for(wrapper, expert_distribution_recorder_mode="per_token")
 
     def per_block_model_config(self, per_block_count):
         """A real ModelConfig for a checkpoint that declares the count per block only."""
