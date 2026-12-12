@@ -154,11 +154,13 @@ class DeferredBootstrap:
     def cancel(self, room: int, endpoint: Endpoint) -> bool:
         """Cancel if the sender of ABORT owns the current or pending request."""
         with self.lock:
-            state = self._room(room)
-            endpoints = state.next_endpoints or state.endpoints
-            if endpoints and endpoint not in endpoints:
+            # A late ABORT must not create a failed room after successful release.
+            state = self.rooms.get(room)
+            if state is None:
                 return False
-            # An ABORT can arrive before the first registration.
+            endpoints = state.next_endpoints if state.concluded else state.endpoints
+            if endpoint not in endpoints:
+                return False
             state.failed = True
             return True
 

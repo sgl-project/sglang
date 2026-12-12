@@ -3691,9 +3691,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return True
 
     def _on_abort_notification(self, notification: AbortNotification) -> None:
-        room = notification.room
-        status = self.request_status.get(room)
-        room_active = status is not None and status != KVPoll.Success
+        room_active = self._cancel_bootstrap_for_abort(notification)
 
         if self.enable_deferred_decode_kv_release:
             self._handle_deferred_abort_notification(notification, room_active)

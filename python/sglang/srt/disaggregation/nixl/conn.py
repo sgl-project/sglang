@@ -3546,11 +3546,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
 
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
-        )
-        if room_active:
+        if self._cancel_bootstrap_for_abort(notification):
             self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
                 f"Received abort notification for room {room_to_be_aborted}, "

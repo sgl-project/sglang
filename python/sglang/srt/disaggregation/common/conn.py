@@ -49,7 +49,7 @@ from sglang.srt.disaggregation.common.header import (
     has_wire_header,
     peek_msg_type,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
+from sglang.srt.disaggregation.common.legacy import BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
@@ -1009,8 +1009,8 @@ class CommonKVManager(BaseKVManager):
                 logger.error("Dropping a PD control message: %s", e)
 
     def drop_from_unregistered(self, body) -> None:
-        """Drops an hv1 message from a decode rank this prefill has no REGISTER
-        from; a TRANSFER also fails its room, which no transfer can serve."""
+        """Drop an hv1 message with no prior REGISTER. Only an accepted
+        receiver's TRANSFER can fail the room."""
         if not isinstance(body, WireTransfer):
             logger.warning(
                 "Dropping %s from unregistered decode rank %s:%s",
@@ -1020,9 +1020,11 @@ class CommonKVManager(BaseKVManager):
             )
             return
         room = body.room
+        target = (body.host, body.port)
+        if not self._accepts_deferred_transfer(room, target):
+            return
         reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
         logger.error("Failing room %s: %s", room, reason)
-        target = (body.host, body.port)
         targets = self._room_notify_targets(room)
         if target not in targets:
             targets.append(target)
@@ -1187,31 +1189,16 @@ class CommonKVManager(BaseKVManager):
         )
 
     def _accepts_deferred_transfer(self, room: int, endpoint: Tuple[str, int]) -> bool:
-        if self.deferred_bootstrap is None:
-            return True
-        accepted = self.deferred_bootstrap.accepts_transfer(room, endpoint)
-        if not accepted:
-            logger.debug(
-                "Dropping transfer metadata for room %s from unregistered/rejected endpoint %s:%s",
-                room,
-                endpoint[0],
-                endpoint[1],
-            )
-        return accepted
+        deferred = self.deferred_bootstrap
+        return deferred is None or deferred.accepts_transfer(room, endpoint)
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
         if has_wire_header(msg[0]):
             return self._handle_versioned_bootstrap_message(msg)
-        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
+        if msg[0] != BOOTSTRAP_TAG:
             return False
-        if msg[0] == ABORT_TAG:
-            abort = legacy.parse_abort(msg)
-            if abort is None:
-                logger.warning("Dropping malformed bootstrap ABORT message")
-                return True
-            return self._handle_bootstrap_abort(abort, wire_version=LEGACY_WIRE)
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
@@ -1226,7 +1213,7 @@ class CommonKVManager(BaseKVManager):
         return True
 
     def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
-        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+        if peek_msg_type(msg[0]) != MsgType.BOOTSTRAP:
             return False
         inbound = self.decode_versioned(msg)
         if inbound is None:
@@ -1243,33 +1230,21 @@ class CommonKVManager(BaseKVManager):
                 ),
             )
             return True
-        if isinstance(body, AbortNotification):
-            return self._handle_bootstrap_abort(body, wire_version=inbound.version)
         return False
 
-    def _handle_bootstrap_abort(
-        self, abort: AbortNotification, *, wire_version: WireVersion
-    ) -> bool:
-        if abort.decode_ip is None or abort.decode_port is None:
-            # Without a return address we cannot identify the registered receiver.
-            return True
-        endpoint = (abort.decode_ip, abort.decode_port)
-        self.note_peer_wire_version(abort.decode_ip, abort.decode_port, wire_version)
-        if not self.deferred_bootstrap.cancel(abort.room, endpoint):
-            # A previous transfer can still be draining after the room is reused.
-            # Do not fail the current receiver while waiting for those writes.
-            if self.enable_deferred_decode_kv_release:
-                target = abort.deferred_ack_target()
-                if target is not None:
-                    self.register_deferred_ack_target(abort.room, target)
-                    self._maybe_ack_drained_abort(abort.room)
-            return True
-        if (
-            abort.room in self.request_status
-            and self.request_status[abort.room] != KVPoll.Success
-        ):
-            self.update_status(abort.room, KVPoll.Failed)
-        return False
+    def _cancel_bootstrap_for_abort(self, abort: AbortNotification) -> bool:
+        """Return whether the backend should fail the room. ACKs still drain either way."""
+        if self.deferred_bootstrap is not None:
+            if abort.decode_ip is None or abort.decode_port is None:
+                return False
+            # Cancel before checking status: a worker may have cached Success
+            # without committing it, or the sender may not have opened yet.
+            if not self.deferred_bootstrap.cancel(
+                abort.room, (abort.decode_ip, abort.decode_port)
+            ):
+                return False
+        status = self.request_status.get(abort.room)
+        return status is not None and status != KVPoll.Success
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:

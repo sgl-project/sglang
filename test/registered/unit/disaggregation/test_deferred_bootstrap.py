@@ -153,6 +153,28 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.assertFalse(self.table.rooms[1].failed)
         self.assertEqual(self.table.complete(1, self.owner), ([self.endpoint], False))
 
+    def test_rejected_abort_cannot_claim_a_reused_room(self):
+        rejected = ("other", 9999)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.assertEqual(self.table.register(1, rejected), ([rejected], True))
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.table.close(1, self.owner, success=True)
+
+        self.assertFalse(self.table.cancel(1, rejected))
+        self.assertNotIn(1, self.table.rooms)
+        owner = object()
+        self.table.open(1, owner)
+        self.assertFalse(self.table.cancel(1, rejected))
+        self.table.register(1, self.endpoint)
+        self.assertEqual(self.table.complete(1, owner), ([self.endpoint], False))
+
+    def test_registered_receiver_can_cancel_before_sender_opens(self):
+        self.table.register(1, self.endpoint)
+        self.assertTrue(self.table.cancel(1, self.endpoint))
+        self.assertTrue(self.table.open(1, self.owner).failed)
+
     def test_accepts_transfer_checks_registered_active_endpoint(self):
         other = ("10.0.0.2", 8000)
         self.assertFalse(self.table.accepts_transfer(1, self.endpoint))
