@@ -1524,7 +1524,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 all_collected_items.append(
                     MultimodalDataItem(
                         modality=modality,
-                        feature=feature,
+                        precomputed_embeddings=feature,
                         format=MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
                         offsets=dict_item.pop("offsets", None),
                         # Legacy hint; actual tensor contents determine cache identity.
