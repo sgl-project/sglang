@@ -1635,7 +1635,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and isinstance(processed_messages.prompt_ids, list)
             and processed_messages.prompt_ids
             and (
-                self.is_qwen4_tokenizer
+                getattr(self, "is_qwen4_tokenizer", False)
                 or not has_media
                 or uses_mistral_common_image_placeholders(
                     uses_mistral_common=self._uses_mistral_common_tokenizer,
