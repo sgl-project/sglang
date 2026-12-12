@@ -4,8 +4,9 @@ use crate::components::{
     FULL, Family, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent, native_family,
 };
 use crate::test_utils::expect_action;
-use crate::unified_tree_core::CacheInitParams;
+use crate::test_utils::{CacheInitParams, InsertParams, Node, UnifiedTreeCore};
 use std::sync::{Arc, Mutex};
+use tch::Tensor;
 
 // Exercise trait defaults and trace delegated FULL evictions.
 struct DefaultComponentForTest {
@@ -24,7 +25,7 @@ impl Default for DefaultComponentForTest {
     }
 }
 
-impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for DefaultComponentForTest {
     fn component_type(&self) -> ComponentType {
         self.component_type
     }
@@ -340,12 +341,13 @@ fn reused_drivers_count_the_configured_components_backing() {
             count_scale: 2,
             ..Default::default()
         });
-        let mut components: Vec<Arc<dyn TreeComponent<Vec<i64>> + Send + Sync>> = Vec::new();
+        let mut components: Vec<Arc<dyn TreeComponent<Vec<i64>, Tensor> + Send + Sync>> =
+            Vec::new();
         if component_type != FULL {
             components.push(Arc::new(FullComponent));
         }
         components.push(counted.clone());
-        let driver: Box<dyn TreeComponent<Vec<i64>>> = if component_type == FULL {
+        let driver: Box<dyn TreeComponent<Vec<i64>, Tensor>> = if component_type == FULL {
             Box::new(FullComponent)
         } else if component_type == SWA {
             Box::new(SwaComponent::new(&params))

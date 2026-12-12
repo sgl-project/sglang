@@ -4,8 +4,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use tch::{Kind, Tensor};
-
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family};
 use crate::node::ChildKeyType;
@@ -15,6 +13,7 @@ use crate::unified_tree_core::{
     CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult, InsertResult,
     MatchPrefixParams, MatchResult, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
+use crate::value::RadixValue;
 
 /// FULL attention component driver; owns the FULL device/host value slots.
 pub struct FullComponent;
@@ -26,7 +25,7 @@ impl FullComponent {
     pub const HOST: ValueSlotIdx = ValueSlotIdx::host(FULL);
 }
 
-impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
+impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
     fn component_type(&self) -> ComponentType {
         FULL
     }
@@ -37,25 +36,27 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn create_match_validator(
         &self,
-        _tree_core: &UnifiedTreeCore<K>,
+        _tree_core: &UnifiedTreeCore<K, V>,
         match_device_only: bool,
-    ) -> Box<dyn FnMut(&UnifiedTreeCore<K>, NodeIdx_) -> bool> {
+    ) -> Box<dyn FnMut(&UnifiedTreeCore<K, V>, NodeIdx_) -> bool> {
         // Device value present -> always a boundary; otherwise a backuped (host-resident)
         // node also matches, unless the match is restricted to device.
-        Box::new(move |tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_| {
-            let node = tree_core.arena.node(node_id);
-            node.has_device_value(FULL) || (!match_device_only && node.has_host_value(FULL))
-        })
+        Box::new(
+            move |tree_core: &UnifiedTreeCore<K, V>, node_id: NodeIdx_| {
+                let node = tree_core.arena.node(node_id);
+                node.has_device_value(FULL) || (!match_device_only && node.has_host_value(FULL))
+            },
+        )
     }
 
     fn finalize_match_result_in_tree_core(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         mut result: MatchResult,
         last_device_node_idx: NodeIdx_,
         best_match_node_idx: NodeIdx_,
         params: &MatchPrefixParams<'_, K>,
-        value_chunks: &[Tensor],
+        value_chunks: &[V],
         best_value_len: usize,
     ) -> MatchResult {
         // Compute Full KV host hit length: walk from last_host_node up to
@@ -82,7 +83,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn redistribute_on_node_split(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         new_parent_id: NodeIdx_,
         child_id: NodeIdx_,
     ) {
@@ -96,10 +97,10 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn evict_component(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) -> (usize, usize) {
@@ -133,7 +134,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         if is_leaf { 0 } else { 2 }
     }
 
-    fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K>, request_cnt: usize) {
+    fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K, V>, request_cnt: usize) {
         tree_core.set_evict_device_start(FULL, request_cnt);
         tree_core.full_evict_device_heap.clear();
         let arena = &tree_core.arena;
@@ -148,10 +149,10 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn evict_device_next_node(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        _host_frees: &mut HashMap<ComponentType, Vec<V>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         let ct = FULL;
@@ -189,7 +190,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         None
     }
 
-    fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
+    fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K, V>) {
         tree_core.set_evict_device_end(FULL);
         tree_core.full_evict_device_heap.clear();
         tree_core.full_evict_host_heap = None;
@@ -197,11 +198,11 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn reclaim_coexisting_host_values(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) {
         for spare_imminent_demotes in [true, false] {
@@ -244,11 +245,11 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
     /// Evict host leaves to free KV host pool space.
     fn drive_host_eviction(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) {
         let ct = FULL;
@@ -286,7 +287,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn acquire_component_lock(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         mut result: IncLockRefResult,
         lock_host: bool,
@@ -350,7 +351,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn release_component_lock(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         params: &DecLockRefParams,
         lock_host: bool,
@@ -427,16 +428,16 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn build_hicache_transfers(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         phase: CacheTransferPhase,
-        _mamba_pool_idx: Option<Tensor>,
-        _host_indices: Option<Tensor>,
+        _mamba_pool_idx: Option<V>,
+        _host_indices: Option<V>,
         _token_ids: Option<&[i64]>,
         _prefetch_tokens: usize,
         _staging_tokens: usize,
         _last_hash: Option<&str>,
-    ) -> Result<Option<Vec<PoolTransfer>>, TreeCoreRuntimeError> {
+    ) -> Result<Option<Vec<PoolTransfer<V>>>, TreeCoreRuntimeError> {
         Ok(match phase {
             // Full KV backup is handled by the main flow
             // (cache_controller.write on host_value directly).
@@ -445,7 +446,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
             CacheTransferPhase::LoadBack => {
                 // `node` is best_match_node. FULL device evict only from leaves,
                 // so once we hit a device-on node, everything above is also device-on.
-                let mut backed_up: Vec<Tensor> = Vec::new();
+                let mut backed_up: Vec<V> = Vec::new();
                 let mut nodes_to_load: Vec<NodeId> = Vec::new();
                 let mut cur = tree_core.arena.node(node_id);
                 while cur.evicted() {
@@ -456,9 +457,9 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                 backed_up.reverse();
                 nodes_to_load.reverse();
                 let host_indices = if backed_up.is_empty() {
-                    Tensor::empty([0], (Kind::Int64, tch::Device::Cpu))
+                    V::empty()
                 } else {
-                    Tensor::cat(&backed_up, 0)
+                    V::concat(&backed_up)
                 };
                 Some(vec![PoolTransfer {
                     name: PoolName::Kv,
@@ -473,9 +474,9 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn build_external_linker_offload_transfer(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-    ) -> Option<PoolTransfer> {
+    ) -> Option<PoolTransfer<V>> {
         let node = tree_core.arena.node(node_id);
         let keys = node
             .hash_value
@@ -484,7 +485,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         let device_indices = node.try_device_value(FULL)?;
         Some(PoolTransfer {
             name: PoolName::Kv,
-            device_indices: Some(device_indices.to_kind(Kind::Int64)),
+            device_indices: Some(device_indices.to_transfer_indices()),
             keys: Some(keys.clone()),
             ..Default::default()
         })
@@ -492,10 +493,10 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn commit_hicache_transfer(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         phase: CacheTransferPhase,
-        transfers: Vec<PoolTransfer>,
+        transfers: Vec<PoolTransfer<V>>,
         cache_actions: &mut CacheActions,
         insert_result: Option<&mut InsertResult>,
         pool_storage_result: Option<&PoolTransferResult>,
@@ -507,7 +508,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                 {
                     tree_core
                         .arena
-                        .set_host_value(node_id, FULL, host_indices.copy());
+                        .set_host_value(node_id, FULL, host_indices.copy_for_adoption());
                 }
             }
             CacheTransferPhase::LoadBack => {
@@ -525,22 +526,24 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                                 .expect("load-back transfers must reference live nodes")
                         })
                         .collect();
-                    let loaded_len = device_indices.size1().expect("1-D load-back indices");
-                    let chain_len: i64 = loaded_nodes
+                    let loaded_len = device_indices.len();
+                    let chain_len: usize = loaded_nodes
                         .iter()
-                        .map(|&loaded_idx| tree_core.arena.host_value_len(loaded_idx, FULL) as i64)
+                        .map(|&loaded_idx| tree_core.arena.host_value_len(loaded_idx, FULL))
                         .sum();
                     assert_eq!(
                         loaded_len, chain_len,
                         "load-back filled {loaded_len} device slots for a chain of \
                          {chain_len} host tokens"
                     );
-                    let mut offset = 0i64;
+                    let mut offset = 0usize;
                     for loaded_idx in loaded_nodes {
                         let loaded = tree_core.arena.node_mut(loaded_idx);
-                        let n_len = loaded.host_value_len(FULL) as i64;
-                        loaded
-                            .set_device_value(FULL, device_indices.narrow(0, offset, n_len).copy());
+                        let n_len = loaded.host_value_len(FULL);
+                        loaded.set_device_value(
+                            FULL,
+                            device_indices.slice(offset, n_len).copy_for_adoption(),
+                        );
                         let locked = loaded.device_lock_ref(FULL) > 0;
                         let tokens = tree_core.component_reclaimable_value_len_(loaded_idx, FULL);
                         offset += n_len;
@@ -563,6 +566,6 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "torch"))]
 #[path = "../tests/components/full.rs"]
 mod tests;

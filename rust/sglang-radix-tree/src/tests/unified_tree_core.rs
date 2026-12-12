@@ -1,13 +1,15 @@
-use crate::cache_action::{
-    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
-};
+use crate::cache_action::{BackupKV, UpdatePendingBackupOnNodeSplit};
 use std::sync::Mutex;
 
-use tch::{Device, Tensor};
+use tch::{Device, Kind, Tensor};
 
 use super::*;
 use crate::components::{ComponentSet, FULL, Family, MAMBA, SWA, native_family};
 use crate::node::{NodeAccessError, ValueSlotIdx};
+use crate::test_utils::{
+    CacheInitParams, FreeDeviceKV, InsertParams, RecoverSwaWithLockedFull, SwaRebuild,
+    UnifiedTreeCore,
+};
 use crate::test_utils::{accumulate_step, action_kinds, expect_action, matched_device_indices};
 
 fn core() -> UnifiedTreeCore<Vec<i64>> {
@@ -316,7 +318,7 @@ struct RecordingComponentForTest {
     host_eviction_calls: Mutex<Vec<(&'static str, usize)>>,
 }
 
-impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for RecordingComponentForTest {
     fn component_type(&self) -> ComponentType {
         SWA
     }
@@ -442,7 +444,7 @@ struct CountingComponentForTest {
     validator_calls: Arc<Mutex<usize>>,
 }
 
-impl TreeComponent<Vec<i64>> for CountingComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for CountingComponentForTest {
     fn component_type(&self) -> ComponentType {
         SWA
     }
@@ -537,7 +539,7 @@ impl TreeComponent<Vec<i64>> for CountingComponentForTest {
 // test can pin that dec_swa_lock_only dispatches lower-priority releases.
 struct LowPriorityComponentForTest;
 
-impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for LowPriorityComponentForTest {
     fn component_type(&self) -> ComponentType {
         MAMBA
     }
@@ -622,7 +624,7 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
 
 struct SwaComponentForTest;
 
-impl TreeComponent<Vec<i64>> for SwaComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for SwaComponentForTest {
     fn component_type(&self) -> ComponentType {
         SWA
     }
@@ -717,7 +719,7 @@ impl SwaEvictionComponentForTest {
     }
 }
 
-impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
+impl TreeComponent<Vec<i64>, Tensor> for SwaEvictionComponentForTest {
     fn component_type(&self) -> ComponentType {
         SWA
     }
@@ -10122,7 +10124,7 @@ fn match_with_borrowed_validators_retains_walk_state_and_common_postprocessing()
         let mut visited = Vec::new();
         let result = {
             let (mut validators, mut device_validators) = tc.create_match_validators_();
-            let validator: MatchValidator<'_, Vec<i64>> = Box::new(|tree, node_id| {
+            let validator: MatchValidator<'_, Vec<i64>, Tensor> = Box::new(|tree, node_id| {
                 visited.push(tree.arena.node(node_id).id);
                 visited.len() == 1
             });

@@ -2,10 +2,9 @@
 
 use std::fmt::Debug;
 
-use tch::Tensor;
-
 use crate::components::ComponentType;
 use crate::node::NodeId;
+use crate::value::RadixValue;
 
 pub trait CacheAction: Debug + Send {
     fn tag(&self) -> &'static str;
@@ -21,16 +20,21 @@ pub trait CacheAction: Debug + Send {
         py: pyo3::Python<'_>,
     ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>>;
 
-    /// Rust tests inspect emitted payloads without a production downcast API.
-    #[cfg(test)]
+    /// Native callers and Rust tests downcast to the concrete action to read its payload.
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
 pub type CacheActions = Vec<Box<dyn CacheAction>>;
 
 macro_rules! impl_cache_action {
-    ($action:ty, $tag:literal $(, insert_barrier = $barrier:expr)? $(,)?) => {
-        impl $crate::cache_action::CacheAction for $action {
+    // An action carrying index values, generic over the value backend.
+    (<$value:ident> $action:ty, $tag:literal $(, insert_barrier = $barrier:expr)? $(,)?) => {
+        $crate::cache_action::impl_cache_action!(
+            @impl [$value: $crate::value::RadixValue] $action, $tag $(, insert_barrier = $barrier)?
+        );
+    };
+    (@impl [$($generics:tt)*] $action:ty, $tag:literal $(, insert_barrier = $barrier:expr)?) => {
+        impl<$($generics)*> $crate::cache_action::CacheAction for $action {
             fn tag(&self) -> &'static str {
                 $tag
             }
@@ -47,33 +51,37 @@ macro_rules! impl_cache_action {
                 <$action>::into_py_tagged(*self, py)
             }
 
-            #[cfg(test)]
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
         }
+    };
+    ($action:ty, $tag:literal $(, insert_barrier = $barrier:expr)? $(,)?) => {
+        $crate::cache_action::impl_cache_action!(@impl [] $action, $tag $(, insert_barrier = $barrier)?);
     };
 }
 pub(crate) use impl_cache_action;
 
 /// Duplicate device KV slices the cache frees after the insert.
 #[derive(Debug)]
-pub struct FreeDeviceKV {
-    pub indices: Vec<Tensor>,
+pub struct FreeDeviceKV<V: RadixValue> {
+    pub indices: Vec<V>,
 }
 
 /// Free the full side only, for a tombstoned node whose SWA peers are gone;
 /// FreeDeviceKV would release the SWA side twice.
 #[derive(Debug)]
-pub struct FreeDeviceKVFullOnly {
-    pub indices: Vec<Tensor>,
+pub struct FreeDeviceKVFullOnly<V: RadixValue> {
+    pub indices: Vec<V>,
     /// Whether the slots were a tree node's value rather than the inserting request's.
     pub tree_owned: bool,
 }
 
 /// Update cache-side write bookkeeping after a node split:
 ///
-///     parent -> node    =>    parent -> new_node -> new_child
+/// ```text
+/// parent -> node    =>    parent -> new_node -> new_child
+/// ```
 ///
 /// old_node_id (the pre-split node) is replaced by new_node_id + new_child_node_id.
 #[derive(Debug)]
@@ -95,39 +103,39 @@ pub struct MambaEvictExcessPathStates {
 
 /// Free only the given component's device KV slots.
 #[derive(Debug)]
-pub struct FreeComponentDeviceSlot {
+pub struct FreeComponentDeviceSlot<V: RadixValue> {
     pub component_type: ComponentType,
-    pub indices: Vec<Tensor>,
+    pub indices: Vec<V>,
 }
 
 /// Free the given component's host KV pages.
 #[derive(Debug)]
-pub struct FreeComponentHostSlot {
+pub struct FreeComponentHostSlot<V: RadixValue> {
     pub component_type: ComponentType,
-    pub host_indices: Vec<Tensor>,
+    pub host_indices: Vec<V>,
 }
 
 /// Rebuild the SWA allocator's full->swa index mapping for loaded chunks.
 #[derive(Debug)]
-pub struct RebuildFullToSwaMapping {
-    pub full_indices: Vec<Tensor>,
-    pub swa_indices: Vec<Tensor>,
+pub struct RebuildFullToSwaMapping<V: RadixValue> {
+    pub full_indices: Vec<V>,
+    pub swa_indices: Vec<V>,
 }
 
 /// Recover an SWA tombstone whose full is locked: keep the locked full, remap
 /// it onto the incoming full's SWA translation, and free only the incoming full.
 #[derive(Debug)]
-pub struct RecoverSwaWithLockedFull {
+pub struct RecoverSwaWithLockedFull<V: RadixValue> {
     pub node_id: NodeId,
-    pub kept_full: Tensor,
-    pub incoming_full: Tensor,
+    pub kept_full: V,
+    pub incoming_full: V,
 }
 
 /// Rebuild a node's SWA value by translating its source full value, then store it.
 #[derive(Debug)]
-pub struct SwaRebuild {
+pub struct SwaRebuild<V: RadixValue> {
     pub node_id: NodeId,
-    pub source_value: Tensor,
+    pub source_value: V,
 }
 
 /// A device->host backup work item for the cache to execute.
@@ -139,9 +147,9 @@ pub struct BackupKV {
     pub node_ids: Vec<NodeId>,
 }
 
-self::impl_cache_action!(FreeDeviceKV, "free_device_kv", insert_barrier = false);
+self::impl_cache_action!(<V> FreeDeviceKV<V>, "free_device_kv", insert_barrier = false);
 self::impl_cache_action!(
-    FreeDeviceKVFullOnly,
+    <V> FreeDeviceKVFullOnly<V>,
     "free_device_kv_full_only",
     insert_barrier = false
 );
@@ -152,8 +160,8 @@ self::impl_cache_action!(
     insert_barrier = false
 );
 self::impl_cache_action!(MambaEvictExcessPathStates, "mamba_evict_excess_path_states");
-self::impl_cache_action!(FreeComponentDeviceSlot, "free_component_device_slot");
-self::impl_cache_action!(FreeComponentHostSlot, "free_component_host_slot");
-self::impl_cache_action!(RebuildFullToSwaMapping, "rebuild_full_to_swa_mapping");
-self::impl_cache_action!(RecoverSwaWithLockedFull, "recover_swa_with_locked_full");
-self::impl_cache_action!(SwaRebuild, "swa_rebuild");
+self::impl_cache_action!(<V> FreeComponentDeviceSlot<V>, "free_component_device_slot");
+self::impl_cache_action!(<V> FreeComponentHostSlot<V>, "free_component_host_slot");
+self::impl_cache_action!(<V> RebuildFullToSwaMapping<V>, "rebuild_full_to_swa_mapping");
+self::impl_cache_action!(<V> RecoverSwaWithLockedFull<V>, "recover_swa_with_locked_full");
+self::impl_cache_action!(<V> SwaRebuild<V>, "swa_rebuild");

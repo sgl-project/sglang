@@ -18,11 +18,19 @@ use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError
 use crate::unified_lru_list::{TlruFloatConfig, TlruPromptEstimate};
 use crate::unified_tree_core::KvCacheEvent;
 use crate::unified_tree_core::{
-    BufferBackupSnapshot, BufferBackupState, CacheAction, CacheActions, CacheInitParams,
-    CacheTransferPhase, DecLockRefParams, EvictLayer, EvictionStepResult, InsertParams,
-    InsertResult, InsertStepResult, MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName,
-    PoolTransfer, PoolTransferResult, Req, UnifiedTreeCore,
+    BufferBackupSnapshot, BufferBackupState, CacheAction, CacheActions, CacheTransferPhase,
+    DecLockRefParams, EvictLayer, InsertResult, InsertStepResult, MatchPrefixParams, MatchResult,
+    PoolHitPolicy, PoolName, PoolTransferResult,
 };
+use crate::value::RadixValue;
+
+// The binding is Tensor-only; name the generic tree types once.
+type CacheInitParams = crate::unified_tree_core::CacheInitParams<Tensor>;
+type EvictionStepResult = crate::unified_tree_core::EvictionStepResult<Tensor>;
+type InsertParams<'k, K> = crate::unified_tree_core::InsertParams<'k, K, Tensor>;
+type PoolTransfer = crate::unified_tree_core::PoolTransfer<Tensor>;
+type Req = crate::unified_tree_core::Req<Tensor>;
+type UnifiedTreeCore<K> = crate::unified_tree_core::UnifiedTreeCore<K, Tensor>;
 
 fn request_namespace<'a>(
     extra_key: Option<&'a str>,
@@ -2100,8 +2108,10 @@ macro_rules! tree_core_methods {
                 node_id: NodeId,
                 mamba_pool_idx: Option<PyTensor>,
             ) -> PyResult<(Py<PyAny>, Py<PyDict>)> {
+                // Python keeps the request's Mamba slot as a 0-dim tensor; the core
+                // works on one-atom values.
                 let req = Req {
-                    mamba_pool_idx: mamba_pool_idx.map(|t| t.0),
+                    mamba_pool_idx: mamba_pool_idx.map(|t| t.0.unsqueeze(0)),
                 };
                 let (kv_xfer, comp_xfers) = py
                     .detach(move || self.core().build_load_back_spec(node_id, Some(&req)))

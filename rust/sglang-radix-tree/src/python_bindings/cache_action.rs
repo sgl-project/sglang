@@ -7,18 +7,30 @@ use crate::cache_action::{
     UpdatePendingBackupOnNodeSplit,
 };
 
-impl FreeDeviceKV {
+/// A Python list of the backend's index values.
+fn values_to_py<'py, V: RadixValue>(
+    py: Python<'py>,
+    values: Vec<V>,
+) -> PyResult<Bound<'py, PyList>> {
+    let values = values
+        .into_iter()
+        .map(|value| value.into_py_value(py))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, values)
+}
+
+impl<V: RadixValue> FreeDeviceKV<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
+        let indices = values_to_py(py, self.indices)?;
         (tag, indices).into_py_any(py)
     }
 }
 
-impl FreeDeviceKVFullOnly {
+impl<V: RadixValue> FreeDeviceKVFullOnly<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
+        let indices = values_to_py(py, self.indices)?;
         (tag, indices, self.tree_owned).into_py_any(py)
     }
 }
@@ -51,47 +63,47 @@ impl MambaEvictExcessPathStates {
     }
 }
 
-impl FreeComponentDeviceSlot {
+impl<V: RadixValue> FreeComponentDeviceSlot<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
+        let indices = values_to_py(py, self.indices)?;
         (tag, component_type_to_u8(self.component_type), indices).into_py_any(py)
     }
 }
 
-impl FreeComponentHostSlot {
+impl<V: RadixValue> FreeComponentHostSlot<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let indices = PyList::new(py, self.host_indices.into_iter().map(PyTensor))?;
+        let indices = values_to_py(py, self.host_indices)?;
         (tag, component_type_to_u8(self.component_type), indices).into_py_any(py)
     }
 }
 
-impl RebuildFullToSwaMapping {
+impl<V: RadixValue> RebuildFullToSwaMapping<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let full_indices = PyList::new(py, self.full_indices.into_iter().map(PyTensor))?;
-        let swa_indices = PyList::new(py, self.swa_indices.into_iter().map(PyTensor))?;
+        let full_indices = values_to_py(py, self.full_indices)?;
+        let swa_indices = values_to_py(py, self.swa_indices)?;
         (tag, full_indices, swa_indices).into_py_any(py)
     }
 }
 
-impl RecoverSwaWithLockedFull {
+impl<V: RadixValue> RecoverSwaWithLockedFull<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
         (
             tag,
             self.node_id,
-            PyTensor(self.kept_full),
-            PyTensor(self.incoming_full),
+            self.kept_full.into_py_value(py)?,
+            self.incoming_full.into_py_value(py)?,
         )
             .into_py_any(py)
     }
 }
 
-impl SwaRebuild {
+impl<V: RadixValue> SwaRebuild<V> {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        (tag, self.node_id, PyTensor(self.source_value)).into_py_any(py)
+        (tag, self.node_id, self.source_value.into_py_value(py)?).into_py_any(py)
     }
 }

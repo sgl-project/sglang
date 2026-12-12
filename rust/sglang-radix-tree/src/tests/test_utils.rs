@@ -6,7 +6,24 @@ use tch::Tensor;
 
 use crate::components::ComponentType;
 use crate::node::ChildKeyType;
-use crate::unified_tree_core::{CacheAction, EvictionStepResult, MatchResult, UnifiedTreeCore};
+use crate::unified_tree_core::{CacheAction, MatchResult};
+
+// Tensor-backed shapes for the torch tests; test modules import these
+// explicitly so they shadow the generic definitions from `use super::*`.
+pub(crate) type UnifiedTreeCore<K> = crate::unified_tree_core::UnifiedTreeCore<K, Tensor>;
+pub(crate) type CacheInitParams = crate::unified_tree_core::CacheInitParams<Tensor>;
+pub(crate) type InsertParams<'k, K> = crate::unified_tree_core::InsertParams<'k, K, Tensor>;
+pub(crate) type InsertCommitParams<'a> = crate::unified_tree_core::InsertCommitParams<'a, Tensor>;
+pub(crate) type PoolTransfer = crate::unified_tree_core::PoolTransfer<Tensor>;
+pub(crate) type EvictionStepResult = crate::unified_tree_core::EvictionStepResult<Tensor>;
+pub(crate) type Node<K> = crate::node::Node<K, Tensor>;
+pub(crate) type NodeArena<K> = crate::node::NodeArena<K, Tensor>;
+pub(crate) type FreeDeviceKV = crate::cache_action::FreeDeviceKV<Tensor>;
+pub(crate) type FreeDeviceKVFullOnly = crate::cache_action::FreeDeviceKVFullOnly<Tensor>;
+pub(crate) type FreeComponentHostSlot = crate::cache_action::FreeComponentHostSlot<Tensor>;
+pub(crate) type RebuildFullToSwaMapping = crate::cache_action::RebuildFullToSwaMapping<Tensor>;
+pub(crate) type RecoverSwaWithLockedFull = crate::cache_action::RecoverSwaWithLockedFull<Tensor>;
+pub(crate) type SwaRebuild = crate::cache_action::SwaRebuild<Tensor>;
 
 pub(crate) fn matched_device_indices<K: ChildKeyType>(
     tc: &UnifiedTreeCore<K>,
