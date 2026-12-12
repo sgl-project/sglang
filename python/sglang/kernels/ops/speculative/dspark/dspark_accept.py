@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from functools import partial
+import logging
+import time
+from functools import cache, partial
 from typing import Optional
 
 import msgspec
@@ -20,6 +22,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils.device import is_cuda
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -107,6 +110,49 @@ class AcceptSampling:
         )
 
 
+logger = logging.getLogger(__name__)
+
+
+@cache
+def top_p_one_call() -> bool:
+    """Whether a top-p accept row takes softmax, threshold and renorm from the one-call
+    kernel (``build_speculative_verify_target_probs(one_call_top_p=...)``). The kernel
+    is built against FlashInfer's CUDA sources, so this is the NVIDIA platform with a
+    FlashInfer that ships the AIR top-p header; the per-batch checks (top-p only rows,
+    FP32 contiguous logits) stay with the caller. Resolved once per process. The
+    accept, the simulated-acceptance bonus and the startup prewarm all take it from
+    here, so a row's bonus is drawn from the kept set the accept used, and a worker
+    without the header never tries to build the module."""
+    if not is_cuda():
+        return False
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+        air_top_p_headers_available,
+    )
+
+    if not air_top_p_headers_available():
+        logger.info(
+            "DSpark top-p accept: FlashInfer's AIR top-p header is not installed; "
+            "top-p rows use the separate softmax and renorm."
+        )
+        return False
+    return True
+
+
+def prewarm_top_p_accept() -> None:
+    """At startup: build or load the kernel module the top-p accept would otherwise
+    build at its first step. Nothing to do where the one-call accept never runs."""
+    if not top_p_one_call():
+        return
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
+
+    tic = time.perf_counter()
+    prewarm_top_p_probs()
+    logger.info(
+        "DSpark top-p accept: one-call kernel module ready in %.1f s.",
+        time.perf_counter() - tic,
+    )
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -179,6 +225,7 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            one_call_top_p=top_p_one_call(),
         )
     (
         retrieve_index,

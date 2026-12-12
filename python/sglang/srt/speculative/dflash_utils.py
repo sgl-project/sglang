@@ -1231,8 +1231,36 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    one_call_top_p: bool = False,
 ) -> torch.Tensor:
+    """``one_call_top_p``: for top-p rows without top-k or min-p, on row-contiguous
+    FP32 logits on an NVIDIA GPU, take softmax, threshold and renorm from
+    ``top_p_probs``, one kernel call for the whole chain. Its softmax normalizes a row
+    with one maximum and one sum, so tied logits stay tied and the top-p cut keeps or
+    drops a tie group as a whole. Any other batch takes the path below unchanged."""
     from sglang.srt.utils import is_cuda
+
+    facts = sampling_info.facts
+    # The one-call chain applies top-p only, so top-k and min-p rows step aside.
+    if (
+        one_call_top_p
+        and facts.need_top_p
+        and not facts.need_top_k
+        and not facts.need_min_p
+    ):
+        from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+            can_top_p_probs,
+            top_p_probs,
+        )
+
+        if can_top_p_probs(next_token_logits):
+            target_probs = top_p_probs(
+                logits=next_token_logits,
+                temperatures=sampling_info.temperatures,
+                top_ps=sampling_info.top_ps,
+                rows_per_request=draft_token_num,
+            )
+            return target_probs.view(bs, draft_token_num, -1)
 
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
