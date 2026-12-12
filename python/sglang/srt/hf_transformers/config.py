@@ -14,6 +14,7 @@
 """Config loading utilities."""
 
 import copy
+import logging
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -51,9 +52,16 @@ from .common import (
 from .gguf_native import build_gguf_config, has_native_gguf_support
 from .mistral_utils import is_mistral_model, load_mistral_config
 
+logger = logging.getLogger(__name__)
+
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
 # has no model config of its own, keyed by checkpoint path and revision.
 POINTER_ADAPTER_BASES: Dict[Tuple[str, Optional[str]], Tuple[str, str]] = {}
+
+# Sub-configs a multimodal config may nest, in get_hf_text_config's priority
+# order. A dict-valued model_override_args entry for one of these only applies
+# when the checkpoint actually has that sub-config.
+_SUB_CONFIG_KEYS = ("text_config", "llm_config", "language_config", "thinker_config")
 
 
 def _set_architectures(config, arch_name):
@@ -445,6 +453,19 @@ def get_config(
             current = getattr(config, key, None)
             if isinstance(value, dict) and isinstance(current, PretrainedConfig):
                 current.update(value)
+            elif (
+                isinstance(value, dict) and current is None and key in _SUB_CONFIG_KEYS
+            ):
+                # A sub-config override (e.g. the served model's text_config)
+                # on a checkpoint that has no such sub-config, such as a
+                # standalone draft model. Setting the dict would replace the
+                # model config with a partial one, and get_hf_text_config
+                # would then crash on the missing keys.
+                logger.warning(
+                    "Ignoring model_override_args[%r]: %s has no such sub-config.",
+                    key,
+                    model,
+                )
             elif (
                 key in ("rope_scaling", "rope_parameters")
                 and isinstance(value, dict)

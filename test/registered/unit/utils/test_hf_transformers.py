@@ -705,6 +705,53 @@ class TestGetHfTextConfig(CustomTestCase):
 
 
 # ---------------------------------------------------------------------------
+# get_config sub-config overrides
+# ---------------------------------------------------------------------------
+
+
+class TestGetConfigSubConfigOverride(CustomTestCase):
+    # A flat (non-multimodal) checkpoint: no text_config of its own.
+    _FLAT_CONFIG = {
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "hidden_size": 64,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "vocab_size": 128,
+        "max_position_embeddings": 262144,
+        "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+    }
+
+    def test_text_config_override_on_flat_checkpoint_is_ignored(self):
+        # The served model's --json-model-override-args is also read for a
+        # standalone draft config. Injecting its text_config into a checkpoint
+        # without one crashed boot in get_hf_text_config (#57441).
+        override = {
+            "text_config": {
+                "rope_parameters": {
+                    "rope_type": "yarn",
+                    "factor": 4.0,
+                    "original_max_position_embeddings": 262144,
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text(json.dumps(self._FLAT_CONFIG))
+            config = get_config(
+                model_dir,
+                trust_remote_code=False,
+                model_config_parser="hf",
+                model_override_args=override,
+                local_files_only=True,
+            )
+        self.assertFalse(hasattr(config, "text_config"))
+        self.assertIs(get_hf_text_config(config), config)
+
+
+# ---------------------------------------------------------------------------
 # attach_additional_stop_token_ids
 # ---------------------------------------------------------------------------
 
