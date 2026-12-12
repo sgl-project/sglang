@@ -15,13 +15,17 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
+BUSY_REFUSAL = "the engine is serving requests"
+BUSY_WAIT_S = 10.0
 # Namespace our control RPCs to avoid collisions with built-in weight-update RPCs.
 RPC_METHOD_TO_HANDLER = {
     "plugin_forward_hot_reload": "hot_reload_forward",
     "plugin_restore_forward": "restore_forward",
+    "plugin_set_recapture_shapes": "set_recapture_shapes",
 }
 RPCS = tuple(RPC_METHOD_TO_HANDLER)
 HOOK_TARGET = "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request"
@@ -87,10 +91,23 @@ def _call(engine, method: str, **kwargs) -> dict:
     The rank-local result file is necessary because Engine.collective_rpc()
     returns only success/failure, not the inner handler's result payload.
     TP ranks must see the same status directory (tested on a single node).
+
+    A refusal while serving, from a preflight that changes nothing, is retried
+    for up to BUSY_WAIT_S: a request that has just returned counts as running.
     """
-    with tempfile.TemporaryDirectory(prefix="sglang-forward-hot-reload-") as status:
-        engine.collective_rpc(method, status_dir=status, **kwargs)
-        return json.loads((Path(status) / "rank-0.json").read_text())
+    deadline = time.monotonic() + BUSY_WAIT_S
+    delay = 0.05
+    while True:
+        with tempfile.TemporaryDirectory(prefix="sglang-forward-hot-reload-") as status:
+            try:
+                engine.collective_rpc(method, status_dir=status, **kwargs)
+            except RuntimeError as exc:
+                if BUSY_REFUSAL not in str(exc) or time.monotonic() + delay > deadline:
+                    raise
+            else:
+                return json.loads((Path(status) / "rank-0.json").read_text())
+        time.sleep(delay)
+        delay = min(2 * delay, 1.0)
 
 
 def hot_reload_forward(
@@ -98,16 +115,22 @@ def hot_reload_forward(
     path: str,
     sha256: str | None = None,
     *,
+    prefill_graphs: bool = False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
 ) -> dict:
-    """Activate a trusted candidate forward on an idle, eager-prefill engine.
+    """Activate a trusted candidate on an idle engine.
+
+    Experimental prefill_graphs=True requires make_layer_forward(original)
+    to update the nested body captured by FULL/BREAKABLE prefill backends, and
+    an engine that captures them; it cannot be combined with ``eager_fallback``.
 
     ``build_timeout_s`` bounds loading the module and calling ``make_forward``
     on each rank (default 60 s, or ``SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S``).
     ``eager_fallback`` serves the original forward for an eager call the
     candidate raises on. The result's ``calls`` holds each rank's capture and
-    eager calls of the candidate.
+    eager calls of the candidate, and with prefill_graphs=True of its layer
+    forward too.
 
     Forward implementation, TP validation, graph recapture, process-state guard,
     and rollback live in the plugin's ``forward_hot_reload.py`` module.
@@ -120,15 +143,44 @@ def hot_reload_forward(
         "plugin_forward_hot_reload",
         path=path,
         sha256=sha256,
+        prefill_graphs=prefill_graphs,
         eager_fallback=eager_fallback,
         build_timeout_s=build_timeout_s,
     )
 
 
 def restore_forward(engine) -> dict:
-    """Restore original forward and recapture its decode graphs.
+    """Restore original forward and recapture its graphs.
 
     Calls the candidate module's ``teardown()`` first when it defines one. The
     result's ``calls`` holds each rank's calls of the candidate while it served.
     """
     return _call(engine, "plugin_restore_forward")
+
+
+def set_recapture_shapes(
+    engine,
+    decode_bs: list[int] | None = None,
+    prefill_tokens: list[int] | None = None,
+) -> dict:
+    """Capture decode graphs only at ``decode_bs``, and prefill graphs only at
+    ``prefill_tokens``, from now on.
+
+    Each must be some of the sizes the engine launched with; the original
+    forward is recaptured at them at once, and every later swap and restore
+    uses them, which makes each faster. A batch replays the next larger
+    captured size (or runs eager above the largest), and a prefill runs eager
+    when that size is more than twice its token count, so the sizes should
+    cover the batches being measured. ``None`` goes back to the launch
+    configuration.
+    The result's ``decode_bs`` and ``prefill_tokens`` are what the runners
+    captured.
+    """
+    return _call(
+        engine,
+        "plugin_set_recapture_shapes",
+        decode_bs=None if decode_bs is None else [int(size) for size in decode_bs],
+        prefill_tokens=(
+            None if prefill_tokens is None else [int(n) for n in prefill_tokens]
+        ),
+    )

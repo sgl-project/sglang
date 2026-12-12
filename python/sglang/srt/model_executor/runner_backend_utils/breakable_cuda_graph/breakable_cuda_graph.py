@@ -42,7 +42,15 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_device_module,
+    is_cuda_alike,
+    is_hip,
+    is_mlu,
+    is_musa,
+    is_npu,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -407,6 +415,19 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.find_wait_nodes(graph)
             )
 
+    def reset(self) -> None:
+        """Release every segment's graph now rather than through the cyclic GC,
+        which never frees them once the heap is frozen."""
+        for seg in self._segments:
+            # The dedup registry resets a deduped segment's graph when the
+            # backend closes it, leaving original_graph None.
+            graph = seg if self._deduped_cuda_graph is None else seg.original_graph
+            if graph is not None:
+                graph.reset()
+        self._segments.clear()
+        self._break_fns.clear()
+        self._hicache_wait_nodes.clear()
+
 
 class BreakableCUDAGraphCapture:
     """Context manager that captures the enclosed code as one or more
@@ -448,14 +469,20 @@ class BreakableCUDAGraphCapture:
         self._arc_capture_ctx = None
 
     def __enter__(self):
+        device_module = get_device_module()
+        if is_cuda_alike():
+            # As torch.cuda.graph does: a pool whose graphs were all reset takes
+            # captures again only once empty_cache erases it, on device and host.
+            device_module.empty_cache()
+            torch._C._host_emptyCache()
         _install_wait_stream_hook()
         if self._stream is not None:
-            self._stream_ctx = get_device_module().stream(self._stream)
+            self._stream_ctx = device_module.stream(self._stream)
             self._stream_ctx.__enter__()
         self._capture_recorder_ctx = use_breakable_capture_recorder(self)
         self._capture_recorder_ctx.__enter__()
         self._stream_token = _current_stream_var.set(
-            self._stream or get_device_module().current_stream()
+            self._stream or device_module.current_stream()
         )
         self._forked_token = _forked_streams_var.set(set())
         self._begin_new_segment()

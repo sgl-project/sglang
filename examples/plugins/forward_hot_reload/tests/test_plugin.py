@@ -159,14 +159,24 @@ class TestRpcHook(unittest.TestCase):
 
 
 class FakeEngine:
-    def __init__(self):
+    def __init__(self, failures=()):
         self.calls = []
+        self.failures = list(failures)
 
     def collective_rpc(self, method, **kwargs):
         self.calls.append((method, kwargs))
+        if self.failures:
+            raise self.failures.pop(0)
         (Path(kwargs["status_dir"]) / "rank-0.json").write_text(
             json.dumps({"active": "abc", "method": method})
         )
+
+
+def _refused_while_serving():
+    return RuntimeError(
+        "collective_rpc 'plugin_restore_forward' failed: RuntimeError: rank checks "
+        f"failed: [(None, 'RuntimeError: {plugin.BUSY_REFUSAL}')]"
+    )
 
 
 class TestPublicHelpers(unittest.TestCase):
@@ -188,6 +198,49 @@ class TestPublicHelpers(unittest.TestCase):
         engine = FakeEngine()
         value = plugin.restore_forward(engine)
         self.assertEqual(value["method"], "plugin_restore_forward")
+
+    def test_a_refusal_while_serving_is_retried_until_the_engine_is_idle(self):
+        """The Scheduler counts a request that has just returned as running until
+        its next loop iteration, so a call right after one was refused."""
+        engine = FakeEngine(failures=[_refused_while_serving(), _refused_while_serving()])
+        with patch.object(plugin.time, "sleep") as sleep:
+            value = plugin.restore_forward(engine)
+        self.assertEqual(value["method"], "plugin_restore_forward")
+        self.assertEqual(len(engine.calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_other_failures_and_a_lasting_refusal_are_raised(self):
+        for name, failure, wait_s in (
+            ("another failure", RuntimeError("rank checks failed: sha256"), 10.0),
+            ("serving past the wait", _refused_while_serving(), 0.0),
+        ):
+            with self.subTest(name):
+                engine = FakeEngine(failures=[failure, failure])
+                with (
+                    patch.object(plugin, "BUSY_WAIT_S", wait_s),
+                    patch.object(plugin.time, "sleep"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    plugin.restore_forward(engine)
+                self.assertEqual(len(engine.calls), 1)
+
+    def test_every_helper_sends_a_method_the_hook_routes(self):
+        """A helper whose method the hook does not route would reach Core's
+        handle_rpc_request, which knows no such method."""
+        from sglang_forward_hot_reload import forward_hot_reload
+
+        engine = FakeEngine()
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "candidate.py"
+            p.write_bytes(b"def make_forward(original):\n    return original\n")
+            plugin.hot_reload_forward(engine, str(p))
+        plugin.restore_forward(engine)
+        plugin.set_recapture_shapes(engine, decode_bs=(8, 1), prefill_tokens=(256,))
+        sent = {method for method, _ in engine.calls}
+        self.assertEqual(sent, set(plugin.RPC_METHOD_TO_HANDLER))
+        for method in sent:
+            handler = plugin.RPC_METHOD_TO_HANDLER[method]
+            self.assertTrue(callable(getattr(forward_hot_reload, handler)), method)
 
 
 if __name__ == "__main__":
