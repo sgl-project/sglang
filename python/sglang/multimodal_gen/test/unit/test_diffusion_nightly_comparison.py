@@ -211,6 +211,33 @@ def test_sglang_archives_perf_dumps_from_server_output_root(
         assert json.loads(dump.read_text())["total_duration_ms"] == 250
 
 
+def test_video_status_polls_are_summarized_only_in_console(
+    monkeypatch, tmp_path, capsys
+):
+    poll = 'INFO: 127.0.0.1:1 - "GET /v1/videos/test HTTP/1.1" 200 OK\n'
+    colored = poll.replace("GET", "\x1b[1mGET").replace('1.1"', '1.1\x1b[0m"')
+    download = poll.replace("/test ", "/test/content ")
+    failed = poll.replace("200 OK", "404 Not Found")
+    raw = poll + colored + download + failed
+    monkeypatch.setattr(
+        runner.subprocess,
+        "Popen",
+        lambda *a, **kw: SimpleNamespace(stdout=io.StringIO(raw)),
+    )
+    monkeypatch.setattr(runner, "wait_for_health", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "kill_server", lambda proc: None)
+    monkeypatch.setattr(runner, "send_request", lambda *a, **kw: 0.5)
+    case = {"id": "sample", "model": "test", "task": "text-to-video", "prompt": "test"}
+    result = runner.run_single(case, "vllm-omni", {}, 30000, tmp_path)
+
+    assert result["error"] is None
+    assert (tmp_path / "sample_vllm-omni.log").read_text() == raw
+    console = capsys.readouterr().out
+    assert poll not in console and colored not in console
+    assert download in console and failed in console
+    assert "2 successful video status polls" in console
+
+
 def test_perf_dump_summary_uses_medians():
     perf_dumps = [
         {

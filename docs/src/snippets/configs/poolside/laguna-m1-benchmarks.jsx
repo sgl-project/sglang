@@ -5,7 +5,7 @@
 // Accuracy axis is GSM8K-only for now (AIME 25 will be re-added once truncation-free numbers exist).
 //
 // REAL GSM8K (sgl-eval `run gsm8k`, full 1319, non-thinking):
-//   H200 BF16 (tp8): 93.02%  · perf bench_serving random 4096/1024 (cc1, cc128).
+//   H200 BF16 (tp8): 93.02%  · perf server_traffic random 4096/1024 (cc1, cc128).
 //   H200 FP8  (tp8): 93.25%.
 //   B200 BF16 (tp8): 91.88%  · perf A/B (cc1, cc128).
 //   B200 FP8  (tp8): 93.78%  — with `--fp8-gemm-backend triton` (DeepGEMM UE8M0 workaround; ~19% slower).
@@ -18,7 +18,7 @@
 export const benchmarks = [
   // ===== H200 — BF16 / FP8 =====
   {
-    // ✅ REAL — 8xH200, BF16, tp8. GSM8K 0.9302; perf bench_serving random 4096/1024.
+    // ✅ REAL — 8xH200, BF16, tp8. GSM8K 0.9302; perf server_traffic random 4096/1024.
     match: { hw: "h200", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
     verified: true,
     sglang_version: "main @ 3f668733 (#28400 + #28604)",

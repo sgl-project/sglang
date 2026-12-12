@@ -35,7 +35,7 @@ class AgenticTraceDataset(BaseDataset):
 
     Each turn's ``messages`` holds only the new non-assistant messages for that
     turn. One conversation becomes one :class:`DatasetRow` whose ``prompt`` is
-    the list of per-turn message deltas; ``bench_serving`` detects this shape as
+    the list of per-turn message deltas; ``server_traffic`` detects this shape as
     multi-turn and replays each conversation round by round, feeding the
     server's real assistant reply back into the next round's history.
 
