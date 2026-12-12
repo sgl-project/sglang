@@ -18,6 +18,8 @@ in any of these branches before it reaches the expensive GPU path.
 """
 
 import contextlib
+import copy
+import inspect
 import json
 import os
 import socket
@@ -77,8 +79,10 @@ def _model_config(
     dtype=torch.float32,
     is_draft_model=False,
 ):
+    hf_config = PretrainedConfig() if hf_config is None else hf_config
     return SimpleNamespace(
-        hf_config=PretrainedConfig() if hf_config is None else hf_config,
+        hf_config=hf_config,
+        hf_text_config=hf_config,
         model_path=model_path,
         revision=revision,
         quantization=quantization,
@@ -1469,6 +1473,253 @@ class TestLoaderProtocolVersion(CustomTestCase):
                         daemon.result(timeout=5)
                     fallback.assert_not_called()
                     build_load_spec.assert_not_called()
+
+
+class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
+    def _prepare(self, architectures, *, ple=False, is_draft_worker=False):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=architectures),
+            hf_text_config=SimpleNamespace(),
+        )
+        offload = SimpleNamespace(
+            ple_offload_embedding=ple,
+            ple_offload_backend="memory",
+            ple_offload_dir="/tables",
+        )
+        with mock.patch.object(
+            load_model_utils, "get_exec", return_value=SimpleNamespace(offload=offload)
+        ):
+            load_model_utils.prepare_model_config_for_construction(
+                model_config, is_draft_worker=is_draft_worker, device="cpu"
+            )
+        return vars(model_config.hf_text_config)
+
+    def test_the_launch_settings_reach_the_hf_config(self):
+        qwen4_exp = ["Qwen4ExpForConditionalGeneration"]
+        self.assertEqual(
+            self._prepare(qwen4_exp),
+            {
+                "ple_offload_embedding": False,
+                "ple_offload_backend": "memory",
+                "ple_offload_dir": "/tables",
+            },
+        )
+        self.assertEqual(self._prepare(["LlamaForCausalLM"]), {})
+        self.assertEqual(self._prepare(qwen4_exp, is_draft_worker=True), {})
+        with self.assertRaisesRegex(ValueError, "only supports"):
+            self._prepare(["LlamaForCausalLM"], ple=True)
+
+    def test_the_daemon_refuses_only_a_host_ple_table(self):
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+        from sglang.srt.weight_cache import daemon
+
+        class Renamed(Qwen4ExpForConditionalGeneration):  # the native constructor
+            pass
+
+        class External(torch.nn.Module):  # registered under the Qwen4-Exp name
+            pass
+
+        qwen4_exp, llama = Qwen4ExpForConditionalGeneration, torch.nn.Module
+
+        def builds(resolved, *, offload, layers):
+            model_config = SimpleNamespace(
+                # Both listed; the resolver picks one of them.
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM", qwen4_exp.__name__]
+                ),
+                hf_text_config=SimpleNamespace(ple_layer_ids=layers),
+            )
+            exec_ = SimpleNamespace(
+                offload=SimpleNamespace(ple_offload_embedding=offload)
+            )
+            with (
+                mock.patch.object(daemon, "get_exec", return_value=exec_),
+                mock.patch(
+                    "sglang.srt.model_loader.utils.get_model_architecture",
+                    return_value=(resolved, resolved.__name__),
+                ),
+            ):
+                return daemon._builds_host_ple_table(model_config)
+
+        self.assertTrue(builds(qwen4_exp, offload=True, layers=[1]))
+        self.assertFalse(builds(qwen4_exp, offload=True, layers=[]))
+        self.assertFalse(builds(qwen4_exp, offload=False, layers=[1]))
+        # A config that lists Qwen4-Exp but resolves to another class builds none.
+        self.assertFalse(builds(llama, offload=True, layers=[1]))
+        # The class decides, not the name it is registered under.
+        self.assertTrue(builds(Renamed, offload=True, layers=[1]))
+        External.__name__ = qwen4_exp.__name__
+        self.assertFalse(builds(External, offload=True, layers=[1]))
+
+    def test_an_engram_model_is_identified_with_its_tokenizer(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        def prepare(tokenizer_path, layer_ids=(1,)):
+            model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+                hf_text_config=SimpleNamespace(engram_layer_ids=list(layer_ids)),
+            )
+            offload = SimpleNamespace(ple_offload_embedding=False)
+            serving = SimpleNamespace(
+                tokenizer_path=tokenizer_path, tokenizer_mode="auto"
+            )
+            with (
+                mock.patch.object(
+                    load_model_utils,
+                    "get_exec",
+                    return_value=SimpleNamespace(offload=offload),
+                ),
+                mock.patch.object(
+                    load_model_utils, "get_serving", return_value=serving
+                ),
+                mock.patch.object(
+                    load_model_utils,
+                    "get_model",
+                    return_value=SimpleNamespace(revision="r1"),
+                ),
+            ):
+                load_model_utils.prepare_model_config_for_construction(
+                    model_config, is_draft_worker=False, device="cpu"
+                )
+            return getattr(model_config.hf_text_config, "engram_tokenizer", None)
+
+        self.assertEqual(prepare("/tokenizers/a"), ["/tokenizers/a", "r1", "auto"])
+        self.assertNotEqual(prepare("/tokenizers/a"), prepare("/tokenizers/b"))
+        self.assertIsNone(prepare("/tokenizers/a", layer_ids=()))
+
+    def test_the_engine_and_the_daemon_prepare_before_identifying(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        call = "prepare_model_config_for_construction("
+        engine = inspect.getsource(load_model_utils.load_model_with_memory_saver)
+        self.assertLess(engine.index(call), engine.index("load_model("))
+        daemon = inspect.getsource(WeightCacheDaemon)
+        self.assertLess(daemon.index(call), daemon.index("build_load_spec("))
+        # It refuses a host-memory PLE table after preparing, before identifying.
+        refusal = daemon.index("_builds_host_ple_table(model_config)")
+        self.assertLess(daemon.index(call), refusal)
+        self.assertLess(refusal, daemon.index("build_load_spec("))
+
+
+class TestTheEngineAndTheDaemonComputeOneSpec(CustomTestCase):
+    """Start a daemon (WeightCacheDaemon.load) and an engine
+    (load_model_with_memory_saver) from the same server args and checkpoint, and
+    serve the engine's fetch from the daemon over a real socket. In daemon mode
+    the engine refuses unless both computed an equal LoadSpec, so a step that
+    writes into the model config on one side only turns this red."""
+
+    def _load_both(self, hf_config, **server_args):
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.quantization import fp4_utils, fp8_utils, unquant
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+        from sglang.srt.runtime_context import (
+            ParallelContext,
+            RuntimeContext,
+            use_context,
+        )
+        from sglang.srt.weight_cache import daemon
+
+        model = torch.nn.Linear(1, 1, bias=False)
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({"weight": torch.ones(1, 1)}, Path(folder, "model.safetensors"))
+            socket_path = os.path.join(folder, "daemon.sock")
+
+            def model_config():
+                # Each side builds its own from the server args.
+                config = _model_config(
+                    hf_config=copy.deepcopy(hf_config), model_path=folder
+                )
+                config.model_impl = "auto"
+                config.is_generation = True
+                config.is_multimodal = False
+                return config
+
+            with (
+                use_context(RuntimeContext(ParallelContext())),
+                get_context().override_server_args(
+                    model_path=folder, **server_args
+                ) as args,
+                get_parallel().override(moe_dp_group=SimpleNamespace(world_size=1)),
+                mock.patch.object(
+                    daemon, "current_platform", device_type="cpu"
+                ) as platform,
+                mock.patch.object(torch, "set_num_threads"),
+                mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
+                mock.patch.object(WeightCacheDaemon, "_init_distributed"),
+                mock.patch.object(
+                    WeightCacheDaemon, "_initialize_eplb_expert_location_metadata"
+                ),
+                mock.patch.object(moe, "initialize_moe_config"),
+                mock.patch.object(fp4_utils, "initialize_fp4_gemm_config"),
+                mock.patch.object(fp8_utils, "initialize_fp8_gemm_config"),
+                mock.patch.object(unquant, "initialize_bf16_gemm_config"),
+                mock.patch.object(
+                    ModelConfig,
+                    "from_server_args",
+                    side_effect=lambda _: model_config(),
+                ),
+                mock.patch(
+                    "sglang.srt.model_loader.loader.resolve_model_shared_experts",
+                    return_value=SharedExpertsConfig(),
+                ),
+                mock.patch.object(DefaultModelLoader, "load_model", return_value=model),
+                # Past the spec check, the engine maps the daemon's tensors.
+                mock.patch.object(
+                    WeightCacheModelLoader, "_load_zero_copy_mode", return_value=model
+                ),
+                mock.patch.object(
+                    WeightCacheModelLoader, "_start_daemon_liveness_watchdog"
+                ),
+            ):
+                platform.is_cuda_alike.return_value = True
+                platform.get_device_uuid.return_value = "cpu-parity"
+                cache = WeightCacheDaemon(args, gpu_id=0, tp_rank=0, pp_rank=0)
+                cache.load()
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                    server.bind(socket_path)
+                    server.listen(1)
+                    server.settimeout(10)
+
+                    def serve():
+                        conn, _ = server.accept()
+                        with conn:
+                            cache._handle_connection(conn)
+
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        served = executor.submit(serve)
+                        loaded = load_model_utils.load_model_with_memory_saver(
+                            model_config=model_config(),
+                            load_config=LoadConfig(
+                                load_format=LoadFormat.IPC_CACHE,
+                                weight_cache_socket=socket_path,
+                                weight_cache_mode="daemon",
+                            ),
+                            device="cpu",
+                            gpu_id=0,
+                            memory_saver_adapter=SimpleNamespace(
+                                region=lambda *_, **__: contextlib.nullcontext()
+                            ),
+                            is_draft_worker=False,
+                        )
+                        served.result(timeout=10)
+        return loaded.model, model
+
+    def test_a_qwen4_exp_engine_attaches_with_its_ple_settings(self):
+        hf_config = PretrainedConfig(architectures=["Qwen4ExpForConditionalGeneration"])
+        loaded, served = self._load_both(hf_config, ple_offload_embedding=False)
+        self.assertIs(loaded, served)
+
+    def test_an_engram_engine_attaches_with_its_tokenizer(self):
+        hf_config = PretrainedConfig(
+            architectures=["LlamaForCausalLM"], engram_layer_ids=[1]
+        )
+        loaded, served = self._load_both(hf_config)
+        self.assertIs(loaded, served)
 
 
 if __name__ == "__main__":
