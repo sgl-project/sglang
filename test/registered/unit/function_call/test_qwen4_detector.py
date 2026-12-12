@@ -181,6 +181,24 @@ OUTPUTS = {
         ],
         None,
     ),
+    "closing_lines_mid_line_inside_value": (
+        _call(
+            "write_file",
+            path="a.md",
+            content="Example: </function>\n</tool_call> ends the example.",
+        ),
+        "",
+        [
+            (
+                "write_file",
+                {
+                    "path": "a.md",
+                    "content": "Example: </function>\n</tool_call> ends the example.",
+                },
+            )
+        ],
+        None,
+    ),
     "parameter_block_inside_value": (
         _call(
             "write_file",
