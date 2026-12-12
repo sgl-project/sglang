@@ -447,10 +447,12 @@ def prefill_requests(
         slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
-        # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
-        # Pad K once per request; padded positions never enter selection.
-        if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:
-            score_width = (lc + 63) // 64 * 64
+        # Keep GEMM output rows aligned: Hopper tensor cores want 64, and the fused
+        # ragged selection needs a score row stride that is a multiple of 4. Padded
+        # positions never enter selection.
+        if index_k.is_cuda:
+            align = 64 if (index_k.dtype == torch.bfloat16 and lc >= 1024) else 4
+            score_width = (lc + align - 1) // align * align
             if score_width != lc:
                 index_k = torch.nn.functional.pad(index_k, (0, 0, 0, score_width - lc))
         request = RequestScores(
@@ -508,10 +510,33 @@ def _score_chunks(
             )
         else:
             s = indexer.scores(q[tok_c], index_k, weights[tok_c])[:, :lc]
-            s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
+            # Mask in place so the row stride stays the one the fused selection needs.
+            s.masked_fill_(j[None, :] >= lens_c[:, None], -torch.inf)
         yield ChunkScores(
             rows=rows, tok=tok_c, lens=lens_c, scores=s, candidate_only=candidate_only
         )
+
+
+def prefill_topk_indices(
+    request: RequestScores, chunk: ChunkScores, *, selector: TopKSelector
+) -> torch.Tensor:
+    """Each scored row's ``request.k`` best visible columns, request-local and ``-1``
+    padded, from the ragged selection of ``--dsa-topk-backend`` rather than a
+    ``torch.topk`` over the score matrix. The fused kernel writes into ``scores``, so a
+    caller that also reads block ids out of it has to take them first."""
+    out = torch.empty(
+        (chunk.tok.numel(), request.k), dtype=torch.int32, device=chunk.scores.device
+    )
+    lens = chunk.lens.to(torch.int32)
+    # Score columns are request-relative, so zero offsets emit request-local positions.
+    zero_offsets = selector.zero_offsets(lens)
+    selector.ragged(
+        chunk.scores,
+        lens,
+        out=out,
+        offsets=None if zero_offsets is None else zero_offsets,
+    )
+    return out
 
 
 def write_prefill(
@@ -538,7 +563,9 @@ def write_prefill(
         )
         return
     idx = idx.sort(dim=-1).values
-    reach = idx < chunk.lens[:, None]
+    # The ragged selection pads a row shorter than `k` with -1; those slots are not
+    # reachable, and gathering them would attend the request's last index-K slot.
+    reach = (idx >= 0) & (idx < chunk.lens[:, None])
     if inputs.out_page_indices is not None:
         inputs.out_page_indices[chunk.tok, :k] = torch.where(
             reach, request.slots[idx.clamp_max(lc - 1)], -1
