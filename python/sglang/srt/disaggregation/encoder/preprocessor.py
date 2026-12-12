@@ -551,9 +551,7 @@ class EncoderPreprocessor:
             if "qwen" in self.model_type:
                 video_processed = [
                     await preprocess_video(
-                        video,
-                        video_config=self.vision_config.get("video", {}),
-                        retry_on_cpu_after_gpu_oom=True,
+                        video, video_config=self.vision_config.get("video", {})
                     )
                     for video in video_items
                 ]
