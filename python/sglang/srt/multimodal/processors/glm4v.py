@@ -3,12 +3,16 @@ import json
 import math
 from typing import List, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
@@ -515,6 +519,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     video_preprocessing_device = "cpu"
+    prefer_tokenized_epd_input = True
     models = [
         m
         for m in [
@@ -589,15 +594,26 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return [offset for offset in all_offsets if not is_video_offset(offset)]
 
     def compute_mrope_positions(self, input_ids, mm_items):
-        image_grid_thw = None
-        video_grid_thw = None
+        if not self._uses_mrope(self.hf_config):
+            return None, None
+
+        image_grids = []
+        video_grids = []
         for item in mm_items:
             if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
+                image_grids.append(item.model_specific_data["image_grid_thw"])
             if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
+                video_grids.append(item.model_specific_data["video_grid_thw"])
 
         import torch
+
+        image_grid_thw = image_grids[0] if image_grids else None
+        if len(image_grids) > 1:
+            image_grid_thw = torch.cat(image_grids, dim=0)
+
+        video_grid_thw = video_grids[0] if video_grids else None
+        if len(video_grids) > 1:
+            video_grid_thw = torch.cat(video_grids, dim=0)
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids_tensor)
@@ -609,6 +625,209 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    @staticmethod
+    def _uses_mrope(hf_config) -> bool:
+        for cfg in (getattr(hf_config, "text_config", None), hf_config):
+            if cfg is None:
+                continue
+            for attr in ("rope_parameters", "rope_scaling"):
+                rope_cfg = getattr(cfg, attr, None)
+                if (
+                    isinstance(rope_cfg, dict)
+                    and rope_cfg.get("mrope_section") is not None
+                ):
+                    return True
+        return False
+
+    def _format_video_frame_timestamp_tokens(self, timestamp_sec) -> List[int]:
+        processor = getattr(self, "_processor", None)
+        replace_fn = getattr(processor, "replace_frame_token_id", None)
+        if callable(replace_fn):
+            frame_str = replace_fn(timestamp_sec, num_image_tokens=0)
+            end_marker = "<|end_of_image|>"
+            ts_text = (
+                frame_str.split(end_marker, 1)[1] if end_marker in frame_str else ""
+            )
+        else:
+            ts_text = str(int(timestamp_sec))
+        if not ts_text:
+            return []
+        tokenizer = getattr(self, "_tokenizer", None)
+        if tokenizer is None:
+            return []
+        return tokenizer.encode(ts_text, add_special_tokens=False)
+
+    @staticmethod
+    def _resolve_video_frame_timestamps(
+        video_idx: int,
+        num_frames: int,
+        video_timestamps=None,
+        second_per_grid_ts=None,
+    ):
+        if video_timestamps is not None and video_idx < len(video_timestamps):
+            timestamps = video_timestamps[video_idx]
+            if timestamps is not None:
+                return timestamps
+        if second_per_grid_ts is not None and video_idx < len(second_per_grid_ts):
+            step_val = second_per_grid_ts[video_idx]
+            if step_val is not None:
+                step = float(step_val)
+                return [frame_idx * step for frame_idx in range(num_frames)]
+        return None
+
+    def _build_epd_video_input_ids(
+        self,
+        prompt,
+        img_grid_thw=None,
+        video_grid_thw=None,
+        video_timestamps=None,
+        second_per_grid_ts=None,
+    ):
+        """Expand image and GLM per-frame video placeholders for EPD rebuilds.
+
+        GLM-4V/5 video prompts expand ``<|video|>`` inside ``<|begin_of_video|>``
+        ... ``<|end_of_video|>`` into per-frame ``<|begin_of_image|><|image|>...
+        <|end_of_image|><timestamp>`` segments using ``IM_TOKEN_ID`` so both
+        embedding scattering and ``get_rope_index_glm4v()`` match ordinary
+        video processing. Each video produces one ``(Modality.VIDEO, [frame_offsets])``
+        entry so multimodal item counts stay 1-to-1 with input videos.
+        """
+        if not isinstance(prompt, list):
+            prompt = self._tokenizer.encode(prompt)
+
+        img_token_id = getattr(self, "IM_TOKEN_ID", None)
+        video_token_id = getattr(self, "VIDEO_TOKEN_ID", None)
+        spatial_merge_size = getattr(self, "spatial_merge_size", 1)
+        merge_sq = spatial_merge_size**2
+
+        vision_start_indices = []
+        for i in range(len(prompt) - 1):
+            next_tok = prompt[i + 1]
+            if img_token_id is not None and next_tok == img_token_id:
+                vision_start_indices.append((i, Modality.IMAGE))
+            elif video_token_id is not None and next_tok == video_token_id:
+                vision_start_indices.append((i, Modality.VIDEO))
+
+        input_ids: List[int] = []
+        item_offsets_list: List[List[Tuple[int, int]]] = []
+        modality_list: List[Modality] = []
+        item_grid_indices: List[int] = []
+        cur_idx = 0
+        img_idx = 0
+        video_idx = 0
+
+        for mm_start_idx, modality in vision_start_indices:
+            assert cur_idx <= mm_start_idx
+            input_ids.extend(prompt[cur_idx : mm_start_idx + 1])
+
+            if modality == Modality.IMAGE:
+                mm_token_num = int(img_grid_thw[img_idx].prod()) // merge_sq
+                mm_offset_start = len(input_ids)
+                input_ids.extend([img_token_id] * mm_token_num)
+                item_offsets_list.append([(mm_offset_start, len(input_ids) - 1)])
+                modality_list.append(Modality.IMAGE)
+                item_grid_indices.append(img_idx)
+                img_idx += 1
+            elif modality == Modality.VIDEO:
+                grid = video_grid_thw[video_idx]
+                num_frames = int(grid[0])
+                frame_tokens = (int(grid[1]) // spatial_merge_size) * (
+                    int(grid[2]) // spatial_merge_size
+                )
+                curr_timestamps = self._resolve_video_frame_timestamps(
+                    video_idx,
+                    num_frames,
+                    video_timestamps=video_timestamps,
+                    second_per_grid_ts=second_per_grid_ts,
+                )
+                video_offsets: List[Tuple[int, int]] = []
+                for frame_idx in range(num_frames):
+                    input_ids.append(self.IM_START_TOKEN_ID)
+                    frame_start = len(input_ids)
+                    input_ids.extend([img_token_id] * frame_tokens)
+                    frame_end = len(input_ids) - 1
+                    input_ids.append(self.IM_END_TOKEN_ID)
+                    if curr_timestamps is not None and frame_idx < len(curr_timestamps):
+                        input_ids.extend(
+                            self._format_video_frame_timestamp_tokens(
+                                curr_timestamps[frame_idx]
+                            )
+                        )
+                    video_offsets.append((frame_start, frame_end))
+                item_offsets_list.append(video_offsets)
+                modality_list.append(Modality.VIDEO)
+                item_grid_indices.append(video_idx)
+                video_idx += 1
+
+            cur_idx = mm_start_idx + 2
+
+        input_ids.extend(prompt[cur_idx:])
+        return input_ids, item_offsets_list, modality_list, item_grid_indices
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        # An encoder-disaggregated request arrives as embeddings plus grids; the
+        # multimodal tokens' T/H/W positions must be rebuilt here from those grids.
+        img_grid_thw = kwargs.get("img_grid_thw")
+        video_grid_thw = kwargs.get("video_grid_thw")
+        if video_grid_thw is not None:
+            input_ids, item_offsets_list, modality_list, item_grid_indices = (
+                self._build_epd_video_input_ids(
+                    prompt,
+                    img_grid_thw=img_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    video_timestamps=kwargs.get("video_timestamps"),
+                    second_per_grid_ts=kwargs.get("second_per_grid_ts"),
+                )
+            )
+            mm_items = []
+            consumed_per_modality = {}
+            for modality, offsets, grid_idx in zip(
+                modality_list, item_offsets_list, item_grid_indices
+            ):
+                num_tokens = sum(end - start + 1 for start, end in offsets)
+                embedding_start = consumed_per_modality.get(modality, 0)
+                embedding_slice = embeddings[modality][
+                    embedding_start : embedding_start + num_tokens
+                ]
+                consumed_per_modality[modality] = embedding_start + num_tokens
+                model_specific_data = {}
+                if modality == Modality.VIDEO:
+                    model_specific_data["video_grid_thw"] = video_grid_thw[
+                        grid_idx : grid_idx + 1
+                    ]
+                mm_items.append(
+                    MultimodalDataItem(
+                        modality=modality,
+                        offsets=offsets,
+                        precomputed_embeddings=embedding_slice,
+                        model_specific_data=model_specific_data,
+                    )
+                )
+            output = MultimodalProcessorOutput(
+                input_ids=input_ids,
+                mm_items=mm_items,
+                im_start_id=self.IM_START_TOKEN_ID,
+                im_end_id=self.IM_END_TOKEN_ID,
+                im_token_id=self.IM_TOKEN_ID,
+                video_token_id=self.IM_TOKEN_ID,
+            )
+        else:
+            output = super().get_mm_data(prompt, embeddings, **kwargs)
+        if not self._uses_mrope(self.hf_config):
+            return output
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=img_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=None,
+        )
+        return msgspec.structs.replace(
+            output,
+            mrope_positions=mrope_positions.squeeze(1),
+            mrope_position_delta=mrope_position_delta,
+        )
 
     async def process_mm_data_async(
         self,

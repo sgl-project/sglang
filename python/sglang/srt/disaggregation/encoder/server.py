@@ -1065,6 +1065,17 @@ class MMEncoder:
             self.model_type == "kimi_k3" and modality == Modality.IMAGE
         )
 
+        local_video_grid_thw = (
+            mm_inputs.get("local_video_grid_thw")
+            if modality == Modality.VIDEO
+            else None
+        )
+        feature_grid_thw = (
+            _convert(local_video_grid_thw)
+            if local_video_grid_thw is not None
+            else grid_thw
+        )
+
         if modality == Modality.AUDIO:
             if isinstance(mm_feature, list):
                 sub_feature = [mm_feature[i] for i in indices]
@@ -1074,7 +1085,7 @@ class MMEncoder:
             feature_slices = []
             offsets = [0]
             curr = 0
-            for grid in grid_thw:
+            for grid in feature_grid_thw:
                 curr += self.preprocessor.get_num_patches(grid, modality)
                 offsets.append(curr)
             for idx in indices:
@@ -1108,8 +1119,13 @@ class MMEncoder:
             ]
 
         for key, value in mm_inputs.items():
-            if key in _mm_feature_attrs.get(modality, []):
+            if (
+                key in _mm_feature_attrs.get(modality, [])
+                or key == "local_video_grid_thw"
+            ):
                 continue
+            if key == "video_grid_thw" and local_video_grid_thw is not None:
+                value = local_video_grid_thw
             value = _convert(value)
             if key in _mm_grid_attrs.get(modality, []):
                 if split_kimi_k3_images:
@@ -1184,6 +1200,9 @@ class MMEncoder:
                 f"Preprocessor returned {len(token_counts)} token counts for "
                 f"{num_items} {modality_str} grid entries"
             )
+
+        if mm_inputs.get("dp_decode_sharded", False):
+            use_global_cache = False
 
         str_mm_hashes = None
         if use_global_cache:
@@ -1745,6 +1764,7 @@ class MMEncoder:
                 and not ctx.is_health_check
                 and not keep_on_gpu
                 and len(ctx.items_per_req) == 1
+                and not ctx.preprocess_result.mm_inputs.get("dp_decode_sharded", False)
             )
             if use_mm_cache:
                 for mm_item in mm_items:

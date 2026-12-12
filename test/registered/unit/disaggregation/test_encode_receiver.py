@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ from sglang.srt.disaggregation.encoder.receiver import (
     MultiModalEmbeddingData,
     WaitingMMRequestStatus,
     WaitingRDMARequest,
+    _select_mm_processor_prompt,
 )
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
 from sglang.srt.managers.scheduler import Scheduler
@@ -218,6 +220,203 @@ class TestRDMAViewDtype(CustomTestCase):
         request.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
 
         self.assertEqual(request._view_dtype(), torch.bfloat16)
+
+
+class _NoCopyTokenIds:
+    def __iter__(self):
+        raise AssertionError("input_ids should not be iterated")
+
+    def tolist(self):
+        raise AssertionError("input_ids should not be copied")
+
+
+class TestSelectMMProcessorPrompt(CustomTestCase):
+    def test_prefer_tokenized_input_converts_array_and_skips_input_text(self):
+        recv_req = SimpleNamespace(
+            input_ids=array("q", [10, 20, 30]),
+            input_text="raw prompt",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=True,
+            prefer_tokenized_epd_input=False,
+        )
+
+        selected = _select_mm_processor_prompt(recv_req, mm_processor)
+
+        self.assertEqual(selected, [10, 20, 30])
+        self.assertIsInstance(selected, list)
+
+    def test_prefer_tokenized_epd_input_uses_tokens_for_image_only_request(self):
+        recv_req = SimpleNamespace(
+            input_ids=array("q", [1, 2, 3]),
+            input_text="image prompt",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=True,
+        )
+
+        selected = _select_mm_processor_prompt(
+            recv_req,
+            mm_processor,
+            extra_meta={"img_grid_thw": torch.tensor([[1, 2, 2]])},
+            recv_embedding={Modality.IMAGE: torch.zeros(1, 4)},
+        )
+
+        self.assertEqual(selected, [1, 2, 3])
+        self.assertIsInstance(selected, list)
+
+    def test_prefer_tokenized_epd_input_falls_back_to_text_for_video_grid(self):
+        recv_req = SimpleNamespace(
+            input_ids=_NoCopyTokenIds(),
+            input_text="video prompt",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=True,
+        )
+
+        selected = _select_mm_processor_prompt(
+            recv_req,
+            mm_processor,
+            extra_meta={"video_grid_thw": torch.tensor([[1, 2, 2]])},
+            recv_embedding={Modality.IMAGE: torch.zeros(1, 4)},
+        )
+
+        self.assertEqual(selected, "video prompt")
+
+    def test_prefer_tokenized_epd_input_falls_back_to_text_for_video_embedding(self):
+        recv_req = SimpleNamespace(
+            input_ids=_NoCopyTokenIds(),
+            input_text="video prompt",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=True,
+        )
+
+        selected = _select_mm_processor_prompt(
+            recv_req,
+            mm_processor,
+            extra_meta={},
+            recv_embedding={Modality.VIDEO: torch.zeros(1, 4)},
+        )
+
+        self.assertEqual(selected, "video prompt")
+
+    def test_prefer_tokenized_epd_input_falls_back_to_text_when_input_ids_none(self):
+        recv_req = SimpleNamespace(
+            input_ids=None,
+            input_text="text only",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=True,
+        )
+
+        selected = _select_mm_processor_prompt(
+            recv_req,
+            mm_processor,
+            extra_meta={"img_grid_thw": torch.tensor([[1, 2, 2]])},
+            recv_embedding={Modality.IMAGE: torch.zeros(1, 4)},
+        )
+
+        self.assertEqual(selected, "text only")
+
+    def test_default_processor_does_not_copy_input_ids_when_input_text_present(self):
+        recv_req = SimpleNamespace(
+            input_ids=_NoCopyTokenIds(),
+            input_text="prompt text",
+        )
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=False,
+        )
+
+        selected = _select_mm_processor_prompt(recv_req, mm_processor)
+
+        self.assertEqual(selected, "prompt text")
+
+    def test_falls_back_to_token_list_when_input_text_missing_or_empty(self):
+        mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False,
+            prefer_tokenized_epd_input=False,
+        )
+        for input_text in ("", None):
+            recv_req = SimpleNamespace(
+                input_ids=array("q", [7, 8]),
+                input_text=input_text,
+            )
+
+            selected = _select_mm_processor_prompt(recv_req, mm_processor)
+
+            self.assertEqual(selected, [7, 8])
+            self.assertIsInstance(selected, list)
+
+    def test_get_mm_extra_meta_preserves_missing_video_timestamp_slots(self):
+        img_part = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=0,
+            grid_dim=torch.tensor([[1, 2, 2]]),
+            modality=Modality.IMAGE,
+            embedding=torch.zeros(1, 4),
+        )
+        # First video encoder omits video_timestamps / second_per_grid_ts during rollout.
+        video_part_0 = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=1,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+        )
+        video_part_1 = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=2,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+            video_timestamps=[[5.0, 6.0]],
+            second_per_grid_ts=torch.tensor([1.0]),
+        )
+
+        agg = MultiModalEmbeddingData.from_embedding_data(img_part, model_type="glm4v")
+        agg.add(video_part_0)
+        agg.add(video_part_1)
+        extra = agg.get_mm_extra_meta()
+
+        self.assertEqual(extra["video_timestamps"], [None, [5.0, 6.0]])
+        self.assertIsNone(extra["second_per_grid_ts"][0])
+        self.assertEqual(float(extra["second_per_grid_ts"][1]), 1.0)
+
+        # Multi-video part missing timestamps preserves one None slot per video row.
+        multi_missing = EmbeddingData(
+            req_id="multi-rollout",
+            num_parts=2,
+            part_idx=0,
+            grid_dim=torch.tensor([[2, 4, 4], [3, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(20, 4),
+        )
+        trailing_present = EmbeddingData(
+            req_id="multi-rollout",
+            num_parts=2,
+            part_idx=1,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+            video_timestamps=[[9.0, 10.0]],
+        )
+        agg_multi = MultiModalEmbeddingData.from_embedding_data(
+            multi_missing, model_type="glm5_next"
+        )
+        agg_multi.add(trailing_present)
+        self.assertEqual(
+            agg_multi.get_mm_extra_meta()["video_timestamps"],
+            [None, None, [9.0, 10.0]],
+        )
 
 
 if __name__ == "__main__":

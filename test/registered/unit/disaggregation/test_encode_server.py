@@ -639,5 +639,218 @@ class TestMooncakeRegistration(CustomTestCase):
         self.assertIs(ctx.exception.__cause__, backend_error)
 
 
+class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
+    @staticmethod
+    def _run_rank_preprocess(tp_rank: int, tp_size: int, num_sampled_frames: int):
+        class _FakeVideoReader:
+            avg_fps = 24.0
+            frame_shape = (8, 8)
+
+            def __len__(self):
+                return num_sampled_frames * 12
+
+            def close(self):
+                pass
+
+        class _FakeVideoProcessor:
+            temporal_patch_size = 2
+            max_image_tokens = 16384
+
+            def __call__(self, videos, **kwargs):
+                assert "_dp_meta" not in kwargs
+                frames = videos[0]
+                local_t = int(frames.shape[0]) // self.temporal_patch_size
+                return {
+                    "pixel_values_videos": torch.arange(
+                        local_t * 16 * 3, dtype=torch.float32
+                    ).reshape(local_t * 16, 3),
+                    "video_grid_thw": torch.tensor([[local_t, 4, 4]], dtype=torch.long),
+                }
+
+        class _ImmediateExecutor:
+            def submit(self, fn, *args, **kwargs):
+                fut = concurrent.futures.Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        async def _run():
+            preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+            preprocessor.model_type = "glm5_next"
+            preprocessor.server_args = SimpleNamespace(mm_enable_dp_encoder=True)
+            preprocessor.vision_config = {"video": {}}
+            preprocessor.video_processor = _FakeVideoProcessor()
+            preprocessor.image_processor = SimpleNamespace(merge_size=2)
+            preprocessor._model_preprocessor = None
+            preprocessor.io_executor = _ImmediateExecutor()
+            preprocessor.preproc_executor = None
+
+            sampled = [idx * 12 for idx in range(num_sampled_frames)]
+            cpu_group = object()
+            fake_parallel = SimpleNamespace(
+                attn_tp_rank=tp_rank,
+                attn_tp_size=tp_size,
+                attn_tp_group=SimpleNamespace(cpu_group=cpu_group),
+            )
+
+            with (
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
+                    return_value=fake_parallel,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.glm_sample_frame_indices",
+                    return_value=sampled,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.glm_decode_frames_at",
+                    side_effect=lambda vr, indices, cfg, **kw: np.zeros(
+                        (len(indices), 8, 8, 3), dtype=np.uint8
+                    ),
+                ),
+                patch("torch.distributed.all_reduce"),
+            ):
+                preprocessor._load_single_item = lambda data, modality, **kw: (
+                    _FakeVideoReader()
+                )
+                return await preprocessor.process_mm_items(["clip.mp4"], Modality.VIDEO)
+
+        return asyncio.run(_run())
+
+    def test_dp_sharded_video_carries_shard_offset_and_publishes_gathered_timestamps(
+        self,
+    ):
+        rank0 = self._run_rank_preprocess(tp_rank=0, tp_size=2, num_sampled_frames=32)
+        rank1 = self._run_rank_preprocess(tp_rank=1, tp_size=2, num_sampled_frames=32)
+
+        # Rank 0 decoded patches 0..7; rank 1 decoded patches 8..15.
+        self.assertEqual(rank0.mm_inputs["dp_meta"]["shard_offset"], 0)
+        self.assertEqual(rank1.mm_inputs["dp_meta"]["shard_offset"], 8)
+        self.assertEqual(
+            rank0.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(8)],
+        )
+        self.assertEqual(
+            rank1.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(8, 16)],
+        )
+
+        # Published grid, token counts, and timestamps reflect the 16-unit gathered order.
+        expected_timestamps = [[float(i) for i in range(16)]]
+        self.assertEqual(rank0.mm_inputs["video_timestamps"], expected_timestamps)
+        self.assertEqual(rank1.mm_inputs["video_timestamps"], expected_timestamps)
+        self.assertTrue(
+            torch.equal(rank0.grid_thw, torch.tensor([[16, 4, 4]], dtype=torch.long))
+        )
+        self.assertTrue(
+            torch.equal(rank1.grid_thw, torch.tensor([[16, 4, 4]], dtype=torch.long))
+        )
+        self.assertEqual(rank0.token_counts, [64])
+        self.assertEqual(rank1.token_counts, [64])
+
+        # Model-facing MultimodalDataItem keeps each rank's local shard grid & features.
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_type = "glm5_next"
+        encoder.cache_namespace = "sha256:" + "ab" * 32
+        encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        encoder.preprocessor.model_type = "glm5_next"
+        for rank_res in (rank0, rank1):
+            items = encoder._build_model_mm_items(
+                rank_res.mm_inputs["pixel_values_videos"],
+                rank_res,
+                [0],
+                Modality.VIDEO,
+            )
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0].dp_decode_sharded)
+            self.assertTrue(
+                torch.equal(
+                    items[0].video_grid_thw,
+                    torch.tensor([[8, 4, 4]], dtype=torch.long),
+                )
+            )
+            self.assertEqual(tuple(items[0].feature.shape), (8 * 16, 3))
+
+    def test_dp_sharded_video_uneven_ranks_agree_on_global_layout(self):
+        rank0 = self._run_rank_preprocess(tp_rank=0, tp_size=2, num_sampled_frames=34)
+        rank1 = self._run_rank_preprocess(tp_rank=1, tp_size=2, num_sampled_frames=34)
+
+        self.assertEqual(
+            rank0.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(9)],
+        )
+        self.assertEqual(
+            rank1.mm_inputs["dp_meta"]["local_timestamps"],
+            [float(i) for i in range(9, 17)],
+        )
+        self.assertEqual(
+            rank0.mm_inputs["video_timestamps"], [[float(i) for i in range(17)]]
+        )
+        ctx0 = EncodeContext(
+            req_id="r",
+            modality=Modality.VIDEO,
+            preprocess_result=rank0,
+            get_feature_fn=None,
+            mm_feature=rank0.mm_inputs["pixel_values_videos"],
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        ctx1 = EncodeContext(
+            req_id="r",
+            modality=Modality.VIDEO,
+            preprocess_result=rank1,
+            get_feature_fn=None,
+            mm_feature=rank1.mm_inputs["pixel_values_videos"],
+            num_items=1,
+            items_per_req=[1],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        self.assertEqual(
+            encoder_server._preprocess_layout_digest(ctx0),
+            encoder_server._preprocess_layout_digest(ctx1),
+        )
+
+    def test_single_image_dp_encoder_broadcasts_on_vision_device_not_cpu_input_device(
+        self,
+    ):
+        from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+
+        broadcast_tensors = []
+        fake_group = SimpleNamespace(
+            broadcast=lambda tensor, src: broadcast_tensors.append((tensor, src))
+        )
+        fake_parallel = SimpleNamespace(
+            attn_tp_size=2,
+            attn_tp_rank=1,
+            attn_tp_group=fake_group,
+        )
+        # Simulate encoder-only mode where pixel_values stay on CPU (meta stands in
+        # for a distinct non-CPU model device without requiring multiple GPUs).
+        vision_model = SimpleNamespace(
+            device=torch.device("meta"),
+            spatial_merge_size=2,
+            out_hidden_size=8,
+            config=SimpleNamespace(hidden_size=8),
+        )
+        cpu_pixels = torch.zeros((4, 12), dtype=torch.bfloat16, device="cpu")
+        with patch(
+            "sglang.srt.multimodal.mm_utils.get_parallel", return_value=fake_parallel
+        ):
+            out = run_dp_sharded_mrope_vision_model(
+                vision_model, cpu_pixels, [[1, 2, 2]], rope_type="rope_3d"
+            )
+
+        self.assertEqual(len(broadcast_tensors), 1)
+        self.assertEqual(out.device.type, "meta")
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(tuple(out.shape), (1, 8))
+
+
 if __name__ == "__main__":
     unittest.main()

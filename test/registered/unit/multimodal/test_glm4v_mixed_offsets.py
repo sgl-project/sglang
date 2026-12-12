@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -211,6 +213,319 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     # A DP shard decides on the full clip length, not its own slice.
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
+    )
+
+
+def test_glm4v_encoder_disaggregated_prompt_keeps_image_grid_positions():
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    output = processor.get_mm_data(
+        [5, 97, 99, 96, 7],
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        img_grid_thw=torch.tensor([[1, 4, 6]]),
+    )
+
+    assert output.input_ids == [5, 97, 99, 99, 99, 99, 99, 99, 96, 7]
+    assert torch.equal(
+        output.mrope_positions,
+        torch.tensor(
+            [
+                [0, 1, 2, 2, 2, 2, 2, 2, 5, 6],
+                [0, 1, 2, 2, 2, 3, 3, 3, 5, 6],
+                [0, 1, 2, 3, 4, 2, 3, 4, 5, 6],
+            ],
+            dtype=torch.long,
+        ),
+    )
+    assert torch.equal(output.mrope_position_delta, torch.tensor([[-3]]))
+
+
+def test_glm4v_encoder_disaggregated_prompt_skips_mrope_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling=None,
+        rope_parameters=None,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    output = processor.get_mm_data(
+        [5, 97, 99, 96, 7],
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        img_grid_thw=torch.tensor([[1, 4, 6]]),
+    )
+
+    assert output.input_ids == [5, 97, 99, 99, 99, 99, 99, 99, 96, 7]
+    assert output.mrope_positions is None
+    assert output.mrope_position_delta is None
+    # Scheduler._maybe_compute_mrope_positions() must also stay a no-op when
+    # mrope_section is unset.
+    assert processor.compute_mrope_positions(output.input_ids, output.mm_items) == (
+        None,
+        None,
+    )
+
+    # Nested text_config.rope_parameters with mrope_section enables M-RoPE.
+    assert Glm4vImageProcessor._uses_mrope(
+        SimpleNamespace(
+            text_config=SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]})
+        )
+    )
+    assert not Glm4vImageProcessor._uses_mrope(
+        SimpleNamespace(
+            text_config=SimpleNamespace(rope_parameters={"mrope_section": None}),
+            rope_scaling={"rope_type": "default"},
+        )
+    )
+
+
+def test_glm4v_encoder_disaggregated_video_matches_ordinary_layout_and_mrope():
+    """EPD video rebuilds must expand into GLM per-frame IM_TOKEN_ID blocks so
+    both embedding offsets and get_rope_index_glm4v() match ordinary video
+    processing (negative decode delta rather than plain text positions)."""
+    ts_token_map = {
+        "0": [50],
+        "1": [51],
+        "0.0 seconds": [60, 61],
+        "1.0 seconds": [62, 63],
+    }
+
+    class _FakeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return list(ts_token_map[text])
+
+    class _FakeGlm4vHFProcessor:
+        def replace_frame_token_id(self, timestamp_sec, num_image_tokens=1):
+            return f"<|begin_of_image|>{'<|image|>' * num_image_tokens}<|end_of_image|>{int(timestamp_sec)}"
+
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor._tokenizer = _FakeTokenizer()
+    processor._processor = _FakeGlm4vHFProcessor()
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    # Video-only EPD prompt: 2 frames x (4x4 / 2^2 = 4 tokens/frame) = 8 tokens.
+    video_grid = torch.tensor([[2, 4, 4]], dtype=torch.long)
+    video_emb = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
+    epd_video_only = processor.get_validated_mm_data(
+        [5, 101, 100, 102, 7],
+        {Modality.VIDEO: video_emb},
+        video_grid_thw=video_grid,
+        video_timestamps=[[0.0, 1.0]],
+    )
+
+    # Ordinary HF GLM-4V expanded sequence for the same 2-frame video:
+    # [5, VIDEO_START, IM_START, IM*4, IM_END, ts("0"), IM_START, IM*4, IM_END, ts("1"), VIDEO_END, 7]
+    ordinary_video_ids = [
+        5,
+        101,
+        97,
+        99,
+        99,
+        99,
+        99,
+        96,
+        50,
+        97,
+        99,
+        99,
+        99,
+        99,
+        96,
+        51,
+        102,
+        7,
+    ]
+    assert epd_video_only.input_ids == ordinary_video_ids
+    assert epd_video_only.video_token_id == 99
+    assert len(epd_video_only.mm_items) == 1
+    assert epd_video_only.mm_items[0].offsets == [(3, 6), (10, 13)]
+    assert torch.equal(
+        epd_video_only.mm_items[0].model_specific_data["video_grid_thw"], video_grid
+    )
+    assert torch.equal(epd_video_only.mm_items[0].precomputed_embeddings, video_emb)
+
+    ref_pos, ref_delta = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        input_ids=torch.tensor(ordinary_video_ids, dtype=torch.long).unsqueeze(0),
+        hf_config=processor.hf_config,
+        image_grid_thw=None,
+        video_grid_thw=video_grid,
+        attention_mask=None,
+    )
+    assert torch.equal(epd_video_only.mrope_positions, ref_pos.squeeze(1))
+    assert torch.equal(epd_video_only.mrope_position_delta, ref_delta)
+    # Each 2x2 frame takes 4 sequence tokens but advances max position by 2 -> delta = -4.
+    assert epd_video_only.mrope_position_delta.item() == -4
+
+    # Mixed image + video with GLM-5.3-Flash timestamp style ("0.0 seconds").
+    class _FakeGlm5NextHFProcessor:
+        def replace_frame_token_id(self, timestamp_sec, num_image_tokens=1):
+            return f"<|begin_of_image|>{'<|image|>' * num_image_tokens}<|end_of_image|>{timestamp_sec:.1f} seconds"
+
+    processor._processor = _FakeGlm5NextHFProcessor()
+    img_grid = torch.tensor([[1, 4, 6]], dtype=torch.long)
+    img_emb = torch.zeros(6, 4)
+    epd_mixed = processor.get_validated_mm_data(
+        [5, 97, 99, 96, 6, 101, 100, 102, 7],
+        {Modality.IMAGE: img_emb, Modality.VIDEO: video_emb},
+        img_grid_thw=img_grid,
+        video_grid_thw=video_grid,
+        video_timestamps=[[0.0, 1.0]],
+    )
+    ordinary_mixed_ids = (
+        [5, 97]
+        + [99] * 6
+        + [96, 6, 101, 97]
+        + [99] * 4
+        + [96, 60, 61, 97]
+        + [99] * 4
+        + [96, 62, 63, 102, 7]
+    )
+    assert epd_mixed.input_ids == ordinary_mixed_ids
+    assert len(epd_mixed.mm_items) == 2
+    assert epd_mixed.mm_items[0].modality == Modality.IMAGE
+    assert epd_mixed.mm_items[1].modality == Modality.VIDEO
+    assert epd_mixed.mm_items[1].offsets == [(12, 15), (20, 23)]
+    ref_mixed_pos, ref_mixed_delta = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        input_ids=torch.tensor(ordinary_mixed_ids, dtype=torch.long).unsqueeze(0),
+        hf_config=processor.hf_config,
+        image_grid_thw=img_grid,
+        video_grid_thw=video_grid,
+        attention_mask=None,
+    )
+    assert torch.equal(epd_mixed.mrope_positions, ref_mixed_pos.squeeze(1))
+    assert torch.equal(epd_mixed.mrope_position_delta, ref_mixed_delta)
+
+    # second_per_grid_ts fallback when video_timestamps is omitted.
+    epd_spg = processor.get_validated_mm_data(
+        [5, 101, 100, 102, 7],
+        {Modality.VIDEO: video_emb},
+        video_grid_thw=video_grid,
+        second_per_grid_ts=[torch.tensor(1.0)],
+    )
+    assert epd_spg.input_ids == (
+        [5, 101, 97] + [99] * 4 + [96, 60, 61, 97] + [99] * 4 + [96, 62, 63, 102, 7]
+    )
+    assert len(epd_spg.mm_items) == 1
+    assert epd_spg.mm_items[0].offsets == [(3, 6), (11, 14)]
+
+
+def test_glm4v_prefers_tokenized_epd_input_only():
+    assert Glm4vImageProcessor.prefer_tokenized_input is False
+    assert Glm4vImageProcessor.prefer_tokenized_epd_input is True
+
+
+def test_glm4v_epd_two_videos_missing_first_timestamps_does_not_shift_second_clip():
+    from sglang.srt.disaggregation.encoder.receiver import (
+        EmbeddingData,
+        MultiModalEmbeddingData,
+    )
+
+    ts_token_map = {
+        "5.0 seconds": [70, 71],
+        "6.0 seconds": [72, 73],
+    }
+
+    class _FakeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return list(ts_token_map[text])
+
+    class _FakeGlm5NextHFProcessor:
+        def replace_frame_token_id(self, timestamp_sec, num_image_tokens=1):
+            return (
+                f"<|begin_of_image|>{'<|image|>' * num_image_tokens}"
+                f"<|end_of_image|>{timestamp_sec:.1f} seconds"
+            )
+
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor._tokenizer = _FakeTokenizer()
+    processor._processor = _FakeGlm5NextHFProcessor()
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    part0 = EmbeddingData(
+        req_id="rollout",
+        num_parts=2,
+        part_idx=0,
+        grid_dim=torch.tensor([[2, 4, 4]], dtype=torch.long),
+        modality=Modality.VIDEO,
+        embedding=torch.ones(8, 4),
+    )
+    part1 = EmbeddingData(
+        req_id="rollout",
+        num_parts=2,
+        part_idx=1,
+        grid_dim=torch.tensor([[2, 4, 4]], dtype=torch.long),
+        modality=Modality.VIDEO,
+        embedding=torch.full((8, 4), 2.0),
+        video_timestamps=[[5.0, 6.0]],
+    )
+    agg = MultiModalEmbeddingData.from_embedding_data(part0, model_type="glm4v")
+    agg.add(part1)
+
+    output = processor.get_validated_mm_data(
+        [5, 101, 100, 102, 6, 101, 100, 102, 7],
+        agg.get_embedding(is_concat=True),
+        **agg.get_mm_extra_meta(),
+    )
+
+    expected_ids = (
+        # First clip: no timestamp tokens after IM_END (96)
+        [5, 101, 97]
+        + [99] * 4
+        + [96, 97]
+        + [99] * 4
+        + [96, 102, 6]
+        # Second clip: preserves its own 5.0s / 6.0s timestamp tokens
+        + [101, 97]
+        + [99] * 4
+        + [96, 70, 71, 97]
+        + [99] * 4
+        + [96, 72, 73, 102, 7]
+    )
+    assert output.input_ids == expected_ids
+    assert len(output.mm_items) == 2
+    assert torch.equal(output.mm_items[0].precomputed_embeddings, torch.ones(8, 4))
+    assert torch.equal(
+        output.mm_items[1].precomputed_embeddings, torch.full((8, 4), 2.0)
     )
 
 

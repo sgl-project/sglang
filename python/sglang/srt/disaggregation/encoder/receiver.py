@@ -596,6 +596,7 @@ class MultiModalEmbeddingData(EmbeddingData):
             embedding_shape,
             **kwargs,
         )
+        self.model_type = model_type
         self.video_meta_attrs = video_meta_attrs_for(model_type)
         self.img_grid_thw = [None] * num_parts
         self.video_grid_thw = [None] * num_parts
@@ -701,6 +702,38 @@ class MultiModalEmbeddingData(EmbeddingData):
     def ready(self):
         return sum(self.ready_list) == self.num_parts
 
+    def _video_count_for_part(self, part_idx: int) -> int:
+        grid = self.video_grid_thw[part_idx]
+        if grid is None:
+            return 1 if self.modality_list[part_idx] == Modality.VIDEO else 0
+        if isinstance(grid, (torch.Tensor, np.ndarray)):
+            return int(grid.shape[0]) if grid.ndim >= 2 else 1
+        if isinstance(grid, (list, tuple)):
+            if not grid:
+                return 0
+            if isinstance(grid[0], (int, float, np.generic)):
+                return 1
+            return len(grid)
+        return 1
+
+    def _align_per_video_meta(self, lst: list) -> list:
+        aligned = []
+        for part_idx, part_val in enumerate(lst):
+            num_videos = self._video_count_for_part(part_idx)
+            if part_val is not None:
+                if (
+                    isinstance(part_val, torch.Tensor) and part_val.ndim == 0
+                ) or isinstance(part_val, (int, float, np.generic)):
+                    items = [part_val]
+                else:
+                    items = list(part_val)
+                aligned.extend(items)
+                if len(items) < num_videos:
+                    aligned.extend([None] * (num_videos - len(items)))
+            elif num_videos > 0:
+                aligned.extend([None] * num_videos)
+        return aligned
+
     def get_mm_extra_meta(self):
         """Build kwargs for mm_processor.get_mm_data() from grid and optional video meta."""
         kwargs = {
@@ -710,6 +743,7 @@ class MultiModalEmbeddingData(EmbeddingData):
                 self.audio_feature_lens, flatten_items=True
             ),
         }
+        is_mimo = bool(self.model_type and "mimo" in self.model_type.lower())
         for attr in self.video_meta_attrs:
             lst = getattr(self, attr, None)
             if not lst:
@@ -719,6 +753,10 @@ class MultiModalEmbeddingData(EmbeddingData):
                 continue
             if attr in _VIDEO_META_TENSOR_ATTRS:
                 kwargs[attr] = torch.cat(valid, dim=0)
+            elif attr == "second_per_grid_ts" or (
+                attr == "video_timestamps" and not is_mimo
+            ):
+                kwargs[attr] = self._align_per_video_meta(lst)
             else:
                 kwargs[attr] = list(itertools.chain(*valid))
         for attr in _GENERAL_IMAGE_META_ATTRS:
@@ -796,14 +834,37 @@ class WaitingMMRequestStatus(IntEnum):
     TIMEOUT = -2
 
 
-def _select_mm_processor_prompt(recv_req, mm_processor):
+def _to_token_list(raw_ids):
+    if isinstance(raw_ids, list):
+        return raw_ids
+    if hasattr(raw_ids, "tolist"):
+        return raw_ids.tolist()
+    return list(raw_ids)
+
+
+def _select_mm_processor_prompt(
+    recv_req, mm_processor, *, extra_meta=None, recv_embedding=None
+):
     """Mirror tokenizer-side prompt selection for scheduler-side EPD rebuilds."""
     # The scheduler holds input_ids as array("q"); processors accept str or
-    # list[int], not array.
-    input_ids = None if recv_req.input_ids is None else list(recv_req.input_ids)
-    if mm_processor.prefer_tokenized_input and input_ids is not None:
-        return input_ids
-    return recv_req.input_text or input_ids
+    # list[int], not array. Convert lazily only when tokenized input wins.
+    raw_ids = recv_req.input_ids
+    has_video = (
+        extra_meta is not None and extra_meta.get("video_grid_thw") is not None
+    ) or (recv_embedding is not None and Modality.VIDEO in recv_embedding)
+    prefer_tokenized = bool(
+        getattr(mm_processor, "prefer_tokenized_input", False)
+        or (
+            getattr(mm_processor, "prefer_tokenized_epd_input", False) and not has_video
+        )
+    )
+    if prefer_tokenized and raw_ids is not None:
+        return _to_token_list(raw_ids)
+    if recv_req.input_text:
+        return recv_req.input_text
+    if raw_ids is None:
+        return recv_req.input_text
+    return _to_token_list(raw_ids)
 
 
 def create_part_req_id(original_req_id: str, part_idx: int) -> str:
@@ -1080,10 +1141,16 @@ class WaitingMMRequestBase(ABC):
 
     def _finish_assemble(self, recv_embedding) -> None:
         """Build validated mm data, bind its pool slot, then publish it."""
+        extra_meta = self.recv_embedding_data.get_mm_extra_meta()
         mm_inputs = self.mm_processor.get_validated_mm_data(
-            _select_mm_processor_prompt(self.recv_req, self.mm_processor),
+            _select_mm_processor_prompt(
+                self.recv_req,
+                self.mm_processor,
+                extra_meta=extra_meta,
+                recv_embedding=recv_embedding,
+            ),
             recv_embedding,
-            **self.recv_embedding_data.get_mm_extra_meta(),
+            **extra_meta,
         )
         attach_mm_routing_labels(
             mm_inputs.mm_items,
