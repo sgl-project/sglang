@@ -17,7 +17,7 @@ from sglang.srt.layers.moe.paged_experts.disk_tier import (
     host_rows,
     tier_cache,
 )
-from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerExecutor
+from sglang.srt.layers.moe.paged_experts.executor import EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_store
 from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
@@ -350,7 +350,6 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     def _build(self, layer):
         """The executors and, with CUDA graphs, the device residency, for the final K."""
         self.policy = LRUPolicy(self.num_resident)
-        self.store.bind(layer, device_planned=self.graphs)
         residency = None
         if self.graphs:
             residency = DeviceResidency(
@@ -358,13 +357,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 num_slots=self.num_resident,
                 device=getattr(layer, next(iter(self.store.host))).device,
             )
-            self.device_executor = DeviceExecutor(
+            self.device_executor = self.contract.make_device_executor(
                 base_method=self.format.runner_method(self.base_method),
                 store=self.store,
                 residency=residency,
-                contract=self.contract,
                 routed_scaling_factor=self.routed_scaling_factor,
             )
+            self.device_executor.bind(layer)
+        else:
+            self.store.bind(layer, device_planned=False)
         self.executor = EagerExecutor(
             base_method=self.format.runner_method(self.base_method),
             store=self.store,
