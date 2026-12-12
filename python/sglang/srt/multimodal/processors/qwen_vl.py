@@ -1,9 +1,9 @@
+import asyncio
 import logging
 import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from typing import Any, List, Optional, Union
 
 import numpy as np
@@ -267,6 +267,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             hf_config = hf_config.thinker_config
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        # Image prompts are encoded in io threads, on a copy:
+        # other threads change `_tokenizer`'s padding between their own calls.
+        self._image_prompt_tokenizer = deepcopy(self._tokenizer)
         if (
             _is_cuda
             and not self.disable_fast_image_processor
@@ -913,14 +916,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def compose_image_artifacts(
         self,
-        input_text,
+        prompt_ids: list[int],
         artifacts: list[QwenVLImagePreprocessArtifact],
-        *,
-        add_special_tokens: Optional[bool] = None,
     ) -> Optional[MultimodalProcessorOutput]:
         """Compose prompt tokens and request-owned items from cached images.
 
-        Returns None when the raw prompt cannot be aligned with the prepared
+        Returns None when the prompt cannot be aligned with the prepared
         artifacts; the caller falls back to _process_mm_data_uncached.
         """
         image_grids = []
@@ -936,28 +937,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         grid_key = tuple(
             tuple(int(value) for value in row.tolist()) for row in image_grid_thw
         )
-        normalized_text = self._normalize_prompt_for_fast_path(
-            input_text, expected_image_count=len(grid_key)
-        )
-        if normalized_text is None:
-            return None
         try:
-            if isinstance(normalized_text, str):
-                (
-                    input_ids_tuple,
-                    offsets,
-                    mrope_positions,
-                    mrope_position_delta,
-                ) = self._cached_image_prompt_template(
-                    normalized_text, grid_key, add_special_tokens
-                )
-            else:
-                (
-                    input_ids_tuple,
-                    offsets,
-                    mrope_positions,
-                    mrope_position_delta,
-                ) = self._build_image_prompt_template(normalized_text, grid_key)
+            (
+                input_ids_list,
+                offsets,
+                mrope_positions,
+                mrope_position_delta,
+            ) = self._build_image_prompt_template(prompt_ids, grid_key)
         except ValueError as exc:
             if "prompt placeholders" not in str(exc):
                 raise
@@ -967,7 +953,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 exc,
             )
             return None
-        input_ids_list = list(input_ids_tuple)
 
         mm_items = []
         for artifact, offset in zip(artifacts, offsets):
@@ -994,8 +979,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             im_token_id=self.mm_tokens.image_token_id,
             video_token_id=self.mm_tokens.video_token_id,
             audio_token_id=self.mm_tokens.audio_token_id,
-            mrope_positions=mrope_positions.clone(),
-            mrope_position_delta=mrope_position_delta.clone(),
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
             causal_media_prefix=self.model_type == "qwen2_5_vl",
         )
 
@@ -1022,30 +1007,24 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return None
         return normalized
 
-    @lru_cache(maxsize=256)
-    def _cached_image_prompt_template(
-        self,
-        input_text: str,
-        grid_key: tuple,
-        add_special_tokens: Optional[bool] = None,
-    ):
-        """Cache expansion and M-RoPE by prompt, grid, and tokenization policy."""
-        return self._build_image_prompt_template(
-            input_text, grid_key, add_special_tokens
+    def _tokenize_image_prompt(
+        self, input_text, *, image_count: int, add_special_tokens: Optional[bool]
+    ) -> Optional[list[int]]:
+        normalized_text = self._normalize_prompt_for_fast_path(
+            input_text, expected_image_count=image_count
+        )
+        if not isinstance(normalized_text, str):
+            return normalized_text
+        if add_special_tokens is None:
+            return self._image_prompt_tokenizer.encode(normalized_text)
+        return self._image_prompt_tokenizer.encode(
+            normalized_text, add_special_tokens=add_special_tokens
         )
 
-    def _build_image_prompt_template(
-        self, input_text, grid_key: tuple, add_special_tokens: Optional[bool] = None
-    ):
-        if isinstance(input_text, str) and add_special_tokens is not None:
-            # Preserve the request's template policy without changing the shared
-            # tokenizer. Alias normalization has already happened above.
-            input_text = self._tokenizer.encode(
-                input_text, add_special_tokens=add_special_tokens
-            )
+    def _build_image_prompt_template(self, prompt_ids: list[int], grid_key: tuple):
         image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
         input_ids_list, offsets, modalities = self.build_input_ids(
-            input_text, img_grid_thw=image_grid_thw
+            prompt_ids, img_grid_thw=image_grid_thw
         )
         if modalities != [Modality.IMAGE] * len(grid_key):
             raise ValueError("Qwen-VL image artifacts do not match prompt placeholders")
@@ -1070,12 +1049,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         mrope_positions, mrope_position_delta = mrope_result
         if mrope_positions is not None and mrope_positions.ndim == 3:
             mrope_positions = mrope_positions.squeeze(1)
-        return (
-            tuple(input_ids_list),
-            tuple(offsets),
-            mrope_positions,
-            mrope_position_delta,
-        )
+        return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
     async def _process_mm_data_uncached(
         self,
@@ -1294,20 +1268,32 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if self.mm_preprocess_cache.enabled
             else self.prepare_media_artifacts_without_cache
         )
-        artifacts = await prepare_artifacts(
-            image_data, content_hashes=getattr(request_obj, "mm_content_hashes", None)
-        )
-        composed = self.compose_image_artifacts(
+        # A multi-turn prompt takes tens of milliseconds to tokenize;
+        # do it in a thread while the images are loaded and preprocessed.
+        prompt_ids_future = self.io_executor.submit(
+            self._tokenize_image_prompt,
             input_text,
-            artifacts,
+            image_count=len(image_data),
             add_special_tokens=(
                 request_obj.embedding_add_special_tokens
                 if isinstance(request_obj, EmbeddingReqInput)
                 else None
             ),
         )
-        if composed is not None:
-            return composed
+        try:
+            artifacts = await prepare_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+        except BaseException:
+            # A failed or cancelled request must not keep its tokenization queued.
+            prompt_ids_future.cancel()
+            raise
+        prompt_ids = await asyncio.wrap_future(prompt_ids_future)
+        if prompt_ids is not None:
+            composed = self.compose_image_artifacts(prompt_ids, artifacts)
+            if composed is not None:
+                return composed
         return await self._process_mm_data_uncached(
             image_data, input_text, request_obj, *args, **kwargs
         )
