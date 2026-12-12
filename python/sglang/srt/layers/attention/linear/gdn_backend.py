@@ -652,6 +652,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
+    # A 1-token verify can run forward_decode: its metadata matches decode.
+    supports_zero_step_decode_verify: bool = True
     kernel_prefill_metadata = None
     _replayssm_verify_cuda: bool = False
 
