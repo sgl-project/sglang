@@ -148,8 +148,12 @@ class PipelineExecutor(ABC):
                 refresh=self._is_warmup_payload(payload),
             ):
                 yield
-        except BaseException:
-            close_request_resources(requests)
+        except BaseException as error:
+            try:
+                if isinstance(error, Exception):
+                    self.component_residency_manager.capture_failed_warmup_phase()
+            finally:
+                close_request_resources(requests)
             raise
         finally:
             self.finish_component_residency_request()
