@@ -23,6 +23,7 @@ from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.cp.interleave import cp_interleave_to_sequence_order
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -668,11 +669,15 @@ class DFlashKDAAttention(KimiK3DeltaAttention):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> None:
-        self.forward(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=None,
+        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        if self.do_fuse_qkvbfg or self.use_full_rank_gate:
+            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg_fused(hidden_states)
+        else:
+            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg(hidden_states)
+        if not forward_batch.logical_forward_mode.is_decode():
+            forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
+        self.attn(
+            forward_batch, mixed_qkv=mixed_qkv, a=forget_gate, b=beta.unsqueeze(0)
         )
 
 
@@ -1513,6 +1518,8 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+            elif isinstance(layer.self_attn, DFlashKDAAttention):
+                layer.self_attn._merge_bfa_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):
