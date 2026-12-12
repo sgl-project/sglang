@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     StepPrecision,
     resolve_step_precision,
 )
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.quantization import step_precision
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
@@ -165,6 +166,7 @@ class TestStage(unittest.TestCase):
 
     def tearDown(self):
         step_precision.set_high_precision_linear(False)
+        ulysses_fp8_exchange.set_high_precision_comm(False)
 
     def test_steps_switch_and_restore(self):
         spec = resolve_step_precision(
@@ -185,15 +187,16 @@ class TestStage(unittest.TestCase):
                         layers[0].attn_impl,
                         stage.attn_backend,
                         step_precision._HIGH_PRECISION,
+                        ulysses_fp8_exchange._HIGH_PRECISION_COMM,
                     )
                 )
         self.assertEqual(
             seen,
             [
-                ("fa", "fa-stage", True),
-                ("sage", "sage-stage", False),
-                ("sage", "sage-stage", False),
-                ("fa", "fa-stage", True),
+                ("fa", "fa-stage", True, True),
+                ("sage", "sage-stage", False, False),
+                ("sage", "sage-stage", False, False),
+                ("fa", "fa-stage", True, True),
             ],
         )
 
@@ -203,6 +206,16 @@ class TestStage(unittest.TestCase):
         self.assertEqual([layer.attn_impl for layer in layers], ["fa", "fa"])
         self.assertEqual(stage.attn_backend, "fa-stage")
         self.assertFalse(step_precision._HIGH_PRECISION)
+
+        stage, _ = self._stage(
+            StepPrecision(1, 0, frozenset(), "sage_attn", None, False), targets
+        )
+        with self.assertRaises(RuntimeError), stage._step_precision_scope():
+            stage._apply_step_precision(0, 4)
+            self.assertFalse(step_precision._HIGH_PRECISION)
+            self.assertTrue(ulysses_fp8_exchange._HIGH_PRECISION_COMM)
+            raise RuntimeError("interrupted")
+        self.assertFalse(ulysses_fp8_exchange._HIGH_PRECISION_COMM)
 
     def test_model_default_never_fails_a_request(self):
         stage = DenoisingStage.__new__(DenoisingStage)
