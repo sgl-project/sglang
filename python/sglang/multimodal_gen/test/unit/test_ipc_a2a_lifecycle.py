@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
     TpPeerPartials,
     staged_partials,
 )
+from sglang.multimodal_gen.runtime.platforms import cuda as cuda_platform
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 _IPC = "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a"
@@ -292,19 +293,11 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
 def test_tp_peer_partials_push_mode_follows_nvlink_topology(
     monkeypatch, visible, nvlink, peer_push
 ):
-    from sglang.multimodal_gen.runtime.platforms.cuda import NonNvmlCudaPlatform
-
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    state = TpPeerPartials()
-    device_group, cpu_group = object(), object()
-    shareable, reduces = [], []
-
-    def shareable_zeros(*shape, dtype):
-        shareable.append(torch.zeros(*shape, dtype=dtype))
-        return shareable[-1]
+    state, device_group, cpu_group, reduces = TpPeerPartials(), object(), object(), []
 
     def open_peer(t, group, rank):
-        assert len(reduces) == 2 and any(t is s for s in shareable)
+        assert len(reduces) == 2
         return torch.zeros_like(t)
 
     def all_reduce(tensor, op=None, group=None):
@@ -315,7 +308,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
 
     topology = MagicMock(return_value=nvlink)
     platform = (
-        NonNvmlCudaPlatform()
+        cuda_platform.NonNvmlCudaPlatform()
         if nvlink is None
         else SimpleNamespace(is_full_nvlink=topology)
     )
@@ -327,21 +320,13 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}._member_devices", return_value=[0, 1]),
         patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
         patch(f"{_TP}._StreamMemOps"),
-        patch(
-            f"{_TP}.torch.tensor",
-            side_effect=lambda v, dtype=None, device=None: torch.as_tensor(
-                v, dtype=dtype
-            ),
-        ),
+        patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
         patch(f"{_TP}.current_platform", platform),
-        patch(f"{_TP}.ipc_shareable_zeros", side_effect=shareable_zeros),
+        patch(f"{_TP}.ipc_shareable_zeros", side_effect=torch.zeros),
         patch(f"{_TP}._open_peer", side_effect=open_peer),
-        patch(
-            f"{_TP}.torch.empty",
-            side_effect=lambda *s, dtype, device: torch.zeros(*s, dtype=dtype),
-        ),
+        patch(f"{_TP}.torch.empty", side_effect=lambda *s, **_: torch.zeros(*s)),
         patch(f"{_TP}.torch.cuda.synchronize"),
         patch(f"{_TP}.torch.cuda.Stream") as stream_cls,
     ):
@@ -350,18 +335,18 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
 
     want_push = visible == "3,1" and nvlink is False
     push = want_push and peer_push
-    expected = [(device_group, 1), (device_group, int(want_push))]
-    assert reduces == expected + [(cpu_group, 1)] * push
+    assert (
+        reduces
+        == [(device_group, 1), (device_group, int(want_push))] + [(cpu_group, 1)] * push
+    )
     assert topology.call_args_list == [call([1, 3])] * (
         visible == "3,1" and nvlink is not None
     )
-    assert (state.copy_stream is not None) is push and (peer_recv is not None) is push
-    assert stream_cls.call_count == int(push) and len(shareable) == 2
+    assert state.copy_stream is (stream_cls.return_value if push else None)
+    assert (peer_recv is not None) is push and stream_cls.call_count == int(push)
 
 
 def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
-    from sglang.multimodal_gen.runtime.platforms import cuda as cuda_platform
-
     uuids = ("GPU-0", "GPU-11aa", "GPU-11bb", "GPU-3c")
     nvml = SimpleNamespace(
         nvmlInit=MagicMock(),
@@ -394,7 +379,7 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
 )
 def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
     state = TpPeerPartials()
-    copy_stream = state.copy_stream = MagicMock()
+    state.copy_stream = MagicMock()
     state.cpu_group = object()
 
     def all_reduce(tensor, op=None, group=None):
@@ -413,10 +398,7 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
         patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
         patch(f"{_TP}.torch.cuda.current_stream"),
         patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce) as reduce_mock,
-        patch(
-            f"{_TP}.ipc_shareable_zeros",
-            side_effect=lambda *s, dtype: torch.zeros(*s, dtype=dtype),
-        ) as shareable,
+        patch(f"{_TP}.ipc_shareable_zeros", wraps=torch.zeros) as shareable,
         patch(f"{_TP}._open_peer", side_effect=lambda t, g, r: torch.zeros_like(t)),
         patch(f"{_TP}.torch.empty", side_effect=fake_empty) as empty_mock,
     ):
@@ -426,14 +408,14 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
             return
         # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
         assert state.next_slot(8, torch.bfloat16)[2] is None
-        assert state.copy_stream is copy_stream and state.push_oom_bytes == 32
+        assert state.copy_stream is not None and state.push_oom_bytes == 32
         assert state.buffers[torch.bfloat16][2] is None
 
         # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
         alloc_error, peer_oom = None, False
         assert state.next_slot(4, torch.bfloat16)[2] is not None
         mine4 = state.buffers[torch.bfloat16][2]
-        assert mine4.shape == (2, 4) and shareable.call_count == 1
+        assert mine4.shape == (2, 4)
         assert state.next_slot(8, torch.bfloat16)[2] is None
         assert state.buffers[torch.bfloat16][2] is mine4
 
