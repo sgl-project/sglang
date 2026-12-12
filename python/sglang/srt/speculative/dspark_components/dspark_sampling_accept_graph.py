@@ -118,7 +118,7 @@ def sampling_accept_commit_lens(
         sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
         simulated_num_correct_drafts=epilogue.simulated_num_correct_drafts,
         target_logits=bonus_logits,
-        out=epilogue.read_accept(bs),
+        out=epilogue.accept_buffers(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
     ).accept_lens
     if not gated:
