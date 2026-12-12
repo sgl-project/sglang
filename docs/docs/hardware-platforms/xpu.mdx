@@ -177,6 +177,33 @@ sglang serve                         \
     --page-size                      \   # intel_xpu attention backend supports [32, 64, 128]
 ```
 
+`intel_xpu` is the default attention backend for supported XPU MHA
+configurations, so you can omit `--attention-backend` for them. These
+configurations default to `triton` instead, because the XPU kernels do not serve
+them:
+
+- A quantized KV cache, including one the checkpoint asks for under
+  `--kv-cache-dtype auto`.
+- Head dimensions outside `{64, 80, 96, 128, 192, 256, 512}`, asymmetric K/V
+  rows, or a GQA group above 16 in any full-attention or sliding-window layer.
+- Attention sinks at a head dimension other than 64, or together with
+  `--page-size 1`.
+- A nonzero attention logit soft cap at a head dimension other than 128 or 256.
+- Multimodal Gemma 3 together with `--page-size 1`, which loses the
+  bidirectional image-block mask. Gemma 4 takes `triton` on XPU regardless.
+- `--page-size 1` together with CUDA graph capture.
+- A `--page-size` other than 1, 64 or 128, or a per-rank `--chunked-prefill-size`
+  that is not a multiple of the page size (128 when `--page-size` is unset).
+- `--enable-unified-memory` or `--enable-page-major-kv-layout`.
+- Grok's attention temperature scaling.
+
+MLA models and speculative decoding also default to `triton`, but the XPU kernels
+do serve them: `--attention-backend intel_xpu` runs DeepSeek-V2-Lite and the
+Qwen3.5 NEXTN draft on them.
+
+Naming `intel_xpu` explicitly still forces it. `--enable-deterministic-inference`
+picks a backend earlier, but applies the same list.
+
 To run the vision encoder and the language model of a multimodal model as separate servers, see [EPD disaggregation on Intel XPU](/docs/advanced_features/epd_disaggregation#intel-xpu).
 
 ## MXFP4 MoE Quantization
