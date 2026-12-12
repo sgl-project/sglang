@@ -451,6 +451,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        use_mn_major_fp32_scales: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -566,6 +567,7 @@ class FusedMoE(torch.nn.Module):
             routing_method_type=routing_method_type,
             gate_up_interleaved=gate_up_interleaved,
             layer=self,
+            use_mn_major_fp32_scales=use_mn_major_fp32_scales and not self.is_draft,
         )
 
         self.quant_method = quant_method
