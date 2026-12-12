@@ -637,11 +637,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
 # --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (SM103 / SM107
 # kernels, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
-# Pinned to glm53-fp8kv-rubin on github.com/mattteochen/sgl-nvidia-mega (sgl-nvidia-mega
-# main ae42f19 + PR #102 + SM107 TP4 port fixes + opt-in 2-die MoE locality + API 2/4 compat).
+# Pinned to glm53-fp8kv-rubin on github.com/YAMY1234/sgl-nvidia-mega-fork (sgl-nvidia-mega
+# main ae42f19 + PR #102 + SM107 TP4 port fixes + opt-in 2-die MoE locality + API 2/4 compat
+# + the prebuilt glm5_3/sm107 TP16 cubins under sgl_nvidia_mega/glm5_3/sm107/cubins).
 ARG ENABLE_SGL_NVIDIA_MEGA=1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/mattteochen/sgl-nvidia-mega.git"
-ARG SGL_NVIDIA_MEGA_COMMIT="a5f57b5aed7f45fa04bd68f3087116c494753e33"
+ARG SGL_NVIDIA_MEGA_REPO="https://github.com/YAMY1234/sgl-nvidia-mega-fork.git"
+ARG SGL_NVIDIA_MEGA_COMMIT="7a41fcd1fa95148a24b42d804bcfed5b961576b3"
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "${ENABLE_SGL_NVIDIA_MEGA}" != "1" ]; then \
         echo "[sgl-nvidia-mega] skip (ENABLE_SGL_NVIDIA_MEGA=${ENABLE_SGL_NVIDIA_MEGA})"; \

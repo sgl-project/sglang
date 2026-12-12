@@ -53,7 +53,7 @@ jobs:
           commit_hash="$(git rev-parse --short=7 HEAD)"
           image_repo="${{ inputs.image_repo || 'lmsysorg/sglang' }}"
           echo "image_repo=${image_repo}"                                  >> "$GITHUB_OUTPUT"
-          echo "tag=glm53-fp8kv-rubin-c569263"                             >> "$GITHUB_OUTPUT"
+          echo "tag=glm53-fp8kv-rubin-${commit_hash}"                      >> "$GITHUB_OUTPUT"
 
       - name: Login to Docker Hub
         if: github.event_name == 'schedule' || !inputs.build_only

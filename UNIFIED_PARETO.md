@@ -87,8 +87,8 @@ Every overlapping file across `t98-topk1-sink`, FA-next Prefill (`p-fp8-nvl3`), 
 `sgl_nvidia_mega` is a separate plugin repository loaded when `--enable-nvidia-megakernel` is active (`TP4`, `TP8`, `TP16` low-latency points; NOT required for `DEP16`/`DEP32` FlashInfer MegaMoE points).
 
 Both `docker/Dockerfile.cu134` and `docker/Dockerfile` pin the public unified plugin branch **`glm53-fp8kv-rubin`** on GitHub (SOLIS-scanned, no GitLab PAT required):
-- **`SGL_NVIDIA_MEGA_REPO`:** `https://github.com/mattteochen/sgl-nvidia-mega.git` ([`glm53-fp8kv-rubin`](https://github.com/mattteochen/sgl-nvidia-mega/tree/glm53-fp8kv-rubin))
-- **`SGL_NVIDIA_MEGA_COMMIT`:** `a5f57b5aed7f45fa04bd68f3087116c494753e33`
+- **`SGL_NVIDIA_MEGA_REPO`:** `https://github.com/YAMY1234/sgl-nvidia-mega-fork.git` ([`glm53-fp8kv-rubin`](https://github.com/YAMY1234/sgl-nvidia-mega-fork/tree/glm53-fp8kv-rubin): `mattteochen/sgl-nvidia-mega@a5f57b5a` plus the `glm5_3/sm107` TP16 cubins)
+- **`SGL_NVIDIA_MEGA_COMMIT`:** `7a41fcd1fa95148a24b42d804bcfed5b961576b3`
 
 ### Upstream `sgl-project/sgl-nvidia-mega` `main` (`ae42f19`) vs `glm53-fp8kv-rubin` Delta
 
@@ -123,7 +123,7 @@ Queried from IBPL (`s_ibpl_job_id = a1a0e2a7-da7c-4460-9dd2-b597dcdf9f7b`, `s_st
   --enable-nvidia-megakernel --scheduler-recv-interval 16 \
   --reasoning-parser glm45 --tool-call-parser glm47
   ```
-- **Key env vars:** `SGLANG_DSA_FUSE_TOPK=0`, `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=<cubin_dir>`.
+- **Key env vars:** `SGLANG_DSA_FUSE_TOPK=0`, `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=/sgl-workspace/sgl-nvidia-mega/sgl_nvidia_mega/glm5_3/sm107/cubins`.
 - **Validity & verification caveats:** Tagged `AIPERF_SUBMISSION_VALIDITY:INVALID` (291.4s / 300s short run, not a full 1h benchmark) and used simulated acceptance (`SGLANG_SIMULATE_ACC_LEN=3.91`, `match-expected`, `real-draft-token`, observed `d_speculation_acceptance_rate=3.8949`, `spec_decode_verification:unverified`).
 
 ---
@@ -151,7 +151,7 @@ DOCKER_BUILDKIT=1 docker build \
 
 ### Key Build & Runtime Notes
 - **`msgspec` & `msgpack`:** Installed automatically via `python/pyproject.toml` (`BUILD_TYPE=all`); required by `sglang.kernels.plugin_kernels.nvidia.spec` (`msgspec`) and NVLink L3 v2 (`msgpack`, `--rpc-codec auto`).
-- **AI Dynamo (`INSTALL_AI_DYNAMO=1`):** Installs the latest prerelease `ai-dynamo` from `https://pypi.nvidia.com/` (`pip install --pre --extra-index-url https://pypi.nvidia.com/ ai-dynamo`). Pass `--build-arg INSTALL_AI_DYNAMO=0` if you use an external router/Dynamo layer or want to pin a specific wheel afterwards.
+- **AI Dynamo (`INSTALL_AI_DYNAMO=1`):** Installs the prerelease `ai-dynamo==1.9.0.dev20261210` from `https://pypi.nvidia.com/` (`docker/Dockerfile.cu134`). Pass `--build-arg INSTALL_AI_DYNAMO=0` if you use an external router/Dynamo layer or want to pin a specific wheel afterwards.
 - **CUDA 13.4 + PyTorch 2.15.0+cu134:** `docker/Dockerfile.cu134` defaults to `TORCH_VERSION=2.15.0+cu134`, `FLASHINFER_VERSION=0.7.3`, `SGL_NCCL_VERSION=2.30.7`, `SGL_WHEELS_SOURCE=source` (builds `sglang-kernel`, `sgl-deep-gemm`, `sgl-deep-ep` for `cu134` ARM64; set `SGL_WHEELS_SOURCE=pypi` if released `cu134` wheels are available).
-- **SM107 cubins for `TP16 AGG c=1` (`glm5_3/sm107`):** `TP4 v7` and `TP8 c721s-rt` JIT-compile their CuTe DSL / CUDA kernels at runtime (no prebuilt cubins needed). Only `TP16 AGG c=1` (`glm5_3/sm107`) requires pointing `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=<path-to-cubins>` at the precompiled SM107 cubin directory at launch time.
+- **SM107 cubins for `TP16 AGG c=1` (`glm5_3/sm107`):** `TP4 v7` and `TP8 c721s-rt` JIT-compile their CuTe DSL / CUDA kernels at runtime (no prebuilt cubins needed). Only `TP16 AGG c=1` (`glm5_3/sm107`) requires prebuilt SM107 cubins; the image ships them, so point `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=/sgl-workspace/sgl-nvidia-mega/sgl_nvidia_mega/glm5_3/sm107/cubins` at launch time.
 - **DEP16 / DEP32 only (no megakernel):** If you only run FlashInfer MegaMoE `DEP16`/`DEP32` points (`X = 209–305`), you can pass `--build-arg ENABLE_SGL_NVIDIA_MEGA=0` to skip cloning `sgl-nvidia-mega` entirely.
