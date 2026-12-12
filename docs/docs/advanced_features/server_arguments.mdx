@@ -514,6 +514,12 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--decode-aware-prefill-depth-tokens`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Depth knee D (in tokens) for a decode-aware per-pass prefill work budget. When positive and requests are actively decoding, each prefill pass is capped to work C * D (where C is the resolved chunked prefill size) and each admitted prefill of prefix depth L and compute rows q consumes q * max(D, L + q). Shallow prompts (L + q &lt;= D) keep the full chunk C; deep prefills shrink smoothly to bound decode ITL stalls. Ignored when no request is decoding so idle cold prefill runs at full chunk size. Pair with `--prefill-decode-interval` &gt; 0 or `--enable-mixed-chunk` so decode steps run between smaller chunks. Set to 0 to disable.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int (supports k/M/Ki/Mi)</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-max-requests`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The maximum number of requests in a prefill batch. If not specified, there is no limit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
