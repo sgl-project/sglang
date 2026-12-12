@@ -392,5 +392,102 @@ class TestFlashInferVerifyHostPlan(CustomTestCase):
                     )
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestFlashInferExtendHostPlan(CustomTestCase):
+    """A normal extend must plan from host indptrs, not wait on queued GPU work."""
+
+    def _updater(self, indices, heads, kv_heads, dim):
+        def pack_read_stream(plan, **kw):
+            kw["out"][: indices.numel()].copy_(indices)
+
+        updater = FlashInferIndicesUpdaterPrefill.__new__(
+            FlashInferIndicesUpdaterPrefill
+        )
+        updater.attn_backend = SimpleNamespace(
+            runner_ids=SimpleNamespace(
+                reads_are_translated=False, pack_read_stream=pack_read_stream
+            )
+        )
+        updater.kv_last_page_len = torch.ones(64, dtype=torch.int32, device="cuda")
+        updater.num_qo_heads, updater.num_kv_heads = heads, kv_heads
+        updater.head_dim = dim
+        updater.q_data_type = updater.data_type = torch.bfloat16
+        return updater
+
+    def _plan(self, updater, seq_lens, prefix_lens, use_ragged, host):
+        bs = len(seq_lens)
+        seq_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+        prefix_cpu = torch.tensor(prefix_lens, dtype=torch.int32)
+        paged_lens = prefix_cpu if use_ragged else seq_cpu
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        ragged = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD")
+        paged = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, "NHD")
+        args = (
+            ragged,
+            paged,
+            torch.arange(bs, dtype=torch.int32, device="cuda"),
+            paged_lens.cuda(),
+            int(paged_lens.sum()),
+            seq_cpu.cuda(),
+            prefix_cpu.cuda(),
+            None,
+            torch.zeros(bs + 1, dtype=torch.int32, device="cuda"),
+            torch.zeros(bs + 1, dtype=torch.int32, device="cuda"),
+            use_ragged,
+            None,
+        )
+        kwargs = dict(
+            seq_lens_cpu=seq_cpu,
+            extend_prefix_lens_cpu=prefix_lens if host else None,
+            plan=None,
+        )
+        if not host:
+            updater.call_begin_forward(*args, **kwargs)
+            return ragged, paged
+        # Keep the stream busy so that any blocking copy would have to wait.
+        busy = torch.randn(4096, 4096, device="cuda")
+        for _ in range(8):
+            busy = busy @ busy
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            updater.call_begin_forward(*args, **kwargs)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        return ragged, paged
+
+    def test_host_plan_matches_device_plan_without_sync(self):
+        torch.manual_seed(20261207)
+        heads, kv_heads, dim = 32, 8, 128
+        # Mixed-chunk batch: decode rows carry prefix = seq - 1.
+        seq_lens, prefix_lens = [129, 2049, 64, 513, 1], [128, 2048, 0, 256, 0]
+        for use_ragged in (True, False):
+            with self.subTest(use_ragged=use_ragged):
+                paged_lens = prefix_lens if use_ragged else seq_lens
+                capacity = sum(paged_lens) + 64
+                indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+                indices = indices[: sum(paged_lens)]
+                updater = self._updater(indices, heads, kv_heads, dim)
+                ref = self._plan(updater, seq_lens, prefix_lens, use_ragged, False)
+                out = self._plan(updater, seq_lens, prefix_lens, use_ragged, True)
+
+                self.assertEqual(ref[1]._plan_info, out[1]._plan_info)
+                num_q = sum(s - p for s, p in zip(seq_lens, prefix_lens))
+                q = torch.randn(num_q, heads, dim, device="cuda", dtype=torch.bfloat16)
+                kv = torch.randn(
+                    capacity, 2, 1, kv_heads, dim, device="cuda", dtype=torch.bfloat16
+                )
+                torch.testing.assert_close(
+                    ref[1].run(q, kv), out[1].run(q, kv), rtol=0, atol=0
+                )
+                if use_ragged:
+                    self.assertEqual(ref[0]._plan_info, out[0]._plan_info)
+                    k, v = torch.randn(
+                        2, num_q, kv_heads, dim, device="cuda", dtype=torch.bfloat16
+                    )
+                    torch.testing.assert_close(
+                        ref[0].run(q, k, v), out[0].run(q, k, v), rtol=0, atol=0
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

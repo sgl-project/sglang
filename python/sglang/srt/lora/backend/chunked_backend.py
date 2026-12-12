@@ -440,14 +440,17 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         pruned_total = sum(seg_lens_cpu)
         num_segments = len(seg_weight_indices_cpu)
 
+        # torch.tensor(list, device=cuda) blocks until the stream drains, which under
+        # overlap scheduling waits for the in-flight forward; copy from pinned memory.
         weight_indices = torch.tensor(
-            seg_weight_indices_cpu, dtype=torch.int32, device=self.device
-        )
-        seg_lens = torch.tensor(seg_lens_cpu, dtype=torch.int32, device=self.device)
+            seg_weight_indices_cpu, dtype=torch.int32, pin_memory=True
+        ).to(self.device, non_blocking=True)
+        seg_lens = torch.tensor(seg_lens_cpu, dtype=torch.int32)
         seg_indptr = torch.zeros(
-            (num_segments + 1,), dtype=torch.int32, device=self.device
+            (num_segments + 1,), dtype=torch.int32, pin_memory=True
         )
-        seg_indptr[1:] = torch.cumsum(seg_lens, dim=0)
+        torch.cumsum(seg_lens, dim=0, out=seg_indptr[1:])
+        seg_indptr = seg_indptr.to(self.device, non_blocking=True)
 
         # Identity permutation (lm_head tokens are in original order)
         permutation = torch.arange(pruned_total, dtype=torch.int32, device=self.device)
