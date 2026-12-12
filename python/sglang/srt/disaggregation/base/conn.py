@@ -128,6 +128,12 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    # Active DFLASH draft / corrector ring geometry for PD spec_ring_layout
+    # handshake; None on draftless PP stages (empty_*) or when the ring is off.
+    draft_kv_ring_rows_per_req: Optional[int] = None
+    draft_kv_ring_window_left: Optional[int] = None
+    corrector_ring_window: Optional[int] = None
+    spec_ring_draftless_pp_stage: bool = False
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.

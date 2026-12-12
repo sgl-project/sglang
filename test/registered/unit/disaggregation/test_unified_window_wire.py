@@ -6,7 +6,7 @@ import dataclasses
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -140,7 +140,7 @@ class _Request:
         return self._data
 
 
-def _register(server, *, pp_rank, pp_size, wire, tp_rank=0, tp_size=1):
+def _register(server, *, pp_rank, pp_size, wire, tp_rank=0, tp_size=1, **extra):
     return asyncio.run(
         server._handle_route_put(
             _Request(
@@ -160,6 +160,7 @@ def _register(server, *, pp_rank, pp_size, wire, tp_rank=0, tp_size=1):
                     "page_size": 4,
                     "kv_cache_dtype": "auto",
                     "state_wire": wire,
+                    **extra,
                 }
             )
         )
@@ -378,6 +379,48 @@ class TestStateEntryAgreement(CustomTestCase):
                     )
                 )
                 self.assertLessEqual(set(json.loads(response.text)), older)
+
+    def test_bootstrap_merges_spec_ring_layout_across_pp_stages(self):
+        ring_wire = [["draft_ring", None], ["request_row", None]]
+        active = {"draft_ring": {"paged": True, "rows_per_req": 2176}}
+        other = {"draft_ring": {"paged": True, "rows_per_req": 2240}}
+        with patch.object(CommonKVBootstrapServer, "run"):
+            for order in ((None, active), (active, None), (None, {})):
+                with self.subTest(order=order):
+                    server = CommonKVBootstrapServer("127.0.0.1", 0)
+                    for pp_rank, layout in enumerate(order):
+                        extra = (
+                            {"spec_ring_layout": layout} if layout is not None else {}
+                        )
+                        self.assertEqual(
+                            _register(
+                                server,
+                                pp_rank=pp_rank,
+                                pp_size=2,
+                                wire=ring_wire,
+                                **extra,
+                            ).status,
+                            200,
+                        )
+                    info = _served_info(server)
+                    expected = {} if order == (None, {}) else active
+                    self.assertEqual(info.spec_ring_layout, expected)
+                    self.assertEqual(info.state_wire, ring_wire)
+                    self.assertIsNone(info.state_wires)
+
+            server = CommonKVBootstrapServer("127.0.0.1", 0)
+            self.assertEqual(
+                _register(
+                    server, pp_rank=0, pp_size=2, wire=ring_wire, spec_ring_layout=active
+                ).status,
+                200,
+            )
+            conflict = _register(
+                server, pp_rank=1, pp_size=2, wire=ring_wire, spec_ring_layout=other
+            )
+            self.assertEqual(conflict.status, 400)
+            self.assertIn("Speculative ring layout differs", conflict.text)
+            self.assertFalse(server._is_ready())
 
 
 if __name__ == "__main__":
