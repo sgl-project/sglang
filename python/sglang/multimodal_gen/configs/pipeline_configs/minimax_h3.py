@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import argparse
+import json
 import os
 from dataclasses import dataclass, field
 
@@ -35,6 +37,8 @@ logger = init_logger(__name__)
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
+
+    light_decoder_arch: str | None = "taeh3"
 
     # Canonical H3 materials are prepared by the model-specific stages. The
     # generic TI2V image resize would both duplicate that work and overwrite
@@ -85,6 +89,33 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
 
     def supports_disaggregation(self) -> bool:
         return False
+
+    @staticmethod
+    def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
+        """Register the H3 request fields for ``sglang generate``.
+
+        They take the same values as the fields of the HTTP video request.
+        """
+        group = parser.add_argument_group("MiniMax H3 request")
+        group.add_argument(
+            "--task",
+            type=str,
+            default=None,
+            help="t2va, fl2va or ref2va.",
+        )
+        group.add_argument(
+            "--target",
+            type=json.loads,
+            default=None,
+            help='JSON object, for example \'{"short_edge": 768, '
+            '"aspect_ratio": "16:9", "duration_seconds": 5}\'.',
+        )
+        group.add_argument(
+            "--conditions",
+            type=json.loads,
+            default=None,
+            help="JSON list of image or audio conditions; empty for t2va.",
+        )
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(

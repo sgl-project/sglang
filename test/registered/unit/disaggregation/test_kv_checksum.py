@@ -16,6 +16,7 @@ from sglang.kernels.ops.memory.adler32 import (
     adler32_items_checksum,
     adler32_strided_checksum,
 )
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
@@ -24,6 +25,7 @@ from sglang.srt.disaggregation.checksum import (
     _state_indices,
     is_health_check_req,
     page_indices_for_request,
+    state_indices_for_request,
 )
 from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
@@ -37,11 +39,17 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.runtime_context import get_context
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.runtime_context import get_context, reset_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
+from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -353,9 +361,12 @@ class _Launched(Exception):
 
 def _fake_on(mode: FakeTensorMode, tensor: torch.Tensor, device: str) -> FakeTensor:
     """A fake of ``tensor``'s shape and type that reports ``device``, so device checks run on the CPU."""
-    return FakeTensor(
-        mode, torch.empty_like(tensor, device="meta"), torch.device(device)
-    )
+    # Making a fake on a CUDA device also touches that real device on some torch
+    # versions, and this host need not have it: the check reads only attributes.
+    with patch("torch._subclasses.fake_tensor.init_gpu_context"):
+        return FakeTensor(
+            mode, torch.empty_like(tensor, device="meta"), torch.device(device)
+        )
 
 
 class TestAdler32ItemsChecksumInputs(unittest.TestCase):
@@ -1234,6 +1245,87 @@ class TestKvChecksumMismatchHiSparse(unittest.TestCase):
         ):
             sched._handle_kv_checksum_mismatch(req, "KV checksum mismatch")
         self.assertEqual(calls, [("hisparse", req), ("kv", req)])
+
+
+class TestStaticWindowAndMambaChecksumUnits(CustomTestCase):
+    """BUG REGRESSION: on real static pools, a window pool beside a Mamba state
+    pool digests the Mamba entry at the request's slot, not at window pages."""
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def tearDown(self):
+        reset_context()
+
+    def test_each_registered_entry_is_digested_at_its_own_units(self):
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=256,
+            n_groups=1,
+            num_heads=2,
+            head_dim=16,
+            state_size=16,
+            conv_kernel=4,
+        )
+        table = HybridReqToTokenPool(
+            size=4,
+            mamba_size=16,
+            mamba_spec_state_size=4,
+            row_width=64,
+            device="cpu",
+            enable_memory_saver=False,
+            cache_params=Mamba2CacheParams(shape=shape, layers=[2]),
+            mamba_layer_ids=[2],
+            enable_mamba_extra_buffer=False,
+            speculative_num_draft_tokens=3,
+        )
+        pool = SWAKVPool(
+            size=64,
+            size_swa=64,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            device="cpu",
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=64,
+            size_swa=64,
+            page_size=1,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=pool,
+            need_sort=False,
+        )
+        allocator.state = table.state
+        storage = kv_storage_of(table, allocator)
+        storage.bind_window_retention(2, None)
+        tokens = allocator.alloc(4)
+        table.req_to_token[0, :4] = tokens
+        slot = allocator.state_slots.alloc(1)
+        table.req_index_to_mamba_index_mapping[0] = slot
+        sched = SimpleNamespace(
+            req_to_token_pool=table, token_to_kv_pool_allocator=allocator
+        )
+        self.assertEqual(
+            [entry.state_type for entry in storage.wire_entries()],
+            [StateType.SWA, StateType.MAMBA],
+        )
+
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+        rows = state_indices_for_request(sched, req, 4)
+
+        self.assertIsInstance(rows, list, "one window vector serves both entries")
+        window_space = allocator.id_spaces()[
+            pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW).name
+        ]
+        self.assertEqual(
+            [entry.tolist() for entry in rows],
+            [window_space.ids(tokens[-2:]).tolist(), slot.reshape(-1).tolist()],
+        )
+        self.assertNotEqual(rows[0].tolist(), rows[1].tolist())
 
 
 _SENTINEL = object()

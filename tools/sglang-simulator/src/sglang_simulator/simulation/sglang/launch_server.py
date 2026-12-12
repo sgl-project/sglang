@@ -9,8 +9,10 @@ from sglang_simulator.compat import (
     is_cpu_engine_enabled,
     validate_launch_runtime,
 )
+from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_hooks,
+    install_simulator_runtime_hooks,
     run_simulator_detokenizer_process,
     run_simulator_scheduler_process,
 )
@@ -62,17 +64,15 @@ def apply_simulator_defaults(raw_args: argparse.Namespace, argv: list[str]) -> N
         _has_cli_option(argv, "--cuda-graph-backend-decode")
         or _has_cli_option(argv, "--cuda-graph-backend-prefill")
     ):
-        raw_args.disable_cuda_graph = True
-
-    # CPU-only model validation may still query CUDA capability while
-    # constructing ServerArgs, before the simulator runner is spawned.
-    import torch
-
-    torch.cuda.get_device_capability = lambda *_args, **_kwargs: (10, 0)
+        raw_args.disable_prefill_cuda_graph = True
+        raw_args.disable_decode_cuda_graph = True
 
 
 if __name__ == "__main__":
+    install_simulator_runtime_hooks()
     validate_launch_runtime()
+
+    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.server_args import ServerArgs
@@ -87,10 +87,12 @@ if __name__ == "__main__":
     SimulationArgs.add_cli_args(g)
 
     argv = sys.argv[1:]
+    if "--config" in argv:
+        from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
+
+        argv = ConfigArgumentMerger(parser).merge_config_with_args(argv)
     raw_args = parser.parse_args(argv)
     apply_simulator_defaults(raw_args, argv)
-    apply_simulator_server_args(raw_args)
-    server_args = ServerArgs.from_cli_args(raw_args)
     simulation_args = SimulationArgs.from_cli_args(raw_args)
 
     config_path = os.getenv("SGLANG_SIMULATOR_CONFIG_PATH")
@@ -98,6 +100,10 @@ if __name__ == "__main__":
         logger.info(f"Using config from {config_path}")
     elif simulation_args.sim_config_path:
         os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = simulation_args.sim_config_path
+
+    ConfigManager.load_config()
+    apply_simulator_server_args(raw_args)
+    server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
 
     try:
         launch_server(

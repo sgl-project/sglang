@@ -269,6 +269,8 @@ SGLang's JIT-compiled ConvRot ops instead (built once per machine on first use).
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \
@@ -280,8 +282,11 @@ sglang generate \
   --save-output
 ```
 
-The same flags work on `sglang serve`. Drop `--quantization` for the BF16
-baseline; everything else stays identical. GPU peak stays about 18 GB
+`--task`, `--target` and `--conditions` take the same values as the fields of
+the [video request](#4-generate-video-and-audio); this target is the 1344×768,
+107-frame workload in the benchmarks. The other flags work on `sglang serve`,
+where each request carries its own task and target. Drop `--quantization` for
+the BF16 baseline; everything else stays identical. GPU peak stays about 18 GB
 either way because streaming offload is set by the offload buffers and VAE
 decode, not the weight dtype.
 
@@ -1582,6 +1587,8 @@ externally pre-quantized INT8 checkpoint here.
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \

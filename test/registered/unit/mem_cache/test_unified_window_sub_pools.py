@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLAGeometry,
     WindowLayers,
     kv_layer_decls,
+    target_lifetimes,
     window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -92,7 +93,6 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
         """A draft window equal to any target window shares that window's
         entries; one equal to none gets a band of its own, named by its length
         as a target window of that length would be."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
         from sglang.srt.mem_cache.layout.fused_draft import (
             DraftKVGeometry,
             DraftKVProfile,
@@ -123,10 +123,7 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(
-                        host_names=sub_pool_names(decls),
-                        target_windows=target_windows,
-                    ),
+                    ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
                     store_dtype=torch.bfloat16,
                 ).placement
                 self.assertEqual(placement.hosts(), (host,))

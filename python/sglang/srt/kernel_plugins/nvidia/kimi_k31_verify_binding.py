@@ -27,6 +27,23 @@ _EXPERT_SHARDS = {
 }
 
 
+# wk and weights_proj rows the plugin's query front reads (sgl_nvidia_mega kimi_k31 projection_storage.qf_columns).
+_INDEXER_ROWS = (128, 32)
+
+
+def check_mla_parts(parts):
+    if any(p.dtype != torch.bfloat16 or p.shape[1] != 7168 for p in parts):
+        raise ValueError(
+            "K31 verify packs BF16 [rows, 7168] MLA and indexer projections, got "
+            + ", ".join(f"{p.dtype} {tuple(p.shape)}" for p in parts)
+        )
+    rows = tuple(int(p.shape[0]) for p in parts[2:])
+    if rows != _INDEXER_ROWS:
+        raise ValueError(
+            f"K31 verify packs the indexer's wk and weights_proj as {_INDEXER_ROWS} rows, got {rows}"
+        )
+
+
 def covers_short_verify(forward_batch, query_width):
     # seq_lens_cpu already includes the verify block; adding another is conservative.
     lengths = forward_batch.seq_lens_cpu
@@ -103,7 +120,14 @@ class K31VerifyHostBinding:
                     raise ValueError(
                         "K31 verify requires NoPE index-K on every MLA layer"
                     )
-                parts = (m.fused_qkv_a_proj_with_mqa.weight, m.g_proj.weight)
+                # [q_a | kv_a | gate | wk | weights_proj]; the MLA kernels read the same gate columns.
+                parts = (
+                    m.fused_qkv_a_proj_with_mqa.weight,
+                    m.g_proj.weight,
+                    m.indexer.wk.weight,
+                    m.indexer.weights_proj.weight,
+                )
+                check_mla_parts(parts)
                 padding = 0
             else:
                 parts = (m.fused_qkvg_proj.weight, m.f_a_proj.weight, m.b_proj.weight)
@@ -121,6 +145,12 @@ class K31VerifyHostBinding:
                 param.data = packed[offset : offset + rows]
                 offset += rows
             m.__dict__["_k31_verify_projection_storage"] = packed
+            if is_mla and m.indexer._wk_gate_weight is not None:
+                # Repoint prepare_merged_k_gate's [wk | weights_proj] alias here, freeing its copy.
+                k0 = parts[0].shape[0] + parts[1].shape[0]
+                m.indexer._wk_gate_weight = packed[
+                    k0 : k0 + parts[2].shape[0] + parts[3].shape[0]
+                ]
             if is_mla:
                 full_ids.append(idx)
                 indexer = m.indexer
@@ -153,6 +183,8 @@ class K31VerifyHostBinding:
                     scalar(1.0 if qm.q_scale_float is None else qm.q_scale_float),
                     scalar(1.0 if qm.k_scale_float is None else qm.k_scale_float),
                     float(indexer.k_norm.variance_epsilon),
+                    # The plugin sizes its sparse selection by the indexer's top-k.
+                    float(indexer.index_topk),
                 )
             else:
                 linear_ids.append(idx)

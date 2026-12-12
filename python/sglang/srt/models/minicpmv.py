@@ -57,6 +57,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
@@ -68,7 +69,6 @@ from sglang.srt.models.minicpmv_vit import (
 from sglang.srt.models.qwen2 import Qwen2Config, Qwen2ForCausalLM
 from sglang.srt.models.qwen3 import Qwen3Config, Qwen3ForCausalLM
 from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.modality import MultimodalInputFormat
 from sglang.srt.utils import flatten_nested_list, get_device
 
@@ -520,8 +520,8 @@ class Resampler4_5(BaseResampler):
             pos_embed_2d, batch_first=True, padding_value=0.0
         ).permute(1, 0, 2)  # BLD => L * B * D
 
-        k = x
-        v = x + pos_embed_2d
+        k = x + pos_embed_2d
+        v = x
 
         if pos_embed_temporal:
             k += torch.stack(pos_embed_temporal, dim=0)
@@ -1461,12 +1461,20 @@ class MiniCPMV:
 
     minicpmv: nn.Module
 
+    # 4.6/4.7 nest a Qwen3.5 config (dense or MoE) under ``text_config``;
+    # older versions are dense, for which the Qwen3.5 hooks fuse nothing.
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        # 4.6/4.7 nest a Qwen3.5 config (dense or MoE) under ``text_config``;
-        # older versions are dense, for which the Qwen3.5 gate answers None.
         return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
             getattr(hf_config, "text_config", hf_config), quant_config
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen3_5ForCausalLM.num_fusable_shared_experts(
+            getattr(hf_config, "text_config", hf_config)
         )
 
     def __init__(

@@ -143,7 +143,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         by register_to_bootstrap, without going through CommonKVManager.__init__
         (which requires zmq, ServerArgs model resolution, etc.)."""
         from sglang.srt.disaggregation.common.conn import CommonKVManager
-        from sglang.srt.disaggregation.common.wire import LEGACY_VERSIONS
+        from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
 
         mgr = MagicMock(spec=CommonKVManager)
         # Bind the real method to the mock

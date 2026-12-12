@@ -7,6 +7,11 @@ import torch
 
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
 
+# A row alignment that lets a kernel reach every row of a state arena through one
+# pool view whose slot stride is this many bytes: int32 slot indices then cover
+# arenas up to 2**31 granules (8 TiB).
+ADDRESS_GRANULE_BYTES = 4096
+
 
 class TensorEntryLayout:
     def __init__(
@@ -14,7 +19,11 @@ class TensorEntryLayout:
         parts: Sequence[TensorPartDecl],
         *,
         row_alignments: Mapping[str, int] | None = None,
+        pitch_multiple: int = 1,
     ):
+        """``pitch_multiple`` rounds only the entry pitch, for consumers that
+        divide the pitch by a whole step; unlike a row alignment, it puts no
+        requirement on the backing's base address."""
         self.parts = tuple(parts)
         if not parts or len({p.name for p in parts}) != len(parts):
             raise ValueError("an entry requires distinct named parts")
@@ -23,6 +32,9 @@ class TensorEntryLayout:
             alignment <= 0 for alignment in row_alignments.values()
         ):
             raise ValueError("row alignments must be positive and name entry parts")
+        if pitch_multiple <= 0:
+            raise ValueError("the entry pitch multiple must be positive")
+        self.pitch_multiple = pitch_multiple
         self.offsets = {}
         self.layer_strides = {}
         self.alignment = math.lcm(
@@ -39,7 +51,8 @@ class TensorEntryLayout:
             offset += (
                 layer_stride * len(part.layer_ids) if part.layer_ids else row_bytes
             )
-        self.entry_bytes = -(-offset // self.alignment) * self.alignment
+        pitch = math.lcm(self.alignment, pitch_multiple)
+        self.entry_bytes = -(-offset // pitch) * pitch
 
     def views(
         self,
@@ -58,6 +71,8 @@ class TensorEntryLayout:
             or (raw.data_ptr() + offset_bytes) % self.alignment
         ):
             raise ValueError("entry stride or base violates its row alignment")
+        if stride_bytes % self.pitch_multiple:
+            raise ValueError("entry stride is not a multiple of its pitch")
         views = {}
         for part in self.parts:
             itemsize = part.dtype.itemsize
