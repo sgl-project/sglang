@@ -58,6 +58,7 @@ _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
+_is_sgl_kernel_supported = is_sgl_kernel_supported()
 _flashinfer_layernorm_available = False
 _flashinfer_rmsnorm_quant_available = False
 
@@ -102,7 +103,7 @@ if _is_cuda or _is_xpu or _is_musa:
         _flashinfer_layernorm_available = False
         _flashinfer_rmsnorm_quant_available = False
 
-    if is_sgl_kernel_supported():
+    if _is_sgl_kernel_supported:
         from sgl_kernel import (
             fused_add_rmsnorm,
             gemma_fused_add_rmsnorm,
@@ -547,6 +548,8 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if not _is_sgl_kernel_supported:
+            return self.forward_native(x, residual, post_residual_addition)
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -1360,6 +1363,8 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if not _is_sgl_kernel_supported:
+            return self.forward_native(x, residual, post_residual_addition)
         return self._forward_impl(x, residual, post_residual_addition)
 
     def forward_hip(
@@ -1590,6 +1595,8 @@ class Gemma3RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x, residual: Optional[torch.Tensor] = None):
+        if not _is_sgl_kernel_supported:
+            return self.forward_native(x, residual)
         if residual is not None:
             # The decoder residual is token-major and contiguous. The fused
             # kernel updates both tensors in place: x becomes the normalized

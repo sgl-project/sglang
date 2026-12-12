@@ -260,6 +260,26 @@ class TestSglKernelSupport(CustomTestCase):
             with self.subTest(platform=type(platform).__name__):
                 self.assertTrue(platform.capabilities.supports_sgl_kernel)
 
+    def test_generic_methods_route_to_native_without_sgl_kernel(self):
+        # A platform that does not declare sgl_kernel support skips the
+        # imports; its generic forward_cuda methods must fall back to
+        # forward_native instead of referencing the skipped symbols.
+        from sglang.srt.layers import activation, layernorm
+
+        x = torch.randn(2, 8)
+        cases = (
+            (layernorm, layernorm.GemmaRMSNorm(8)),
+            (layernorm, layernorm.Gemma3RMSNorm(8)),
+            (activation, activation.SiluAndMul()),
+            (activation, activation.GeluAndMul()),
+        )
+        for module, op in cases:
+            with (
+                self.subTest(op=type(op).__name__),
+                patch.object(module, "_is_sgl_kernel_supported", False),
+            ):
+                torch.testing.assert_close(op.forward_cuda(x), op.forward_native(x))
+
     def test_default_capability_is_conservative(self):
         self.assertFalse(PlatformCapabilities().supports_sgl_kernel)
         for platform in (CpuSRTPlatform(), NPUSRTPlatform(), MpsSRTPlatform()):
