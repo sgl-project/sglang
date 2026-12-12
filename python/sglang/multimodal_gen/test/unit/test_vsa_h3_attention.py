@@ -357,6 +357,54 @@ def _masked_dense_reference(meta, used, q, k, v, gate, sparsity):
     return out[:, meta.unpack_index.long()].permute(1, 0, 2)  # [used, H, D]
 
 
+@pytest.mark.parametrize("exempt", [True, False])
+def test_twin_vsa_preserves_dynamic_routes(exempt):
+    from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+        _twin_vsa_forward,
+        _Workspace,
+    )
+
+    meta = _build_metadata(0.5, torch.device("cpu"), exempt=exempt)
+    ws = _Workspace(meta, HEADS, HEAD_DIM, False, torch.bfloat16, torch.device("cpu"))
+    n = meta.num_tiles
+    prefix = meta.num_prefix_tiles
+    module = mock.Mock()
+    module.twin_vsa.return_value = ws.tiled[2]
+    scores = torch.arange(n, dtype=torch.float32).expand(HEADS, n, n)
+    with mock.patch.dict("sys.modules", {"mate.twin_vsa": module}):
+        for logits in (scores, -scores):
+            _twin_vsa_forward(ws, meta, logits, 0.5)
+            q, k, v, mask, sizes = module.twin_vsa.call_args.args
+            assert q.shape == k.shape == v.shape == (HEADS, n * 64, HEAD_DIM)
+            assert torch.equal(sizes, meta.variable_block_sizes)
+            assert mask[:, :prefix].all()
+            lists = _topk_tile_lists(logits, prefix, meta.num_video_tiles, 0.5, exempt)
+            assert torch.equal(mask[:, prefix:], _lists_to_mask(lists, n))
+        _twin_vsa_forward(ws, meta, None, 0.0)
+        assert module.twin_vsa.call_args.args[3].all()
+    assert module.twin_vsa.call_count == 3
+
+
+@pytest.mark.skipif(
+    not hasattr(torch, "musa")
+    or not torch.musa.is_available()
+    or torch.musa.get_device_capability() != (3, 1),
+    reason="requires an MTT S5000",
+)
+def test_twin_vsa_gated_matches_reference():
+    pytest.importorskip("mate.twin_vsa")
+    device = torch.device("musa")
+    meta = _build_metadata(0.5, device)
+    used, total, (q, k, v) = _packed_qkv(device)
+    gate = torch.randn_like(q) * 0.1
+    impl = _impl()
+    for key in (k, -k):
+        out = _run(impl, meta, used, total, q, key, v, gate=gate)
+        expected = _masked_dense_reference(meta, used, q, key, v, gate, 0.5)
+        torch.testing.assert_close(out[:used].float(), expected, atol=0.02, rtol=0.02)
+        assert torch.all(out[used:] == 0)
+
+
 @requires_cuda
 def test_sparse_gated_matches_masked_dense_reference() -> None:
     device = torch.device("cuda")

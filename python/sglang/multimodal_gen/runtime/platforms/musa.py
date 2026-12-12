@@ -136,6 +136,19 @@ class MusaPlatformBase(Platform):
     ) -> str:
         target_backend: AttentionBackendEnum | None = None
 
+        if selected_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
+            if head_size != 128 or dtype != torch.bfloat16:
+                raise ValueError("MUSA VSA-H3 requires BF16 and head dimension 128")
+            if torch.musa.get_device_capability() != (3, 1):
+                raise ValueError("MUSA VSA-H3 requires an MP31 device")
+            try:
+                from mate.twin_vsa import twin_vsa  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    "MUSA VSA-H3 requires a MATE build with TwinVSA"
+                ) from exc
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3.VideoSparseAttentionH3Backend"
+
         if selected_backend == AttentionBackendEnum.TORCH_SDPA:
             logger.info("Using Torch SDPA backend")
             return "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"

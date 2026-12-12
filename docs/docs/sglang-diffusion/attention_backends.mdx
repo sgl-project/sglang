@@ -395,6 +395,14 @@ end-to-end latency on the target model and resolution before deployment.
   </tbody>
 </table>
 
+On Linux with a Moore Threads MTT S5000, select
+`--component-attention-backends transformer=video_sparse_attn_h3` for
+a 64-token FastH3 checkpoint. This experimental path requires BF16, head
+dimension 128, Triton for MUSA and a MATE build exposing
+`mate.twin_vsa.twin_vsa`. It supports a single video region. The model
+chooses the KV tiles and MATE rebuilds the pairing on each forward.
+The default MUSA backend is unchanged.
+
 VSA-H3 constraints:
 
 - Only the DiT runs sparse; the token refiner, text encoder, and VAEs keep
@@ -943,7 +951,7 @@ AITER quant constraints:
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only (SM80 / SM90 / SM100 / SM103). In-tree kernels (native tcgen05 forward on Blackwell, Triton on Ampere and Hopper), no external dependency. Configure via <code>--attention-backend-config</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA (SM80 / SM90 / SM100 / SM103) uses in-tree kernels. MUSA MP31 requires MATE TwinVSA for BF16 tile64. Configure via <code>--attention-backend-config</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>sla_attn</code></td>
