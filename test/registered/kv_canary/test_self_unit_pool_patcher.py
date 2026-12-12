@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import torch
 
@@ -15,6 +16,7 @@ from sglang.kernels.ops.kv_canary.verify import (
 )
 from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -288,6 +290,69 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         kept = torch.tensor([9, 10], device=self.device)
         for buffer, expected in zip(_label_buffers(swa_group), swa_labels):
             self.assertTrue(torch.equal(buffer[kept], expected[1:]))
+
+    def test_restore_lands_each_chunk_in_its_slots_one_chunk_at_a_time(self):
+        """A backup of several chunks restores each chunk's labels into its own
+        new slots, and holds at most one chunk of them on the device at a time:
+        the restore runs while the pool is short of memory."""
+        pool = self._mha_pool()
+        pool.cpu_offloading_chunk_size = 2
+        (group,) = attach_canary_buffers(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        old = torch.tensor([3, 9, 4, 12, 5], device=self.device)
+        new = torch.tensor([20, 7, 21, 30, 22], device=self.device)
+        labels = _fill_labels(group, old, seed=4)
+
+        backup = pool.get_cpu_copy(old)
+        for buffer in _label_buffers(group):
+            buffer.zero_()
+        moved_rows = []
+        to = torch.Tensor.to
+
+        def recording_to(tensor, *args, **kwargs):
+            if tensor.dtype == torch.uint8:
+                moved_rows.append(tensor.shape[0])
+            return to(tensor, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "to", recording_to):
+            pool.load_cpu_copy(backup, new)
+
+        for buffer, expected in zip(_label_buffers(group), labels, strict=True):
+            self.assertTrue(torch.equal(buffer[new], expected))
+        self.assertLessEqual(max(moved_rows, default=0), 2)
+
+    def test_a_copy_that_is_not_a_layer_list_is_refused(self):
+        """A pool whose CPU copy is not a list of per-layer entries (DSA's is a
+        dict) has no place for the labels: unpacking it would keep its keys."""
+        (group,) = attach_canary_buffers(
+            pool=self._mha_pool(),
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+
+        class DictCopyPool:
+            cpu_offloading_chunk_size = 8192
+
+            def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+                return {"kv": [], "index_k": []}
+
+            def load_cpu_copy(
+                self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+            ):
+                pass
+
+        pool = DictCopyPool()
+        patch_cpu_copy_methods(pool, group=group)
+        slots = torch.tensor([1, 2], device=self.device)
+        with self.assertRaisesRegex(NotImplementedError, "not a list of per-layer"):
+            pool.get_cpu_copy(slots)
+        with self.assertRaisesRegex(NotImplementedError, "not a list of per-layer"):
+            pool.load_cpu_copy({"kv": [], "index_k": []}, slots)
 
 
 class TestCanaryBufferBudget(PoolPatcherHelper, CustomTestCase):

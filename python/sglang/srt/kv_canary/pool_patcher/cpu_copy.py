@@ -14,6 +14,8 @@ def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> Non
 
     The labels ride as one more entry after the per-layer ones, chunked as those
     are: a window pool's restore filters every entry's rows with the same mask.
+    A copy that is not a list of per-layer entries has no place for them, and
+    is refused.
     """
     label_buffers = _label_buffers(group)
     chunk_size = sub_pool.cpu_offloading_chunk_size
@@ -21,7 +23,7 @@ def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> Non
     def _get_cpu_copy(
         original: Callable, indices: torch.Tensor, *args: Any, **kwargs: Any
     ) -> list:
-        kv_cache_cpu = original(indices, *args, **kwargs)
+        kv_cache_cpu = _layer_entries(original(indices, *args, **kwargs), sub_pool)
         label_rows = _copy_rows(label_buffers, indices=indices, chunk_size=chunk_size)
         return [*kv_cache_cpu, label_rows]
 
@@ -32,13 +34,24 @@ def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> Non
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        *layer_rows, label_rows = kv_cache_cpu
+        *layer_rows, label_rows = _layer_entries(kv_cache_cpu, sub_pool)
         # Before the original: it synchronizes the device when it ends.
         _restore_rows(label_buffers, chunks=label_rows, indices=indices)
         original(layer_rows, indices, *args, **kwargs)
 
     wrap_method(sub_pool, "get_cpu_copy", wrapper=_get_cpu_copy)
     wrap_method(sub_pool, "load_cpu_copy", wrapper=_load_cpu_copy)
+
+
+def _layer_entries(kv_cache_cpu: Any, sub_pool: object) -> list:
+    # Unpacking any other copy (a DSA pool's dict) would take its keys for entries.
+    if not isinstance(kv_cache_cpu, list):
+        raise NotImplementedError(
+            f"kv-canary: the CPU copy of a {type(sub_pool).__name__} is a "
+            f"{type(kv_cache_cpu).__name__}, not a list of per-layer entries, so "
+            "the retraction backup cannot carry its labels"
+        )
+    return kv_cache_cpu
 
 
 def _label_buffers(group: CanaryBufferGroup) -> tuple[torch.Tensor, ...]:
@@ -61,14 +74,15 @@ def _restore_rows(
     chunks: list[list[torch.Tensor]],
     indices: torch.Tensor,
 ) -> None:
-    if not chunks:
-        assert len(indices) == 0, (
-            f"kv-canary: no label rows to restore into {len(indices)} slots"
-        )
-        return
-    for position, buffer in enumerate(label_buffers):
-        rows = torch.cat([chunk[position] for chunk in chunks], dim=0)
-        assert rows.shape[0] == len(indices), (
-            f"kv-canary: {rows.shape[0]} label rows for {len(indices)} slots"
-        )
-        buffer[indices] = rows.to(buffer.device)
+    """Each chunk's rows into its own slice of ``indices``, one chunk on the
+    device at a time: a restore runs under memory pressure."""
+    num_rows = sum(int(chunk[0].shape[0]) for chunk in chunks)
+    assert num_rows == len(indices), (
+        f"kv-canary: {num_rows} label rows for {len(indices)} slots"
+    )
+    start = 0
+    for chunk in chunks:
+        end = start + int(chunk[0].shape[0])
+        for buffer, rows in zip(label_buffers, chunk, strict=True):
+            buffer[indices[start:end]] = rows.to(buffer.device)
+        start = end
