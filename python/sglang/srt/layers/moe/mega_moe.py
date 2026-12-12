@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import torch
 
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
+from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -36,6 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -60,6 +62,58 @@ def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
 @functools.cache
 def mega_moe_uses_fp8_combine() -> bool:
     return int(os.environ.get("DG_USE_FP8_COMBINE", "0") or 0) != 0
+
+
+_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE = (
+    "Online weight updates are not supported with --moe-a2a-backend megamoe: "
+    "DeepGEMM MegaMoE transforms expert weights and scales in place and "
+    "captured CUDA graphs retain those buffers."
+)
+MEGA_MOE_ONLINE_UPDATE_ERROR = (
+    f"{_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE} "
+    "Restart with a non-MegaMoE --moe-a2a-backend for online weight updates."
+)
+MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2 = (
+    f"{_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE} "
+    "Restart with --moe-a2a-backend deepep_v2 for online weight updates."
+)
+
+
+def mega_moe_online_update_error(hf_config=None) -> str:
+    if hf_config is not None and model_supports_deepep_v2(hf_config):
+        return MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+    return MEGA_MOE_ONLINE_UPDATE_ERROR
+
+
+def _config_has_routed_experts(hf_config) -> bool:
+    if hf_config is None:
+        return False
+    for cfg in (hf_config, getattr(hf_config, "text_config", None)):
+        if cfg is None:
+            continue
+        for attr in ("n_routed_experts", "num_experts", "num_local_experts"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return True
+    return False
+
+
+def is_mega_moe_relu2(experts_or_config) -> bool:
+    config = getattr(experts_or_config, "moe_runner_config", experts_or_config)
+    return (
+        config is not None
+        and not getattr(config, "is_gated", True)
+        and getattr(config, "activation", None) == "relu2"
+    )
+
+
+def _mega_moe_ep_rank(layer=None) -> Optional[int]:
+    if layer is not None and (rank := getattr(layer, "moe_ep_rank", None)) is not None:
+        return rank
+    try:
+        return get_parallel().moe_ep_rank
+    except RuntimeError:
+        return None
 
 
 def _mega_moe_mma_type(experts) -> str:
@@ -89,18 +143,26 @@ def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     return max(2, num_sms - reserved_num_sms)
 
 
-@contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
+def _mega_moe_target_num_sms(
+    current_num_sms: int, min_reserved_num_sms: int = 0
+) -> int:
     max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
     if max_num_sms is None:
+        return current_num_sms
+    # Stay under an outer context's budget instead of claiming SMs back from it.
+    target_num_sms = min(max_num_sms, current_num_sms)
+    # Round down: the clustered launch needs an even CTA count.
+    return target_num_sms - (target_num_sms % 2)
+
+
+@contextmanager
+def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
+    if _mega_moe_max_num_sms(min_reserved_num_sms) is None:
         yield
         return
 
     current_num_sms = deep_gemm.get_num_sms()
-    # Stay under an outer context's budget instead of claiming SMs back from it.
-    target_num_sms = min(max_num_sms, current_num_sms)
-    # Round down: the clustered launch needs an even CTA count.
-    target_num_sms -= target_num_sms % 2
+    target_num_sms = _mega_moe_target_num_sms(current_num_sms, min_reserved_num_sms)
     if target_num_sms == current_num_sms:
         yield
         return
@@ -112,16 +174,23 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int =
         deep_gemm.set_num_sms(current_num_sms)
 
 
-def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
+def check_mega_moe_shapes(
+    hidden: int, intermediate: int, mma_type: str, *, relu2: bool = False
+) -> None:
     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
     # from token TMA loads, so intermediate % 128 suffices, including V4.1
     # Flash's 2304-wide intermediate dimension. The MXFP4 path writes and loads
     # the intermediate SFs MN-major (token-contiguous) as well, so it needs the
-    # same 128 only.
+    # same 128 only. Non-gated ReLU2 requires intermediate % 256.
     # Keep the existing restrictions on the other MMA paths.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
-    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
+    if relu2:
+        align = 256
+    else:
+        align = (
+            128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
+        )
     hidden_align = 16 * scale_group
     if hidden % hidden_align != 0 or intermediate % align != 0:
         raise ValueError(
@@ -380,12 +449,21 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
         ):
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
+        elif callable(getattr(module, "allocate_mega_moe_buffer", None)):
+            buf = module.allocate_mega_moe_buffer()
+            if buf is not None:
+                buffers[id(buf)] = buf
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
             f"{len(buffers)}, "
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
         )
+    hf_config = getattr(model, "config", None)
+    if getattr(model, "_derived_weight_cache_error", None) is None and (
+        buffers or _config_has_routed_experts(hf_config)
+    ):
+        model._derived_weight_cache_error = mega_moe_online_update_error(hf_config)
     if _is_mega_moe_localization_enabled():
         # Localization (re)started the MLOPart helper. The stop on buffer creation
         # misses a reused buffer (MTP draft) and one created at the first forward.
@@ -832,7 +910,19 @@ def build_mega_moe_experts_weights(experts) -> None:
     num_groups, n1, packed_k1 = w13.shape
     # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
     k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
-    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
+    is_gated = getattr(experts.moe_runner_config, "is_gated", True)
+    relu2 = is_mega_moe_relu2(experts)
+    if relu2 and mma_type not in ("fp8xfp8", "fp8xfp4"):
+        raise ValueError(
+            f"DeepGEMM MegaMoE has no ReLU2 path for {mma_type!r} "
+            f"(ep_rank={_mega_moe_ep_rank(experts)})."
+        )
+    check_mega_moe_shapes(
+        hidden=k1,
+        intermediate=n1 if not is_gated else n1 // 2,
+        mma_type=mma_type,
+        relu2=relu2,
+    )
     _, n2, packed_k2 = w2.shape
     k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
 
@@ -859,11 +949,14 @@ def build_mega_moe_experts_weights(experts) -> None:
     # the deep-ep path consumes the non-transposed interleaved scale and a
     # swizzle-aware activation kernel. L2 weight is untouched by the mega
     # transform, so the existing `w2_weight.data` is shared directly.
-    gran = 16 if mma_type == "mxf4xmxf4" else 8
-    w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+    if not is_gated:
+        w13_sf_interleaved, w13_interleaved = w13_sf, w13
+    else:
+        gran = 16 if mma_type == "mxf4xmxf4" else 8
+        w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
     w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
-    w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
 
     localize = _is_mega_moe_localization_enabled()
     mega_l1, mega_l2 = w13_interleaved, w2
@@ -876,6 +969,10 @@ def build_mega_moe_experts_weights(experts) -> None:
         w13_interleaved, w2 = mega_l1.transpose(0, 1), mega_l2.transpose(0, 1)
         experts._mega_moe_weights_localized = True
 
+    if relu2:
+        # DeepGEMM ReLU2 MegaMoE has no non-mega fallback; drop plain scales.
+        w13_sf_interleaved, w2_sf = w13_sf_utccp, w2_sf_utccp
+    experts._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
     experts.w13_weight.data = w13_interleaved
     experts.w2_weight.data = w2
     experts.w13_weight_scale_inv.data = w13_sf_interleaved

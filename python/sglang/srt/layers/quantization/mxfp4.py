@@ -747,6 +747,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
+        if self.use_mega_moe:
+            # lazy: mega_moe imports dsv4 JIT ops and breaks quantization -> moe import order
+            from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR
+
+            layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
+
     def _stages_deepgemm_scales(self) -> bool:
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
 
@@ -867,34 +873,60 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 repack_deepgemm_ue8m0_scale(layer, scale_name, _transform)
             if self.use_mega_moe:
                 # MegaMoE consumes the same transformed sf, plus its own
-                # interleaved/UTCCP weight layout. K3 routes EVERY batch
+                # interleaved/UTCCP weight layout. K3 and Ergo route EVERY batch
                 # through mega (the megamoe backend has no a2a fallback), so
                 # the contig-layout originals are dead weight — repoint the
                 # params at the mega tensors to reclaim ~1.9GB/layer/rank
                 # (keeping both layouts OOMs: 92 layers double the experts).
+                # lazy: deep_gemm is an optional CUDA extension
                 from deep_gemm import transform_weights_for_mega_moe
 
                 from sglang.srt.layers.moe.mega_moe import (
+                    MEGA_MOE_ONLINE_UPDATE_ERROR,
+                    _is_mega_moe_localization_enabled,
+                    _mega_moe_ep_rank,
                     _mega_moe_mma_type,
                     check_mega_moe_shapes,
+                    is_mega_moe_relu2,
                 )
 
                 mma_type = _mega_moe_mma_type(layer)
+                relu2 = is_mega_moe_relu2(_moe_runner_config(layer, self))
+                if relu2 and mma_type != "fp8xfp4":
+                    raise ValueError(
+                        "DeepGEMM ReLU2 MegaMoE requires mma_type='fp8xfp4'; "
+                        f"got {mma_type!r} (disable --enable-w4a4-mxfp4-megamoe, "
+                        f"ep_rank={_mega_moe_ep_rank(layer)})."
+                    )
                 check_mega_moe_shapes(
                     hidden=layer.w13_weight.shape[2] * 2,
-                    intermediate=layer.w13_weight.shape[1] // 2,
+                    intermediate=layer.w13_weight.shape[1] // (1 if relu2 else 2),
                     mma_type=mma_type,
+                    relu2=relu2,
                 )
+                transform_kwargs = {"mma_type": mma_type}
+                if relu2:
+                    transform_kwargs["activation"] = "relu2"
                 l1_pair, l2_pair = transform_weights_for_mega_moe(
                     (layer.w13_weight.data, layer.w13_weight_scale.data),
                     (layer.w2_weight.data, layer.w2_weight_scale.data),
-                    mma_type=mma_type,
+                    **transform_kwargs,
                 )
+                w13, w2 = l1_pair[0], l2_pair[0]
+                if relu2 and _is_mega_moe_localization_enabled():
+                    # lazy: deep_gemm is an optional CUDA extension
+                    import deep_gemm
+
+                    l1_pair = (deep_gemm.localize(w13), l1_pair[1])
+                    l2_pair = (deep_gemm.localize(w2), l2_pair[1])
+                    w13, w2 = l1_pair[0].transpose(0, 1), l2_pair[0].transpose(0, 1)
+                    layer._mega_moe_weights_localized = True
+                layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
                 layer.mega_l1_weights = l1_pair
                 layer.mega_l2_weights = l2_pair
-                layer.w13_weight.data = l1_pair[0]
+                layer.w13_weight.data = w13
                 layer.w13_weight_scale.data = l1_pair[1]
-                layer.w2_weight.data = l2_pair[0]
+                layer.w2_weight.data = w2
                 layer.w2_weight_scale.data = l2_pair[1]
                 layer._mega_moe_weights_built = True
             layer._mxfp4_backend = "deep_gemm"
