@@ -38,6 +38,11 @@ from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
+from sglang.srt.layers.cp.async_projection import (
+    kda_cp_async_tp_enabled,
+    prepare_kda_cp_async_graph,
+    try_kda_cp_async_projection,
+)
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     PLAIN_RESIDUAL_OPS,
@@ -638,6 +643,8 @@ class Glm5NextLinearAttention(nn.Module):
         head_parallel_group = linear_attn_parallel_group()
 
         self.hidden_size = hidden_size
+        # Bound from the attention stage declaration after boundary planning.
+        self.kda_cp_async_input_gather = False
         self.config = config
         self.head_dim = config.linear_attn_config["head_dim"]
         self.num_heads = config.linear_attn_config["num_heads"]
@@ -856,6 +863,22 @@ class Glm5NextLinearAttention(nn.Module):
         self._kda_fused_decode_max_tokens = 0
         self._direct_weight_update_error = None
 
+    def kda_cp_async_projection_weight(self):
+        if not self.do_fuse_qkvbfg:
+            return None
+        projection = self.fused_qkvbfg_a_proj
+        weight = projection.weight
+        if (
+            getattr(projection, "bias", None) is not None
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.ndim != 2
+            or weight.shape[1] != self.hidden_size
+            or not weight.is_contiguous()
+        ):
+            return None
+        return weight
+
     def _prepare_fused_decode(self) -> None:
         """Static inputs of the fused KDA decode kernel, stashed on the attention
         layer for the KDA backend: per-segment transposed fp32 conv weights, dense
@@ -929,9 +952,16 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        projected_states: Optional[torch.Tensor] = None,
     ):
-        fused_states = self.fused_qkvbfg_a_proj(hidden_states)
+        fused_states = (
+            self.fused_qkvbfg_a_proj(hidden_states)
+            if projected_states is None
+            else projected_states
+        )
 
         qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
 
@@ -956,16 +986,34 @@ class Glm5NextLinearAttention(nn.Module):
             return hidden_states
 
         from sglang.srt.layers.cp.interleave import (
+            attn_cp_interleave_gather,
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
+            is_interleave_extend,
         )
 
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        projected_states = None
+        if self.kda_cp_async_input_gather and is_interleave_extend(forward_batch):
+            gathered_rows *= get_parallel().attn_cp_size
+            weight = self.kda_cp_async_projection_weight()
+            if weight is not None:
+                projected_states = try_kda_cp_async_projection(hidden_states, weight)
+            if projected_states is None:
+                hidden_states = attn_cp_interleave_gather(hidden_states)
+        if projected_states is None:
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
+        else:
+            # A bias-free row-wise projection commutes with the CP token reorder.
+            projected_states = cp_interleave_to_sequence_order(
+                projected_states, forward_batch
+            )
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, forward_batch
+                hidden_states, forward_batch, projected_states=projected_states
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -1144,6 +1192,10 @@ class Glm5NextDecoderLayer(nn.Module):
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
         )
+        if self.is_linear_attn:
+            # Reuse the boundary's ownership decision; decode must not query
+            # the CP topology in each KDA layer on every token.
+            self.self_attn.kda_cp_async_input_gather = attn.gathers_attn_cp_input
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 attn,
@@ -1189,6 +1241,9 @@ class Glm5NextDecoderLayer(nn.Module):
             declare_attn(
                 read=residual.attn_readout,
                 update=residual.attn_update,
+                gathers_attn_cp_input=(
+                    config.is_kda_layer(layer_id) and kda_cp_async_tp_enabled()
+                ),
                 tp_group=SumGroup.TP
                 if config.is_kda_layer(layer_id)
                 and linear_attn_parallel_group() == "tp"
@@ -1792,6 +1847,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
         self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
             self.config.rope_scaling or {}
+        )
+
+    def prepare_kda_cp_async_graph(self, max_local_tokens, device):
+        # Only this model consumes the workspace. Shared CP BCG initialization
+        # must not reserve symmetric memory for Kimi or other architectures.
+        eligible = self.model is not None and any(
+            isinstance(module, Glm5NextLinearAttention)
+            and module.kda_cp_async_projection_weight() is not None
+            for module in self.model.modules()
+        )
+        prepare_kda_cp_async_graph(
+            max_local_tokens,
+            self.config.hidden_size,
+            device,
+            projection_eligible=eligible,
         )
 
     def get_input_embeddings(self) -> nn.Embedding:
