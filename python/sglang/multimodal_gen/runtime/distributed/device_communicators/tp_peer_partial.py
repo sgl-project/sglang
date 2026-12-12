@@ -208,6 +208,8 @@ class TpPeerPartials:
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
         self.cpu_group = tp_group.cpu_group
+        # Pull mode is already verified above; keep it if NVML is absent
+        # (NonNvmlCudaPlatform.is_full_nvlink returns False) or topology lookup fails.
         if not isinstance(current_platform, NonNvmlCudaPlatform):
             try:
                 physical_devices = sorted(
@@ -270,12 +272,15 @@ class TpPeerPartials:
             shared = ipc_shareable_zeros(2, numel, dtype=dtype)
             peer = _open_peer(shared, self.group, self.rank)
             self.buffers[dtype] = (shared, peer, None)
+        # Push needs a local staging buffer beyond the shared pull buffers; on
+        # OOM, cap push_oom_bytes so only >= push_bytes falls back to pull.
         if (
             self.copy_stream is not None
             and (mine is None or mine.shape[1] < numel)
             and (push_bytes := 2 * numel * shared.element_size()) < self.push_oom_bytes
         ):
             if mine is not None:
+                # Drain prior copy-engine reads and free old mine before regrowing.
                 torch.cuda.synchronize()
                 self.buffers[dtype] = (shared, peer, None)
                 mine = None
@@ -290,7 +295,8 @@ class TpPeerPartials:
                     e,
                     push_bytes,
                 )
-            # CPU group avoids a second CUDA allocation when agreeing after OOM.
+            # Agree over the CPU group to avoid a CUDA alloc right after OOM so
+            # both ranks choose push or pull identically on every call.
             agreed = torch.tensor([int(mine is not None)], dtype=torch.int32)
             dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
             if not agreed.item():
