@@ -79,6 +79,7 @@ def _make_cache_with_pools(page_size=1):
 
     mock_pool = MagicMock()
     mock_pool.req_to_token = req_to_token
+    mock_pool.bookkeeping_req_to_token = req_to_token
     mock_pool.write = lambda idx_tuple, values: req_to_token.__setitem__(
         idx_tuple, values
     )

@@ -44,7 +44,9 @@ def retire(
         window_sub_pool="swa",
         sliding_window_size=window,
         page_size=page,
-        req_to_token_pool=SimpleNamespace(req_to_token=table),
+        req_to_token_pool=SimpleNamespace(
+            req_to_token=table, bookkeeping_req_to_token=table
+        ),
         token_to_kv_pool_allocator=SimpleNamespace(),
         supports_prefix_sharing=sharing,
         retain_floor=retain_floor,

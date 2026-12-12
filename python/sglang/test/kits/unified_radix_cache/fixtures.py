@@ -122,8 +122,12 @@ def build_fixture(
     tree_core_backend: Optional[str] = None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     enable_media_prefix: bool = False,
+    host_indices: bool = False,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
+
+    ``host_indices`` turns on the allocator's and the request table's
+    ``use_host_indices`` before the tree is built.
 
     ``tree_page_size`` stands in for DCP but only reaches values derived from the
     tree page; the allocator keeps ``cfg.page_size``, so do not read insert or
@@ -247,6 +251,11 @@ def build_fixture(
     if cfg.has_mamba:
         # As the KV cache configurator does: the allocator carries the state.
         allocator.state = req_to_token_pool.state
+
+    if host_indices:
+        from sglang.srt.mem_cache.host_indices import use_host_indices
+
+        use_host_indices(allocator, req_to_token_pool)
 
     # As the cache builder does: the storage owns each window's kept tail.
     from sglang.srt.mem_cache.static_kv_storage import kv_storage_of

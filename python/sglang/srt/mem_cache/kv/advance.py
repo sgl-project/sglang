@@ -160,7 +160,7 @@ def retire_window_rows(
         new_evicted_seqlen = (new_evicted_seqlen // group_size) * group_size
 
     if new_evicted_seqlen > evicted_seqlen:
-        free_slots = req_to_token_pool.req_to_token[
+        free_slots = req_to_token_pool.bookkeeping_req_to_token[
             req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
         ]
         if free_segment is None:

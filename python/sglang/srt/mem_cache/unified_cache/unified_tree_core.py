@@ -518,7 +518,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # ``device`` is derived from the construction-time allocator; the
         # allocator/pool themselves are owned by the cache, not the tree.
         if params.token_to_kv_pool_allocator:
-            self.device = params.token_to_kv_pool_allocator.device
+            self.device = params.token_to_kv_pool_allocator.index_device
         else:
             self.device = torch.device("cpu")
 
