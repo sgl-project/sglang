@@ -215,6 +215,7 @@ class KVScaleBuffers(msgspec.Struct, frozen=True, kw_only=True):
     k: tuple[torch.Tensor, ...] | torch.Tensor
     v: tuple[torch.Tensor, ...]
     layout: KVScaleLayout
+    recipe: str | None = None
 
 
 class PageEnvelopeBufferInfo(msgspec.Struct, frozen=True, kw_only=True):

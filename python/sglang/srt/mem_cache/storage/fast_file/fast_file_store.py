@@ -141,6 +141,8 @@ class HiCacheFastFile(HiCacheFile):
             threading.Lock() for _ in range(self._WRITE_LOCK_STRIPES)
         )
         self._pool_direct_io: dict[str, bool] = {}
+        # FP4 sidecar pool -> storage_format_tag, so recipes never share a file.
+        self._sidecar_key_tags: dict[str, str] = {}
         self._warned_partial_eviction = False
         self._metrics_lock = threading.Lock()
         self._prefetch_pgs: list[int] = []
@@ -236,12 +238,32 @@ class HiCacheFastFile(HiCacheFile):
         self._pool_direct_io[host_pool_name] = self._supports_direct_io(host_pool)
         if host_pool_name == PoolName.KV:
             self.mem_pool_host = host_pool
+        else:
+            from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+            tag = (
+                host_pool.storage_format_tag
+                if isinstance(host_pool, MHATokenToKVPoolFP4Host)
+                else None
+            )
+            if tag:
+                self._sidecar_key_tags[host_pool_name] = tag
+            else:
+                self._sidecar_key_tags.pop(host_pool_name, None)
         logger.info(
             "HiCacheFastFile registered host pool=%s layout=%s direct_io=%s",
             host_pool_name,
             host_pool.layout,
             self._pool_direct_io[host_pool_name],
         )
+
+    def _log_key(self, pool_name: str, key: str) -> str:
+        if pool_name == PoolName.KV:
+            return key
+        # Must match HiCacheFile._log_key's sidecar key form.
+        storage_key = f"{key}.{pool_name}"
+        tag = self._sidecar_key_tags.get(pool_name)
+        return f"{storage_key}.{tag}" if tag else storage_key
 
     def _check_side_pool(self, host_pool: HostKVCache, host_pool_name) -> None:
         if host_pool_name == PoolName.KV:
@@ -266,6 +288,9 @@ class HiCacheFastFile(HiCacheFile):
                 "pools with a rank-replicated KV namespace at TP > 1; use a backend "
                 "with rank-aware side-pool keys such as mooncake."
             )
+
+    def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
+        return self._supports_direct_io(host_pool)
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
         if (
@@ -308,13 +333,18 @@ class HiCacheFastFile(HiCacheFile):
             )
             return None
         per_page = len(ptrs) // page_count
-        return [
-            [
-                self._address_buffer(int(ptrs[i + j]), int(sizes[i + j]))
-                for j in range(per_page)
-            ]
-            for i in range(0, len(ptrs), per_page)
-        ]
+        pages: list[list[memoryview]] = []
+        for i in range(0, len(ptrs), per_page):
+            segments: list[memoryview] = []
+            for j in range(per_page):
+                p, s = ptrs[i + j], sizes[i + j]
+                if isinstance(p, (list, tuple)):
+                    for seg_p, seg_s in zip(p, s, strict=True):
+                        segments.append(self._address_buffer(int(seg_p), int(seg_s)))
+                else:
+                    segments.append(self._address_buffer(int(p), int(s)))
+            pages.append(segments)
+        return pages
 
     @staticmethod
     def _consume_iovecs(buffers: list[memoryview], num_bytes: int) -> None:
