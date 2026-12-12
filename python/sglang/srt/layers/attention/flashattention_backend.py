@@ -781,11 +781,24 @@ class FlashAttentionBackend(AttentionBackend):
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         # A translating backend rebuilds out of graph: the captured gather
         # would bake raw req_to_token (virtual) ids into the page table.
-        if self.runner_ids.is_translating:
+        if self.runner_ids.is_translating or getattr(self, "is_encoder_decoder", False):
+            return False
+        page_size = self.page_size
+        if page_size <= 0 or (page_size & (page_size - 1)) != 0:
             return False
         return (
-            not self.use_sliding_window_kv_pool
+            not getattr(self, "use_sliding_window_kv_pool", False)
             or self.token_to_kv_pool.full_to_swa_index_mapping is not None
+        )
+
+    def _capture_draft_extend_metadata_in_graph(
+        self, forward_batch: ForwardBatch
+    ) -> bool:
+        return (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            and self.draft_extend_metadata_captured_in_graph()
+            and getattr(forward_batch, "encoder_lens", None) is None
+            and forward_batch.batch_size in self.draft_extend_metadata
         )
 
     def init_forward_metadata_out_graph(
@@ -861,6 +874,13 @@ class FlashAttentionBackend(AttentionBackend):
         spec_info = forward_batch.spec_info
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
 
+        if not in_capture and self._capture_draft_extend_metadata_in_graph(
+            forward_batch
+        ):
+            self.forward_metadata = self.draft_extend_metadata[bs]
+            self.forward_metadata.max_seq_len_k = self.max_kv_len
+            self.forward_metadata_spec_decode_expand = None
+            return
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 

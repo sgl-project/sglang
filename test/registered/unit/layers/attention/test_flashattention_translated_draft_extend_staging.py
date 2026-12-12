@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.ops.attention.metadata import draft_extend_set_metadata
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -326,6 +327,213 @@ class TestTranslatedDraftExtendStaging(CustomTestCase):
             torch.testing.assert_close(
                 got["swa_out_cache_loc"], expected["swa_out_cache_loc"], rtol=0, atol=0
             )
+
+
+class TestStaticDraftExtendGraphCapture(CustomTestCase):
+    """A static-pool backend's draft-extend replay reads the tables the
+    captured graph writes instead of rebuilding them out of graph; the
+    replayed tables must match them bit-exactly."""
+
+    BS, WIDTH, PAGES, ROWS = 4, 3, 6, 5
+
+    def _backend(self, ps, use_swa):
+        device = "cuda"
+        width = self.PAGES * ps
+        req_to_token = torch.zeros((self.ROWS, width), dtype=torch.int32, device=device)
+        for row in range(1, self.ROWS):
+            req_to_token[row] = torch.arange(
+                row * width, (row + 1) * width, dtype=torch.int32, device=device
+            )
+        swa_map = None
+        if use_swa:
+            slots = self.ROWS * width
+            swa_map = (
+                torch.arange(slots, dtype=torch.int64, device=device) * 3 + 1
+            ) % slots
+        spec = SimpleNamespace(num_tokens_per_req=self.WIDTH)
+        backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.topk = 1
+        backend.page_size = ps
+        backend.max_kv_len = self.PAGES * ps
+        backend.needs_cpu_seq_lens = False
+        backend.use_sliding_window_kv_pool = use_swa
+        backend.is_encoder_decoder = False
+        backend.req_to_token = req_to_token
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        backend.token_to_kv_pool = SimpleNamespace(full_to_swa_index_mapping=swa_map)
+        backend.draft_extend_metadata = {
+            "cache_seqlens": torch.zeros((self.BS,), dtype=torch.int32, device=device),
+            "cu_seqlens_q": torch.zeros(self.BS + 1, dtype=torch.int32, device=device),
+            "cu_seqlens_k": torch.zeros(self.BS + 1, dtype=torch.int32, device=device),
+            "page_table": torch.zeros(
+                (self.BS, self.PAGES), dtype=torch.int32, device=device
+            ),
+            "strided_indices": torch.arange(0, self.PAGES * ps, ps, device=device),
+        }
+        if use_swa:
+            backend.draft_extend_metadata["swa_page_table"] = torch.zeros(
+                (self.BS, self.PAGES), dtype=torch.int32, device=device
+            )
+            backend.cuda_graph_swa_out_cache_loc = torch.zeros(
+                (self.BS * self.WIDTH,), dtype=torch.int64, device=device
+            )
+        backend._bind_metadata_buffers(
+            self.BS,
+            self.BS * self.WIDTH,
+            None,
+            ForwardMode.DRAFT_EXTEND_V2,
+            spec,
+            torch.device(device),
+        )
+        return backend, spec, req_to_token, swa_map
+
+    def _batch(self, use_swa, rpi, lens, extend, out_loc, spec):
+        return SimpleNamespace(
+            batch_size=self.BS,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            encoder_lens=None,
+            req_pool_indices=rpi,
+            seq_lens=lens,
+            extend_seq_lens=extend,
+            out_cache_loc=out_loc if use_swa else None,
+            spec_info=spec,
+            seq_lens_cpu=None,
+            ragged_verify_layout=None,
+            iteration_ids=None,
+        )
+
+    def test_static_draft_extend_replay_skips_out_graph_and_matches_in_graph_capture(
+        self,
+    ):
+        for ps in (1, 16):
+            for use_swa in (False, True):
+                with self.subTest(page_size=ps, use_swa=use_swa):
+                    device = "cuda"
+                    backend, spec, req_to_token, swa_map = self._backend(ps, use_swa)
+                    rpi = torch.arange(1, self.BS + 1, dtype=torch.int32, device=device)
+                    lens = torch.full(
+                        (self.BS,), self.PAGES * ps, dtype=torch.int32, device=device
+                    )
+                    extend = torch.full(
+                        (self.BS,), self.WIDTH, dtype=torch.int32, device=device
+                    )
+                    out_loc = (
+                        torch.arange(
+                            self.BS * self.WIDTH, dtype=torch.int64, device=device
+                        )
+                        * 8191
+                    ) % (self.ROWS * self.PAGES * ps)
+                    fb = self._batch(use_swa, rpi, lens, extend, out_loc, spec)
+                    self.assertTrue(backend.draft_extend_metadata_captured_in_graph())
+
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        backend.init_forward_metadata_in_graph(fb)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        backend.init_forward_metadata_in_graph(fb)
+
+                    metadata = backend.draft_extend_metadata[self.BS]
+                    tables = {
+                        "cache_seqlens": metadata.cache_seqlens_int32,
+                        "cu_seqlens_k": metadata.cu_seqlens_k,
+                        "cu_seqlens_q": metadata.cu_seqlens_q,
+                        "page_table": metadata.page_table,
+                    }
+                    if use_swa:
+                        tables["swa_page_table"] = metadata.swa_page_table
+                        tables["swa_out_cache_loc"] = metadata.swa_out_cache_loc
+                    for tensor in tables.values():
+                        tensor.fill_(-77)
+                    backend.init_forward_metadata_out_graph(fb, in_capture=False)
+                    self.assertIs(
+                        backend.forward_metadata, backend.draft_extend_metadata[self.BS]
+                    )
+                    self.assertEqual(
+                        backend.forward_metadata.max_seq_len_k, backend.max_kv_len
+                    )
+                    self.assertIsNone(backend.forward_metadata_spec_decode_expand)
+                    self.assertTrue(bool((tables["page_table"] == -77).all()))
+                    self.assertTrue(bool((tables["cache_seqlens"] == -77).all()))
+
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    expected = {name: torch.zeros_like(t) for name, t in tables.items()}
+                    draft_extend_set_metadata(
+                        cache_seqlens_int32=expected["cache_seqlens"],
+                        cu_seqlens_k=expected["cu_seqlens_k"],
+                        cu_seqlens_q=expected["cu_seqlens_q"],
+                        page_table=expected["page_table"],
+                        req_to_token=req_to_token,
+                        req_pool_indices=rpi,
+                        seq_lens=lens,
+                        extend_seq_lens=extend,
+                        page_size=ps,
+                        full_to_swa_index_mapping=swa_map if use_swa else None,
+                        swa_page_table=expected.get("swa_page_table"),
+                        out_cache_loc=out_loc if use_swa else None,
+                        swa_out_cache_loc=expected.get("swa_out_cache_loc"),
+                    )
+                    for name, want in expected.items():
+                        torch.testing.assert_close(
+                            tables[name].cpu(), want.cpu(), rtol=0, atol=0, msg=name
+                        )
+
+    def test_draft_extend_in_graph_guard_fallbacks(self):
+        device = "cuda"
+        backend, spec, req_to_token, swa_map = self._backend(1, True)
+        self.assertTrue(backend.draft_extend_metadata_captured_in_graph())
+        backend.runner_ids = SimpleNamespace(is_translating=True)
+        self.assertFalse(backend.draft_extend_metadata_captured_in_graph())
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        backend.is_encoder_decoder = True
+        self.assertFalse(backend.draft_extend_metadata_captured_in_graph())
+        backend.is_encoder_decoder = False
+        for page_size in (3, 0):
+            backend.page_size = page_size
+            self.assertFalse(backend.draft_extend_metadata_captured_in_graph())
+        backend.page_size = 1
+        backend.token_to_kv_pool = SimpleNamespace(full_to_swa_index_mapping=None)
+        self.assertFalse(backend.draft_extend_metadata_captured_in_graph())
+
+        import sys
+        from unittest import mock
+
+        stub = SimpleNamespace(
+            flash_attn_varlen_func=None,
+            flash_attn_with_kvcache=None,
+            get_scheduler_metadata=None,
+        )
+        extra = (
+            {}
+            if "flash_attn_interface" in sys.modules
+            else {"flash_attn_interface": stub}
+        )
+        with mock.patch.dict(sys.modules, extra):
+            from sglang.srt.hardware_backend.musa.attention.flashattention_backend import (
+                MusaFlashAttentionBackend,
+            )
+
+            musa = MusaFlashAttentionBackend.__new__(MusaFlashAttentionBackend)
+            self.assertFalse(musa.draft_extend_metadata_captured_in_graph())
+
+        backend, spec, req_to_token, swa_map = self._backend(1, True)
+        rpi = torch.arange(1, self.BS + 1, dtype=torch.int32, device=device)
+        lens = torch.full((self.BS,), self.PAGES, dtype=torch.int32, device=device)
+        extend = torch.full((self.BS,), self.WIDTH, dtype=torch.int32, device=device)
+        out_loc = torch.zeros(self.BS * self.WIDTH, dtype=torch.int64, device=device)
+        fb = self._batch(True, rpi, lens, extend, out_loc, spec)
+        self.assertTrue(backend._capture_draft_extend_metadata_in_graph(fb))
+        fb.encoder_lens = torch.ones(1, dtype=torch.int32, device=device)
+        self.assertFalse(backend._capture_draft_extend_metadata_in_graph(fb))
+        fb.encoder_lens = None
+        fb.forward_mode = ForwardMode.DECODE
+        self.assertFalse(backend._capture_draft_extend_metadata_in_graph(fb))
+        fb.forward_mode = ForwardMode.DRAFT_EXTEND_V2
+        fb.batch_size = self.BS + 1
+        self.assertFalse(backend._capture_draft_extend_metadata_in_graph(fb))
 
 
 if __name__ == "__main__":
