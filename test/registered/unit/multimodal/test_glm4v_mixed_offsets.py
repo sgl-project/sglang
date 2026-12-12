@@ -1,3 +1,6 @@
+import asyncio
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -7,6 +10,7 @@ from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
+    _glm4v_uses_mrope,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,
@@ -212,6 +216,111 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
+
+
+def test_glm4v_processor_declares_generates_input_ids_from_raw_prompt():
+    assert Glm4vImageProcessor.generates_input_ids_from_raw_prompt is True
+
+
+@pytest.mark.parametrize(
+    "hf_config, expected",
+    [
+        (SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                rope_parameters={}, rope_scaling={"mrope_section": [8, 12, 12]}
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_scaling=None, rope_parameters=None), False),
+        (SimpleNamespace(rope_scaling={"rope_type": "default"}), False),
+        (SimpleNamespace(rope_parameters={"mrope_section": None}), False),
+    ],
+)
+def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
+    assert _glm4v_uses_mrope(hf_config) is expected
+
+
+def _make_async_processor(hf_config):
+    processor = Glm4vImageProcessor.__new__(Glm4vImageProcessor)
+    processor.hf_config = hf_config
+    processor._processor = SimpleNamespace(video_processor=None)
+    processor.video_config = {}
+    processor.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+
+    async def _fake_load_mm_data(**kwargs):
+        return SimpleNamespace(videos=[])
+
+    async def _fake_process_and_combine(base_output, mm_tokens, **kwargs):
+        return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
+
+    processor.load_mm_data = _fake_load_mm_data
+    processor.process_and_combine_mm_data_async = _fake_process_and_combine
+    return processor
+
+
+def test_glm4v_skips_mrope_computation_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling=None, rope_parameters=None)
+    )
+    assert processor.compute_mrope_positions([1, 99, 2], []) == (None, None)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert out.input_ids == [1, 99, 2]
+    assert out.mrope_positions is None
+    assert out.mrope_position_delta is None
+
+
+def test_glm4v_computes_mrope_positions_when_enabled(monkeypatch):
+    calls = []
+
+    def _fake_rope_index(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((3, 1, 3), dtype=torch.long), torch.tensor([[0]])
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(_fake_rope_index),
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+    )
+    pos, delta = processor.compute_mrope_positions([1, 99, 2], [])
+    assert pos.shape == (3, 3)
+    assert delta.shape == (1, 1)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert len(calls) == 2
+    assert out.mrope_positions.shape == (3, 3)
+    assert out.mrope_position_delta.shape == (1, 1)
 
 
 if __name__ == "__main__":
