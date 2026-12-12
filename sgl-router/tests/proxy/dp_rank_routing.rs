@@ -93,6 +93,7 @@ fn context(
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            disaggregation_transfer_backend: None,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }

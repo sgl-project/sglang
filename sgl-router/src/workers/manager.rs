@@ -12,6 +12,7 @@ use crate::workers::control::{
 use crate::workers::introspect::{
     worker_client, DisaggregationRole, WorkerIntrospector, SERVER_INFO_TIMEOUT,
 };
+use crate::workers::registry::AddWorkerError;
 use crate::workers::{EngineProfile, WireProtocol, Worker, WorkerRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -830,7 +831,7 @@ enum RegisterWorkerError {
     #[error("prefill worker is incompatible with --decode-dispatch-limit")]
     DecodeDispatchIncompatible,
     #[error(transparent)]
-    Registry(#[from] crate::workers::registry::AddWorkerError),
+    Registry(#[from] AddWorkerError),
 }
 
 async fn register_one(
@@ -923,18 +924,21 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
+        disaggregation_transfer_backend: info.disaggregation_transfer_backend,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
-        // Mixed PD + plain on the same model is rejected at registration
-        // time. Log loudly so the operator notices the conflicting
-        // worker — the alternative (silently dropping into either pool)
-        // makes the resolver surface the wrong 5xx code under partial
-        // outages. Skip the kv_index hook too: a worker we didn't add
-        // shouldn't drive cache-aware tree state.
+        // Pool-compatibility violations (mixed PD + plain, or mismatched PD
+        // transfer backends) are rejected at registration time. Log loudly so
+        // the operator notices the conflicting worker, and skip the kv_index
+        // hook so a rejected worker never drives cache-aware tree state.
+        let reason = match &e {
+            AddWorkerError::MixedPdAndPlain { .. } => "mixed PD/plain configuration",
+            AddWorkerError::IncompatiblePdTransferBackend(_) => "incompatible PD transfer backend",
+        };
         tracing::error!(
             worker_url = %worker_url,
             error = %e,
-            "worker manager: refused to register worker due to mixed PD/plain configuration",
+            "worker manager: refused to register worker due to {reason}",
         );
         return Err(e.into());
     }
@@ -2260,5 +2264,687 @@ mod tests {
         drop(tx);
         let _ = manager_handle.await;
         let _ = shutdown_tx.send(());
+    }
+
+    /// Prefill (nixl) registered first, then an incompatible Decode (mooncake)
+    /// arrives: the manager rejects the decode before it enters the registry or
+    /// `KvEventIndex`, leaving the existing prefill untouched.
+    #[tokio::test]
+    async fn manager_rejects_incompatible_decode_after_prefill() {
+        let (prefill_url, _p_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "127.0.0.1",
+                "endpoint_port_base": 60100,
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 1,
+            }
+        }))
+        .await;
+        let (decode_url, _d_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "mooncake",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "127.0.0.1",
+                "endpoint_port_base": 60110,
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 1,
+            }
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let kv_index = KvEventIndex::new();
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            Some(kv_index.clone()),
+            None,
+            fast_introspector(),
+        ));
+
+        let prefill_id = WorkerId("p-nixl".into());
+        let decode_id = WorkerId("d-mooncake".into());
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: prefill_id.clone(),
+            url: prefill_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.get(&prefill_id).is_none() || kv_index.known_worker_count() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prefill should register first");
+
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: decode_id.clone(),
+            url: decode_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        assert!(registry.get(&prefill_id).is_some());
+        assert!(registry.get(&decode_id).is_none());
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+            1
+        );
+        assert!(registry
+            .workers_for_mode(&model, WorkerMode::Decode)
+            .is_empty());
+        assert_eq!(
+            kv_index.known_worker_count(),
+            1,
+            "rejected decode must not register in KvEventIndex"
+        );
+        kv_index.shutdown().await;
+    }
+
+    /// Decode (mooncake) registered first, then an incompatible Prefill (nixl)
+    /// arrives: the manager rejects the prefill and leaves only the decode.
+    #[tokio::test]
+    async fn manager_rejects_incompatible_prefill_after_decode() {
+        let (decode_url, _d_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "mooncake",
+        }))
+        .await;
+        let (prefill_url, _p_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+        ));
+
+        let decode_id = WorkerId("d-mooncake".into());
+        let prefill_id = WorkerId("p-nixl".into());
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: decode_id.clone(),
+            url: decode_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.get(&decode_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("decode should register first");
+
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: prefill_id.clone(),
+            url: prefill_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        assert!(registry.get(&decode_id).is_some());
+        assert!(registry.get(&prefill_id).is_none());
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Decode).len(),
+            1
+        );
+        assert!(registry
+            .workers_for_mode(&model, WorkerMode::Prefill)
+            .is_empty());
+    }
+
+    /// Same-role PD workers with conflicting transfer backends are also
+    /// rejected so a pool cannot enter a poisoned state where no peer of the
+    /// opposite role can ever pair with every worker.
+    #[tokio::test]
+    async fn manager_rejects_incompatible_same_role_pd_workers() {
+        for (mode, bootstrap_port) in [("prefill", Some(8998u16)), ("decode", None)] {
+            let mut body_a = json!({
+                "served_model_name": "m",
+                "disaggregation_mode": mode,
+                "disaggregation_transfer_backend": "nixl",
+            });
+            let mut body_b = json!({
+                "served_model_name": "m",
+                "disaggregation_mode": mode,
+                "disaggregation_transfer_backend": "mooncake",
+            });
+            if let Some(port) = bootstrap_port {
+                body_a["disaggregation_bootstrap_port"] = json!(port);
+                body_b["disaggregation_bootstrap_port"] = json!(port);
+            }
+            let (url_a, _sa) = spawn_fake_server_info_worker(body_a).await;
+            let (url_b, _sb) = spawn_fake_server_info_worker(body_b).await;
+
+            let registry = Arc::new(WorkerRegistry::default());
+            let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+            let manager_handle = tokio::spawn(run_with_introspector(
+                rx,
+                registry.clone(),
+                None,
+                None,
+                None,
+                fast_introspector(),
+            ));
+
+            let id_a = WorkerId(format!("{mode}-a"));
+            let id_b = WorkerId(format!("{mode}-b"));
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: id_a.clone(),
+                url: url_a,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while registry.get(&id_a).is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first worker should register");
+
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: id_b.clone(),
+                url: url_b,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            drop(tx);
+            manager_handle.await.unwrap();
+
+            assert!(registry.get(&id_a).is_some(), "mode={mode}");
+            assert!(
+                registry.get(&id_b).is_none(),
+                "mode={mode}: conflicting same-role worker must be rejected"
+            );
+            assert_eq!(registry.workers_for(&ModelId("m".into())).len(), 1);
+        }
+    }
+
+    /// A worker that fails initial `/server_info` (landing unresolved with
+    /// empty `model_ids`) and later recovers during reconcile with an
+    /// incompatible PD transfer backend must be refused from joining the
+    /// model pool.
+    #[tokio::test]
+    async fn manager_rejects_incompatible_pd_backend_discovered_on_reconcile() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (prefill_url, _p_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_hits = Arc::new(AtomicUsize::new(0));
+        let ready_h = ready.clone();
+        let ready_hits_h = ready_hits.clone();
+        let (decode_url, _d_shutdown) = serve(Router::new().route(
+            "/server_info",
+            get(move || {
+                let ready = ready_h.clone();
+                let ready_hits = ready_hits_h.clone();
+                async move {
+                    if ready.load(Ordering::SeqCst) {
+                        ready_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "served_model_name": "m",
+                            "disaggregation_mode": "decode",
+                            "disaggregation_transfer_backend": "mooncake",
+                        }))
+                        .into_response()
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector_and_reconcile(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+            Duration::from_millis(80),
+        ));
+
+        let prefill_id = WorkerId("p-nixl".into());
+        let decode_id = WorkerId("d-warming-mooncake".into());
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: prefill_id.clone(),
+            url: prefill_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.get(&prefill_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prefill should register");
+
+        // Second worker fails initial introspection and sits unresolved.
+        tx.send(DiscoveryEvent::Added(WorkerSpec {
+            id: decode_id.clone(),
+            url: decode_url,
+            mode: WorkerMode::Plain,
+            model_ids: Vec::new(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry
+                .get(&decode_id)
+                .is_none_or(|w| !w.model_ids.is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("warming worker should register unresolved");
+
+        // Now /server_info answers with an incompatible mooncake decode role.
+        ready.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ready_hits.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconcile should re-introspect the warming worker");
+
+        // Dropping tx lets the manager loop exit and drain the in-flight
+        // reconcile registration deterministically before we inspect the pool.
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        assert_eq!(registry.workers_for(&model).len(), 1);
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+            1
+        );
+        assert!(
+            registry
+                .workers_for_mode(&model, WorkerMode::Decode)
+                .is_empty(),
+            "incompatible decode discovered on reconcile must never join the model pool"
+        );
+    }
+
+    /// Concurrent discovery of incompatible Prefill (`nixl`) and Decode
+    /// (`mooncake`) workers must never leave both backends in the same model
+    /// pool.
+    #[tokio::test]
+    async fn manager_concurrent_incompatible_pd_registrations_keep_single_backend() {
+        let mut specs = Vec::new();
+        let mut _shutdowns = Vec::new();
+        for i in 0..8 {
+            let (p_url, p_sd) = spawn_fake_server_info_worker(json!({
+                "served_model_name": "m",
+                "disaggregation_mode": "prefill",
+                "disaggregation_bootstrap_port": 8998,
+                "disaggregation_transfer_backend": "nixl",
+            }))
+            .await;
+            let (d_url, d_sd) = spawn_fake_server_info_worker(json!({
+                "served_model_name": "m",
+                "disaggregation_mode": "decode",
+                "disaggregation_transfer_backend": "mooncake",
+            }))
+            .await;
+            _shutdowns.push(p_sd);
+            _shutdowns.push(d_sd);
+            specs.push(WorkerSpec {
+                id: WorkerId(format!("p-{i}")),
+                url: p_url,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            });
+            specs.push(WorkerSpec {
+                id: WorkerId(format!("d-{i}")),
+                url: d_url,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            });
+        }
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(32);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+        ));
+        for spec in specs {
+            tx.send(DiscoveryEvent::Added(spec)).await.unwrap();
+        }
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        let prefills = registry.workers_for_mode(&model, WorkerMode::Prefill).len();
+        let decodes = registry.workers_for_mode(&model, WorkerMode::Decode).len();
+        assert!(
+            prefills == 0 || decodes == 0,
+            "concurrent incompatible PD registrations must not mix backends: prefills={prefills}, decodes={decodes}"
+        );
+        assert!(
+            prefills + decodes >= 1,
+            "at least one worker must succeed when racing from an empty pool"
+        );
+    }
+
+    /// Matching PD transfer backends (including surrounding whitespace) are
+    /// admitted in both roles.
+    #[tokio::test]
+    async fn manager_admits_matching_pd_transfer_backends_with_whitespace_trimming() {
+        let (p1_url, _s1) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+        let (d1_url, _s2) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "  nixl  ",
+        }))
+        .await;
+        let (p2_url, _s3) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8999,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+        ));
+        for (id, url) in [("p1", p1_url), ("d1", d1_url), ("p2", p2_url)] {
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: WorkerId(id.into()),
+                url,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+            2
+        );
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Decode).len(),
+            1
+        );
+    }
+
+    /// Backward compatibility: missing, `null`, empty, or whitespace-only
+    /// `disaggregation_transfer_backend` is treated as unknown and never
+    /// rejected against either explicit or unknown peers.
+    #[tokio::test]
+    async fn manager_admits_pd_workers_when_transfer_backend_missing_null_or_empty() {
+        let cases = [
+            (
+                json!({"served_model_name": "m", "disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 8998, "disaggregation_transfer_backend": "nixl"}),
+                json!({"served_model_name": "m", "disaggregation_mode": "decode"}),
+            ),
+            (
+                json!({"served_model_name": "m", "disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 8998, "disaggregation_transfer_backend": null}),
+                json!({"served_model_name": "m", "disaggregation_mode": "decode", "disaggregation_transfer_backend": "mooncake"}),
+            ),
+            (
+                json!({"served_model_name": "m", "disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 8998, "disaggregation_transfer_backend": ""}),
+                json!({"served_model_name": "m", "disaggregation_mode": "decode", "disaggregation_transfer_backend": "   "}),
+            ),
+            (
+                json!({"served_model_name": "m", "disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 8998}),
+                json!({"served_model_name": "m", "disaggregation_mode": "decode"}),
+            ),
+        ];
+
+        for (idx, (p_body, d_body)) in cases.into_iter().enumerate() {
+            let (p_url, _sp) = spawn_fake_server_info_worker(p_body).await;
+            let (d_url, _sd) = spawn_fake_server_info_worker(d_body).await;
+
+            let registry = Arc::new(WorkerRegistry::default());
+            let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+            let manager_handle = tokio::spawn(run_with_introspector(
+                rx,
+                registry.clone(),
+                None,
+                None,
+                None,
+                fast_introspector(),
+            ));
+            for (id, url) in [("p", p_url), ("d", d_url)] {
+                tx.send(DiscoveryEvent::Added(WorkerSpec {
+                    id: WorkerId(id.into()),
+                    url,
+                    mode: WorkerMode::Plain,
+                    model_ids: Vec::new(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            manager_handle.await.unwrap();
+
+            let model = ModelId("m".into());
+            assert_eq!(
+                registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+                1,
+                "case {idx}: prefill must be admitted"
+            );
+            assert_eq!(
+                registry.workers_for_mode(&model, WorkerMode::Decode).len(),
+                1,
+                "case {idx}: decode must be admitted"
+            );
+        }
+    }
+
+    /// Plain (non-PD) workers report `ServerArgs.disaggregation_transfer_backend`
+    /// in `/server_info` too; differing values must never block plain pools.
+    #[tokio::test]
+    async fn manager_does_not_reject_plain_workers_with_different_transfer_backends() {
+        let (w1_url, _s1) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "null",
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+        let (w2_url, _s2) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "null",
+            "disaggregation_transfer_backend": "mooncake",
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+        ));
+        for (id, url) in [("w1", w1_url), ("w2", w2_url)] {
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: WorkerId(id.into()),
+                url,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        assert_eq!(
+            registry
+                .workers_for_mode(&ModelId("m".into()), WorkerMode::Plain)
+                .len(),
+            2
+        );
+    }
+
+    /// Distinct PD `version_group`s never exchange KV with each other, so a
+    /// rollout migrating backends across groups is allowed.
+    #[tokio::test]
+    async fn manager_allows_different_pd_transfer_backends_in_distinct_version_groups() {
+        let (p_v1_url, _s1) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "mooncake",
+        }))
+        .await;
+        let (d_v1_url, _s2) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "mooncake",
+        }))
+        .await;
+        let (p_v2_url, _s3) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+        let (d_v2_url, _s4) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+        ));
+        for (id, url, group) in [
+            ("p-v1", p_v1_url, "v1"),
+            ("d-v1", d_v1_url, "v1"),
+            ("p-v2", p_v2_url, "v2"),
+            ("d-v2", d_v2_url, "v2"),
+        ] {
+            tx.send(DiscoveryEvent::Added(WorkerSpec {
+                id: WorkerId(id.into()),
+                url,
+                mode: WorkerMode::Plain,
+                model_ids: Vec::new(),
+                version_group: Some(group.into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        manager_handle.await.unwrap();
+
+        let model = ModelId("m".into());
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+            2
+        );
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Decode).len(),
+            2
+        );
     }
 }

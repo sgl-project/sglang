@@ -41,6 +41,15 @@ pub enum WireProtocol {
     H2c,
 }
 
+/// Normalize a `/server_info` `disaggregation_transfer_backend` value by
+/// trimming surrounding whitespace and collapsing empty/blank strings to `None`.
+pub(crate) fn normalize_transfer_backend(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 /// Engine launch facts from `/server_info`; a bare [`WireProtocol`] means one DP rank.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineProfile {
@@ -55,6 +64,9 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    /// `ServerArgs.disaggregation_transfer_backend` (e.g. `"mooncake"`, `"nixl"`).
+    /// `None` when `/server_info` did not answer, predates the field, or reported an empty value.
+    pub disaggregation_transfer_backend: Option<String>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +78,7 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            disaggregation_transfer_backend: None,
         }
     }
 }
@@ -268,6 +281,7 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    disaggregation_transfer_backend: Option<String>,
 }
 
 impl Worker {
@@ -290,7 +304,10 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            disaggregation_transfer_backend,
         } = profile.into();
+        let disaggregation_transfer_backend =
+            normalize_transfer_backend(disaggregation_transfer_backend);
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
             None => Arc::new(CircuitBreaker::disabled()),
@@ -322,6 +339,7 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            disaggregation_transfer_backend,
         }
     }
 
@@ -337,6 +355,12 @@ impl Worker {
     /// itself, as reported by its `/server_info`.
     pub fn prefill_answers_alone(&self) -> bool {
         self.prefill_answers_alone
+    }
+
+    /// PD KV-transfer backend reported by `/server_info`
+    /// (`ServerArgs.disaggregation_transfer_backend`), or `None` when unknown.
+    pub fn disaggregation_transfer_backend(&self) -> Option<&str> {
+        self.disaggregation_transfer_backend.as_deref()
     }
 
     pub fn services(&self) -> BTreeSet<String> {
@@ -512,6 +536,10 @@ impl std::fmt::Debug for Worker {
             .field("mode", &self.mode())
             .field("protocol", &self.protocol)
             .field("version_group", &self.version_group)
+            .field(
+                "disaggregation_transfer_backend",
+                &self.disaggregation_transfer_backend,
+            )
             .field("dp_ranks", &self.dp_ranks())
             .field("router_inflight_load", &self.router_inflight_load())
             .finish()
