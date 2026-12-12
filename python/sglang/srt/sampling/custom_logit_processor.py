@@ -109,12 +109,68 @@ def supports_sampling_mask(serialized_processor: str) -> bool:
         return False
 
 
-def _open_thinking_start(ids: list[int], start_id: int, end_id: int) -> int:
-    """Return the index of the start token of the currently open thinking block, or -1."""
-    for idx in reversed(range(len(ids))):
-        if ids[idx] == start_id:
-            return idx
-        if ids[idx] == end_id:
+_EMPTY_TOKEN_IDS: frozenset[int] = frozenset()
+
+
+def _eos_token_ids(req: Req) -> set[int] | frozenset[int]:
+    """Collect model/turn EOS token IDs on ``req`` (excluding user stop tokens)."""
+    req_eos = getattr(req, "eos_token_ids", None)
+    has_req_eos = isinstance(req_eos, (set, frozenset, list, tuple)) and bool(req_eos)
+    tokenizer = getattr(req, "tokenizer", None)
+    tok_eos = (
+        getattr(tokenizer, "eos_token_id", None) if tokenizer is not None else None
+    )
+    has_tok_eos = isinstance(tok_eos, int) and not isinstance(tok_eos, bool)
+    extra_stops = (
+        getattr(tokenizer, "additional_stop_token_ids", None)
+        if tokenizer is not None
+        else None
+    )
+    has_extra = isinstance(extra_stops, (set, frozenset, list, tuple)) and bool(
+        extra_stops
+    )
+
+    if not has_req_eos and not has_tok_eos and not has_extra:
+        return _EMPTY_TOKEN_IDS
+    if (
+        has_req_eos
+        and isinstance(req_eos, (set, frozenset))
+        and (not has_tok_eos or tok_eos in req_eos)
+        and not has_extra
+    ):
+        return req_eos
+
+    eos_ids: set[int] = set(req_eos) if has_req_eos else set()
+    if has_tok_eos:
+        eos_ids.add(tok_eos)
+    if has_extra:
+        eos_ids.update(extra_stops)
+    return eos_ids
+
+
+def _tokens_after_open_thinking(
+    req: Req,
+    output_ids,
+    start_id: int,
+    end_id: int,
+) -> int:
+    """Return token count after the active turn's open thinking start, or -1."""
+    out_len = len(output_ids)
+    for idx in range(out_len - 1, -1, -1):
+        tok = output_ids[idx]
+        if tok == start_id:
+            return out_len - idx - 1
+        if tok == end_id:
+            return -1
+
+    eos_ids = _eos_token_ids(req)
+    origin = req.origin_input_ids
+    origin_len = len(origin)
+    for idx in range(origin_len - 1, -1, -1):
+        tok = origin[idx]
+        if tok == start_id:
+            return (origin_len - idx - 1) + out_len
+        if tok == end_id or tok in eos_ids:
             return -1
     return -1
 
@@ -131,6 +187,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
     def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
         if custom_param_list is None or not custom_param_list:
             return logits
+        edits = _RowEdits()
         for i, param_dict in enumerate(custom_param_list):
             if param_dict is None:
                 continue
@@ -144,33 +201,30 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
                 or thinking_budget < 0
             ):
                 continue
-            req: Req = param_dict.get("__req__")
-            output_ids = output_ids_with_uncommitted(req, param_dict)
-            cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
-
-            # Check if out of thinking stage
-            start_index = _open_thinking_start(
-                cur_ids, self.THINKING_START_TOKEN_ID, self.THINKING_END_TOKEN_ID
-            )
-            if start_index < 0:
+            req: Req | None = param_dict.get("__req__")
+            if req is None:
                 continue
+            output_ids = output_ids_with_uncommitted(req, param_dict)
 
-            # Count the number of tokens after the thinking start token
-            num_tokens_after_start = len(cur_ids) - start_index - 1
-
-            if num_tokens_after_start < thinking_budget:
+            # Check if out of thinking stage and count tokens after thinking start
+            num_tokens_after_start = _tokens_after_open_thinking(
+                req,
+                output_ids,
+                self.THINKING_START_TOKEN_ID,
+                self.THINKING_END_TOKEN_ID,
+            )
+            if num_tokens_after_start < 0 or num_tokens_after_start < thinking_budget:
                 continue
 
             # Ensure new line token before thinking end token
             if not output_ids or output_ids[-1] != self.NEW_LINE_TOKEN_ID:
-                logits[i, :] = -float("inf")
-                logits[i, self.NEW_LINE_TOKEN_ID] = 0.0
+                edits.force(row=i, col=self.NEW_LINE_TOKEN_ID)
                 continue
 
             # Assign highest probability to the thinking end token
-            logits[i, :] = -float("inf")
-            logits[i, self.THINKING_END_TOKEN_ID] = 0.0
+            edits.force(row=i, col=self.THINKING_END_TOKEN_ID)
 
+        edits.apply(logits)
         return logits
 
 
