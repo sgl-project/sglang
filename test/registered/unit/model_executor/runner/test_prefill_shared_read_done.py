@@ -11,7 +11,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
-from sglang.srt.runtime_context import get_context, get_memory, get_observability
+from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,6 +41,7 @@ def _model_runner(
     compliant=True,
     declared=None,
     offload_fenced=False,
+    canary_manager=None,
 ):
     if declared is None:
         declared = SharedReadEnds.PRE_REPLAY if compliant else SharedReadEnds.UNKNOWN
@@ -51,6 +52,7 @@ def _model_runner(
         attn_backend=attn_backend,
         shared_read_done_event=None,
         kv_offload_fenced_on_forward_stream=offload_fenced,
+        canary_manager=canary_manager,
     )
     return runner
 
@@ -62,9 +64,29 @@ def _batch(mode=ForwardMode.EXTEND):
     return SimpleNamespace(forward_mode=mode)
 
 
-def _prepare_and_publish(runner, batch):
+def _prepare_and_publish(runner, batch, *, device_module=_DEVICE_MODULE, **kwargs):
     shared_read_ends = runner.attn_backend.resolve_prefill_shared_read_ends(batch)
-    maybe_publish_prefill_shared_read_done(runner, shared_read_ends, _DEVICE_MODULE)
+    maybe_publish_prefill_shared_read_done(
+        runner, shared_read_ends, device_module, **kwargs
+    )
+
+
+class _Canary:
+    """The canary manager's fence surface: what it resolved, in order with the
+    event."""
+
+    def __init__(self, order, *, reads_later=False):
+        self.order = order
+        self.resolved = []
+        self.reads_later = reads_later
+
+    def resolve(self, batch):
+        self.order.append("resolve")
+        self.resolved.append(batch)
+
+    @property
+    def shared_reads_done(self):
+        return bool(self.resolved) and not self.reads_later
 
 
 @pytest.mark.parametrize(
@@ -97,14 +119,40 @@ def test_fenced_kv_offload_publishes(memory):
     assert isinstance(published, _Event) and published.recorded
 
 
-def test_kv_canary_keeps_the_coarse_barrier():
-    """The KV canary reads the request table inside the forward, after the
-    prefill's declared read end, so no early read end may be published."""
-    for kv_canary, published in (("none", True), ("log", False)):
-        runner = _model_runner()
-        with get_observability().override(kv_canary=kv_canary):
-            _prepare_and_publish(runner, _batch())
-        assert (runner.shared_read_done_event is not None) is published
+def test_kv_canary_resolves_before_the_read_done_event():
+    """The KV canary reads the request and window tables when it resolves a
+    forward; the event must follow that resolve, of the batch the forward runs,
+    or the scheduler may rewrite a row the canary has yet to read."""
+    order = []
+    canary = _Canary(order)
+    runner = _model_runner(canary_manager=canary)
+    batch = _batch()
+
+    class _OrderedEvent(_Event):
+        def record(self):
+            order.append("record")
+            super().record()
+
+    _prepare_and_publish(
+        runner,
+        batch,
+        device_module=SimpleNamespace(Event=_OrderedEvent),
+        canary_batch=batch,
+    )
+    assert order == ["resolve", "record"]
+    assert canary.resolved == [batch]
+    assert runner.shared_read_done_event.recorded
+
+
+def test_kv_canary_keeps_the_coarse_barrier_when_it_cannot_resolve_first():
+    """Without the forward's batch (prefill CP runs the canary on each rank's
+    shard), or with a canary reader left after resolve, the barrier stays
+    coarse."""
+    for canary_batch, reads_later in ((None, False), (_batch(), True)):
+        canary = _Canary([], reads_later=reads_later)
+        runner = _model_runner(canary_manager=canary)
+        _prepare_and_publish(runner, _batch(), canary_batch=canary_batch)
+        assert runner.shared_read_done_event is None
 
 
 def test_lmcache_keeps_the_coarse_barrier_when_hicache_is_fenced():
