@@ -3,6 +3,8 @@
 import logging
 from typing import Any, Dict
 
+import msgspec
+
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     is_attention_backend_not_set,
@@ -31,6 +33,57 @@ def _mega_moe_fits(text_config: Any) -> bool:
     except ValueError:
         return False
     return True
+
+
+# Generic EPLB knobs the model's own placement has no use for (its refit schedule counts tokens, not forwards).
+_EPLB_REJECTED = (
+    "ep_num_redundant_experts",
+    "init_expert_location",
+    "eplb_algorithm",
+    "eplb_rebalance_num_iterations",
+    "eplb_rebalance_layers_per_chunk",
+    "eplb_min_rebalancing_utilization_threshold",
+    "ep_dispatch_algorithm",
+    "expert_distribution_recorder_mode",
+)
+
+
+def _validate_eplb(cfg: Any) -> None:
+    """--enable-eplb on Inkling-2 is the model's own swap-only expert placement on ROCm's AITER MoE path."""
+    from sglang.srt.arg_groups.fields.exec_ import ExecMoe
+
+    if not get_platform().is_hip:
+        raise ValueError(
+            "--enable-eplb on Inkling-2 runs the model's expert placement, "
+            "which exists on ROCm's AITER MoE path only"
+        )
+    defaults = {f.name: f.default for f in msgspec.structs.fields(ExecMoe)}
+    changed = [
+        "--" + name.replace("_", "-")
+        for name in _EPLB_REJECTED
+        if getattr(cfg, name) != defaults[name]
+    ]
+    if cfg.moe_a2a_backend != "none":
+        changed.append("--moe-a2a-backend")
+    if changed:
+        raise ValueError(
+            "--enable-eplb on Inkling-2 runs the model's own swap-only expert "
+            f"placement over the expert-parallel all-reduce; drop {', '.join(changed)}"
+        )
+    if cfg.disaggregation_mode == "decode":
+        raise ValueError(
+            "--enable-eplb on Inkling-2 counts prefill steps, which a decode server "
+            "never runs; enable it on the prefill server"
+        )
+    from sglang.srt.models.inkling_common.inkling2_eplb import COUNT_MIN_TOKENS
+
+    chunk = cfg.chunked_prefill_size
+    if chunk is not None and 0 < chunk < COUNT_MIN_TOKENS:
+        raise ValueError(
+            f"--enable-eplb on Inkling-2 counts prefill steps of at least "
+            f"{COUNT_MIN_TOKENS} tokens; with --chunked-prefill-size {chunk} it would "
+            "never refit"
+        )
 
 
 @_register_for(
@@ -62,6 +115,9 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["reasoning_parser"] = "inkling"
         if get_platform().is_hip:
             _hip.validate(cfg)
+        if cfg.enable_eplb:
+            _validate_eplb(cfg)
+            overrides["eplb_by_model"] = True
         moe_ranks = cfg.tp_size // cfg.moe_dp_size
         # On SM100 / SM103 / SM107, quantized experts above the routed-kernel batch
         # run only on MegaMoE at full speed.

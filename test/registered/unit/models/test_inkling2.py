@@ -3,6 +3,7 @@
 import base64
 import copy
 import io
+import json
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -25,6 +27,7 @@ from sglang.srt.models.inkling2 import (
     Inkling2LogitsProcessor,
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
+from sglang.srt.models.inkling_common import inkling2_expert_placement as placement
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
     SLICED_QKVR_MIN_TOKENS,
@@ -214,6 +217,7 @@ def _target(
     target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
     nn.Module.__init__(target)
     target.visual, target.quant_config = None, precision
+    target.eplb_by_model, target.expert_placement = False, None
     target.llm = nn.Module()
     layer = nn.Module()
     layer.mlp = nn.Module()
@@ -718,6 +722,7 @@ def _qkvr_target(
         )
         nn.Module.__init__(target)
         target.visual, target.quant_config = None, None
+        target.eplb_by_model, target.expert_placement = False, None
         target.llm = nn.Module()
         layer = nn.Module()
         layer.attn = nn.Module()
@@ -1497,6 +1502,326 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                     local_stride=local_stride,
                     active_biases={"wq_du"},
                 )
+
+
+# ===== Static expert placement =====
+PLACE_EXPERTS, PLACE_EP, PLACE_HIDDEN, PLACE_TOPK = 16, 4, 8, 2
+
+
+@pytest.fixture
+def placement_cache():
+    placement._load_placement.cache_clear()
+    yield
+    placement._load_placement.cache_clear()
+
+
+# The model's experts in slot order: every rank's loaded rows, concatenated.
+def _placement_experts(full, slots):
+    rows = []
+    for rank in range(PLACE_EP):
+        shard = SimpleNamespace(
+            expert_slots=slots,
+            num_global_experts=PLACE_EXPERTS,
+            ep_size=PLACE_EP,
+            ep_rank=rank,
+        )
+        rows.append(moe.Inkling2Experts._local_expert_rows(shard, full))
+    return torch.cat(rows)
+
+
+# Reference routed MoE: top-k over biased gate scores, weighted sum of expert outputs.
+def _placement_moe(gate_weight, gate_bias, experts, x):
+    scores = x @ gate_weight.T + gate_bias
+    weights, ids = scores.softmax(-1).topk(PLACE_TOPK, dim=-1)
+    return torch.einsum(
+        "tk,tkd->td", weights, torch.einsum("tkdh,th->tkd", experts[ids], x)
+    )
+
+
+def test_placement_preserves_routed_output():
+    """Slot s must hold logical expert slots[s] in the gate weight, the gate bias,
+    and the expert shards; the inverse permutation anywhere routes to the wrong expert.
+    Loads through the loaders the gate attaches, so an unattached loader also fails."""
+    torch.manual_seed(0)
+    gate_weight = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN)
+    gate_bias = torch.randn(PLACE_EXPERTS)
+    experts = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN, PLACE_HIDDEN)
+    x = torch.randn(32, PLACE_HIDDEN)
+    slots = torch.randperm(PLACE_EXPERTS)
+
+    config = SimpleNamespace(
+        num_experts_per_tok=PLACE_TOPK,
+        route_scale=1.0,
+        n_routed_experts=PLACE_EXPERTS,
+        hidden_size=PLACE_HIDDEN,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config, expert_slots=slots)
+    gate.weight.weight_loader(gate.weight, gate_weight)
+    gate.bias.weight_loader(gate.bias, gate_bias)
+
+    placed = _placement_moe(
+        gate.weight.data, gate.bias.data, _placement_experts(experts, slots), x
+    )
+    torch.testing.assert_close(
+        placed, _placement_moe(gate_weight, gate_bias, experts, x)
+    )
+
+
+def test_contiguous_when_unset(placement_cache):
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
+        assert (
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+            is None
+        )
+
+
+def test_rejects_non_permutation(tmp_path, placement_cache):
+    """A slot list that repeats or drops an expert would load silently and misroute."""
+    path = tmp_path / "placement.json"
+    order = list(range(PLACE_EXPERTS))
+    order[-1] = 0
+    path.write_text(json.dumps({"slots": {"0": order}}))
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        with pytest.raises(ValueError, match="not a permutation"):
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+
+
+def test_balance_keeps_shard_size_and_lowers_max_load():
+    """Kernels assume E/ep experts per rank; balancing must hold that while it
+    lowers the most loaded rank of an index-correlated popularity."""
+    counts = [1000 // (e + 1) for e in range(PLACE_EXPERTS)]
+    slots = placement.balance_slots(counts, PLACE_EP)
+    per_rank = PLACE_EXPERTS // PLACE_EP
+    assert sorted(slots) == list(range(PLACE_EXPERTS))
+
+    def max_load(order):
+        return max(
+            sum(counts[e] for e in order[r * per_rank : (r + 1) * per_rank])
+            for r in range(PLACE_EP)
+        )
+
+    assert max_load(slots) < max_load(list(range(PLACE_EXPERTS)))
+
+
+def _placement_stub(monkeypatch, num_experts=4):
+    """An expert-placement controller without devices or process groups: its moves and plans recorded."""
+    import threading
+
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    gate = SimpleNamespace(eplb_counts=torch.ones(num_experts, dtype=torch.int32))
+    p = eplb.InklingExpertPlacement.__new__(eplb.InklingExpertPlacement)
+    p.moes, p.num_local, p.num_experts, p.device = (
+        [SimpleNamespace(gate=gate)],
+        2,
+        num_experts,
+        "cpu",
+    )
+    p.group = SimpleNamespace(rank_in_group=0, world_size=2, device_group=None)
+    p.started, p.passes, p.tokens, p.refits = False, 0, 0, 0
+    p.planning, p.pending, p.inflight = None, [], None
+    p.events = []
+
+    def finish():
+        p.events.append("finish")
+        p.inflight = None
+
+    def launch(moe, src):
+        p.events.append(("launch", src))
+        p.inflight = (moe, src)
+
+    def start():
+        p.events.append("plan")
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        p.planning = (thread, {}, p.passes + eplb.APPLY_DELAY)
+
+    def collect():
+        p.events.append("collect")
+        p.planning = None
+        p.pending = [(p.moes[0], [1, 0, 2, 3]), (p.moes[0], [0, 1, 3, 2])]
+
+    p._finish_layer, p._launch_layer, p._start_plan, p._collect_plan = (
+        finish,
+        launch,
+        start,
+        collect,
+    )
+    return p
+
+
+def test_eplb_forward_end_schedule(monkeypatch):
+    """The placement's per-forward schedule: the first forward drops counts of graph capture and warm-up; only
+    prefill-carrying steps (EXTEND, MIXED) of at least COUNT_MIN_TOKENS count toward REFIT_TOKENS; the plan is collected APPLY_DELAY forwards
+    after its trigger; then one layer moves per forward, each finished on the next."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "COUNT_MIN_TOKENS", 8)
+    monkeypatch.setattr(eplb, "REFIT_TOKENS", 16)
+    monkeypatch.setattr(eplb, "APPLY_DELAY", 3)
+    p = _placement_stub(monkeypatch)
+
+    def step(tokens, mode=ForwardMode.EXTEND):
+        p.on_forward_end(
+            SimpleNamespace(forward_mode=mode, input_ids=torch.empty(tokens))
+        )
+
+    step(8)
+    assert int(p.moes[0].gate.eplb_counts.sum()) == 0 and p.events == []
+    step(7)  # under COUNT_MIN_TOKENS
+    step(64, ForwardMode.DECODE)
+    step(8, ForwardMode.MIXED)  # a mixed chunk carries prefill rows the gate counted
+    assert p.events == [] and p.tokens == 8
+    step(8)
+    assert p.events == ["plan"] and p.tokens == 0
+    step(8)
+    step(8)
+    assert p.events == ["plan"]  # nothing counted or planned while a plan is open
+    step(1, ForwardMode.DECODE)
+    assert p.events == ["plan", "collect", ("launch", [1, 0, 2, 3])]
+    step(1, ForwardMode.DECODE)
+    assert p.events[3:] == ["finish", ("launch", [0, 1, 3, 2])]
+    step(1, ForwardMode.DECODE)
+    assert p.events[5:] == ["finish"] and p.inflight is None and not p.pending
+
+
+def test_eplb_quiesce_before_a_reload(monkeypatch):
+    """Before a reload rewrites the experts in place, the layer in flight is finished and the open plan and moves
+    not started are dropped, so nothing moves stale bytes over the reloaded experts."""
+    p = _placement_stub(monkeypatch)
+    p._start_plan()
+    p.inflight = (p.moes[0], [1, 0, 2, 3])
+    p.pending = [(p.moes[0], [0, 1, 3, 2])]
+    p.quiesce()
+    assert p.events == ["plan", "finish"]
+    assert p.inflight is None and p.planning is None and p.pending == []
+
+
+def test_eplb_refuses_plans_that_differ_across_ranks(monkeypatch):
+    """Every rank must apply the same plan (the P2P pairs and the renumbering depend on it). Under the real MAX
+    all-reduce, a peer with a larger digest and one with a smaller digest are each caught by one half of the check;
+    a rank whose planner failed makes every rank raise instead of hanging; equal digests queue the changed layers."""
+    import threading
+
+    import numpy as np
+
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    def planned(p, result):
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        p.planning = (thread, result, 0)
+
+    def plan():
+        return {"loads": [np.array([4, 1, 1, 4])], "srcs": [[0, 3, 2, 1]]}
+
+    def peer(offset=None, digest=None):
+        # MAX all-reduce with one peer holding (d, -d): d = ours + offset, or a fixed digest
+        def all_reduce(t, **kw):
+            d = int(t[0]) + offset if digest is None else digest
+            t.copy_(torch.maximum(t, torch.tensor([d, -d])))
+
+        return all_reduce
+
+    p = _placement_stub(monkeypatch)
+    del p._collect_plan
+    for offset in (1, -1):
+        planned(p, plan())
+        monkeypatch.setattr(eplb.dist, "all_reduce", peer(offset))
+        with pytest.raises(RuntimeError, match="different placements"):
+            p._collect_plan()
+        assert p.pending == []
+    planned(p, {"error": MemoryError()})
+    monkeypatch.setattr(eplb.dist, "all_reduce", peer(digest=12345))
+    with pytest.raises(RuntimeError, match="planning failed"):
+        p._collect_plan()
+    planned(p, plan())
+    monkeypatch.setattr(
+        eplb.dist, "all_reduce", peer(digest=-1)
+    )  # the peer's planner failed
+    with pytest.raises(RuntimeError, match="different placements"):
+        p._collect_plan()
+    planned(p, plan())
+    monkeypatch.setattr(eplb.dist, "all_reduce", peer(offset=0))
+    p._collect_plan()
+    assert p.pending == [(p.moes[0], [0, 3, 2, 1])] and p.refits == 1
+
+
+def test_eplb_load_weights_quiesces_before_reading_a_tensor():
+    """A reload first settles the expert placement (finishes the move in flight, drops plans), before any tensor
+    is read or written."""
+    events = []
+    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
+    nn.Module.__init__(target)
+    target.visual, target.quant_config, target.llm = None, None, nn.Module()
+    target.eplb_by_model = True
+    target.expert_placement = SimpleNamespace(quiesce=lambda: events.append("quiesce"))
+
+    def weights():
+        events.append("read")
+        yield from ()
+
+    target.load_weights(weights())
+    assert events == ["quiesce", "read"]
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_eplb_controller_only_where_there_are_moe_layers(monkeypatch, encoder_only):
+    """An encoder-only (EPD) server has no MoE layers to place: no controller; a language server builds one, once."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    calls = []
+    monkeypatch.setattr(eplb, "create", lambda moes: calls.append(moes) or "placement")
+    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
+    nn.Module.__init__(target)
+    target.eplb_by_model, target.expert_placement, target.encoder_only = (
+        True,
+        None,
+        encoder_only,
+    )
+    target.post_load_weights()
+    target.post_load_weights()  # a reload keeps the controller
+    assert calls == ([] if encoder_only else [[]])
+    assert target.expert_placement == (None if encoder_only else "placement")
+
+
+def test_eplb_create_names_what_it_needs(monkeypatch):
+    """--enable-eplb never silently does nothing: create() raises naming each unmet condition."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "InklingExpertPlacement", lambda moes, group: "placement")
+    monkeypatch.setattr(eplb.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(eplb.dist, "get_world_size", lambda: 2)
+    aiter = [SimpleNamespace(experts=SimpleNamespace(aiter_moe=object()))]
+
+    def create(moes=aiter, moe_tp=1, ep=2, tp=2):
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=tp),
+            moe_tp_size=moe_tp,
+            moe_ep_size=ep,
+            tp_size=tp,
+        )
+        monkeypatch.setattr(eplb, "get_parallel", lambda: parallel)
+        return eplb.create(moes)
+
+    assert create() == "placement"
+    for kwargs, need in (
+        (dict(moes=[]), "MoE layers"),
+        (
+            dict(moes=[SimpleNamespace(experts=SimpleNamespace(aiter_moe=None))]),
+            "AITER path",
+        ),
+        (dict(moe_tp=2, ep=1), "pure expert parallelism"),
+        (dict(ep=1, tp=1), "two expert-parallel ranks"),
+        (dict(tp=4, ep=4), "whole world"),
+    ):
+        with pytest.raises(ValueError, match=need):
+            create(**kwargs)
 
 
 if __name__ == "__main__":
