@@ -281,6 +281,48 @@ def test_coverage_waits_for_all_workers_and_releases_peers(tmp_path, fail_covera
         assert not second.result(timeout=5)
 
 
+def test_abandoned_claim_skips_duplicate_coverage(tmp_path):
+    (tmp_path / "claimed").touch()
+    with (
+        patch.object(
+            http_server,
+            "get_serving",
+            return_value=SimpleNamespace(tokenizer_worker_num=2),
+        ),
+        patch.object(
+            http_server, "_global_state", SimpleNamespace(vlm_warmup_dir=str(tmp_path))
+        ),
+        http_server._vlm_coverage_turn(timeout=0) as send,
+    ):
+        assert not send
+    assert (tmp_path / "done").exists()
+
+
+def test_failed_mandatory_warmup_releases_waiting_sender(tmp_path):
+    def sender():
+        with http_server._vlm_coverage_turn(timeout=5) as send:
+            return send
+
+    with (
+        patch.object(
+            http_server,
+            "get_serving",
+            return_value=SimpleNamespace(tokenizer_worker_num=2),
+        ),
+        patch.object(
+            http_server, "_global_state", SimpleNamespace(vlm_warmup_dir=str(tmp_path))
+        ),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        waiting = pool.submit(sender)
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "claimed").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        http_server._skip_vlm_coverage_warmup()
+        assert not waiting.result(timeout=2)
+
+
 def test_missing_worker_skips_coverage_even_for_late_arrivals(tmp_path):
     with (
         patch.object(

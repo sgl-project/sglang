@@ -22,6 +22,7 @@ import base64
 import copy
 import dataclasses
 import errno
+import fcntl
 import inspect
 import io
 import ipaddress
@@ -2702,28 +2703,44 @@ def _vlm_coverage_turn(timeout: float):
     deadline = time.monotonic() + timeout
     # Arriving here means this worker's mandatory request has succeeded.
     (directory / f"ready-{uuid.uuid4().hex}").touch()
-    try:
-        (directory / "claimed").touch(exist_ok=False)
-    except FileExistsError:
-        # Budget for both the remaining mandatory requests and the coverage
-        # request. A crashed sender must not block startup indefinitely.
+    # The lock disappears with the sender, even when it cannot run finally.
+    # A claim left behind without its lock means coverage was interrupted.
+    with (directory / "coverage.lock").open("a") as lock:
         while not done.exists():
-            if time.monotonic() >= deadline + timeout:
-                raise TimeoutError("Waiting for VLM coverage warmup to finish")
-            time.sleep(0.05)
-        yield False
-        return
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline + timeout:
+                    raise TimeoutError("Waiting for VLM coverage warmup to finish")
+                time.sleep(0.05)
 
-    try:
-        # A coverage request could otherwise fill a worker's last queue slot.
-        while len(list(directory.glob("ready-*"))) < workers:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Waiting for mandatory VLM warmups")
-            time.sleep(0.05)
-        yield True
-    finally:
-        # Coverage is best effort. Release peers even on an HTTP error.
-        done.touch()
+        if done.exists():
+            yield False
+            return
+        try:
+            claimed = directory / "claimed"
+            if claimed.exists():
+                yield False
+                return
+            claimed.touch()
+            # A coverage request could otherwise fill a worker's last queue slot.
+            while not done.exists() and len(list(directory.glob("ready-*"))) < workers:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Waiting for mandatory VLM warmups")
+                time.sleep(0.05)
+            yield not done.exists()
+        finally:
+            done.touch()
+
+
+def _skip_vlm_coverage_warmup() -> None:
+    """Release healthy peers when a mandatory request fails on another worker."""
+    if get_serving().tokenizer_worker_num > 1:
+        try:
+            (Path(_global_state.vlm_warmup_dir) / "done").touch()
+        except OSError:
+            logger.warning("Could not signal VLM warmup peers", exc_info=True)
 
 
 def _post_vlm_coverage_warmup(
@@ -2984,6 +3001,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                 )
             if failed_status_codes:
                 _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+                if warm_encoder_ranks:
+                    _skip_vlm_coverage_warmup()
             else:
                 if warm_encoder_ranks:
                     _send_vlm_coverage_warmup(
