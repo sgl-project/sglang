@@ -113,6 +113,11 @@ Pass as a JSON string via `--hisparse-config`:
       <td>int / 960</td>
       <td>CUDA thread-block size for the HiSparse swap-in kernel</td>
     </tr>
+    <tr>
+      <td><code>prefill_warmup_tokens</code></td>
+      <td>int / 0</td>
+      <td>Number of trailing prefill query tokens whose Top-k union warms the decode buffer (<code>0</code> disables). Applies on the staging path only, not on a PD decode server.</td>
+    </tr>
   </tbody>
 </table>
 

@@ -8,6 +8,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -52,6 +53,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.hisparse_prefill_warmup import HiSparsePrefillWarmup
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -311,6 +313,79 @@ class HiSparseSpecSwapManager:
     def invalidate_cache(self, req_pool_idx: int) -> None:
         if self.enabled:
             self._cache_index[:, req_pool_idx].fill_(-1)
+
+    def seed_layer_cache(
+        self,
+        req_pool_idx: int,
+        layer_id: int,
+        warm_tokens: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Seed one layer's 2-bank SpecSwap hash index on device (mirrors hisparse_spec.cuh).
+
+        Returns ``(placed_buf_tokens, num_placed)`` with placed tokens ordered
+        coldest-first in ``[0..num_placed-1]`` and ``-1`` padding after, without
+        CPU-GPU synchronization.
+        """
+        m = warm_tokens.numel()
+        dev = self._cache_index.device
+        buf_size = self._coordinator.device_buffer_size
+        if not self.enabled or m == 0:
+            zero = torch.zeros((), dtype=torch.int64, device=dev)
+            return torch.full((m,), -1, dtype=torch.int32, device=dev), zero
+
+        hash_size = self._cache_index.shape[-1]
+        mask = hash_size - 1
+        u32 = 0xFFFFFFFF
+        valid = valid_mask.to(device=dev, dtype=torch.bool)
+        toks_i32 = warm_tokens.to(device=dev, dtype=torch.int32)
+        toks = toks_i32.to(torch.int64) & u32
+        pos = torch.arange(m, dtype=torch.int64, device=dev)
+        # Invalid entries carry sentinel pos=m so they never win amin reduction.
+        cand_pos = torch.where(valid, pos, m)
+
+        # Primary: Knuth multiplicative hash; secondary: Murmur3 32-bit finalizer.
+        h0 = (toks * self.HASH_MULTIPLIER) & mask
+        h1 = toks ^ (toks >> 16)
+        h1 = (h1 * 0x7FEB352D) & u32
+        h1 = h1 ^ (h1 >> 15)
+        h1 = (h1 * 0x846CA68B) & u32
+        h1 = (h1 ^ (h1 >> 16)) & mask
+
+        # Bank 0 takes the hottest (earliest) valid token per h0 bucket; bank 1 takes
+        # the hottest remaining valid token per h1 bucket.
+        b0_first = torch.full((hash_size,), m, dtype=torch.int64, device=dev)
+        b0_first.scatter_reduce_(0, h0, cand_pos, reduce="amin", include_self=True)
+        in_b0 = valid & (b0_first[h0] == pos)
+
+        b1_cand = torch.where(valid & (~in_b0), pos, m)
+        b1_first = torch.full((hash_size,), m, dtype=torch.int64, device=dev)
+        b1_first.scatter_reduce_(0, h1, b1_cand, reduce="amin", include_self=True)
+        in_b1 = valid & (~in_b0) & (b1_first[h1] == pos)
+
+        placed_mask = in_b0 | in_b1
+        num_placed = placed_mask.to(torch.int64).sum()
+        # Reverse slot order so slot 0 is coldest and slot num_placed-1 is hottest;
+        # CLOCK cursor starts at num_placed (first empty slot) so misses fill empty
+        # slots first, then evict coldest warm tokens before hottest.
+        fwd = torch.cumsum(placed_mask.to(torch.int64), dim=0) - 1
+        rev_slots = num_placed - 1 - fwd
+
+        entries_pad = torch.empty((m + 1,), dtype=torch.int64, device=dev)
+        entries_pad[:m] = (rev_slots << 32) | toks
+        entries_pad[m] = -1
+
+        self._cache_index[layer_id, req_pool_idx, 0].copy_(entries_pad[b0_first])
+        self._cache_index[layer_id, req_pool_idx, 1].copy_(entries_pad[b1_first])
+        self._cache_policy[layer_id, 0, req_pool_idx] = (num_placed % buf_size).to(
+            torch.int32
+        )
+        self._cache_policy[layer_id, req_pool_idx + 1].zero_()
+
+        dst_idx = torch.where(placed_mask, rev_slots, m)
+        placed_pad = torch.full((m + 1,), -1, dtype=torch.int32, device=dev)
+        placed_pad.scatter_(0, dst_idx, toks_i32)
+        return placed_pad[:m], num_placed
 
     def reset(self, req_pool_idx: int) -> None:
         if not self.enabled:
@@ -602,6 +677,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        prefill_warmup_tokens: int = 0,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -801,6 +877,42 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        shared_index_anchor = {
+            skip_layer: anchor_layer
+            for anchor_layer, skips in self._prefetch_groups.items()
+            for skip_layer in skips
+        }
+        self.prefill_warmup = HiSparsePrefillWarmup(
+            warmup_tokens=prefill_warmup_tokens,
+            device_buffer_size=self.device_buffer_size,
+            layer_num=layer_num,
+            compress_ratio=self.compress_ratio,
+            pool_layer_index=self._pool_layer_index,
+            shared_index_anchor=shared_index_anchor,
+        )
+
+    @property
+    def prefill_warmup_enabled(self) -> bool:
+        return self.prefill_warmup.enabled
+
+    def record_prefill_tail_topk(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        extend_seq_lens: Sequence[int],
+        seq_lens: Sequence[int],
+        layer_id: int,
+        topk_indices: torch.Tensor,
+        already_compressed: bool = False,
+    ) -> None:
+        self.prefill_warmup.record_extend_topk(
+            req_pool_indices=req_pool_indices,
+            extend_seq_lens=extend_seq_lens,
+            seq_lens=seq_lens,
+            layer_id=layer_id,
+            topk_indices=topk_indices,
+            already_compressed=already_compressed,
+        )
 
     def _init_shared_index_prefetch(
         self,
@@ -881,6 +993,7 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
+        self.prefill_warmup.clear_all()
         self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
@@ -1152,6 +1265,9 @@ class HiSparseCoordinator:
         for _, _, req in staged[:finish_count]:
             # prepare device buffer and update req
             self.alloc_device_buffer(req)
+            self.prefill_warmup.apply_to_device_buffer(
+                self, req.kv.req_pool_idx, self.host_token_len(req.extend_end)
+            )
             self._skip_first_backup[req.kv.req_pool_idx] = True
             req.hisparse_staging = False
             ready_reqs.append(req)
@@ -1374,6 +1490,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
+        self.prefill_warmup.clear(req.kv.req_pool_idx)
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
@@ -1444,6 +1561,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
+        self.prefill_warmup.clear(req_pool_idx)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
 
