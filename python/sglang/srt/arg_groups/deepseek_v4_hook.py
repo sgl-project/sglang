@@ -344,9 +344,8 @@ def _validate_deepseek_v41_pp_prefill(cfg) -> None:
         ("KV cache sharding", cfg.enable_kv_cache_sharding),
         ("speculative decoding", cfg.speculative_algorithm is not None),
         (
-            "bounded SWA replay",
-            cfg.enable_encoder_swa_bounded_replay
-            or cfg.enable_decoder_swa_bounded_replay,
+            "encoder bounded SWA replay",
+            cfg.enable_encoder_swa_bounded_replay,
         ),
         ("prefix caching", not cfg.disable_radix_cache),
         (

@@ -123,4 +123,6 @@ DeepSeek-V4.1 supports pipeline parallelism for text-only, eager prefill in a [P
 
 On two hosts with eight H20 GPUs each, the validated DeepSeek-V4.1-Flash layout uses `--tp 4 --pp-size 2 --ep 4` for prefill and `--tp 8 --pp-size 1 --ep 8` for decode, with Mooncake RDMA. The prefill worker uses `--chunked-prefill-size 4096` and `SGLANG_PP_LAYER_PARTITION=21,19`. The partition setting is optional; omit it to use the default layer split. Higher prefill PP degrees have not been validated end to end on GPU.
 
-On the prefill worker, use `--language-model-only`, `--disable-radix-cache`, and `--cuda-graph-backend-prefill disabled`. Keep encoder bounded SWA replay off and set `--no-enable-decoder-swa-bounded-replay` on both workers to match the validated configuration. This prefill path does not support context parallelism, DP attention, KV cache sharding, or speculative decoding (including DSpark).
+On the prefill worker, use `--language-model-only`, `--disable-radix-cache`, and `--cuda-graph-backend-prefill disabled`. This prefill path does not support context parallelism, DP attention, KV cache sharding, or speculative decoding (including DSpark).
+
+To use decoder SWA bounded replay, set `--enable-decoder-swa-bounded-replay` on both workers. Prefill runs the replay tail eagerly, including when it crosses a pipeline stage boundary. For a replay-off comparison, pass `--no-enable-decoder-swa-bounded-replay` on both workers. Encoder bounded SWA replay remains unsupported with PP.

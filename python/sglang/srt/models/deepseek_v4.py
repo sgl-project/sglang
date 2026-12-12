@@ -4142,9 +4142,13 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
             last_source = max(config.kv_source_layer_ids)
-            self.tail_writes_source_kv = True
+            self.tail_writes_source_kv = (
+                self.start_layer <= last_source < self.end_layer
+            )
             self.late_layer_start = (
-                last_source if self.tail_writes_source_kv else last_source + 1
+                max(last_source, self.start_layer)
+                if last_source < self.end_layer
+                else None
             )
             if self.tail_writes_source_kv:
                 assert self.layers[last_source].engram is None, (
@@ -4165,7 +4169,7 @@ class DeepseekV4Model(nn.Module):
                 0,
                 1,
             }, f"late layers must not compress on their own, got ratios {late_ratios}"
-            assert getattr(config, "num_hash_layers", 0) <= self.late_layer_start, (
+            assert getattr(config, "num_hash_layers", 0) <= last_source, (
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
@@ -4174,7 +4178,13 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        # PP replay uses the eager tail; tail graph capture across stages is
+        # separate from the ordinary prefill graph configuration.
+        self.decoder_replay_tail = (
+            DecoderReplayTail.maybe_create(self)
+            if self.pp_group.world_size == 1
+            else None
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4771,13 +4781,19 @@ class DeepseekV4Model(nn.Module):
         tensors: dict,
         forward_batch: ForwardBatch,
         incoming: Optional[PPProxyTensors] = None,
+        tail: Optional[LateLayerTail] = None,
     ) -> None:
         from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
             _SparsePrefillTable,
         )
 
         pool = get_token_to_kv_pool()
-        metadata = get_attn_backend().forward_metadata
+        backend = get_attn_backend()
+        if tail is not None:
+            tensors["pp_late_layer_tail"] = True
+            metadata = backend.tail_forward_metadata
+        else:
+            metadata = backend.forward_metadata
         received = incoming.tensors if incoming is not None else {}
         page_ids = None
         for ratio in (1, 2):
@@ -4862,7 +4878,11 @@ class DeepseekV4Model(nn.Module):
                 ).items():
                     buf.index_copy_(0, pages, tensors[f"pp_source_{source}_{name}"])
 
-        metadata = get_attn_backend().forward_metadata
+        backend = get_attn_backend()
+        tail_active = tensors.get("pp_late_layer_tail", False)
+        metadata = (
+            backend.tail_forward_metadata if tail_active else backend.forward_metadata
+        )
         core = metadata.core_metadata
         for ratio in (1, 2):
             raw = tensors.get(f"pp_raw_indices_{ratio}")
@@ -4877,7 +4897,11 @@ class DeepseekV4Model(nn.Module):
         blocks = tensors.get("pp_candidate_blocks")
         if blocks is None:
             return
-        rows_per_request = list(forward_batch.extend_seq_lens_cpu)
+        rows_per_request = list(
+            metadata.late_layer_tail.extend_seq_lens_cpu
+            if tail_active
+            else forward_batch.extend_seq_lens_cpu
+        )
         if "pp_candidate_dtype" not in tensors:
             metadata.candidate_metadata = BlockIds(blocks, rows_per_request)
             return
@@ -5109,8 +5133,17 @@ class DeepseekV4Model(nn.Module):
             if self.config.model_type == "deepseek_v41":
                 if last_pre is not None:
                     tensors["prev_pre"] = last_pre
+                if tail is not None:
+                    # Preserve the full-extend PP layout. The next stage
+                    # selects the same tail rows from its local metadata.
+                    for name, value in tensors.items():
+                        tensors[name] = _scatter_tail_rows(
+                            tail, value, input_ids.shape[0], zero=True
+                        )
                 if forward_batch.forward_mode.is_extend():
-                    self._export_pp_state(tensors, forward_batch, pp_proxy_tensors)
+                    self._export_pp_state(
+                        tensors, forward_batch, pp_proxy_tensors, tail
+                    )
             return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)
