@@ -530,7 +530,6 @@ class DraftBlockProposer:
         device: str,
         target_model,
         sampling_info,
-        anchor_prepared: bool = False,
         before_forward: Optional[Callable] = None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
@@ -551,7 +550,6 @@ class DraftBlockProposer:
             embed_module=embed_module,
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
-            anchor_prepared=anchor_prepared,
             before_forward=before_forward,
         )
         draft_block_ids = fwd.draft_block_ids
@@ -585,8 +583,7 @@ class DraftBlockProposer:
             elif draft_sampler.confidence_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
                 confidence_raw = draft_sampler.confidence_raw_out[:bs]
-            if draft_sampler.verify_ids is not None:
-                verify_ids = draft_sampler.verify_ids[:bs]
+            verify_ids = draft_sampler.verify_ids[:bs]
         else:
             with self._base_logits_context():
                 base_logits, confidence_features = self.draft_model.compute_base_logits(
@@ -682,7 +679,6 @@ class DraftBlockProposer:
         embed_module,
         sampling_info,
         draft_sampler=None,
-        anchor_prepared: bool = False,
         before_forward: Optional[Callable] = None,
     ) -> DraftForwardResult:
         gamma = self.gamma
@@ -690,9 +686,8 @@ class DraftBlockProposer:
         prefix_lens = batch.seq_lens
         positions_2d = verify_window.positions_2d
 
+        # Column 0 (the anchor) was written with the verify window.
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
-        if not anchor_prepared:
-            draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(

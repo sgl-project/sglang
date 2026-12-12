@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
@@ -60,8 +59,7 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
-        fast_path = envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
-        if fast_path and _has_foreach_copy and _one_dense_int_pair(dsts, srcs):
+        if _has_foreach_copy and _one_dense_int_pair(dsts, srcs):
             # One foreach launch already writes what the small copy would; that kernel
             # pays off only across dtype pairs, and costs per-pair host checks.
             torch._foreach_copy_(dsts, srcs)
@@ -474,11 +472,7 @@ class CudaGraphBufferRegistry:
 
         # Phase 1: reset padded regions where it matters (none when neither
         # axis is padded: reset_padding is then a no-op for every slot).
-        if (
-            not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
-            or raw_bs < padded_bs
-            or raw_num_tokens < padded_num_tokens
-        ):
+        if raw_bs < padded_bs or raw_num_tokens < padded_num_tokens:
             for slot in self._slots.values():
                 if not slot.enabled or slot.buffer is None or slot.name in skip_slots:
                     continue
