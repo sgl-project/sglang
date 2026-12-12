@@ -344,19 +344,11 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 max_seqlen_q=self._max_seqlen_q,
                 max_seqlen_k=self._max_seqlen_k,
             )
-        seqblocks = (None, None, None)
-        if plan is None:
-            from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
-                get_cu_seqblocks,
-            )
-
-            seqblocks = get_cu_seqblocks(
-                cu_seqlens,
-                self._max_seqlen_q,
-                self.block_size_q,
-                self.block_size_k,
-                extend_lens,
-            )[:3]
+        seqblocks = (
+            self._generic_block_layout(cu_seqlens, extend_lens)
+            if plan is None
+            else (None, None, None)
+        )
         return (
             forward_batch,
             cu_seqlens,
@@ -366,6 +358,19 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             plan,
             seqblocks,
         )
+
+    def _generic_block_layout(self, cu_seqlens, extend_lens) -> tuple:
+        from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+            get_cu_seqblocks,
+        )
+
+        return get_cu_seqblocks(
+            cu_seqlens,
+            self._max_seqlen_q,
+            self.block_size_q,
+            self.block_size_k,
+            extend_lens,
+        )[:3]
 
     def _should_skip_extend_kv_store(
         self, forward_batch: ForwardBatch, layer_id: int, save_kv_cache: bool
@@ -468,11 +473,41 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
             minimax_sparse_prefill,
+            sm90_prefill_admits,
         )
 
         cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
             forward_batch, layer.layer_id, disable_value
         )
+        if sm90_plan is not None and not sm90_prefill_admits(
+            q=q,
+            idx_q=idx_q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            idx_k_cache=idx_k_cache,
+            cached_topk_idx=cached_topk_idx,
+            disable_index_value=disable_value,
+            sink=None,
+            idx_sink=None,
+            loc_mapping=self._loc_mapping,
+            use_msa=self.use_msa,
+            scales=(
+                layer.q_scale_float,
+                layer.k_scale_float,
+                layer.v_scale_float,
+                layer.idx_q_scale_float,
+                layer.idx_k_scale_float,
+            ),
+        ):
+            # This layer takes the generic path; the first such layer of the batch
+            # builds the block layout and leaves it in the batch metadata.
+            sm90_plan = None
+            if cu_seqblocks_q is None:
+                layout = self._generic_block_layout(
+                    cu_seqlens, forward_batch.extend_seq_lens_cpu
+                )
+                cu_seqblocks_q, max_seqblock_q, all_seqblock_q = layout
+                self._prefill_seqblock_meta = cached[:6] + (layout,)
 
         result = minimax_sparse_prefill(
             q,
