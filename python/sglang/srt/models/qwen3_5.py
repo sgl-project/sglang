@@ -301,6 +301,13 @@ def _qwen3_5_ffn_nvfp4_read(mlp: nn.Module) -> NormQuantReadout:
     return NORM_QUANT_READOUT
 
 
+def _nvfp4_quant_format(quant_format: str, boundary, forward_batch) -> str:
+    """Request fused NVFP4 norm+quant only when no post-read row move follows."""
+    if quant_format and boundary.reads_quantized(forward_batch):
+        return quant_format
+    return ""
+
+
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
@@ -1279,8 +1286,15 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             and maybe_enable_nvfp4_norm_quant_fusion(self.linear_attn.in_proj_qkvz)
         )
         boundary_fusions = _layer_fusions(config, is_nextn)
+        self._attn_nvfp4_quant = ""
+        self._ffn_nvfp4_quant = ""
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
+            ffn_read = _qwen3_5_ffn_nvfp4_read(self.mlp)
+            self._attn_nvfp4_quant = "nvfp4" if accepts_nvfp4_input else ""
+            self._ffn_nvfp4_quant = (
+                "nvfp4" if ffn_read.nvfp4_consumer is not None else ""
+            )
             attn, ffn = self.stage_facts(
                 config,
                 layer_id,
@@ -1291,7 +1305,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                     ),
                     nvfp4_keep_bf16=accepts_nvfp4_input,
                 ),
-                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
+                ffn_read=ffn_read,
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1308,6 +1322,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
+            quant_format=_nvfp4_quant_format(
+                self._attn_nvfp4_quant, self.attn_boundary, forward_batch
+            ),
             capture_gathered=kwargs.get("captured_last_layer_outputs", None),
         )
 
@@ -1321,7 +1338,13 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            quant_format=_nvfp4_quant_format(
+                self._ffn_nvfp4_quant, self.ffn_boundary, forward_batch
+            ),
+        )
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
@@ -1520,8 +1543,15 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             and maybe_enable_nvfp4_norm_quant_fusion(self.qkv_proj)
         )
         boundary_fusions = _layer_fusions(config, is_nextn)
+        self._attn_nvfp4_quant = ""
+        self._ffn_nvfp4_quant = ""
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
+            ffn_read = _qwen3_5_ffn_nvfp4_read(self.mlp)
+            self._attn_nvfp4_quant = "nvfp4" if accepts_nvfp4_input else ""
+            self._ffn_nvfp4_quant = (
+                "nvfp4" if ffn_read.nvfp4_consumer is not None else ""
+            )
             attn, ffn = self.stage_facts(
                 config,
                 layer_id,
@@ -1530,7 +1560,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     nvfp4_consumer=self.qkv_proj if accepts_nvfp4_input else None,
                     nvfp4_keep_bf16=False,
                 ),
-                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
+                ffn_read=ffn_read,
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1769,6 +1799,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
+            quant_format=_nvfp4_quant_format(
+                self._attn_nvfp4_quant, self.attn_boundary, forward_batch
+            ),
             capture_gathered=captured_last_layer_outputs,
         )
 
@@ -1783,7 +1816,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            quant_format=_nvfp4_quant_format(
+                self._ffn_nvfp4_quant, self.ffn_boundary, forward_batch
+            ),
+        )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(

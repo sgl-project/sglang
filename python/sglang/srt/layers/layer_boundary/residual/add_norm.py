@@ -358,8 +358,8 @@ class NormQuantReadout:
 
     def _try_nvfp4_read(self, norm, x, residual, quant_format, post_residual_addition):
         if (
-            self.nvfp4_consumer is None
-            or quant_format
+            quant_format != "nvfp4"
+            or self.nvfp4_consumer is None
             or post_residual_addition is not None
             or not isinstance(norm, (GemmaRMSNorm, RMSNorm))
             or not getattr(norm, "has_weight", True)

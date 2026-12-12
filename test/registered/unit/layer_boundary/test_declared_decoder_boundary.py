@@ -37,6 +37,7 @@ from sglang.srt.layers.layer_boundary.residual import mhc as mhc_module
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_READOUT,
     REPLACE_AT_EXIT,
+    NormQuantReadout,
 )
 from sglang.srt.layers.layer_boundary.residual.stream import OwedOutput, ResidualStream
 from sglang.srt.layers.moe import utils as moe_utils
@@ -1096,6 +1097,136 @@ class TestTheFfnInputReduction(CustomTestCase):
                         update=update,
                     )
                 self.assertEqual(calls, [reduction])
+
+
+class TestNvfp4QuantizedReadGuard(CustomTestCase):
+    """NVFP4 norm+quant fusion is gated on quant_format='nvfp4' and
+    boundary.reads_quantized(forward_batch), so DP attention and any other
+    post-read row movement always receive a plain bf16 tensor."""
+
+    def test_dp_attention_ffn_boundary_never_hands_dp_gather_a_tuple(self):
+        from sglang.srt.layers.layernorm import GemmaRMSNorm
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            residual_stream=None,
+            attn_cp_metadata=None,
+        )
+        consumer = torch.nn.Linear(HIDDEN, HIDDEN, bias=False)
+        for sparse, keep_bf16 in ((False, False), (True, True)):
+            with self.subTest(sparse=sparse, keep_bf16=keep_bf16):
+                ffn_read = NormQuantReadout(
+                    nvfp4_consumer=consumer,
+                    nvfp4_keep_bf16=keep_bf16,
+                )
+                norm = GemmaRMSNorm(HIDDEN).to(dtype=torch.bfloat16)
+                parallel = parallel_of(attn_dp=2, attn_tp=1)
+                gathered_inputs = []
+
+                def check_dp_gather(h, fb, cp_shard_counts=None):
+                    self.assertIsInstance(h, torch.Tensor)
+                    gathered_inputs.append(h)
+                    return h
+
+                with (
+                    planning(parallel),
+                    patch_communicator("get_parallel", lambda: parallel),
+                    patch_communicator("dp_gather", check_dp_gather),
+                    patch_communicator(
+                        "use_symmetric_memory", lambda g, disabled=False: nullcontext()
+                    ),
+                    patch_communicator("is_allocation_symmetric", lambda: False),
+                    patch(
+                        "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_rmsnorm_nvfp4_quant",
+                        side_effect=AssertionError("must not run before dp_gather"),
+                    ),
+                ):
+                    with layer_stack():
+                        attn_b, ffn_b = append_stages(
+                            (declare_attn(read=NormQuantReadout()), Norm()),
+                            (
+                                declare_ffn(
+                                    read=ffn_read,
+                                    sparse=sparse,
+                                    next_layer_sparse=sparse,
+                                ),
+                                norm,
+                            ),
+                        )
+                    self.assertFalse(ffn_b.reads_quantized(batch))
+
+                    stream = ResidualStream(torch.ones(2, HIDDEN, dtype=torch.bfloat16))
+                    hidden = stream.record(
+                        torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
+                    )
+                    batch.residual_stream = stream
+                    out = ffn_b.prepare(hidden, batch, quant_format="")
+                    self.assertIsInstance(out, torch.Tensor)
+                    self.assertEqual(len(gathered_inputs), 1)
+                    stream2 = ResidualStream(
+                        torch.ones(2, HIDDEN, dtype=torch.bfloat16)
+                    )
+                    hidden2 = stream2.record(
+                        torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
+                    )
+                    batch.residual_stream = stream2
+                    with self.assertRaises(NotImplementedError):
+                        ffn_b.prepare(hidden2, batch, quant_format="nvfp4")
+
+    def test_non_dp_boundary_reads_quantized_and_gates_on_quant_format(self):
+        from sglang.srt.layers.layernorm import GemmaRMSNorm
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            residual_stream=None,
+            attn_cp_metadata=None,
+        )
+        consumer = torch.nn.Linear(HIDDEN, HIDDEN, bias=False)
+        norm = GemmaRMSNorm(HIDDEN).to(dtype=torch.bfloat16)
+        ffn_read = NormQuantReadout(nvfp4_consumer=consumer, nvfp4_keep_bf16=False)
+        parallel = parallel_of(attn_dp=1, attn_tp=1)
+        fake_fp4 = (
+            torch.zeros(2, 2, dtype=torch.uint8),
+            torch.zeros(128, 4, dtype=torch.uint8),
+        )
+
+        with (
+            planning(parallel),
+            patch_communicator("get_parallel", lambda: parallel),
+            patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.can_run_nvfp4_norm_quant",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_nvfp4_input_scale",
+                return_value=torch.ones(1, dtype=torch.float32),
+            ),
+            patch(
+                "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_rmsnorm_nvfp4_quant",
+                return_value=(fake_fp4, None),
+            ) as fused_mock,
+        ):
+            with layer_stack():
+                attn_b, ffn_b = append_stages(
+                    (declare_attn(read=NormQuantReadout()), Norm()),
+                    (declare_ffn(read=ffn_read, sparse=False), norm),
+                )
+            self.assertTrue(attn_b.reads_quantized(batch))
+            self.assertTrue(ffn_b.reads_quantized(batch))
+
+            x = torch.ones(2, HIDDEN, dtype=torch.bfloat16)
+            res = torch.ones(2, HIDDEN, dtype=torch.bfloat16)
+            plain_out, _ = ffn_read.update_and_read(
+                comm.PLAIN_ADD, x.clone(), res.clone(), norm, quant_format=""
+            )
+            self.assertIsInstance(plain_out, torch.Tensor)
+            fused_mock.assert_not_called()
+
+            quant_out, _ = ffn_read.update_and_read(
+                comm.PLAIN_ADD, x.clone(), res.clone(), norm, quant_format="nvfp4"
+            )
+            self.assertIs(quant_out, fake_fp4)
+            fused_mock.assert_called_once()
 
 
 if __name__ == "__main__":
