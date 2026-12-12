@@ -553,6 +553,25 @@ def _deterministic_inference_enabled() -> bool:
 # Scratch allocations and caching-allocator segment rounding in the borrow scope.
 _GRAPH_POOL_BORROW_SLACK_BYTES = 64 << 20
 
+# Default input-logprob chunk: the rows whose three full-vocabulary fp32
+# matrices (the count `_can_borrow_logprob_memory` uses) fit this budget.
+_LOGPROB_CHUNK_BUDGET_BYTES = 1 << 30
+_LOGPROB_CHUNK_ROW_ALIGN = 64
+_MAX_DEFAULT_LOGPROB_CHUNK_ROWS = 2048
+
+
+def resolve_logprob_chunk_size(vocab_size: Optional[int]) -> int:
+    # The default depends on the vocabulary only, never on free memory, so TP ranks
+    # and the LoRA lm_head passes split a batch alike; 2048 rows if it is unknown.
+    chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+    if chunk_size is not None:
+        return chunk_size
+    if vocab_size is None:
+        return _MAX_DEFAULT_LOGPROB_CHUNK_ROWS
+    rows = _LOGPROB_CHUNK_BUDGET_BYTES // (3 * vocab_size * 4)
+    rows -= rows % _LOGPROB_CHUNK_ROW_ALIGN
+    return max(_LOGPROB_CHUNK_ROW_ALIGN, min(rows, _MAX_DEFAULT_LOGPROB_CHUNK_ROWS))
+
 
 class InputLogprobProcessor:
     """Input (prefill) logprob processing: single-pass or chunked.
@@ -572,7 +591,7 @@ class InputLogprobProcessor:
         # enable chunked logprobs processing
         self.enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
         # chunk size for logprobs processing
-        self.logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+        self.logprobs_chunk_size = resolve_logprob_chunk_size(vocab_size)
         # Compute input logprobs from logits + logsumexp, skipping the
         # full-vocab log-softmax materialization. Deterministic inference
         # keeps the exact log_softmax path: the fused logsumexp reduces in a
