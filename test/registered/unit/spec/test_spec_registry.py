@@ -109,6 +109,7 @@ class TestServerArgsHook(_RegistryIsolated):
             return MagicMock
 
         server_args = SimpleNamespace(
+            device="cuda",
             disaggregation_mode="null",
             disaggregation_decode_enable_radix_cache=False,
             speculative_draft_model_path=None,
@@ -141,6 +142,7 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
 
     def _decode_radix_args(self, algorithm):
         return SimpleNamespace(
+            device="cuda",
             disaggregation_mode="decode",
             disaggregation_decode_enable_radix_cache=True,
             speculative_draft_model_path=None,

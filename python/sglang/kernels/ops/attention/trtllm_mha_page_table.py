@@ -25,6 +25,10 @@ _MHA_KV_INDEX_BLOCK_TOKENS = 4096
 _MHA_KV_INDEX_BLOCK_TOKENS_TL = tl.constexpr(_MHA_KV_INDEX_BLOCK_TOKENS)
 
 
+def supports_mha_page_table_page_size(page_size: int) -> bool:
+    return _MHA_KV_INDEX_BLOCK_TOKENS % page_size == 0
+
+
 def get_num_mha_kv_index_blocks(num_pages: int, page_size: int) -> int:
     """Grid axis-1 size: number of page-block CTAs spanning the widest sequence.
 
@@ -116,7 +120,7 @@ def build_trtllm_mha_page_table(
     assert has_swa == (swa_page_table is not None), (
         "full_to_swa and swa_page_table must be provided together"
     )
-    assert _MHA_KV_INDEX_BLOCK_TOKENS % page_size == 0, (
+    assert supports_mha_page_table_page_size(page_size), (
         f"page_size={page_size} must divide _MHA_KV_INDEX_BLOCK_TOKENS={_MHA_KV_INDEX_BLOCK_TOKENS}"
     )
     bs, num_pages = page_table.shape
