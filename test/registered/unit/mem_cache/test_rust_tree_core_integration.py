@@ -3646,7 +3646,7 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.is_write_back = True
     _, parent_aux = _complete_backup(core, parent)
     expected_free = parent_aux[component][0].host_indices.tolist()
-    _complete_backup(core, child)
+    _, child_aux = _complete_backup(core, child)
     for node in (child, parent):
         _accumulate_step(core.demote(node), {}, {}, {})
     assert core.component_has_host_value_only(parent, component)
@@ -3685,6 +3685,23 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.finish_load_back(child)
     if extra_lock is not None:
         core.dec_host_lock_ref(parent, extra_lock)
+    if component == ComponentType.MAMBA:
+        # The child now owns a device copy. Only its redundant slot should
+        # be returned, even when the ancestor's sole host copy is available.
+        tracker, device_frees, host_frees = {}, {}, {}
+        _accumulate_step(
+            core.drive_host_eviction(component, amount),
+            tracker,
+            device_frees,
+            host_frees,
+        )
+        assert tracker[component] == amount
+        assert not device_frees
+        assert [value.tolist() for value in host_frees[component]] == [
+            child_aux[component][0].host_indices.tolist()
+        ]
+        core.sanity_check([], [])
+
     tracker, host_frees = {}, {}
     _accumulate_step(
         core.drive_host_eviction(component, amount), tracker, {}, host_frees

@@ -417,6 +417,14 @@ class UnifiedLRUList:
     def in_list(self, node: Optional[UnifiedTreeNode]):
         return node is not None and node.id in self.cache
 
+    def iter_mru(self):
+        """Walk from most to least recent, skipping session sentinels."""
+        node = self.head.lru_next[self._pt]
+        while node is not self.tail:
+            if node is not self.mid and node is not self.cursor:
+                yield node
+            node = node.lru_next[self._pt]
+
     def get_prev_no_lock(self, node: UnifiedTreeNode, check_id: bool = True):
         if check_id:
             assert node.id in self.cache
@@ -2243,8 +2251,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self, component_type: ComponentType, num_tokens: int
     ) -> DriveHostEvictionResult:
         """Evict a component's host-side resources; no-op if absent. Under
-        write_back, FULL pressure reclaims redundant Full host copies first
-        (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1)."""
+        write_back, reclaim redundant Full or Mamba copies first. The
+        SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM switch applies to Full."""
         result = DriveHostEvictionResult()
         comp = self.components_by_type.get(component_type)
         if comp is not None:
@@ -2260,6 +2268,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     result.host_frees,
                     cache_actions=result.cache_actions,
                 )
+            elif self.is_write_back and component_type == self._family_slot_ids.get(
+                TREE_STATE
+            ):
+                self._reclaim_mamba_host_duplicates(component_type, num_tokens, result)
             comp.drive_host_eviction(
                 num_tokens,
                 result.tracker,
@@ -2282,6 +2294,37 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees,
             cache_actions=cache_actions,
         )
+
+    def _reclaim_mamba_host_duplicates(
+        self, ct: ComponentType, num_tokens: int, result: DriveHostEvictionResult
+    ) -> None:
+        # Device-resident Mamba states are absent from the host LRU. Prefer
+        # hot states and keep backups of imminent demotions until needed.
+        for spare_imminent_demotes in (True, False):
+            for node in self.lru_lists[ct].iter_mru():
+                if result.tracker[ct] >= num_tokens:
+                    return
+                cd = node.component_data[ct]
+                if (
+                    cd.value is None
+                    or cd.host_value is None
+                    or cd.host_lock_ref
+                    or node.write_back_queued
+                    or node.write_through_pending_id is not None
+                    or node.load_back_pending_id is not None
+                    or (spare_imminent_demotes and self._is_device_walk_candidate(node))
+                ):
+                    continue
+                self._evict_component_and_detach_lru(
+                    node,
+                    self.components_by_type[ct],
+                    target=EvictLayer.HOST,
+                    tracker=result.tracker,
+                    device_frees=result.device_frees,
+                    host_frees=result.host_frees,
+                    cache_actions=result.cache_actions,
+                )
+                self._record_duplicate_reclaim(node)
 
     def _reclaim_full_host_duplicates(
         self,
@@ -2351,6 +2394,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
+        self._record_duplicate_reclaim(node)
+
+    def _record_duplicate_reclaim(self, node: UnifiedTreeNode) -> None:
         self.write_back_duplicate_reclaim_digest = (
             self.write_back_duplicate_reclaim_digest * 1000003 + node.id + 1
         ) & _RECLAIM_DIGEST_MASK
