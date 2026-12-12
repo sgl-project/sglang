@@ -1594,7 +1594,7 @@ fn freed_full_ids(actions: &CacheActions) -> Vec<i64> {
     for action in actions {
         let any = action.as_any();
         let tensors: Vec<&Tensor> = if let Some(a) = any.downcast_ref::<FreeDeviceKV>() {
-            a.indices.iter().collect()
+            a.indices.iter().map(|free| &free.value).collect()
         } else if let Some(a) = any.downcast_ref::<FreeDeviceKVFullOnly>() {
             a.indices.iter().collect()
         } else if let Some(a) = any.downcast_ref::<RecoverSwaWithLockedFull>() {
@@ -4605,7 +4605,7 @@ fn set_full_host(tc: &mut UnifiedTreeCore<Vec<i64>>, node: NodeIdx_) {
 
 fn host_drive_state() -> (
     HashMap<ComponentType, usize>,
-    HashMap<ComponentType, Vec<Tensor>>,
+    DeviceFrees,
     HashMap<ComponentType, Vec<Tensor>>,
 ) {
     (

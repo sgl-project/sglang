@@ -440,7 +440,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             self.assertIn(req, scheduler.disagg_prefill_deferred_frees)
         for scheduler, req, storage, mamba in stages:  # the consensus release
             scheduler._apply_deferred_frees(req)
-            storage.free_token_rows.assert_called_once_with(dup)
+            storage.free_token_rows.assert_called_once_with(dup, rotation_base=None)
             mamba.apply_component_action.assert_called_once_with(state_free)
             self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 

@@ -99,6 +99,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    unpack_device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -2199,8 +2200,8 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, FreeDeviceKV):
             # tree values are page-aligned copies of a kv row: page-exact segments
             storage = self.kv_storage()
-            for indices in action.indices:
-                storage.free_token_rows(indices)
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
+                storage.free_token_rows(indices, rotation_base=phase)
         elif isinstance(action, FreeDeviceKVFullOnly):
             storage = self.kv_storage()
             for indices in action.indices:

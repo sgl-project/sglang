@@ -18,6 +18,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
     new_chain_rotation_base,
     page_interleave_shard_size,
 )
@@ -559,14 +560,29 @@ class StaticKVStorage:
     def release_taken(self, sub_pool: str, ids: torch.Tensor) -> None:
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
+        # ``rotation_base``: the first page's rotation phase under logical-page
+        # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
+        elif rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
-        self._allocator.free_segment(ids, start_pos=0)
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
+        if rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
+        else:
+            self._allocator.free_segment(ids, start_pos=0)
 
     def free_owner_rows(self, ids: torch.Tensor) -> None:
         self._allocator.free_full_segment(ids, start_pos=0)
