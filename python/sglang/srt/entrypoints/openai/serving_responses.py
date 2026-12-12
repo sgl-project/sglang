@@ -573,10 +573,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not self.supports_browsing
         ):
             return self.create_error_response(
-                "web_search requires a browser backend. Set EXA_API_KEY on the "
-                "SGLang server to enable native Exa-backed web search, or "
-                "configure a browser MCP tool server. Create an Exa API key at "
-                "https://dashboard.exa.ai/api-keys."
+                "Built-in web search is not available on this server "
+                "(disabled via SGLANG_WEB_SEARCH_PROVIDER, or configure a browser "
+                "MCP tool server)."
             )
 
         if (
@@ -646,9 +645,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         generators: list[AsyncGenerator[Any, None]] = []
         tool_list = []
         if self.use_harmony:
-            if self.supports_browsing:
+            if self.supports_browsing and self._has_response_tool(
+                request, "web_search", "web_search_preview"
+            ):
                 tool_list.append("browser")
-            if self.supports_code_interpreter:
+            if self.supports_code_interpreter and self._has_response_tool(
+                request, "code_interpreter"
+            ):
                 tool_list.append("python")
         async with AsyncExitStack() as exit_stack:
             try:
