@@ -156,25 +156,26 @@ def start_profile(
             rank_print(f"MLX Metal capture started directly to {mlx_trace_filename}")
         return "mlx"
 
-    if "ROCPROF" in profile_activities or "CUDA_PROFILER" in profile_activities:
-        from sglang.srt.observability.roctx_profiler import (
-            roctx_profiler_resume,
-            start_native_profiler,
-        )
+    if "ROCPROF" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_resume
 
         try:
-            if "ROCPROF" in profile_activities:
-                roctx_profiler_resume(0)
-                rank_print(
-                    "ROCPROF started (rocprofv3 --selected-regions will begin capturing)"
-                )
-            else:
-                start_native_profiler(first_rank_in_node=True)
-                rank_print(
-                    "Native profiler started (nsys/rocprofv3 will begin capturing)"
-                )
+            roctx_profiler_resume(0)
+            rank_print(
+                "ROCPROF started (rocprofv3 --selected-regions will begin capturing)"
+            )
         except Exception as e:
-            rank_print(f"Failed to start native profiler: {e}")
+            rank_print(f"Failed to start ROCPROF: {e}")
+        return None
+
+    if "CUDA_PROFILER" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import start_native_profiler
+
+        try:
+            start_native_profiler(first_rank_in_node=True)
+            rank_print("CUDA Profiler started (nsys/rocprofv3 will begin capturing)")
+        except Exception as e:
+            rank_print(f"Failed to start CUDA profiler: {e}")
         return None
     else:
         activities = []
@@ -222,21 +223,22 @@ def stop_profile(
             rank_print(f"MLX Metal gputrace {stage_desc} saved to {mlx_trace_filename}")
         return
 
-    if "ROCPROF" in profile_activities or "CUDA_PROFILER" in profile_activities:
-        from sglang.srt.observability.roctx_profiler import (
-            roctx_profiler_pause,
-            stop_native_profiler,
-        )
+    if "ROCPROF" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_pause
 
         try:
-            if "ROCPROF" in profile_activities:
-                roctx_profiler_pause(0)
-                rank_print("ROCPROF stopped (rocprofv3 --selected-regions paused)")
-            else:
-                stop_native_profiler(first_rank_in_node=True)
-                rank_print("Native profiler stopped (nsys/rocprofv3 paused)")
+            roctx_profiler_pause(0)
+            rank_print("ROCPROF stopped (rocprofv3 --selected-regions paused)")
         except Exception as e:
-            rank_print(f"Failed to stop native profiler: {e}")
+            rank_print(f"Failed to stop ROCPROF: {e}")
+    elif "CUDA_PROFILER" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import stop_native_profiler
+
+        try:
+            stop_native_profiler(first_rank_in_node=True)
+            rank_print("CUDA Profiler stopped (nsys/rocprofv3 should dump traces)")
+        except Exception as e:
+            rank_print(f"Failed to stop CUDA profiler: {e}")
     elif profiler is not None:
         profiler.stop()
 
@@ -250,8 +252,10 @@ def stop_profile(
                 rank_print(
                     f"torch profiler chrome trace {stage_desc} saved to {trace_filename}"
                 )
-        if "ROCPROF" in profile_activities or "CUDA_PROFILER" in profile_activities:
-            rank_print(f"Native profiler trace for {stage} completed")
+        if "ROCPROF" in profile_activities:
+            rank_print(f"ROCPROF trace for {stage} completed")
+        elif "CUDA_PROFILER" in profile_activities:
+            rank_print(f"CUDA profiler trace for {stage} completed")
 
 
 @dataclasses.dataclass
