@@ -1986,11 +1986,11 @@ class Qwen4ExpLayerExtensionMixin:
         ):
             # The lease was cached at construction and the mode is a process global
             # a caller can enable later, so the run mode is re-read here.
-            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
-                custom_all_reduce_allowed,
+            from sglang.srt.layers.communication.ar_fusion import (
+                fused_push_plane_allowed,
             )
 
-            if custom_all_reduce_allowed():
+            if fused_push_plane_allowed():
                 from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
 
                 hidden_states = qwen4_decode_moe(

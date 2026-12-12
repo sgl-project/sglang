@@ -625,24 +625,6 @@ _fused_all_reduce_lease = None
 _fused_all_reduce_registered = False
 
 
-def custom_all_reduce_allowed() -> bool:
-    """Whether this run may stage TP reductions through a custom push plane.
-
-    Reads the resolved run mode, not the raw CLI: ``--enable-deterministic-inference``
-    resolves ``disable_custom_all_reduce`` to True on CUDA with tp > 1 and enables
-    batch-invariant mode at runner init. The plane may neither request a multicast
-    workspace nor fire when the run asked for the ordinary collective.
-    """
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-    execution = get_exec()
-    return not (
-        execution.comm.disable_custom_all_reduce
-        or execution.deterministic.enable_deterministic_inference
-        or is_batch_invariant_mode_enabled()
-    )
-
-
 def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> None:
     """Declare the push slots the fusion kernels stage through on the TP group's
     symmetric workspace, once per process: ``max_push_size`` bytes per slot, or
@@ -651,7 +633,7 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
     global _fused_all_reduce_lease
     if _fused_all_reduce_lease is not None:
         return
-    if not custom_all_reduce_allowed():
+    if not ar_fusion.fused_push_plane_allowed():
         return
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
@@ -689,7 +671,7 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
         return False
-    if not custom_all_reduce_allowed():
+    if not ar_fusion.fused_push_plane_allowed():
         return False
     if not _fused_all_reduce_registered:
         ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)

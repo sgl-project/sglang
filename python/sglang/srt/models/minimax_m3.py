@@ -1854,9 +1854,7 @@ class MiniMaxM3Attention(nn.Module):
 
 def _uses_push_plane_fusion() -> bool:
     """Fuse each TP boundary into one push-plane kernel (cluster launch: SM90+)."""
-    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
-        custom_all_reduce_allowed,
-    )
+    from sglang.srt.layers.communication.ar_fusion import fused_push_plane_allowed
 
     parallel = get_parallel()
     return bool(
@@ -1868,7 +1866,7 @@ def _uses_push_plane_fusion() -> bool:
         and not is_dp_attention_enabled()
         and not is_dense_ffn_fully_dp()
         and get_moe_a2a_backend().is_none()
-        and custom_all_reduce_allowed()
+        and fused_push_plane_allowed()
     )
 
 

@@ -50,6 +50,11 @@ def run_config(**fields):
     return get_context().override_server_args(device="cuda", tp_size=4, **fields)
 
 
+_MLP_OUTPUT = torch.full((1, 8), 3.0, dtype=torch.bfloat16)
+_FUSED_OUTPUT = torch.full((1, 8), 5.0, dtype=torch.bfloat16)
+_FINISHED_OUTPUT = torch.full((1, 8), 7.0, dtype=torch.bfloat16)
+
+
 class _Qwen4MoeBlock:
     """The Qwen4 decode-finalize preconditions, without loading a model."""
 
@@ -60,8 +65,12 @@ class _Qwen4MoeBlock:
     enable_shared_expert_fusion = False
     alt_stream = None
 
+    def __init__(self):
+        self.calls = []
+
     def __call__(self, hidden_states, *args, **kwargs):
-        return hidden_states
+        self.calls.append((hidden_states, args, kwargs))
+        return _MLP_OUTPUT
 
 
 class TestFusedAllReduceRunMode(CustomTestCase):
@@ -75,10 +84,10 @@ class TestFusedAllReduceRunMode(CustomTestCase):
         ):
             return minimax_m3._uses_push_plane_fusion()
 
-    def _plane_lease(self):
+    def _plane_lease(self, *, push_slot_bytes: int = 1 << 20, world_size=None):
         return SimpleNamespace(
-            world_size=get_parallel().tp_size,
-            request=SimpleNamespace(push_slot_bytes=1 << 20),
+            world_size=get_parallel().tp_size if world_size is None else world_size,
+            request=SimpleNamespace(push_slot_bytes=push_slot_bytes),
             get_communicator=None,
         )
 
@@ -98,7 +107,7 @@ class TestFusedAllReduceRunMode(CustomTestCase):
         production ones."""
         mode_reads, exec_reads = [], []
         live_mode = batch_invariant_ops.is_batch_invariant_mode_enabled
-        live_exec = fused_ar.get_exec
+        live_exec = fused_ar.ar_fusion.get_exec
 
         def counted_mode():
             mode_reads.append(1)
@@ -114,7 +123,7 @@ class TestFusedAllReduceRunMode(CustomTestCase):
             patch.object(
                 batch_invariant_ops, "is_batch_invariant_mode_enabled", counted_mode
             ),
-            patch.object(fused_ar, "get_exec", counted_exec),
+            patch.object(fused_ar.ar_fusion, "get_exec", counted_exec),
             patch.object(
                 fused_ar,
                 "_fused_all_reduce_lease",
@@ -132,6 +141,30 @@ class TestFusedAllReduceRunMode(CustomTestCase):
                 exec_reads=exec_reads,
                 plain=plain,
                 finalize=finalize,
+            )
+
+    @contextmanager
+    def _first_use_plane(self, *, lease, registered: bool = False):
+        """The gate over a plane whose communicator is not registered yet, counting
+        the registration and the TP-width reads. Slot fitting stays the real one."""
+        register = MagicMock()
+        tp_reads = []
+        live_parallel = fused_ar.get_parallel
+
+        def counted_parallel():
+            tp_reads.append(1)
+            return live_parallel()
+
+        with (
+            patch.object(fused_ar, "_fused_all_reduce_lease", lease),
+            patch.object(fused_ar, "_fused_all_reduce_registered", registered),
+            patch.object(fused_ar.ar_fusion, "register_comm", register),
+            patch.object(fused_ar, "get_parallel", counted_parallel),
+        ):
+            yield SimpleNamespace(
+                register=register,
+                tp_reads=tp_reads,
+                registered=lambda: fused_ar._fused_all_reduce_registered,
             )
 
     def _boundary(self):
@@ -215,30 +248,40 @@ class TestFusedAllReduceRunMode(CustomTestCase):
         ):
             return qwen4_exp._prepare_decode_moe_comm(_Qwen4MoeBlock())
 
-    def _qwen4_ffn_branch(self, lease) -> str:
-        """Which branch the real FFN selector takes for a layer holding ``lease``."""
-        fused = MagicMock(return_value=torch.zeros(1, 8, dtype=torch.bfloat16))
-        plain = SimpleNamespace(finish=lambda x: x, defer_moe_finalize=False)
+    def _qwen4_ffn_stage(self, lease):
+        """Run the real FFN stage and report what each branch did."""
+        fused = MagicMock(return_value=_FUSED_OUTPUT)
+        complete_now = MagicMock(return_value=_FUSED_OUTPUT)
+        finish = MagicMock(return_value=_FINISHED_OUTPUT)
+        ffn_exit = SimpleNamespace(defer_moe_finalize=False, finish=finish)
         exit_ctx = MagicMock()
-        exit_ctx.__enter__ = MagicMock(return_value=plain)
+        exit_ctx.__enter__ = MagicMock(return_value=ffn_exit)
         exit_ctx.__exit__ = MagicMock(return_value=False)
+        mlp = _Qwen4MoeBlock()
         layer = SimpleNamespace(
             _decode_moe_comm=lease,
             ffn_boundary=SimpleNamespace(
                 prepare=lambda h, b: h,
-                complete_now=lambda h, b, already_reduced: h,
+                complete_now=complete_now,
                 exit=MagicMock(return_value=exit_ctx),
             ),
-            mlp=_Qwen4MoeBlock(),
+            mlp=mlp,
         )
         with (
+            patch.object(qwen4_exp, "Qwen2MoeSparseMoeBlock", _Qwen4MoeBlock),
             patch.object(qwen4_decode, "qwen4_decode_moe", fused),
             get_forward().scoped(attn_input_scattered=False),
         ):
-            qwen4_exp.Qwen4ExpLayerExtensionMixin._run_ffn_stage(
+            returned = qwen4_exp.Qwen4ExpLayerExtensionMixin._run_ffn_stage(
                 layer, torch.zeros(1, 8, dtype=torch.bfloat16), SimpleNamespace()
             )
-        return "fused" if fused.called else "plain"
+        return SimpleNamespace(
+            returned=returned,
+            fused=fused,
+            complete_now=complete_now,
+            finish=finish,
+            mlp_calls=mlp.calls,
+        )
 
     def _assert_stands_down(self):
         """Every site that selects, registers or fires the push plane declines."""
@@ -292,12 +335,19 @@ class TestFusedAllReduceRunMode(CustomTestCase):
             self.assertTrue(execution.deterministic.enable_deterministic_inference)
             self._assert_stands_down()
 
-    def test_qwen4_forward_stands_down_after_the_mode_turns_on(self):
-        """The mode can be turned on after the lease is cached; the selector must stand down."""
+    def test_qwen4_late_mode_takes_the_unfused_tail_with_its_output(self):
+        """A mode enabled after the lease is cached must run the unfused tail and
+        return its result, not drop the FFN output."""
         with run_config():
             lease = self._qwen4_cached_lease()
             self.assertEqual(lease, "lease")
-            self.assertEqual(self._qwen4_ffn_branch(lease), "fused")
+            fused = self._qwen4_ffn_stage(lease)
+            self.assertIs(fused.returned, _FUSED_OUTPUT)
+            self.assertEqual(fused.fused.call_count, 1)
+            self.assertEqual(fused.complete_now.call_count, 1)
+            self.assertTrue(fused.complete_now.call_args.kwargs["already_reduced"])
+            self.assertEqual(fused.mlp_calls, [])
+            fused.finish.assert_not_called()
             # The mode entry asks for an accelerator dispatch key and a CPU runner
             # has none, so name CPU for the registration; the context manager itself
             # is the production one, as in test_batch_invariant_context.py.
@@ -308,9 +358,97 @@ class TestFusedAllReduceRunMode(CustomTestCase):
                 batch_invariant_ops.set_batch_invariant_mode(True),
             ):
                 self.assertTrue(batch_invariant_ops.is_batch_invariant_mode_enabled())
-                self.assertEqual(self._qwen4_ffn_branch(lease), "plain")
+                unfused = self._qwen4_ffn_stage(lease)
+                self.assertIs(unfused.returned, _FINISHED_OUTPUT)
+                unfused.fused.assert_not_called()
+                unfused.complete_now.assert_not_called()
+                self.assertEqual(len(unfused.mlp_calls), 1)
+                self.assertEqual(unfused.mlp_calls[0][2], {"defer_finalize": False})
+                unfused.finish.assert_called_once()
+                self.assertIs(unfused.finish.call_args.args[0], _MLP_OUTPUT)
             self.assertFalse(batch_invariant_ops.is_batch_invariant_mode_enabled())
-            self.assertEqual(self._qwen4_ffn_branch(lease), "fused")
+            again = self._qwen4_ffn_stage(lease)
+            self.assertIs(again.returned, _FUSED_OUTPUT)
+            self.assertEqual(again.fused.call_count, 1)
+
+    def test_first_use_registers_once_when_allowed(self):
+        """The first allowed call registers the communicator; later calls reuse it."""
+        with run_config():
+            with self._first_use_plane(
+                lease=self._plane_lease(push_slot_bytes=4 << 20)
+            ) as plane:
+                self.assertTrue(fused_ar.can_fuse_all_reduce(341, 6144))
+                self.assertTrue(plane.registered())
+                self.assertTrue(fused_ar.can_fuse_all_reduce(341, 6144))
+        self.assertEqual(plane.register.call_count, 1)
+
+    def test_first_use_opt_out_registers_nothing(self):
+        """A disabled run must neither register nor flip the registered flag."""
+        with run_config():
+            with run_config(disable_custom_all_reduce=True):
+                with self._first_use_plane(
+                    lease=self._plane_lease(push_slot_bytes=4 << 20)
+                ) as plane:
+                    self.assertFalse(fused_ar.can_fuse_all_reduce(341, 6144))
+                    self.assertFalse(plane.registered())
+                self.assertEqual(plane.register.call_count, 0)
+            with self._first_use_plane(
+                lease=self._plane_lease(push_slot_bytes=4 << 20)
+            ) as plane:
+                with patch.object(
+                    batch_invariant_ops,
+                    "is_batch_invariant_mode_enabled",
+                    lambda: True,
+                ):
+                    self.assertFalse(fused_ar.can_fuse_all_reduce(341, 6144))
+                self.assertFalse(plane.registered())
+            self.assertEqual(plane.register.call_count, 0)
+
+    def test_first_use_refuses_a_foreign_lease_without_registering(self):
+        """A lease for another TP width is refused before the run mode is read or
+        anything is registered."""
+        with run_config():
+            lease = self._plane_lease(
+                push_slot_bytes=4 << 20, world_size=get_parallel().tp_size + 1
+            )
+            with self._first_use_plane(lease=lease) as plane:
+                with patch.object(
+                    batch_invariant_ops, "is_batch_invariant_mode_enabled", MagicMock()
+                ) as mode:
+                    self.assertFalse(fused_ar.can_fuse_all_reduce(341, 6144))
+                mode.assert_not_called()
+                self.assertFalse(plane.registered())
+            self.assertEqual(plane.register.call_count, 0)
+            # The world-size comparison itself reads the TP width.
+            self.assertEqual(len(plane.tp_reads), 1)
+
+    def test_first_use_without_a_lease_reads_nothing(self):
+        """No lease: refused with no TP read, no run-mode read and no registration."""
+        with run_config():
+            with self._first_use_plane(lease=None) as plane:
+                with patch.object(
+                    batch_invariant_ops, "is_batch_invariant_mode_enabled", MagicMock()
+                ) as mode:
+                    self.assertFalse(fused_ar.can_fuse_all_reduce(341, 6144))
+                mode.assert_not_called()
+                self.assertFalse(plane.registered())
+            self.assertEqual(plane.register.call_count, 0)
+            self.assertEqual(len(plane.tp_reads), 0)
+
+    def test_gate_capacity_matches_the_registered_slot(self):
+        """Real slot fitting: 4 MiB holds 341 rows of 6144 bf16 and not 342; the row
+        cap stops 385 even when the slot would hold it."""
+        with run_config():
+            with self._first_use_plane(
+                lease=self._plane_lease(push_slot_bytes=4 << 20), registered=True
+            ):
+                self.assertTrue(fused_ar.can_fuse_all_reduce(341, 6144))
+                self.assertFalse(fused_ar.can_fuse_all_reduce(342, 6144))
+            with self._first_use_plane(
+                lease=self._plane_lease(push_slot_bytes=8 << 20), registered=True
+            ):
+                self.assertTrue(fused_ar.can_fuse_all_reduce(384, 6144))
+                self.assertFalse(fused_ar.can_fuse_all_reduce(385, 6144))
 
     def test_batch_invariant_mode_stands_down_the_forward_gate(self):
         """Runner init enables batch-invariant mode; the shared gate must stand down."""
