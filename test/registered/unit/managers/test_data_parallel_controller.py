@@ -36,6 +36,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DPRoutingUnavailable,
     LoadBalanceMethod,
     WorkerPortHandshake,
+    _local_rank_ranges,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -618,6 +619,56 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                     )
 
 
+class TestRayActorStartFailure(CustomTestCase):
+    def test_a_failed_start_stops_every_actor(self):
+        """DP1 running out of memory in start(): DP0, already running, is stopped too."""
+        ray = ModuleType("ray")
+        ray.remote = lambda cls: cls
+
+        class RayError(Exception):
+            pass
+
+        ray.exceptions = SimpleNamespace(RayError=RayError)
+        killed = []
+        ray.kill = killed.append
+
+        def get(refs):
+            if "boom" in refs:
+                raise RayError("out of memory")
+            return refs
+
+        ray.get = get
+        placement = ModuleType("ray.util.placement_group")
+        placement.PlacementGroup = object
+        strategies = ModuleType("ray.util.scheduling_strategies")
+        strategies.PlacementGroupSchedulingStrategy = object
+        stubs = {
+            "ray": ray,
+            "ray.util": ModuleType("ray.util"),
+            "ray.util.placement_group": placement,
+            "ray.util.scheduling_strategies": strategies,
+        }
+        srt_package = importlib.import_module("sglang.srt")
+        with patch.dict("sys.modules", stubs), patch.dict(vars(srt_package)):
+            ray_dp = importlib.import_module("sglang.srt.ray.data_parallel_controller")
+            controller = ray_dp.RayDataParallelController.__new__(
+                ray_dp.RayDataParallelController
+            )
+            controller.event_loop_refs = []
+
+            def actor(start_result):
+                return SimpleNamespace(
+                    start=SimpleNamespace(remote=lambda: start_result),
+                    get_info=SimpleNamespace(remote=lambda: {}),
+                    run_event_loop=SimpleNamespace(remote=lambda: None),
+                )
+
+            controller.scheduler_actors = [actor("ok"), actor("boom")]
+            with self.assertRaises(RuntimeError):
+                controller._await_ray_actors(1)
+            self.assertEqual(killed, controller.scheduler_actors)
+
+
 class TestDPBudgetUpdateBudget(CustomTestCase):
     def test_partial_update_only_affects_reported_rank(self):
         budget = DPBudget(num_dp_ranks=3)
@@ -953,6 +1004,71 @@ class TestDPAttentionAbortRoute(CustomTestCase):
 
                 self.assertEqual(first[1] + second[1], [gen, abort])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
+
+
+class TestLocalRankRanges(CustomTestCase):
+    def _ranges(self, *, tp_size, nnodes, node_rank, scale_joiner, offset_joiner):
+        parallel = SimpleNamespace(
+            pp_size=1, tp_size=tp_size, nnodes=nnodes, node_rank=node_rank
+        )
+        exec_ = SimpleNamespace(
+            moe=SimpleNamespace(
+                is_ep_scale_joiner=scale_joiner, is_ep_offset_joiner=offset_joiner
+            )
+        )
+        with (
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_exec",
+                return_value=exec_,
+            ),
+        ):
+            pp_range, tp_range, pp_per_node, tp_per_node = _local_rank_ranges()
+        return list(pp_range), list(tp_range), pp_per_node, tp_per_node
+
+    def test_a_node_of_a_multi_node_group_enumerates_its_own_slice(self):
+        self.assertEqual(
+            self._ranges(
+                tp_size=8,
+                nnodes=2,
+                node_rank=1,
+                scale_joiner=False,
+                offset_joiner=False,
+            ),
+            ([0], [4, 5, 6, 7], 1, 4),
+        )
+
+    def test_a_scale_joiner_enumerates_its_whole_local_span(self):
+        self.assertEqual(
+            self._ranges(
+                tp_size=4,
+                nnodes=2,
+                node_rank=1,
+                scale_joiner=True,
+                offset_joiner=True,
+            ),
+            ([0], [0, 1, 2, 3], 1, 4),
+        )
+
+    def test_a_recovery_joiner_at_a_positive_offset_enumerates_its_whole_local_span(
+        self,
+    ):
+        # recover with ep_join_rank_offset > 0: an offset joiner, not a scale joiner
+        for tp_size in (1, 4):
+            with self.subTest(tp_size=tp_size):
+                self.assertEqual(
+                    self._ranges(
+                        tp_size=tp_size,
+                        nnodes=2,
+                        node_rank=1,
+                        scale_joiner=False,
+                        offset_joiner=True,
+                    ),
+                    ([0], list(range(tp_size)), 1, tp_size),
+                )
 
 
 if __name__ == "__main__":
