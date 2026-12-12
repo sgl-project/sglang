@@ -254,6 +254,37 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_conv_window_scatter_raw_indices_match_cast_path(self):
+        """int64 and int32 indices read uncast, scratch rows implicit or given, land
+        the rows the cast path lands."""
+        if fused_conv_window_scatter_with_mask is None:
+            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
+        shared = torch.randn((layers, B, dim, D + km1 - 1), device=device)
+        src = shared.as_strided(
+            (layers, B, D, dim, km1),
+            (shared.stride(0), shared.stride(1), 1, shared.stride(2), 1),
+        )
+        before = torch.randn((layers, slots, dim, km1), device=device)
+        step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
+        step[1] = -1
+        dst_idx = torch.randperm(slots, device=device)[:B]
+        rows = torch.randperm(B, device=device)
+        for dst_dtype in (torch.int64, torch.int32):
+            for src_rows in (None, rows, rows.to(torch.int32)):
+                results = []
+                for raw in (False, True):
+                    dst = before.clone()
+                    fused_conv_window_scatter_with_mask(
+                        dst, src, dst_idx.to(dst_dtype), step, src_rows, raw_indices=raw
+                    )
+                    results.append(dst)
+                self.assertFalse(torch.equal(results[0], before))
+                self.assertTrue(torch.equal(results[0], results[1]))
+
 
 def _make_envelope_views(device="cpu"):
     """Envelope-strided conv/temporal views, exactly as the unified state view /

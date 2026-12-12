@@ -74,6 +74,7 @@ class _FusedAcceptRound:
         kda.state_pool = state_pool
         kda.accept_lens_pool = torch.full((req_size + 1,), 7, dtype=torch.int32)
         self.hybrid = object.__new__(HybridLinearAttnBackend)
+        self.hybrid.conv_scatter_raw_indices = False
         self.hybrid.linear_attn_backend = kda
 
     def layer(self, layer_id):
