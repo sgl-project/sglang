@@ -69,7 +69,11 @@ from sglang.srt.configs.model_config import (
     is_encoderless_language_only_model,
     is_minimax_sparse,
 )
-from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    nemotron_decision_packing_error,
+    validate_packed_decision_request,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -822,6 +826,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        self.decision_packing_error = (
+            nemotron_decision_packing_error(
+                self.model_config.hf_config,
+                self.model_config.dtype,
+                get_device().device,
+            )
+            if self.is_single_token_read
+            else None
+        )
         self.single_read_max_input_tokens = (
             self.model_config.nemotron_decision_config["max_input_tokens"]
             if self.is_single_token_read
@@ -1855,6 +1868,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
+            validate_packed_decision_request(
+                obj,
+                input_ids,
+                self.model_config,
+                is_single_token_read=self.is_single_token_read,
+                packing_error=self.decision_packing_error,
+            )
         if self.is_single_token_read:
             if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
                 raise ValueError(
@@ -2412,6 +2433,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
+                decision_layout=obj.decision_layout,
                 session_id=obj.session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
@@ -3030,7 +3052,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Schedule at most one LoRA release per state, returning the new task if any."""
         if state.lora_released:
             return None
-        if not (self.enable_lora and state.obj.lora_path):
+        if not (self.enable_lora and state.obj.lora_path and state.obj.lora_id):
             return None
         state.lora_released = True
         task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))

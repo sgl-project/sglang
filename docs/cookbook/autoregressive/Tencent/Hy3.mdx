@@ -543,7 +543,7 @@ Run the benchmark in the client container. Set `--host` and `--port` to your ser
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
 
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 --port 30000 \
   --model "$MODEL_PATH" --served-model-name tencent/Hy3 \
