@@ -3551,6 +3551,7 @@ class Scheduler(
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
+            retire_by_forward=retirement.retire_by_forward,
         )
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(

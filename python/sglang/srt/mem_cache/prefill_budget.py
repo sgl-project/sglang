@@ -816,6 +816,7 @@ class ChainPrefillBudget(PrefillBudget):
                 extra_tokens=extra_tokens,
                 held_window_tokens=held_window_tokens,
                 shares_prefixes=self.retirement.shares_prefixes,
+                retire_by_forward=self.retirement.retire_by_forward,
             ).demand()
             demand = msgspec.structs.replace(
                 demand, window_tokens=MappingProxyType(demand.window_tokens)
@@ -1408,6 +1409,7 @@ class ChainPrefillBudget(PrefillBudget):
             decode_retire_lag=self.retirement.decode_retire_lag,
             reprefill_tail_tokens=self.reprefill_tail_tokens,
             shares_prefixes=self.retirement.shares_prefixes,
+            retire_by_forward=self.retirement.retire_by_forward,
         )
 
     def _retiring_window_rows(self, req) -> Dict[str, int]:

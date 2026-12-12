@@ -28,6 +28,7 @@ class TestRunningWindowPricing(CustomTestCase):
             ahead,
             shares,
             replay,
+            by_forward,
         ) in itertools.product(
             (1, 4, 16, 64),
             (None, 0, 3, 31, 32, 33, 127, 128, 4096),
@@ -35,6 +36,7 @@ class TestRunningWindowPricing(CustomTestCase):
             (0, 8, 64),
             (0, 1, 2),
             (True, False),
+            (False, True),
             (False, True),
         ):
             windows = (("w", window), ("full", None))
@@ -47,6 +49,7 @@ class TestRunningWindowPricing(CustomTestCase):
                 decode_retire_lag=ahead,
                 reprefill_tail_tokens=reprefill_tail,
                 shares_prefixes=shares,
+                retire_by_forward=by_forward,
             )
             for estimate, held in itertools.product(
                 estimates, (0, 1, page, 2 * page + 1, 300)
@@ -65,6 +68,7 @@ class TestRunningWindowPricing(CustomTestCase):
                     reprefill_tail_tokens=reprefill_tail,
                     held_window_tokens={"w": held},
                     shares_prefixes=shares,
+                    retire_by_forward=by_forward,
                 ).demand()
                 offsets = {"w": 0, "full": 0}
                 pricing.add_window_tokens(
