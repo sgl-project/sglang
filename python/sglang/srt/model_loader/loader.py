@@ -136,6 +136,7 @@ from sglang.srt.model_loader.weight_utils import (
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
+    select_indexed_safetensors_shards,
     set_runai_streamer_env,
 )
 from sglang.srt.platforms import current_platform
@@ -512,6 +513,9 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        required_weight_prefix: Optional[str] = None
+        """A prefix shared by all checkpoint weights that this model loads."""
+
         is_unused_weight: Optional[Callable[[str], bool]] = None
         """Optional model rule over original checkpoint names, before remapping.
 
@@ -533,6 +537,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                required_weight_prefix=getattr(model, "required_weight_prefix", None),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
@@ -756,6 +761,18 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder,
             tuple(hf_weights_files),
         )
+        if (
+            use_safetensors
+            and self.load_config.load_format == LoadFormat.AUTO
+            and source.required_weight_prefix is not None
+            and source.safetensors_index_file is not None
+        ):
+            hf_weights_files = select_indexed_safetensors_shards(
+                hf_weights_files,
+                hf_folder,
+                source.required_weight_prefix,
+                index_file=source.safetensors_index_file,
+            )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints

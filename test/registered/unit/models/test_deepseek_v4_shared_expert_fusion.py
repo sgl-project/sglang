@@ -203,6 +203,41 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         self.assertEqual(loaded[0][1], "stages.0.mlp.experts.w13_weight")
         self.assertEqual(loaded[0][2:], ("w1", config.n_routed_experts))
 
+    def test_dspark_loads_fp8_wo_a_from_mixed_shard(self):
+        config = self._make_dspark_config()
+        param = nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16))
+
+        class DraftModel:
+            num_fused_shared_experts = 0
+            confidence_head = None
+            _remap_dspark_weight_name = (
+                DeepseekV4ForCausalLMDSpark._remap_dspark_weight_name
+            )
+            _assert_confidence_head_loaded = (
+                DeepseekV4ForCausalLMDSpark._assert_confidence_head_loaded
+            )
+
+            def __init__(self):
+                self.config = config
+
+            def named_parameters(self):
+                return [("stages.0.self_attn.wo_a.weight", param)]
+
+            def post_load_weights(self):
+                pass
+
+        weight = torch.ones((2, 2)).to(torch.float8_e4m3fn)
+        boundary_shard = iter(
+            (
+                ("layers.60.attn.wo_a.weight", weight),
+                ("mtp.0.attn.wo_a.weight", weight),
+                ("mtp.0.attn.wo_a.scale", torch.full((1, 1), 2.0)),
+            )
+        )
+        DeepseekV4ForCausalLMDSpark.load_weights(DraftModel(), boundary_shard)
+
+        torch.testing.assert_close(param, torch.full_like(param, 2.0))
+
 
 if __name__ == "__main__":
     unittest.main()
