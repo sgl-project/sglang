@@ -165,7 +165,7 @@ register_kernel(
         op="mamba.fused_qwen4_varlen_conv",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.mamba.qwen4_short_conv:fused_qwen4_varlen_conv",
-        capabilities=CUDA_ONLY,
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
 register_kernel(
