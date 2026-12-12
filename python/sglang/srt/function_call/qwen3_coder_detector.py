@@ -170,7 +170,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 or param_type.startswith("list")
             ):
                 try:
-                    param_value = json.loads(param_value)
+                    param_value = json.loads(param_value, strict=False)
                     return param_value
                 except Exception:
                     logger.warning(

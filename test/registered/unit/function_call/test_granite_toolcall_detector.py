@@ -188,6 +188,33 @@ class TestGraniteToolCallDetector(CustomTestCase):
                     arguments = json.loads("".join(c.parameters for c in calls))
                     self.assertEqual(arguments, {"value": expected})
 
+    def test_multiline_json_array_parameter_preserved(self):
+        """Literal newlines in JSON strings parse as structured arrays."""
+        tools = [
+            Tool(
+                function=Function(
+                    name="edit_file",
+                    parameters={
+                        "type": "object",
+                        "properties": {"edits": {"type": "array"}},
+                    },
+                )
+            )
+        ]
+        raw_edits = '[{"old_string": "a\nb", "new_string": "a\nc"}]'
+        text = _call("edit_file", [("edits", raw_edits)])
+        expected = {"edits": [{"old_string": "a\nb", "new_string": "a\nc"}]}
+
+        res = GraniteToolCallDetector().detect_and_parse(text, tools)
+        self.assertEqual(json.loads(res.calls[0].parameters), expected)
+
+        _, calls = _assemble(
+            GraniteToolCallDetector(),
+            [text[i : i + 5] for i in range(0, len(text), 5)],
+            tools,
+        )
+        self.assertEqual(json.loads(calls[0]["args"]), expected)
+
 
 if __name__ == "__main__":
     import unittest
