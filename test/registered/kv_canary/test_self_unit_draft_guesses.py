@@ -97,10 +97,11 @@ _GUESS = 99
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "real canary kernels")
-class TestTheTokenCheckOfALaterDraftStep(CustomTestCase):
-    """A step-1 draft manager on real kernels, wired as install_canary wires it:
-    its prefill's last row holds the draft's guess, a later forward reads every
-    row of the prefix."""
+class _OnRealKernels(CustomTestCase):
+    """A manager on real kernels, wired as install_canary wires it, over one
+    band whose row p holds the token at p + OFFSET."""
+
+    OFFSET = 0
 
     def setUp(self) -> None:
         override = get_context().override_server_args()
@@ -108,7 +109,7 @@ class TestTheTokenCheckOfALaterDraftStep(CustomTestCase):
         self.addCleanup(override.restore)
         device = torch.device("cuda")
         self.band = make_band(
-            device=device, num_slots=16, kv_token_id_vs_position_offset=2
+            device=device, num_slots=16, kv_token_id_vs_position_offset=self.OFFSET
         )
         self.pool = make_req_to_token_pool(device=device, max_reqs=4, max_seq_len=8)
         self.pool.req_to_token[_ROW, : len(_SLOTS)] = torch.tensor(
@@ -168,6 +169,29 @@ class TestTheTokenCheckOfALaterDraftStep(CustomTestCase):
 
     def _label_token(self, slot: int) -> int:
         return int(self.band.labels.view(torch.int64)[slot, 0].item())
+
+
+class TestTheTargetsTokenCheck(_OnRealKernels):
+    """A target labels no guesses, so none of its rows skips the token check."""
+
+    def test_a_known_row_whose_label_says_unknown_is_reported(self):
+        self.assertEqual(
+            self._forward(prefix=0, input_ids=list(_TOKENS[:6]), num_known=6), 0
+        )
+        # The last row's label loses its token and nothing else: its KV,
+        # position and predecessor's hash are intact, so only the token check
+        # can see it, and the next forward reads the row.
+        self.band.labels.view(torch.int64)[_SLOTS[5], 0] = UNKNOWN_TOKEN
+        self.assertGreater(
+            self._forward(prefix=6, input_ids=[_TOKENS[6]], num_known=7), 0
+        )
+
+
+class TestTheTokenCheckOfALaterDraftStep(_OnRealKernels):
+    """A step-1 draft manager: its prefill's last row holds the draft's guess, a
+    later forward reads every row of the prefix."""
+
+    OFFSET = 2
 
     def _prefill(self) -> None:
         # Row p reads token p + 2: the prompt's, the sample at 6, then a guess.
