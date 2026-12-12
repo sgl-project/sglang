@@ -31,7 +31,6 @@ from typing import Iterable, List, Optional, Tuple, Type
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from transformers.activations import ACT2FN
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
@@ -67,9 +66,14 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import RotaryPosMixin, WeightsMapper, permute_inv
+from sglang.srt.models.utils import (
+    permute_inv,
+    vision_position_ids,
+    vision_window_index,
+)
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_mm, get_parallel
@@ -352,7 +356,7 @@ class Qwen2_5_VisionPatchMerger(nn.Module):
         return out
 
 
-class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
+class Qwen2_5_VisionTransformer(nn.Module):
     def __init__(
         self,
         vision_config: Qwen2_5_VLVisionConfig,
@@ -426,51 +430,6 @@ class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
         if self.enable_cg:
             self.cuda_graph_runner = ViTCudaGraphRunner(self)
 
-    def get_window_index(self, grid_thw):
-        cu_window_seqlens: list = [0]
-        window_index_id = 0
-        vit_merger_window_size = (
-            self.window_size // self.spatial_merge_size // self.patch_size
-        )
-        window_index: list = []
-        for grid_t, grid_h, grid_w in grid_thw:
-            llm_grid_h, llm_grid_w = (
-                grid_h // self.spatial_merge_size,
-                grid_w // self.spatial_merge_size,
-            )
-            index = torch.arange(grid_t * llm_grid_h * llm_grid_w).reshape(
-                grid_t, llm_grid_h, llm_grid_w
-            )
-            pad_h = vit_merger_window_size - llm_grid_h % vit_merger_window_size
-            pad_w = vit_merger_window_size - llm_grid_w % vit_merger_window_size
-            num_windows_h = (llm_grid_h + pad_h) // vit_merger_window_size
-            num_windows_w = (llm_grid_w + pad_w) // vit_merger_window_size
-            index_padded = F.pad(index, (0, pad_w, 0, pad_h), "constant", -100)
-            index_padded = index_padded.reshape(
-                grid_t,
-                num_windows_h,
-                vit_merger_window_size,
-                num_windows_w,
-                vit_merger_window_size,
-            )
-            index_padded = index_padded.permute(0, 1, 3, 2, 4).reshape(
-                grid_t,
-                num_windows_h * num_windows_w,
-                vit_merger_window_size,
-                vit_merger_window_size,
-            )
-            seqlens = (index_padded != -100).sum([2, 3]).reshape(-1)
-            index_padded = index_padded.reshape(-1)
-            index_new = index_padded[index_padded != -100]
-            window_index.append(index_new + window_index_id)
-            cu_seqlens_tmp = (
-                seqlens.cumsum(0) * self.spatial_merge_unit + cu_window_seqlens[-1]
-            )
-            cu_window_seqlens.extend(cu_seqlens_tmp.tolist())
-            window_index_id += (grid_t * llm_grid_h * llm_grid_w).item()
-        window_index = torch.cat(window_index, dim=0)
-        return window_index, cu_window_seqlens
-
     @property
     def dtype(self) -> torch.dtype:
         return self.patch_embed.proj.weight.dtype
@@ -480,12 +439,7 @@ class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
         return self.patch_embed.proj.weight.device
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        pos_ids = []
-        for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
-            pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
-        pos_ids = torch.cat(pos_ids, dim=0)
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         max_grid_size = int(grid_thw[:, 1:].max())
         # The vision rotary forward takes 1-D position_ids on the input device (grid_thw is CPU).
         rotary_pos_emb_full = self.rotary_pos_emb(
@@ -509,13 +463,14 @@ class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
         # compute position embedding
         rotary_pos_emb = self.rot_pos_emb(grid_thw)
 
-        window_index, cu_window_seqlens = self.get_window_index(grid_thw)
+        window_index, cu_window_seqlens = vision_window_index(
+            grid_thw, self.spatial_merge_size, self.window_size, self.patch_size
+        )
         cu_window_seqlens = torch.tensor(
             cu_window_seqlens,
             device=x.device,
             dtype=torch.int32,
         )
-        cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens)
 
         # Move window_index to the same device as x before using it to index x
         window_index = window_index.to(device=x.device)
@@ -601,18 +556,15 @@ class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
         # compute position embedding
         rotary_pos_emb = self.rot_pos_emb(grid_thw)
 
-        window_index, cu_window_seqlens = self.get_window_index(grid_thw)
-        cu_window_layout = tuple(
-            value
-            for index, value in enumerate(cu_window_seqlens)
-            if index == 0 or value != cu_window_seqlens[index - 1]
+        window_index, cu_window_seqlens = vision_window_index(
+            grid_thw, self.spatial_merge_size, self.window_size, self.patch_size
         )
+        cu_window_layout = tuple(cu_window_seqlens)
         cu_window_seqlens = torch.tensor(
             cu_window_seqlens,
             device=x.device,
             dtype=torch.int32,
         )
-        cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens)
 
         window_index = window_index.to(device=x.device)
         reverse_indices = permute_inv(window_index)

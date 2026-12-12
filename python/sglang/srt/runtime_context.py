@@ -184,6 +184,18 @@ def max_world_size_of(cfg: Any):
     return cfg.max_ep_size or launch_world_size_of(cfg)
 
 
+def should_use_elastic_mooncake_ep(
+    *,
+    max_ep_size: Optional[int],
+    elastic_ep_initial_size: Optional[int],
+    tp_size: int,
+) -> bool:
+    """Whether Mooncake EP uses its elastic Buffer for configured expansion."""
+    return max_ep_size is not None and max_ep_size > (
+        elastic_ep_initial_size or tp_size
+    )
+
+
 def attn_tp_size_of(cfg: Any):
     """`attn_tp_size`, computed at publish. See `parallel_widths_of`."""
     return parallel_widths_of(cfg)["attn_tp_size"]
@@ -584,15 +596,10 @@ class CaptureFlags(_FlagGroupBase):
 
 
 class MoeFlags(_FlagGroupBase):
-    """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the served model's choices as configured;
-    each model's resolved choices (``get_model().moe_backends``) start from
-    them. The accessors in ``layers.moe.utils`` read these fields only in a
-    process that installed no execution configs (tools and tests); once they
-    are installed, a read outside every model scope raises. Values are the
-    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
-    yet" and the accessors fall back lazily.
+    """Process-seeded MoE choices used only when no execution configs are installed.
+
+    Once installed, per-model reads require a model scope. None means the parsed
+    enum has not been initialized and accessors resolve it lazily.
     """
 
     a2a_backend: Any = None
@@ -693,6 +700,8 @@ class Resources(_FlagGroupBase):
     flashinfer_autotune_root: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
+    attn_tp_push_comm: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -1048,7 +1057,9 @@ class RuntimeContext:
                 if self._server_args
                 else "cuda"
             )
-            stream = torch.get_device_module(device).Stream()
+            stream = torch.get_device_module(device).Stream(
+                **_named_stream_kwargs(name=name, device=device)
+            )
             self.resources.streams[name] = stream
         return stream
 
@@ -1698,11 +1709,9 @@ def publish_role() -> str | None:
 def install_model_execution_configs(
     table: Mapping[ModelRole, ModelExecutionConfig],
 ) -> None:
-    """Install every model's resolved execution config, once per publish.
+    """Install the per-role execution table once per publish.
 
-    The ``model`` namespace keeps the table until the next ``publish``
-    re-projects the bags; a second install in between is a bug, because a
-    runner built before it would have selected a different entry.
+    A second install could make earlier runners select a different entry.
     """
     from types import MappingProxyType
 
@@ -1732,6 +1741,33 @@ def set_stream(name: str, stream: Any) -> Any:
 
 def get_buffer(name: str, factory: Any) -> Any:
     return _CONTEXT.get_buffer(name, factory)
+
+
+# Named streams that CUDA graph kernels are captured on: the shared capture
+# stream and the model's alt stream.
+_GRAPH_STREAM_NAMES = frozenset({"cuda_graph_capture", "alt"})
+
+
+def _named_stream_kwargs(*, name: str, device: Any) -> Dict[str, int]:
+    """On the cuda device type, graph streams take SGLANG_PLB_STREAM_PRIORITY."""
+    if name not in _GRAPH_STREAM_NAMES or str(device).split(":")[0] != "cuda":
+        return {}
+    from sglang.srt.environ import envs
+
+    priority = envs.SGLANG_PLB_STREAM_PRIORITY.get()
+    # 0 is the stream constructor's default; keep the stock call there.
+    if priority == 0:
+        return {}
+    _log_graph_stream_priority(priority)
+    return {"priority": priority}
+
+
+@functools.lru_cache(maxsize=None)
+def _log_graph_stream_priority(priority: int) -> None:
+    logger.info(
+        "CUDA graph capture streams created at SGLANG_PLB_STREAM_PRIORITY=%d",
+        priority,
+    )
 
 
 _GLOBAL_DWDP_MANAGER: Any = None

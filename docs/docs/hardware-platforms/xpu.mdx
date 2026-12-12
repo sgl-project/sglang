@@ -243,11 +243,10 @@ exact erf GELU, or expert parallelism), as well as an explicit
 
 ## Benchmarking with Requests
 
-You can benchmark the performance via the `bench_serving` script.
-Run the command in another terminal.
+Benchmark from another terminal with `sglang.benchmark.server_traffic`:
 
 ```bash
-python -m sglang.benchmark.serving   \
+python -m sglang.benchmark.server_traffic   \
     --dataset-name random        \
     --random-input-len 1024      \
     --random-output-len 1024     \
@@ -259,7 +258,7 @@ python -m sglang.benchmark.serving   \
 The detail explanations of the parameters can be looked up by the command:
 
 ```bash
-python -m sglang.benchmark.serving -h
+python -m sglang.benchmark.server_traffic -h
 ```
 
 Additionally, the requests can be formed with
@@ -490,6 +489,32 @@ the `cuda_graph` tag is a no-op there.
 > `torch.xpu.mem_get_info()` drops when physical pages are released — the first is
 > allocator accounting, and the second stays flat because torch keeps the freed block
 > cached. Query actual device memory via sysman (`ZES_ENABLE_SYSMAN=1`) instead.
+
+## Hierarchical Cache (HiCache) with Unified Memory on Intel XPU [Experimental]
+
+HiCache with `--enable-unified-memory` runs on Intel XPU for hybrid models. It is
+tested on XPU with sliding-window attention (SWA) models (Gemma 4), gated-delta-net
+(GDN) state models (Qwen3.5), and MLA with KDA state models (Kimi Linear).
+
+```bash
+python -m sglang.launch_server --model-path <hybrid model> --device xpu \
+    --enable-unified-memory --enable-hierarchical-cache --hicache-ratio 2 \
+    --attention-backend triton
+```
+
+- Use `--attention-backend triton`: the unified-memory pool needs a page-major KV
+  layout, which the `intel_xpu` backend does not provide.
+- GDN and MLA models keep full-attention KV in per-layer host pools, and the
+  unified-memory pool stores those device KV rows a page envelope apart. The XPU KV
+  transfer kernels step over them with a row stride
+  ([sgl-kernel-xpu#608](https://github.com/sgl-project/sgl-kernel-xpu/pull/608)),
+  which needs `sglang-kernel-xpu` 0.7.0 or newer, the version pinned in
+  `pyproject_xpu.toml`. With an older build, the server refuses to build the HiCache
+  host pool for these models at startup.
+- SWA models copy whole page envelopes between device and host, so they need no row
+  stride and the startup check above does not apply to them.
+- Tri-pool models (full attention, SWA and ShortConv state, such as Inkling) are
+  also not tested on XPU.
 
 ## Prefill-Decode (P/D) Disaggregation on Intel XPU [Experimental]
 

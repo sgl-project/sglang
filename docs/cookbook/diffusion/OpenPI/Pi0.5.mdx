@@ -71,6 +71,24 @@ sglang serve lerobot/pi05_libero_base \
   --port 30000
 ```
 
+On Intel Xeon CPUs:
+
+```bash Command
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+sglang serve lerobot/pi05_base \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+```bash Command
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+sglang serve lerobot/pi05_libero_base \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
 These registered LeRobot checkpoints dispatch to the native `multimodal_gen` Pi0.5 pipeline automatically. The `--pipeline` / `--pipeline-class-name` flag is only an advanced override for local or private checkpoints that cannot be resolved from the model registry. Pi0.5 serving does not start a second SRT LLM serving engine.
 
 ### 3.1 Serving Several Robots

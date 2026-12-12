@@ -14,8 +14,13 @@ import requests
 ADMIN_API_KEY = "sk-admin-for-test"
 
 
-@pytest.fixture
-def collection_server(tmp_path):
+@pytest.fixture(params=[1, 2], ids=["single", "attention-dp"])
+def collection_server(tmp_path, request):
+    import torch
+
+    size = request.param
+    if torch.cuda.device_count() < size:
+        pytest.skip(f"Baseline collection requires {size} CUDA devices")
     simulator_root = Path(__file__).resolve().parents[1]
     model = tmp_path / "model"
     model.mkdir()
@@ -48,6 +53,8 @@ def collection_server(tmp_path):
         "--skip-tokenizer-init",
         "--disable-overlap-schedule",
         "--device=cuda",
+        f"--tp-size={size}",
+        f"--attn-dp-size={size}",
         "--cuda-graph-backend-decode=disabled",
         "--cuda-graph-backend-prefill=disabled",
         "--chunked-prefill-size=128",
@@ -79,7 +86,7 @@ def collection_server(tmp_path):
             else:
                 raise AssertionError(log_path.read_text())
 
-            yield url, output, log_path
+            yield url, output, log_path, size
         finally:
             if server.poll() is None:
                 os.killpg(server.pid, signal.SIGTERM)
@@ -90,8 +97,8 @@ def collection_server(tmp_path):
                     server.wait()
 
 
-def test_baseline_collection(collection_server):
-    url, output, log_path = collection_server
+def test_baseline_collection(collection_server, tmp_path):
+    url, output, log_path, size = collection_server
 
     def post(path, payload=None):
         response = requests.post(
@@ -114,10 +121,14 @@ def test_baseline_collection(collection_server):
     post("/stop_profile")
 
     def read(kind):
-        return [
-            json.loads(line)
-            for line in (output / f"TP0.{kind}.jsonl").read_text().splitlines()
+        prefixes = ["TP0"] if size == 1 else ["TP0-ADP0", "TP1-ADP1"]
+        parts = [output / f"{prefix}.{kind}.jsonl" for prefix in prefixes]
+        rows = [
+            [json.loads(line) for line in path.read_text().splitlines()]
+            for path in parts
         ]
+        assert all(rows)
+        return [row for group in rows for row in group]
 
     requests_trace, raw, steps = (
         read("request"),
@@ -131,5 +142,34 @@ def test_baseline_collection(collection_server):
     assert all(r["completed"] and len(r["output_ids"]) == 4 for r in raw)
     assert {r["rid"] for r in requests_trace} == request_ids
     assert {r["rid"] for step in steps for r in step["request_infos"]} == request_ids
-    assert {step["forward_mode"] for step in steps} == {1, 2}  # Prefill and decode.
+    assert {step["forward_mode"] for step in steps if step["request_infos"]} == {1, 2}
     assert all(step["iter_latency"] > 0 for step in steps)
+
+    if size > 1:
+        ranks_by_step = {}
+        for row in steps:
+            assert row["attn_dp_size"] == size
+            ranks_by_step.setdefault(row["step_id"], []).append(row["attn_dp_rank"])
+        assert all(
+            sorted(ranks) == list(range(size)) for ranks in ranks_by_step.values()
+        )
+
+        from sglang_simulator.tools.train_ml_time_predictor.train import main as train
+
+        bundle = tmp_path / "bundle"
+        train(
+            [
+                "--data-root",
+                str(output),
+                "--out-dir",
+                str(bundle),
+                "--forward-modes",
+                "1",
+                "2",
+                "--loss",
+                "l2",
+            ]
+        )
+        summary = json.loads((bundle / "summary.json").read_text())
+        active_steps = {row["step_id"] for row in steps if row["request_infos"]}
+        assert summary["final_fit_rows"] == len(active_steps)
