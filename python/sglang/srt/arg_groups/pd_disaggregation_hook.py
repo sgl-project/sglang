@@ -31,9 +31,13 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     ):
         # Enabled local mode requires a resolution provider to declare that it
         # takes responsibility for the feature; the built-in legacy PD path
-        # cannot. Capabilities are opt-in declarations, not provider identities.
+        # cannot. The provider identity is pinned so no other plugin can claim
+        # this feature by registering a matching capability name.
         if not resolution_hook_supports(
-            "handle_pd_disaggregation", "local_role_switch", server_args
+            "handle_pd_disaggregation",
+            "local_role_switch",
+            server_args,
+            provider="sglang-role-switch",
         ):
             flags = []
             if cfg.pd_role_switch_local:
@@ -221,6 +225,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 "handle_pd_disaggregation",
                 "fixed_ep_role_switch",
                 server_args,
+                provider="sglang-role-switch",
             ):
                 # Providers validate the actual fixed-resource configuration;
                 # registration alone cannot waive the legacy relayout guards.
@@ -245,6 +250,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 "handle_pd_disaggregation",
                 "speculative_role_switch",
                 server_args,
+                provider="sglang-role-switch",
             ):
                 unsupported.append(
                     "speculative decoding "

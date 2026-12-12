@@ -83,7 +83,9 @@ class MooncakeTransport(Transport):
         )
 
     def _register_all_native(self, registrations: Sequence[Registration]) -> None:
-        self.deregister(
+        # Release replaced keys through the native body: registration is
+        # already inside the transport seam, so the outer guard covers it.
+        self._deregister_native(
             [
                 r.key
                 for r in registrations

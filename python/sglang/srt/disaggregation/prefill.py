@@ -937,11 +937,11 @@ class SchedulerDisaggregationPrefillMixin:
             self, req, False
         )
 
-    def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> Optional[bool]:
+    def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> bool:
         """Checkpoint a completed prefill.
 
-        Return True only when the request was fully consumed; None/False lets
-        the caller move it to the transfer queue.
+        Return True only when the checkpoint consumed the request's result;
+        False keeps the core's default order and queues it for transfer.
         """
         from sglang.srt.disaggregation.role_switch import extension
 
@@ -957,14 +957,15 @@ class SchedulerDisaggregationPrefillMixin:
             ),
         )
 
-    def _checkpoint_disagg_prefill_native(self: Scheduler, req: Req) -> Optional[bool]:
+    def _checkpoint_disagg_prefill_native(self: Scheduler, req: Req) -> bool:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
-            return
+            return False
 
         checkpoint_kv_cache(req, cache)
+        return False
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
@@ -1560,7 +1561,7 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         # Ordinary PD: checkpoint and queue before output metadata.
                         completion_consumed = self.checkpoint_disagg_prefill(req)
-                    if completion_consumed is not True:
+                    if not completion_consumed:
                         move([req], self.disagg_prefill_transfer_queue)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1594,13 +1595,13 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
-                if completion_consumed is True:
+                if completion_consumed:
                     continue
                 if defer_checkpoint:
                     # A metadata-owning checkpoint consumes the complete result,
                     # including logprobs and the per-batch input-logprob cursor.
                     completion_consumed = self.checkpoint_disagg_prefill(req)
-                    if completion_consumed is True:
+                    if completion_consumed:
                         continue
                     if req.disagg_kv_sender is None:
                         # Metadata-owning checkpoint returned falsy without

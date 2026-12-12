@@ -188,6 +188,8 @@ def resolution_hook_supports(
 ) -> bool:
     """Whether a registered provider supports a capability for this config.
 
+    Core validation passes the provider identity it accepts, so an unrelated
+    plugin cannot waive a core rejection by registering a same-named capability.
     This is a declaration/validation extension, not a security boundary. Missing
     predicates fail closed; exceptions from a provider's validation propagate.
     """

@@ -8170,9 +8170,6 @@ def run_scheduler_process(
 ):
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
-    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
-
-    role_switch_bootstrap.install()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
     activate_foundry(server_args)
     dp_rank = resolve_spawn_dp_rank(dp_rank)

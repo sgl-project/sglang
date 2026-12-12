@@ -245,9 +245,14 @@ class RoleSwitchExtension:
         return native
 
     def checkpoint_disagg_prefill(
-        self, scheduler: Any, req: Any, native: Callable[[], Optional[bool]]
-    ) -> Optional[bool]:
-        """Around ``SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill``."""
+        self, scheduler: Any, req: Any, native: Callable[[], bool]
+    ) -> bool:
+        """Around ``SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill``.
+
+        Return True only when this extension consumed the completed request,
+        taking ownership of its result; False keeps the core's default order
+        and moves the request to the transfer queue.
+        """
         return native()
 
     def can_send_prefill_chunk(self, scheduler: Any, req: Any, native: bool) -> bool:
@@ -284,17 +289,39 @@ class _NoOpExtension(RoleSwitchExtension):
 
 
 _NOOP = _NoOpExtension()
-_configured: Optional[RoleSwitchExtension] = None
+_UNSET = object()
+_configured: Any = _UNSET
+
+
+def reset_for_testing() -> None:
+    """Forget the cached extension so a test can model a fresh process."""
+    global _configured
+    _configured = _UNSET
 
 
 def active() -> RoleSwitchExtension:
-    """The extension for this process: the layout's, or the shared no-op."""
+    """The extension for this process: the layout's, or the shared no-op.
+
+    Enablement is a published server argument, so once the runtime context
+    exists the answer cannot change. Cache it: ``active()`` runs on every
+    scheduler iteration and on the per-layer DSV4 MoE path. Before publication
+    (argument resolution, workers still starting) the answer is re-resolved,
+    because the layout may not be registered yet.
+    """
+    from sglang.srt.runtime_context import get_context
+
+    global _configured
+    configured = _configured
+    if configured is not _UNSET:
+        return configured
+
     from sglang.srt.disaggregation.role_switch.layout import default_layout
 
     provider = default_layout()
-    if provider is None or not provider.enabled():
-        return _NOOP
-    global _configured
-    if _configured is None:
-        _configured = provider.extension()
-    return _configured
+    if provider is not None and provider.enabled():
+        configured = provider.extension()
+    else:
+        configured = _NOOP
+    if get_context().is_config_namespace_published("disagg"):
+        _configured = configured
+    return configured
