@@ -85,8 +85,6 @@ class DFlashRuntime(Protocol):
 
     bindings: ClassVar[frozenset[str]]
     guards: ClassVar[Mapping[str, Any]]
-    # A draft graph tail hook ``(runner, out, forward_batch, num_tokens)``, registered
-    # after the sampler's, whose output it reads; None for none.
     draft_graph_tail_hook: Optional[Callable[..., None]]
 
     def __init__(self, binding: DFlashBinding, built: Any) -> None:
