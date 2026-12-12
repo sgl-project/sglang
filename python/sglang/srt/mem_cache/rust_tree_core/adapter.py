@@ -1514,6 +1514,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             node_id, self._ids.core(component_type), delta
         )
 
+    def full_lock_path(self, node_id: NodeId) -> list[tuple[NodeId, int, int]]:
+        return self._binding.full_lock_path(node_id)
+
     def collect_path_info(
         self, end_node_ids: Sequence[NodeId]
     ) -> tuple[tuple[TreePathNodeInfo, ...], ...]:
