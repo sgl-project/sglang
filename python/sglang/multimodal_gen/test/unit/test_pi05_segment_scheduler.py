@@ -34,7 +34,7 @@ class Request:
 
 
 class Scheduler(Pi05SegmentSchedulerMixin):
-    def __init__(self, rows, rank=0):
+    def __init__(self, rows, rank=0, ranks=None):
         self.waiting_queue = deque((b"client", req, ts) for req, ts in rows)
         self._pi05_arrivals = {}
         self._pi05_sequence = 0
@@ -42,7 +42,10 @@ class Scheduler(Pi05SegmentSchedulerMixin):
             pipeline_config=Pi05PipelineConfig(enable_segmented_actions=True), tp_size=1
         )
         self.worker = SimpleNamespace(
-            tp_group=SimpleNamespace(rank=rank, ranks=[0, 1]), tp_cpu_group=None
+            tp_group=SimpleNamespace(
+                rank=rank, ranks=[0, 1] if ranks is None else list(ranks)
+            ),
+            tp_cpu_group=None,
         )
         self._batching_max_size = 3
         self._batching_delay_s = 0.05
@@ -128,6 +131,51 @@ def test_tp_uses_rank_zero_packet_and_rejects_queue_mismatch(monkeypatch):
     bad.server_args.tp_size = 2
     with pytest.raises(RuntimeError, match="differs"):
         bad._get_next_pi05_segment_batch()
+
+
+def test_dp_replica_uses_tp_group_leader_rank(monkeypatch):
+    # DP replica 1 with tp_size=1: global rank is 1, tp_group.ranks is [1].
+    req = Request("dp1_single")
+    single = Scheduler([(req, 1.0)], rank=1, ranks=[1])
+    single.server_args.tp_size = 1
+    assert single._get_next_pi05_segment_batch() == [(b"client", req)]
+
+    # DP replica 1 with tp_size=2: global ranks are [2, 3], leader is 2 (ranks[0]).
+    packet = []
+    seen_srcs = []
+
+    def broadcast(value, rank, group, src):
+        seen_srcs.append((rank, src))
+        if rank == src:
+            packet[:] = [value]
+        return packet[0]
+
+    monkeypatch.setattr(module, "broadcast_pyobj", broadcast)
+    leader = Scheduler([(Request("a"), 1.0), (Request("b"), 2.0)], rank=2, ranks=[2, 3])
+    follower = Scheduler(
+        [(Request("a"), 99.0), (Request("b"), 100.0)], rank=3, ranks=[2, 3]
+    )
+    leader.server_args.tp_size = follower.server_args.tp_size = 2
+
+    li = leader._get_next_pi05_segment_batch()
+    fi = follower._get_next_pi05_segment_batch()
+    assert seen_srcs == [(2, 2), (3, 2)]
+    assert [r.request_id for _, r in li] == ["a", "b"]
+    assert [r.request_id for _, r in fi] == ["a", "b"]
+    assert [leader._pi05_arrivals[id(r)] for _, r in li] == [
+        follower._pi05_arrivals[id(r)] for _, r in fi
+    ]
+
+    # Error propagation on DP replica 1 leader (rank=2) broadcasts to follower (rank=3).
+    bad_req = Request("orphan_continuation")
+    bad_req.extra["vla"]["pi05_flow"] = SimpleNamespace(remaining=2)
+    err_leader = Scheduler([(bad_req, 1.0)], rank=2, ranks=[2, 3])
+    err_follower = Scheduler([(bad_req, 1.0)], rank=3, ranks=[2, 3])
+    err_leader.server_args.tp_size = err_follower.server_args.tp_size = 2
+    with pytest.raises(RuntimeError, match="original arrival"):
+        err_leader._get_next_pi05_segment_batch()
+    with pytest.raises(RuntimeError, match="original arrival"):
+        err_follower._get_next_pi05_segment_batch()
 
 
 def test_retire_refill_and_only_return_completed_actions():

@@ -111,8 +111,9 @@ class Pi05SegmentSchedulerMixin:
 
     def _get_next_pi05_segment_batch(self) -> list[tuple[bytes | None, Any]] | None:
         rank = self.worker.tp_group.rank
+        src_rank = self.worker.tp_group.ranks[0]
         packet = None
-        if rank == 0:
+        if rank == src_rank:
             try:
                 packet = self._select_pi05_segment()
                 packet["signature"] = self._pi05_queue_signature()
@@ -123,7 +124,7 @@ class Pi05SegmentSchedulerMixin:
                 packet,
                 rank,
                 self.worker.tp_cpu_group,
-                src=self.worker.tp_group.ranks[0],
+                src=src_rank,
             )
         if "error" in packet:
             raise RuntimeError(packet["error"])
