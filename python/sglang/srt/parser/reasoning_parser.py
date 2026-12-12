@@ -2524,9 +2524,11 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         buffer = self._buffer
         self._buffer = ""
         if not self._reasoning_done:
-            ret = StreamingParseResult(
-                reasoning_text=self._strip_leading_think_start(buffer)
-            )
+            # Once checked, the one echoed START_THINKING is already gone;
+            # a second one is reasoning text, as in detect_and_parse().
+            if not self._think_start_checked:
+                buffer = self._strip_leading_think_start(buffer)
+            ret = StreamingParseResult(reasoning_text=buffer)
         elif self._saw_text_start and not self._saw_text_end:
             ret = StreamingParseResult(normal_text=buffer)
         else:

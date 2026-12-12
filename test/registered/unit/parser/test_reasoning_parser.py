@@ -1522,6 +1522,25 @@ class TestCohereCommand4DetectorFinish(CustomTestCase):
             self.assertEqual(normal + end.normal_text, expected.normal_text)
             self.assertEqual(expected.reasoning_text, "step 1")
 
+    def test_truncated_stream_keeps_second_think_start(self):
+        """Only one echoed <|START_THINKING|> is stripped; a second one stays
+        reasoning text when a non-streamed-reasoning stream is truncated."""
+        start = "<|START_THINKING|>"
+        for chunks in (
+            [start, start + "step"],
+            [start + start + "step"],
+            [start + start, "step"],
+            [start, start, "step"],
+        ):
+            for stream_reasoning in (False, True):
+                detector = CohereCommand4Detector(stream_reasoning=stream_reasoning)
+                reasoning = "".join(
+                    detector.parse_streaming_increment(chunk).reasoning_text
+                    for chunk in chunks
+                )
+                reasoning += detector.finish().reasoning_text
+                self.assertEqual(reasoning, start + "step")
+
 
 class TestGraniteThinkingDetector(CustomTestCase):
     def setUp(self):
