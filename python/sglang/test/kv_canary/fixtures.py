@@ -283,6 +283,7 @@ def make_band(
     has_real_kv: bool = False,
     real_kv_source: Optional[RealKvSource] = None,
     id_table: Optional[torch.Tensor] = None,
+    id_table_unit: int = 1,
     num_slots: int = 4,
     kv_token_id_vs_position_offset: int = 0,
 ) -> CanaryBand:
@@ -303,7 +304,11 @@ def make_band(
             num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
         ),
         real_kv_sources=real_kv_sources,
-        id_translation=None if id_table is None else IdTranslation(table=id_table),
+        id_translation=(
+            None
+            if id_table is None
+            else IdTranslation(table=id_table, unit_tokens=id_table_unit)
+        ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
 

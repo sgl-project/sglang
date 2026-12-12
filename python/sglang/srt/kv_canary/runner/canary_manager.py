@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
-from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
-from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
@@ -453,13 +451,7 @@ class CanaryManager:
         tokens = torch.tensor(input_ids, dtype=torch.int64, device=device)
         positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
         for band in self._bands:
-            translation = band.id_translation
-            rows = resolve_rows(
-                slots,
-                id_table=None if translation is None else translation.table,
-                id_table_unit=1 if translation is None else translation.unit_tokens,
-                num_label_rows=num_label_rows(band.labels),
-            )
+            rows = band.resolve_rows(slots)
             for endpoint in self._endpoints:
                 if is_sweep_tag(endpoint.kernel_kind) or not launches_for(
                     endpoint, band
