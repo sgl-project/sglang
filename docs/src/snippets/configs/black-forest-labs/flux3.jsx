@@ -7,8 +7,9 @@ const modelOf = (s) => s.variant === "distilled"
 const hardware = [
   { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
   { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+  { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
 ];
-const hardwareLabels = { rtx5090: "RTX 5090", rtxpro6000: "RTX PRO 6000", h100: "H100", h200: "H200", b200: "B200", b300: "B300", gb200: "GB200", gb300: "GB300" };
+const hardwareLabels = { rtx5090: "RTX 5090", rtxpro6000: "RTX PRO 6000", h100: "H100", h200: "H200", b200: "B200", b300: "B300", gb200: "GB200", gb300: "GB300", arc_b: "BMG" };
 // Matched eager/BCG HTTP runs: 1 MP, batch 1, 80-token bucket, resident.
 const graphRuns = [
   { hw: "gb300", variant: "distilled", quant: "bf16", mode: "t2i", execution: "eager" },
@@ -46,6 +47,11 @@ const measuredProfiles = [
   ...graphRuns.flatMap((recipe) => ["eager", "bcg"].map((execution) => ({ ...recipe, execution }))),
   { hw: "rtx5090", variant: "base", quant: "bf16", mode: "t2i",
     attention: "sdpa", quality: "lossless" },
+  ...["base", "distilled"].flatMap((variant) =>
+    ["exact", "lossless"].map((quality) => ({
+      hw: "arc_b", variant, quant: "bf16", mode: "t2i",
+      gpus_per_node: 2, tp_size: 2, attention: "fa", quality,
+    }))),
 ].map((recipe, index) => ({
   id: `measured-${index}`, nodes: 1, gpus_per_node: 1,
   tp_size: 1, ulysses_degree: 1, ring_degree: 1,
@@ -110,7 +116,7 @@ return {
           label: "NVFP4",
           subtitle: "Blackwell, FP4 DiT",
           flags: [],
-          disabled: (s) => ["h100", "h200"].includes(s.hw),
+          disabled: (s) => ["h100", "h200", "arc_b"].includes(s.hw),
           disableReason: "NVFP4 GEMMs need a Blackwell GPU.",
           soft: true,
           softReason: "Verify quantized-output fidelity for your workload.",
@@ -303,7 +309,7 @@ return {
         nnodes: 1,
         verified: verified && !errors.length,
         verificationStatus: errors.length ? "error" : verified ? "verified" : "unverified",
-        env: [],
+        env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         flags: [
           `--model-path ${modelOf(s)}`,
           ...parallel,
