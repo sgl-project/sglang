@@ -5,7 +5,7 @@ export const config = {
 
   supportedHardware: ["h100", "h200", "xeon"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
 
@@ -53,7 +53,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

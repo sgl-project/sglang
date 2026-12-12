@@ -799,6 +799,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        if hasattr(self.draft_model, "configure_embed_dtype"):
+            emb = _resolve_dflash_embedding_module(self.draft_model, target_model)
+            with draft_model_scope():
+                self.draft_model.configure_embed_dtype(unwrap_lora_layer(emb))
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -1236,6 +1240,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                         if self.corrector is not None
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                    if self.corrector is not None:
+                        self.draft_model_runner.capture_head_hooks.append(
+                            self._draft_sampler.capture_head_hook
+                        )
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
@@ -3017,12 +3025,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         model_runner = self.target_worker.model_runner
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+            num_requests = commit_lens.shape[0]
             attn_backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=batch.mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
-                req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
+                req_pool_indices=batch.req_pool_indices[:num_requests],
+                # Views of the verify's metadata: no forward has run since.
+                state_slots=attn_backend.forward_state_slots(
+                    num_requests, batch.mamba_track_indices
+                ),
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:

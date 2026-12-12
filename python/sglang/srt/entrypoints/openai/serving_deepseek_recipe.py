@@ -17,6 +17,7 @@ from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     token_output_sse_chunks,
 )
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
     Function,
     FunctionResponse,
     Tool,
@@ -51,7 +52,6 @@ DEFAULT_EFFORT_ENVS = {
     "dsv4": envs.SGLANG_DSV4_REASONING_EFFORT,
     "dsv41": envs.SGLANG_DSV41_REASONING_EFFORT,
 }
-JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
 # V4 renders deferred tools up front and never loads one mid-conversation.
 NATIVE_TOOL_LOADING_SPEC = "dsv41"
 NATIVE_EFFORT_FIELDS: dict[str, str] = {
