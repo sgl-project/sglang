@@ -201,6 +201,8 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            # More buckets than one block has threads: the check above already ruled it out.
+            try_single_cta=num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS,
         )
     # ===== END TO BE REFACTORED ====
     else:
