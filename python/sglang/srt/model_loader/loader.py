@@ -131,6 +131,7 @@ from sglang.srt.model_loader.weight_utils import (
     initialize_capture_safe_weights,
     initialize_dummy_weights,
     instanttensor_weights_iterator,
+    load_safetensors_weight_map,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
@@ -578,6 +579,14 @@ class DefaultModelLoader(BaseModelLoader):
             return model_path
         return model
 
+    def _safetensors_index_file(self, index_file: Optional[str]) -> Optional[str]:
+        if (
+            index_file is not None
+            and self.load_config.load_format == LoadFormat.MISTRAL
+        ):
+            return "consolidated.safetensors.index.json"
+        return index_file
+
     def _prepare_weights(
         self,
         model_name_or_path: str,
@@ -598,7 +607,7 @@ class DefaultModelLoader(BaseModelLoader):
         is_local = os.path.isdir(model_name_or_path)
         load_format = self.load_config.load_format
         use_safetensors = False
-        index_file = safetensors_index_file
+        index_file = self._safetensors_index_file(safetensors_index_file)
         # Some quantized models use .pt files for storing the weights.
         if load_format == LoadFormat.AUTO:
             allow_patterns = ["*.safetensors", "*.bin"]
@@ -612,8 +621,6 @@ class DefaultModelLoader(BaseModelLoader):
         elif load_format == LoadFormat.MISTRAL:
             use_safetensors = True
             allow_patterns = ["consolidated*.safetensors"]
-            if index_file is not None:
-                index_file = "consolidated.safetensors.index.json"
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
         elif load_format == LoadFormat.NPCACHE:
@@ -773,6 +780,10 @@ class DefaultModelLoader(BaseModelLoader):
                 load_group=self.load_config.load_group,
             )
         elif use_safetensors:
+            weight_map = None
+            if self.load_config.load_format != LoadFormat.FASTSAFETENSORS:
+                index_file = self._safetensors_index_file(source.safetensors_index_file)
+                weight_map = load_safetensors_weight_map(hf_folder, index_file)
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
             start_iterator_prefetch = (
@@ -832,6 +843,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    weight_map=weight_map,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -845,6 +857,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    weight_map=weight_map,
                 )
 
         else:
