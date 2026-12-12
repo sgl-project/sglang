@@ -367,6 +367,7 @@ class CapturedNode:
     src_node: object = None
     func: int = 0
     name: str = ""
+    incoming_pdl: object = None
 
 
 def _build_captured_chain(
@@ -419,6 +420,7 @@ def capture_op_params(
     chunk_size: int = 32,
     allow_collective: bool = False,
     strict_stage: bool = False,
+    preserve_internal_pdl: bool = False,
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
     """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` inside throwaway stream captures.
 
@@ -482,10 +484,26 @@ def capture_op_params(
                 f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"
             )
         raw = driver.as_graph(g.raw_cuda_graph())
+        # A batched capture also has edges *between* sites. Never import
+        # those, even if the last kernel of the previous site signals early.
+        internal = {}
+        if preserve_internal_pdl:
+            internal = {
+                (int(f), int(t)): d
+                for f, t, d in driver.edges(raw)
+                if driver.is_programmatic(d)
+            }
         for added in chunk_added:
-            chains.append(
-                _build_captured_chain(op, raw, added, allow_collective=allow_collective)
+            chain = _build_captured_chain(
+                op, raw, added, allow_collective=allow_collective
             )
+            if internal:
+                for prev, node in zip(chain, chain[1:]):
+                    if prev.kind == node.kind == "kernel":
+                        node.incoming_pdl = internal.get(
+                            (int(prev.src_node), int(node.src_node))
+                        )
+            chains.append(chain)
         keep_graphs.append(g)
     return keep_graphs, chains
 
@@ -510,6 +528,9 @@ def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
                     p.blockDimZ,
                     p.sharedMemBytes,
                     node.args_buf.bindings(slots),
+                    driver.pdl_signature(node.incoming_pdl)
+                    if node.incoming_pdl is not None
+                    else None,
                 )
             )
         else:
@@ -526,21 +547,57 @@ def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
 
 
+def _canonical_rows(outputs: tuple, group: tuple[int, ...]) -> tuple:
+    """Sort unique per-row indices and their payloads together; keep -1 padding in place."""
+    if not group:
+        return outputs
+    if len(set(group)) != len(group) or any(i < 0 or i >= len(outputs) for i in group):
+        raise ValueError("invalid unordered output slots")
+    ids = outputs[group[0]]
+    if ids.ndim != 2 or ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("expected a 2D integer index output")
+    if torch.any(ids < -1) or torch.any((ids[:, :-1] == -1) & (ids[:, 1:] != -1)):
+        raise ValueError("invalid index or padding")
+    # Stable descending order leaves padded payloads in their original slots.
+    keys, order = ids.sort(dim=1, descending=True, stable=True)
+    if torch.any((keys[:, :-1] == keys[:, 1:]) & (keys[:, 1:] >= 0)):
+        raise ValueError("duplicate row index")
+    result = list(outputs)
+    result[group[0]] = keys
+    for i in group[1:]:
+        value = outputs[i]
+        if value.shape[:2] != ids.shape:
+            raise ValueError(
+                "payload must share the index output's first two dimensions"
+            )
+        offsets = order.view(*ids.shape, *((1,) * (value.ndim - 2)))
+        result[i] = value.gather(1, offsets.expand_as(value))
+    return tuple(result)
+
+
 def verify_region_swap(
     swap: RegionSwap,
     reference: Callable,
     new_fn: Callable,
     samples: Sequence[tuple],
+    *,
+    mutable_inputs: tuple[int, ...] = (),
+    unordered_rows: tuple[int, ...] = (),
 ) -> RegionSwap:
-    """Compare a spliced scratch graph with an independent, pure reference for every I/O signature.
+    """Compare a spliced scratch graph with the reference for every I/O signature.
 
     Pre-load the local launchers before calling. ``reference(*inputs)`` allocates and returns the
     original output tuple; ``new_fn(*inputs, out=outputs)`` writes all its buffers, returning None.
     Use representative, valid samples, never live graph storage. No eager warmup on dummy pointers.
+    Only ``mutable_inputs`` may change, and their final bytes must match the eager reference.
+    ``unordered_rows`` names one index output followed by any outputs that must undergo the
+    same per-row permutation. All other outputs remain byte-exact. Ties with different IDs fail.
     """
     verified, bad = {}, []
     for i, sample in enumerate(samples):
         try:
+            if any(j < 0 or j >= len(sample) for j in mutable_inputs):
+                raise ValueError("invalid mutable input slot")
             args = tuple(t.clone() for t in sample)
             g = torch.cuda.CUDAGraph(keep_graph=True)
             with get_registry().suspended(), torch.cuda.graph(g):
@@ -549,21 +606,32 @@ def verify_region_swap(
             nodes = region_nodes(raw, tuple(driver.nodes(raw)))
             site = region_site(swap.region, nodes, args, result)
             outputs = result if isinstance(result, tuple) else (result,)
-            expected = reference(*args)
+            ref_args = tuple(
+                t.clone() if j in mutable_inputs else t for j, t in enumerate(args)
+            )
+            expected = reference(*ref_args)
             want = expected if isinstance(expected, tuple) else (expected,)
             if (
-                region_site(swap.region, (), args, expected).region_signature
+                region_site(swap.region, (), ref_args, expected).region_signature
                 != site.region_signature
             ):
                 raise ValueError("reference changed I/O layout during capture")
             if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
                 raise ValueError("reference modified inputs")
-            # An unwritten output (even a single byte) must not pass by reusing the reference.
+            canonical = _canonical_rows(want, unordered_rows)
             for dst, src in zip(outputs, want):
                 dst.reshape(-1).view(torch.uint8).copy_(
                     src.reshape(-1).view(torch.uint8).bitwise_not()
                 )
-            tmp, (chain,) = capture_op_params(new_fn, [site], warmup=False)
+            if unordered_rows:
+                # A complement can turn -1 into 0, both valid in an unordered row.
+                outputs[unordered_rows[0]].fill_(-2)
+            tmp, (chain,) = capture_op_params(
+                new_fn,
+                [site],
+                warmup=False,
+                preserve_internal_pdl=swap.preserve_internal_pdl,
+            )
             fingerprint = region_launch(site, chain)
             driver.splice_chain(
                 raw, nodes, chain, pdl_safe=False, serialize_outputs=True
@@ -573,10 +641,15 @@ def verify_region_swap(
             try:
                 driver.launch(executable, torch.cuda.current_stream().cuda_stream)
                 torch.cuda.synchronize()
-                if not all(_same_bytes(a, b) for a, b in zip(outputs, want)):
+                actual = _canonical_rows(outputs, unordered_rows)
+                if not all(_same_bytes(a, b) for a, b in zip(actual, canonical)):
                     raise ValueError("region output mismatch")
-                if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
-                    raise ValueError("region modified inputs")
+                for j, t in enumerate(args):
+                    if j in mutable_inputs:
+                        if not _same_bytes(t, ref_args[j]):
+                            raise ValueError("region state mismatch")
+                    elif not _same_bytes(t, sample[j]):
+                        raise ValueError("region modified inputs")
             finally:
                 driver.destroy_exec(executable)
             if verified.setdefault(site.region_signature, fingerprint) != fingerprint:

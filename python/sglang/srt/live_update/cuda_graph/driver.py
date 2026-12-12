@@ -124,6 +124,15 @@ def is_programmatic(edge_data) -> bool:
     return int(edge_data.type) != _DEFAULT_EDGE
 
 
+def pdl_signature(data) -> tuple[int, int, int]:
+    """Bind both CUDA ports as well as the dependency type to the canary."""
+    if int(data.type) != int(
+        cu.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    ):
+        raise ValueError("unsupported graph dependency type")
+    return int(data.type), int(data.from_port), int(data.to_port)
+
+
 def remove_edge(graph, frm, to, data) -> None:
     ok(
         cu.cuGraphRemoveDependencies(graph, [frm], [to], [data], 1),
@@ -481,12 +490,19 @@ def splice_chain(
     for n in old_nodes:
         destroy_node(n)
     created: list = []
-    for spec in new_specs:
+    for i, spec in enumerate(new_specs):
+        pdl = getattr(spec, "incoming_pdl", None)
+        if pdl is not None:
+            if not i or spec.kind != "kernel" or new_specs[i - 1].kind != "kernel":
+                raise ValueError("PDL requires two adjacent kernels inside the chain")
+            pdl_signature(pdl)
         deps = [created[-1]] if created else []
         if spec.kind == "kernel":
-            n = add_kernel_node(graph, deps, spec.params)
+            n = add_kernel_node(graph, deps if pdl is None else [], spec.params)
             if spec.src_node is not None:
                 copy_node_attributes(n, spec.src_node)
+            if pdl is not None:
+                add_edge(graph, created[-1], n, pdl)
         elif spec.kind == "memset":
             n = add_memset_node(graph, deps, spec.params)
         else:

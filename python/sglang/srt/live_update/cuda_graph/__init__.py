@@ -39,13 +39,21 @@ Where it meets SGLang:
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):
 
-- Before capture, put ``@recorded_region("relu_rope")`` on the pure function enclosing the launches.
+- Before capture, put ``@recorded_region("relu_rope")`` on the function enclosing the launches.
   It must return *all* externally visible outputs. Use positional, disjoint contiguous CUDA tensors
   on one device. No RNG, aliasing, hidden side effects, communication, or nested recorded sites.
 - Supply a preloaded launcher ``fused(*inputs, out=outputs)`` writing the original buffers, with no
   allocations or return value. Keep the build alive through replay and rollback. Run
   ``verify_region_swap(RegionSwap(region="relu_rope"), original, fused, samples)`` on scratch inputs
   covering each layout. Only declare covered functions and source paths entirely owned by the region.
+- By default the verifier requires unchanged inputs and byte-identical outputs in order. Declare
+  in-place state by positional index with ``mutable_inputs=(0, 1)`` to compare its final bytes too.
+  Use ``unordered_rows=(i, k, v)`` only if downstream consumers allow a common permutation of
+  unique indices and their associated K/V rows. Padding must be a suffix of -1 indices. Different
+  selected indices, including at ties, fail verification. See ``test_cuda_graph_qsa.py``.
+- Set ``RegionSwap(..., preserve_internal_pdl=True)`` only for a trusted launcher with matching
+  producer/consumer synchronization. This reproduces its verified internal kernel dependencies,
+  never promotes an external edge, and does not prove the kernels synchronize correctly.
 - Pass the verified swap to ``GraphStep.decide(region_swaps=[swap], plan=plan)``. If REINSTANTIATE,
   ``step.rebuild(op_impls={"relu_rope": fused})`` replaces the chains on cloned templates, with full
   dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.
