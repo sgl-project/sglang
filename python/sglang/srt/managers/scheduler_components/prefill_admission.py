@@ -1203,8 +1203,7 @@ class PrefillAdder:
         # skipped chunked request and KV awaiting a decode transfer can release
         # capacity. Only idle budget failures should force recomputation.
         if (
-            self.can_run_list
-            or self.skipped_chunked_req is not None
+            self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
         ):

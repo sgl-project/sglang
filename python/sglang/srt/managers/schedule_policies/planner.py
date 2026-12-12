@@ -82,6 +82,9 @@ class ChunkedReqPlan:
     # The request runs no chunk this pass but keeps its KV and row.
     skip: bool = False
 
+    def __post_init__(self):
+        assert not (self.skip and self.cap is not None), "a skip has no chunk to cap"
+
 
 class SchedulePlanner:
     """Plans each scheduling pass: ranks the waiting queue under the configured
@@ -551,7 +554,8 @@ class SchedulePlanner:
 
     def _force_skip(self) -> bool:
         """Test hook: skip the chunked request at random passes. The seeded draw
-        sequence is the same on every rank, so every rank skips alike."""
+        sequence is the same on the TP and PP ranks of one attention-DP group,
+        so they skip alike; DP ranks draw independently."""
         prob = envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         if prob <= 0 or self._forced_skips_in_a_row >= FORCED_SKIP_MAX_IN_A_ROW:
             self._forced_skips_in_a_row = 0
