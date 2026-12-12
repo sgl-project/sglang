@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import (
     speculative_moe_a2a_backend_context,
     speculative_moe_backend_context,
@@ -33,8 +34,10 @@ from sglang.srt.speculative.spec_utils import draft_tp_context
 logger = logging.getLogger(__name__)
 
 
-def _tail_lattice(draft_model, hidden_states, t1):
-    pred_hidden = hidden_states[:, 1:-1]
+def _tail_lattice(draft_model, hidden_states, t1, num_pred):
+    # Legacy 9/9 scores 1..7; an 8/9 draft scores those same seven
+    # queries, including its last slot. Slot zero is never scored.
+    pred_hidden = hidden_states[:, 1 : 1 + num_pred]
     bs, num_pred = pred_hidden.shape[:2]
     candidate_ids, unary_logits = draft_model.compute_candidates(
         pred_hidden.reshape(bs * num_pred, -1)
@@ -51,6 +54,7 @@ def _tail_lattice(draft_model, hidden_states, t1):
 class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.draft_block_size = int(self.draft_model.block_size)
         self.tail_uniforms = torch.empty(
             (self.max_bs, self.block_size - 2),
             dtype=torch.float32,
@@ -58,12 +62,13 @@ class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
         )
 
     def __call__(self, hidden_states, input_ids):
-        bs = hidden_states.shape[0] // self.block_size
-        block_ids = input_ids.view(bs, self.block_size)
+        bs = hidden_states.shape[0] // self.draft_block_size
+        block_ids = input_ids.view(bs, self.draft_block_size)
         candidate_ids, scores = _tail_lattice(
             self.draft_model,
-            hidden_states.view(bs, self.block_size, -1),
+            hidden_states.view(bs, self.draft_block_size, -1),
             block_ids[:, 1],
+            self.block_size - 2,
         )
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
@@ -110,6 +115,29 @@ class _T1Proposer:
     def propose(self, mtp_hidden, rows, temperatures, greedy_mask, uniforms):
         head_hidden, _ = self.mixer.mix(mtp_hidden)
         candidate_ids, logits, _ = candidate_topk(head_hidden, self.lm_head, self.top_k)
+        if (
+            logits.is_cuda
+            and torch.version.hip is None
+            and logits.dtype == torch.float32
+            and self.top_k == 16
+        ):
+            from sglang.kernels.ops.speculative.dmtp import dmtp_sample_scatter
+
+            state = self.state
+            dmtp_sample_scatter(
+                logits,
+                candidate_ids,
+                temperatures,
+                greedy_mask,
+                uniforms,
+                rows,
+                self.conditioner(head_hidden),
+                state.tokens,
+                state.candidate_ids,
+                state.q,
+                state.residual,
+            )
+            return
         argmax = logits.argmax(dim=-1, keepdim=True)
         greedy = greedy_mask[:, None]
         q = torch.where(
@@ -203,33 +231,54 @@ class DMTPWorkerV2(DFlashWorkerV2):
         mtp_model.draft_extend_hidden_only = True
         self._t1_state = None
         self._t1_proposer = None
+        self._post_verify_graphs = None
         if get_parallel().tp_rank == 0:
             logger.info(
                 "DMTP: native MTP proposes slot 1, the DFlash2 draft slots 2..%d.",
                 self.block_size - 1,
             )
 
-    def _validate_draft(self) -> None:
+    def _resolve_draft_block_size(self) -> int:
         dflash_config = self.draft_model.config.dflash_config
+        draft_slots = int(
+            dflash_config.get(
+                "block_size",
+                getattr(self.draft_model.config, "block_size", self.block_size),
+            )
+        )
+        verify_slots = int(self.block_size)
+        requested = get_spec().speculative_dflash_block_size
         expected = {
             "mtp_t1_input_slot": 1,
             "known_prefix_tokens": 2,
             "mtp_proposal_token_count": 1,
-            "dflash_proposal_token_count": self.block_size - 2,
-            "total_proposal_token_count": self.block_size,
-            "scored_query_slots": list(range(1, self.block_size - 1)),
+            "dflash_proposal_token_count": verify_slots - 2,
+            "total_proposal_token_count": verify_slots,
+            "scored_query_slots": list(range(1, verify_slots - 1)),
         }
         mismatched = {
             key: dflash_config.get(key)
             for key, value in expected.items()
             if dflash_config.get(key) != value
         }
-        if mismatched or dflash_config.get("mtp_drop_anchor", False):
+        if (
+            mismatched
+            or dflash_config.get("mtp_drop_anchor", False)
+            or draft_slots not in (verify_slots, verify_slots - 1)
+            or draft_slots < 2
+            or (requested is not None and int(requested) != draft_slots)
+        ):
             raise ValueError(
-                f"DMTP needs the dual-anchor [A, T1, MASK x {self.block_size - 2}] "
-                f"layout with --speculative-num-draft-tokens {self.block_size}; the "
-                f"draft config has {mismatched}."
+                "DMTP needs a dual-anchor [A, T1, MASK ...] layout with "
+                "draft_slots == verify_slots or verify_slots - 1, and all "
+                "scored_query_slots == range(1, verify_slots - 1); "
+                f"draft_slots={draft_slots}, verify_slots={verify_slots}, "
+                f"--speculative-dflash-block-size={requested}, mismatches={mismatched}."
             )
+        return draft_slots
+
+    def _validate_draft(self) -> None:
+        self._resolve_draft_block_size()
         if (
             self.selector is None
             or self.draft_model.mtp_prefix_conditioner is None
@@ -307,9 +356,28 @@ class DMTPWorkerV2(DFlashWorkerV2):
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs or [], default=0),
             device=self.device,
         )
+        # Eager draft fallback must not give post-verify graphs a new pointer
+        # each round (torch.cat did). Presize for the entire serving capacity.
+        self._selector_candidate_buf = torch.empty(
+            (rows, self.block_size - 1, k), dtype=torch.int64, device=self.device
+        )
+        self._selector_q_buf = torch.empty(
+            (rows, self.block_size - 1, k), dtype=torch.float32, device=self.device
+        )
+        self._t1_tokens_buf = torch.empty(
+            (rows,), dtype=torch.int64, device=self.device
+        )
+        self._mask_offsets = None
+        if self.draft_model.config.dflash_config.get("mask_mode") == "consecutive":
+            # Offsets are anchored at slot 1 BEFORE replacing that slot by T1.
+            # Thus slots 2..7 contain mask_token_id + [1, 2, 3, 4, 5, 6].
+            self._mask_offsets = torch.arange(
+                1, self.draft_block_size - 1, dtype=torch.int64, device=self.device
+            )
 
     def init_attention_backends(self):
-        super().init_attention_backends()
+        with get_spec().override(speculative_num_draft_tokens=self.draft_block_size):
+            super().init_attention_backends()
         with get_spec().override(**self._mtp_spec):
             self._mtp.init_attention_backends()
         if self._mtp.draft_runtime is not STOCK_EAGLE_DRAFT_RUNTIME:
@@ -317,12 +385,48 @@ class DMTPWorkerV2(DFlashWorkerV2):
         self._mtp.draft_runtime = _HiddenOnlyExtendRuntime()
 
     def init_cuda_graphs(self):
-        super().init_cuda_graphs()
+        with get_spec().override(speculative_num_draft_tokens=self.draft_block_size):
+            super().init_cuda_graphs()
         hooks = self._mtp.draft_runner.capture_tail_hooks
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
         with get_spec().override(**self._mtp_spec):
             self._mtp.init_cuda_graphs()
+        if (
+            envs.SGLANG_OPT_DMTP_POST_VERIFY_GRAPH.get()
+            and self._mtp.cuda_graph_runner_for_draft_extend is not None
+        ):
+            from sglang.srt.speculative.dmtp_post_verify_graph import (
+                DMTPPostVerifyGraphs,
+            )
+
+            self._post_verify_graphs = DMTPPostVerifyGraphs(worker=self)
+            logger.info(
+                "DMTP: post-verify section replays as CUDA graph(s) (overlap=%d).",
+                self._post_verify_graphs.overlap_mode,
+            )
+
+    def _run_post_verify_graph(self, *, eligible, **kwargs):
+        if self._post_verify_graphs is None or not eligible:
+            return None
+        return self._post_verify_graphs.run(**kwargs)
+
+    def _join_post_verify(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_all()
+
+    def _join_post_verify_mtp(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_mtp()
+
+    def _join_post_verify_mamba(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_mamba()
+
+    def _post_verify_side_stream_done(self):
+        if self._post_verify_graphs is not None:
+            return self._post_verify_graphs.side_stream_done()
+        return None
 
     def _split_target_hidden(self, hidden):
         if hidden is None:
@@ -333,6 +437,33 @@ class DMTPWorkerV2(DFlashWorkerV2):
         )
 
     def _fill_draft_block(self, batch, block_ids):
+        if block_ids.is_cuda:
+            from sglang.kernels.ops.speculative.dmtp import dmtp_fill_tokens
+
+            # The caller has joined MTP. Retain request indices, not a view of
+            # either PV slot's scratch; the state is immutable until next PV.
+            self._t1_rows = batch.req_pool_indices
+            self._t1_sampling_info = batch.sampling_info
+            bs = self._t1_rows.numel()
+            self._t1 = self._t1_tokens_buf[:bs]
+            sampler = self._draft_sampler
+            if sampler is not None and bs <= sampler.max_bs:
+                self._t1_candidate_ids = sampler.candidate_out[:bs, 0]
+                self._t1_q = sampler.q_out[:bs, 0]
+            else:
+                self._t1_candidate_ids = self._selector_candidate_buf[:bs, 0]
+                self._t1_q = self._selector_q_buf[:bs, 0]
+            dmtp_fill_tokens(
+                self._t1_rows,
+                self._t1_state.tokens,
+                block_ids,
+                self._t1,
+                self.draft_block_size,
+                self._mask_offsets is not None,
+            )
+            return
+        if self._mask_offsets is not None:
+            block_ids[:, 2 : self.draft_block_size].add_(self._mask_offsets)
         state = self._t1_state
         rows = batch.req_pool_indices
         self._t1 = state.tokens.index_select(0, rows)
@@ -343,10 +474,37 @@ class DMTPWorkerV2(DFlashWorkerV2):
 
     def _condition_draft_embeds(self, input_embeds):
         bs = self._t1.shape[0]
-        input_embeds.view(bs, self.block_size, -1)[:, 1].add_(self._t1_residual)
+        if input_embeds.is_cuda:
+            from sglang.kernels.ops.speculative.dmtp import dmtp_prepare_embeds
+
+            sampler = self._draft_sampler
+            stage = sampler is not None and bs <= sampler.max_bs
+            info = self._t1_sampling_info
+            params = stage and info is not None and sampler.sampling_enabled
+            state = self._t1_state
+            dmtp_prepare_embeds(
+                self._t1_rows,
+                state.residual,
+                state.candidate_ids,
+                state.q,
+                input_embeds,
+                self._t1_candidate_ids,
+                self._t1_q,
+                self.draft_block_size,
+                temperatures=info.temperatures if params else None,
+                top_ks=info.top_ks if params else None,
+                temperatures_out=sampler.temperatures if stage else None,
+                greedy_out=sampler.greedy_mask if stage else None,
+            )
+            return input_embeds
+        input_embeds.view(bs, self.draft_block_size, -1)[:, 1].add_(self._t1_residual)
         return input_embeds
 
     def _stage_draft_sampler(self, *, bs, sampling_info):
+        if self._t1.is_cuda:
+            # _condition_draft_embeds has already staged the same stable
+            # buffers (including temperatures/greedy), before Graph #1.
+            return
         super()._stage_draft_sampler(bs=bs, sampling_info=sampling_info)
         sampler = self._draft_sampler
         if sampler is not None and bs <= sampler.max_bs:
@@ -358,8 +516,10 @@ class DMTPWorkerV2(DFlashWorkerV2):
     ):
         if self.draft_model.lm_head is None:
             self.draft_model.lm_head = lm_head
-        hidden = draft_logits_output.hidden_states.view(bs, self.block_size, -1)
-        candidate_ids, scores = _tail_lattice(self.draft_model, hidden, self._t1)
+        hidden = draft_logits_output.hidden_states.view(bs, self.draft_block_size, -1)
+        candidate_ids, scores = _tail_lattice(
+            self.draft_model, hidden, self._t1, self.block_size - 2
+        )
         temperatures, greedy_mask = self._sampling_params(bs, sampling_info)
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
@@ -371,10 +531,13 @@ class DMTPWorkerV2(DFlashWorkerV2):
             greedy_mask=greedy_mask,
         )
         if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
-            self._selector_sample = (
-                torch.cat((self._t1_candidate_ids[:, None], candidate_ids), dim=1),
-                torch.cat((self._t1_q[:, None], q_rows), dim=1),
-            )
+            candidates = self._selector_candidate_buf[:bs]
+            q = self._selector_q_buf[:bs]
+            candidates[:, 0].copy_(self._t1_candidate_ids)
+            candidates[:, 1:].copy_(candidate_ids)
+            q[:, 0].copy_(self._t1_q)
+            q[:, 1:].copy_(q_rows)
+            self._selector_sample = (candidates, q)
         return torch.cat((self._t1[:, None], tokens), dim=1)
 
     def _sampling_params(self, bs, sampling_info):

@@ -379,20 +379,35 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "DFLASH requires --speculative-dflash-block-size to be positive, "
                 f"got {cfg.speculative_dflash_block_size}."
             )
-        if cfg.speculative_num_draft_tokens is not None and int(
-            cfg.speculative_num_draft_tokens
-        ) != int(cfg.speculative_dflash_block_size):
+        from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
+
+        draft_hf_config = _load_draft_hf_config(cfg)
+        is_dmtp = is_dmtp_draft_config(draft_hf_config)
+        if (
+            not is_dmtp
+            and cfg.speculative_num_draft_tokens is not None
+            and int(cfg.speculative_num_draft_tokens)
+            != int(cfg.speculative_dflash_block_size)
+        ):
             raise ValueError(
                 "Both --speculative-num-draft-tokens and --speculative-dflash-block-size are set "
                 "but they differ. For DFLASH they must match. "
                 f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens}, "
                 f"speculative_dflash_block_size={cfg.speculative_dflash_block_size}."
             )
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            speculative_num_draft_tokens=int(cfg.speculative_dflash_block_size),
-        )
+        if cfg.speculative_num_draft_tokens is None:
+            # DMTP may score the last draft query too: its target verify width
+            # is then one larger than the draft model's input block.
+            verify_width = (
+                draft_hf_config.dflash_config["total_proposal_token_count"]
+                if is_dmtp
+                else cfg.speculative_dflash_block_size
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dflash",
+                speculative_num_draft_tokens=int(verify_width),
+            )
 
     if cfg.speculative_num_draft_tokens is None:
         from sglang.srt.speculative.dflash_utils import (
