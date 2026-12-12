@@ -194,6 +194,35 @@ def _resolve_flydsl_sparse_decode():
     return qsa_flydsl
 
 
+@lru_cache(maxsize=1)
+def _has_flash_attn_varlen() -> bool:
+    try:
+        from flash_attn import flash_attn_varlen_func  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _should_use_triton_packed_decode(
+    decode_backend_str: Optional[str], device: torch.device
+) -> bool:
+    """Use the Triton packed decode kernel on HIP, when `--attention-backend triton`
+    is requested, or on pre-Hopper CUDA GPUs without FA2 (where vendored FA4 CuTe
+    kernels do not support the architecture)."""
+    from sglang.srt.utils import is_sm121
+
+    if is_hip():
+        return True
+    if is_sm121():
+        return False
+    if decode_backend_str == "triton":
+        return True
+    if _has_flash_attn_varlen():
+        return False
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) < (9, 0)
+
+
 def _resolve_default_flash_attn_varlen_func():
     from sglang.srt.utils import is_hip
 
@@ -439,6 +468,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
+        self._requested_decode_backend = getattr(
+            runner, "decode_attention_backend_str", None
+        )
         self.forward_metadata: Optional[QwenSparseAttnMetadata] = None
         self._cuda_graph_metadata: Dict[
             Tuple[ForwardMode, int], QwenSparseAttnMetadata
@@ -2509,7 +2541,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if _should_use_triton_packed_decode(
+            getattr(
+                self,
+                "decode_attention_backend_str",
+                getattr(self, "_requested_decode_backend", None),
+            ),
+            q.device,
+        ):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
