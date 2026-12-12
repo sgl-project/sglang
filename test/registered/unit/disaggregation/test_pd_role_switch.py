@@ -559,6 +559,9 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
                 try:
                     rc.get_context().set_server_args(ServerArgs(model_path="dummy"))
                     runner = mr.ModelRunner.__new__(mr.ModelRunner)
+                    runner.init_sharded_greedy_configuration()
+                    runner._sampling_observer = runner._forward_observer = None
+                    runner.model_config = SimpleNamespace(hf_config=SimpleNamespace())
                     runner.model = MagicMock()
                     runner.decode_cuda_graph_captured = False
                     runner.decode_cuda_graph_capture_bs = []
