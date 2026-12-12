@@ -58,7 +58,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import configure_logger
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, bearer_auth_headers
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,33 @@ app = FastAPI(lifespan=_lifespan, **fastapi_telemetry_disabled_kwargs())
 add_api_key_middleware(app, get_keys=lambda: (None, get_serving().admin_api_key))
 
 
+def _bootstrap_auth_header_candidates() -> list[dict[str, str]]:
+    """Return Bearer header candidates in preference order (admin key, then API key).
+
+    Trying ``admin_api_key`` first and falling back to ``api_key`` on HTTP 401
+    supports mixed deployments where the encoder has both keys configured while
+    the prefill bootstrap server only configures ``--api-key``.
+    """
+    candidates: list[dict[str, str]] = []
+    admin_key = get_serving().admin_api_key
+    api_key = get_serving().api_key
+    if admin_key:
+        candidates.append(bearer_auth_headers(admin_key))
+    if api_key and api_key != admin_key:
+        candidates.append(bearer_auth_headers(api_key))
+    return candidates or [{}]
+
+
+def _request_bootstrap_with_auth_fallback(
+    method, url: str, *, payload: dict, timeout: float
+):
+    candidates = _bootstrap_auth_header_candidates()
+    resp = method(url, json=payload, headers=candidates[0], timeout=timeout)
+    if resp.status_code == 401 and len(candidates) > 1:
+        resp = method(url, json=payload, headers=candidates[1], timeout=timeout)
+    return resp
+
+
 def _register_encoder_url_with_bootstrap():
     """Asynchronously register this encoder with each bootstrap URL.
 
@@ -126,9 +153,10 @@ def _register_encoder_url_with_bootstrap():
 
     def _try_register_once(bootstrap_url: str) -> bool:
         try:
-            resp = http_requests.post(
+            resp = _request_bootstrap_with_auth_fallback(
+                http_requests.post,
                 f"{bootstrap_url}/register_encoder_url",
-                json=payload,
+                payload=payload,
                 timeout=request_timeout,
             )
             if resp.status_code == 200:
@@ -180,9 +208,10 @@ def _unregister_encoder_url_from_bootstrap():
 
     for bootstrap_url in get_disagg().encoder_register_urls:
         try:
-            resp = http_requests.delete(
+            resp = _request_bootstrap_with_auth_fallback(
+                http_requests.delete,
                 f"{bootstrap_url}/unregister_encoder_url",
-                json=payload,
+                payload=payload,
                 timeout=2.0,
             )
             if resp.status_code == 200:
