@@ -523,7 +523,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -576,7 +576,7 @@ Max ITL (ms):                            15.45
 - Medium Concurrency (Balanced)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -629,7 +629,7 @@ Max ITL (ms):                            461.90
 - High Concurrency (Throughput-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -684,7 +684,7 @@ Max ITL (ms):                            2052.85
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -737,7 +737,7 @@ Max ITL (ms):                            15.18
 - Medium Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -790,7 +790,7 @@ Max ITL (ms):                            226.59
 - High Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -845,7 +845,7 @@ Max ITL (ms):                            237.91
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -898,7 +898,7 @@ Max ITL (ms):                            14.06
 - Medium Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -951,7 +951,7 @@ Max ITL (ms):                            1471.36
 - High Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model deepseek-ai/DeepSeek-R1-0528 \
   --dataset-name random \
@@ -1061,7 +1061,7 @@ The [Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment
 
 ```bash Command
 # 1×A3, PD co-located
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --dataset-name random --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --max-concurrency 224 --num-prompts 896 \
@@ -1071,7 +1071,7 @@ python -m sglang.benchmark.serving \
 
 ```bash Command
 # 2×A3, PD disaggregated (through the Router)
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --dataset-name random --backend sglang \
   --host 127.0.0.1 --port 6688 \
   --max-concurrency 416 --num-prompts 1664 --request-rate 24 \

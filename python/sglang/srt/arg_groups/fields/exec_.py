@@ -321,6 +321,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -521,8 +522,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fp4_indexer: A[
         bool,
         "Store the DSA indexer keys in MXFP4 and score them with AITER's FP4 MQA-logits kernels "
-        "(Kimi-K3.1 on gfx950 with DCP): the row-group kernel in decode and target verify, the "
-        "prefill kernel over the DCP-gathered keys in prefill.",
+        "(Kimi-K3.1 on gfx950 at DCP1 or with DCP-sharded keys): the row-group kernel in "
+        "decode, target verify and (at DCP1) draft extend v2, the prefill kernel over "
+        "gathered keys in prefill.",
+    ] = False
+    enable_flashindexer: A[
+        bool,
+        "Use FlashIndexer head selection in the DSA indexer: a learned gate keeps the top-8 heads per token on prefill. Needs a checkpoint with the FlashIndexer gate weights (ERNIE 5.5). Default keeps all heads.",
     ] = False
     enable_dsa_fused_indexer: A[
         Optional[bool],
@@ -934,7 +940,15 @@ class ExecComm(msgspec.Struct):
         ),
     ] = None
     enable_aiter_allreduce_fusion: A[
-        bool, Arg(help="Enable Aiter AllReduce Fusion.", resolvable=True)
+        bool,
+        Arg(
+            help=(
+                "Fuse the tensor-parallel all-reduce with the residual add and "
+                "RMSNorm on ROCm, through aiter or custom all-reduce v2."
+            ),
+            aliases=["--enable-rocm-allreduce-fusion"],
+            resolvable=True,
+        ),
     ] = False
     disable_aiter_allreduce_fusion_in_prefill: A[
         bool,
@@ -1324,7 +1338,7 @@ class ExecOffload(msgspec.Struct):
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
-            "cpu uses the MemFabric host pool), 'replication' "
+            "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
@@ -1333,6 +1347,8 @@ class ExecOffload(msgspec.Struct):
             "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
             "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
+            "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

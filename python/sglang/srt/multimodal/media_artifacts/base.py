@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
@@ -36,18 +37,27 @@ from sglang.srt.multimodal.cache import (
     CacheLookup,
     CacheMiss,
     MediaSnapshot,
+    MissAbandoned,
     build_artifact_key,
     media_preprocess_kwargs,
     parse_content_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_budget import (
+    decoding_admitted_media,
+    wait_for_all,
+    worker_result,
+)
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     load_image,
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+
+# Arbitrary; each retry needs a new owner whose other input fails too. After
+# these, a request computes what is left itself.
+_MISS_CLAIM_ATTEMPTS = 3
 
 
 @runtime_checkable
@@ -284,6 +294,27 @@ class MediaArtifactCacheMixin:
                 return None
         return artifact
 
+    def _snapshot_checked(
+        self, *, index: int, source: Any, modality: Modality, caller_hash: Optional[str]
+    ) -> MediaSnapshot:
+        """Snapshot one input and check it against the caller's content hash."""
+        snapshot = self.snapshot_media_source(source, modality)
+        if caller_hash is not None and caller_hash != snapshot.content_digest:
+            raise ValueError(
+                f"content hash mismatch for media_data[{index}]: "
+                f"expected {caller_hash}, got {snapshot.content_digest}"
+            )
+        return snapshot
+
+    def _snapshot_and_decode(
+        self, *, index: int, source: Any, modality: Modality, caller_hash: Optional[str]
+    ) -> tuple[MediaSnapshot, Any]:
+        """Snapshot, check and decode one input in a single worker call."""
+        snapshot = self._snapshot_checked(
+            index=index, source=source, modality=modality, caller_hash=caller_hash
+        )
+        return snapshot, self.decode_media_snapshot(snapshot, modality)
+
     async def prepare_media_artifacts(
         self,
         media_data: Sequence[Any],
@@ -350,21 +381,23 @@ class MediaArtifactCacheMixin:
                     continue
             load_indices.append(index)
 
-        # 2. read cache: build artifact key from media snapshot then try reading cache
+        # 2. read cache: build artifact key from media snapshot then try reading
+        # cache. Misses decode only once claimed (step 4), so concurrent requests
+        # for one uncached input share its decode.
         snapshot_futures = {
             index: self.io_executor.submit(
-                self.snapshot_media_source, media_data[index], modality
+                self._snapshot_checked,
+                index=index,
+                source=media_data[index],
+                modality=modality,
+                caller_hash=content_hashes[index],
             )
             for index in load_indices
         }
+        group = list(snapshot_futures.values())
+        await wait_for_all(group)
         for index, future in snapshot_futures.items():
-            snapshot = await asyncio.wrap_future(future)
-            caller_hash = content_hashes[index]
-            if caller_hash is not None and caller_hash != snapshot.content_digest:
-                raise ValueError(
-                    f"content hash mismatch for media_data[{index}]: "
-                    f"expected {caller_hash}, got {snapshot.content_digest}"
-                )
+            snapshot = await worker_result(future, group)
             snapshots[index] = snapshot
             key = self._artifact_key(
                 snapshot.content_digest, media_data[index], modality=modality
@@ -391,19 +424,66 @@ class MediaArtifactCacheMixin:
                 if previous is not None:
                     previous_metadata[key] = previous
 
-        unique_keys = list(first_index_by_key)
+        # 4-5. compute the misses this request claims, wait for the others, and
+        # claim again the ones another request abandoned
+        resolved_by_key: dict[str, MediaArtifact] = {}
+        pending_keys = list(first_index_by_key)
+        abandoned_generation: Optional[int] = None
+        for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
+            pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
+                pending_keys,
+                abandoned_generation=abandoned_generation,
+                join=attempt < _MISS_CLAIM_ATTEMPTS,
+                first_index_by_key=first_index_by_key,
+                featureless_hit_mask=featureless_hit_mask,
+                snapshots=snapshots,
+                previous_metadata=previous_metadata,
+                resolved_by_key=resolved_by_key,
+                modality=modality,
+            )
+            if not pending_keys:
+                break
 
-        # 4. submit one computation (preprocess) for each unique miss
+        # 6. restore the original processor-input order
+        for index, artifact in enumerate(artifacts):
+            if artifact is None:
+                key = keys[index]
+                assert key is not None
+                artifacts[index] = resolved_by_key[key]
+        if any(artifact is None for artifact in artifacts):
+            raise RuntimeError("Artifact cache did not resolve every media item")
+        return [artifact for artifact in artifacts if artifact is not None]
+
+    async def _claim_and_resolve_misses(
+        self,
+        keys: Sequence[str],
+        *,
+        abandoned_generation: Optional[int],
+        join: bool,
+        first_index_by_key: Mapping[str, int],
+        featureless_hit_mask: Sequence[bool],
+        snapshots: Sequence[Optional[MediaSnapshot]],
+        previous_metadata: Mapping[str, MediaArtifact],
+        resolved_by_key: dict[str, MediaArtifact],
+        modality: Modality,
+    ) -> tuple[list[str], Optional[int]]:
+        """Compute the misses this request claims and wait for the others.
+
+        Returns the keys whose owner gave up because another input failed, and
+        the cache generation of their claims. With ``join=False`` this request
+        computes every miss itself, so it waits on no other request.
+        """
         cache_results = self.mm_preprocess_cache.lookup_or_claim_many(
-            unique_keys,
+            list(keys),
             predicate=lambda key, artifact: self.artifact_usable(
                 artifact,
                 allow_featureless=featureless_hit_mask[first_index_by_key[key]],
             ),
+            abandoned_generation=abandoned_generation,
+            join=join,
         )
-        resolved_by_key: dict[str, MediaArtifact] = {}
         misses_to_compute: list[CacheMiss[str, MediaArtifact]] = []
-        for key, result in zip(unique_keys, cache_results):
+        for key, result in zip(keys, cache_results):
             if isinstance(result, CacheLookup):
                 resolved_by_key[key] = result.value
             elif result.should_compute:
@@ -423,22 +503,17 @@ class MediaArtifactCacheMixin:
             # shared work outlives cancellation of this request
             await asyncio.shield(missed_task)
 
-        # 5. wait for misses already claimed by another request
-        for key, result in zip(unique_keys, cache_results):
+        abandoned_keys: list[str] = []
+        for key, result in zip(keys, cache_results):
             if isinstance(result, CacheMiss) and not result.should_compute:
-                resolved_by_key[key] = await self.mm_preprocess_cache.wait_for_miss(
-                    result
-                )
-
-        # 6. restore the original processor-input order
-        for index, artifact in enumerate(artifacts):
-            if artifact is None:
-                key = keys[index]
-                assert key is not None
-                artifacts[index] = resolved_by_key[key]
-        if any(artifact is None for artifact in artifacts):
-            raise RuntimeError("Artifact cache did not resolve every media item")
-        return [artifact for artifact in artifacts if artifact is not None]
+                try:
+                    resolved_by_key[key] = await self.mm_preprocess_cache.wait_for_miss(
+                        result
+                    )
+                except MissAbandoned:
+                    abandoned_keys.append(key)
+                    abandoned_generation = result.generation
+        return abandoned_keys, abandoned_generation
 
     async def prepare_media_artifacts_without_cache(
         self,
@@ -459,27 +534,22 @@ class MediaArtifactCacheMixin:
             )
         content_hashes = [parse_content_hash(value) for value in content_hashes]
 
-        snapshot_futures = [
-            self.io_executor.submit(self.snapshot_media_source, source, modality)
-            for source in media_data
+        load_futures = [
+            self.io_executor.submit(
+                self._snapshot_and_decode,
+                index=index,
+                source=source,
+                modality=modality,
+                caller_hash=caller_hash,
+            )
+            for index, (source, caller_hash) in enumerate(
+                zip(media_data, content_hashes)
+            )
         ]
-        snapshots = []
-        for index, future in enumerate(snapshot_futures):
-            snapshot = await asyncio.wrap_future(future)
-            caller_hash = content_hashes[index]
-            if caller_hash is not None and caller_hash != snapshot.content_digest:
-                raise ValueError(
-                    f"content hash mismatch for media_data[{index}]: "
-                    f"expected {caller_hash}, got {snapshot.content_digest}"
-                )
-            snapshots.append(snapshot)
-
-        decode_futures = [
-            self.io_executor.submit(self.decode_media_snapshot, snapshot, modality)
-            for snapshot in snapshots
-        ]
+        await wait_for_all(load_futures)
         entries = []
-        for source, snapshot, future in zip(media_data, snapshots, decode_futures):
+        for source, future in zip(media_data, load_futures):
+            snapshot, media = await worker_result(future, load_futures)
             entries.append(
                 MediaArtifactInput(
                     content_digest=snapshot.content_digest,
@@ -487,7 +557,7 @@ class MediaArtifactCacheMixin:
                         snapshot.content_digest, source, modality=modality
                     ),
                     modality=modality,
-                    media=await asyncio.wrap_future(future),
+                    media=media,
                 )
             )
 
@@ -532,19 +602,30 @@ class MediaArtifactCacheMixin:
         The full artifact is returned to requests waiting on the miss. A
         possibly smaller ``artifact.cache_value()`` is retained in the bounded
         CPU cache. The two values differ when a CUDA feature must not be cached.
+        An input's own failure reaches its waiters. The other claims are
+        abandoned, and their waiters claim them again.
         """
+        decodes: list[Future] = []
+        # The key a failure at this point belongs to; None when it is unknown.
+        failing_key: Optional[str] = None
         try:
-            # 1. decode (load media) each unique miss
-            missed_media = []
+            # 1. decode (load media) each unique miss, all at once
+            missed_snapshots = []
             for missed in misses_to_compute:
-                index = first_index_by_key[missed.key]
-                snapshot = snapshots[index]
+                snapshot = snapshots[first_index_by_key[missed.key]]
                 assert snapshot is not None
-                media = await asyncio.wrap_future(
-                    self.io_executor.submit(
-                        self.decode_media_snapshot, snapshot, modality
-                    )
-                )
+                missed_snapshots.append(snapshot)
+            decodes = [
+                self.io_executor.submit(self.decode_media_snapshot, snapshot, modality)
+                for snapshot in missed_snapshots
+            ]
+            await wait_for_all(decodes)
+            missed_media = []
+            for missed, snapshot, future in zip(
+                misses_to_compute, missed_snapshots, decodes
+            ):
+                failing_key = missed.key
+                media = await worker_result(future, decodes)
                 missed_media.append(
                     MediaArtifactInput(
                         content_digest=snapshot.content_digest,
@@ -555,6 +636,9 @@ class MediaArtifactCacheMixin:
                 )
 
             # 2. preprocess all decoded misses as one model batch
+            failing_key = (
+                misses_to_compute[0].key if len(misses_to_compute) == 1 else None
+            )
             missed_artifacts = await self._run_preprocess_and_build_artifact_batch(
                 missed_media
             )
@@ -565,6 +649,7 @@ class MediaArtifactCacheMixin:
             for missed, entry, artifact in zip(
                 misses_to_compute, missed_media, missed_artifacts
             ):
+                failing_key = missed.key
                 self.validate_artifact(artifact, entry)
                 previous = previous_metadata.get(missed.key)
                 if (
@@ -589,7 +674,15 @@ class MediaArtifactCacheMixin:
                 )
                 resolved_by_key[missed.key] = artifact
         except BaseException as error:
+            # Drop the decodes that have not started; a running one finishes unused.
+            for decode in decodes:
+                decode.cancel()
             for missed in misses_to_compute:
-                if not missed.future.done():
+                if missed.future.done():
+                    continue
+                # On shutdown (cancellation, exit), waiters must not start new work.
+                if missed.key == failing_key or not isinstance(error, Exception):
                     self.mm_preprocess_cache.fail_miss(missed, error)
+                else:
+                    self.mm_preprocess_cache.abandon_miss(missed)
             raise

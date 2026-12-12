@@ -208,7 +208,7 @@ A quick performance benchmark with random input/output lengths:
 HOST='<your node1 ip>'
 PORT=6688
 
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host ${HOST} \
