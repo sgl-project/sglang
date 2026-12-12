@@ -270,6 +270,25 @@ class _DeviceRows:
         self.ids = ids
 
 
+def _dsa_suffix_pages_payload(
+    *,
+    req_to_token: torch.Tensor,
+    req_pool_idx: int,
+    prefix_len: int,
+    seq_len: int,
+    page_size: int,
+    device_rows: bool,
+):
+    """The DSA indexer pages of tokens [prefix_len, seq_len): device rows the send
+    copies to the host asynchronously, or (``device_rows`` off) a host array."""
+    if not device_rows:
+        return suffix_page_indices(
+            req_to_token, req_pool_idx, prefix_len, seq_len, page_size
+        )
+    tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
+    return _DeviceRows(tokens[::page_size] // page_size)
+
+
 def _rows_on_host(payload):
     if isinstance(payload, list):
         return [_rows_on_host(part) for part in payload]
@@ -1394,16 +1413,21 @@ class SchedulerDisaggregationPrefillMixin:
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
+        draft_host = result.prefill_draft_host
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+            if draft_host is not None:
+                draft_hidden_states_cpu = draft_host.hidden_states
+                draft_dsa_topk_indices_cpu = draft_host.dsa_topk_indices
+            else:
+                draft_hidden_states_cpu = draft_input.hidden_states.to(
                     "cpu", non_blocking=False
                 )
+                if batch.spec_info.dsa_topk_indices is not None:
+                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                        "cpu", non_blocking=False
+                    )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1501,8 +1525,12 @@ class SchedulerDisaggregationPrefillMixin:
                     self.disagg_prefill_transfer_queue,
                 )
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
+                    if draft_host is not None:
+                        req.output_topk_p = draft_host.topk_p[i].clone()
+                        req.output_topk_index = draft_host.topk_index[i].clone()
+                    else:
+                        req.output_topk_p = draft_input.topk_p[i]
+                        req.output_topk_index = draft_input.topk_index[i]
                     req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
                     if draft_dsa_topk_indices_cpu is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
@@ -2355,12 +2383,21 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
-                return suffix_page_indices(
-                    self.req_to_token_pool.req_to_token,
-                    req.kv.req_pool_idx,
-                    req.disagg_decode_prefix_len,
-                    seq_len,
-                    page_size,
+                return _dsa_suffix_pages_payload(
+                    req_to_token=self.req_to_token_pool.req_to_token,
+                    req_pool_idx=req.kv.req_pool_idx,
+                    prefix_len=req.disagg_decode_prefix_len,
+                    seq_len=seq_len,
+                    page_size=page_size,
+                    # PP sends fence the scheduler stream behind the forward just
+                    # launched. The KV-sharded transfer metric reads these pages on
+                    # this thread before a copy lands. Unified memory: untested.
+                    device_rows=(
+                        host_indices
+                        and get_parallel().pp_size > 1
+                        and not get_parallel().enable_kv_cache_sharding
+                        and not get_memory().enable_unified_memory
+                    ),
                 )
 
             def _dsa_tail_payload():
