@@ -1,9 +1,9 @@
 ---
-title: "Bench Serving Guide"
+title: "Server Traffic Benchmark Guide"
 metatags:
-    description: "SGLang bench_serving: benchmark throughput, TTFT, ITL with random/sharegpt/image datasets. Multi-backend support."
+    description: "SGLang server_traffic: benchmark throughput, TTFT, ITL with random/sharegpt/image datasets. Multi-backend support."
 ---
-This guide explains how to benchmark online serving throughput and latency using `python -m sglang.benchmark.serving`. It supports multiple inference backends via OpenAI-compatible and native endpoints, and produces both console metrics and optional JSONL outputs.
+This guide explains how to benchmark online serving throughput and latency using `python -m sglang.benchmark.server_traffic`. It supports multiple inference backends via OpenAI-compatible and native endpoints, and produces both console metrics and optional JSONL outputs.
 
 ### What it does
 
@@ -39,7 +39,7 @@ python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
 ```
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --num-prompts 1000 \
@@ -49,7 +49,7 @@ python3 -m sglang.benchmark.serving \
 Or, using an OpenAI-compatible endpoint (completions):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend vllm \
   --base-url http://127.0.0.1:8000 \
   --num-prompts 1000 \
@@ -62,7 +62,7 @@ Use the two embedding backends with the same model, tokenizer, input length, pro
 
 ```bash Command
 # Start either server on the same hardware and precision, then run one at a time.
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-embedding \
   --model google/embeddinggemma-300m \
   --dataset-name random \
@@ -75,7 +75,7 @@ python3 -m sglang.benchmark.serving \
 
 ```bash Command
 # vLLM's cache reset endpoint requires VLLM_SERVER_DEV_MODE=1 at server startup.
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend vllm-embedding \
   --model google/embeddinggemma-300m \
   --dataset-name random \
@@ -149,7 +149,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen2.5-VL-3B-Instruct --disabl
 ```
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --backend sglang-oai-chat \
     --dataset-name image \
     --num-prompts 500 \
@@ -166,7 +166,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen2.5-3B-Instruct
 ```
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
     --backend sglang \
     --dataset-name random \
     --num-prompts 3000 \
@@ -183,7 +183,7 @@ python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct \
 ```
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
     --backend sglang \
     --dataset-name speed-bench \
     --dataset-path /path/to/throughput_1k.jsonl \
@@ -253,7 +253,7 @@ The script also retokenizes generated text with the configured tokenizer and rep
 Throughput counts every completed request, including the ones that came back too late to be useful. Pass service level objectives with `--goodput` to count only the requests that met them:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang --host 127.0.0.1 --port 30000 \
   --num-prompts 1000 --request-rate 16 \
   --goodput ttft:500 tpot:50 e2el:20000
@@ -267,6 +267,19 @@ Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2
 
 Sweeping `--request-rate` and reading goodput gives the highest rate the deployment sustains within its SLOs: throughput keeps rising or flattens under overload, goodput peaks and then falls.
 
+### Steady state
+
+Full-run throughput includes ramp-up and drain, which dominate short runs and long outputs (notably on PD-disaggregated deployments). `--steady-state-concurrency-ratio R` also reports throughput over the longest interval with at least `R` times the peak concurrency in flight:
+
+```bash Command
+python3 -m sglang.benchmark.server_traffic \
+  --backend sglang --host 127.0.0.1 --port 30000 \
+  --dataset-name random --num-prompts 1000 --max-concurrency 64 \
+  --steady-state-concurrency-ratio 0.8
+```
+
+Input throughput counts the prompts of requests that started in the interval, and is N/A for multi-turn datasets.
+
 ### JSONL output format
 
 When `--output-file` is set, one JSON object is appended per run. Base fields:
@@ -276,6 +289,7 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 - Throughputs and latency statistics as printed in the console
 - `accept_length` when available (sglang)
 - `goodput_slos_ms`, `request_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
+- `steady_state` when `--steady-state-concurrency-ratio` is given
 
 With `--output-details`, an extended object also includes arrays:
 
@@ -288,7 +302,7 @@ With `--output-details`, an extended object also includes arrays:
 1) sglang native `/generate` (streaming):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -303,7 +317,7 @@ python3 -m sglang.benchmark.serving \
 2) OpenAI-compatible Completions (e.g., vLLM):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend vllm \
   --base-url http://127.0.0.1:8000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -315,7 +329,7 @@ python3 -m sglang.benchmark.serving \
 3) OpenAI-compatible Chat Completions (streaming):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend vllm-chat \
   --base-url http://127.0.0.1:8000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -327,7 +341,7 @@ python3 -m sglang.benchmark.serving \
 4) Images (VLM) with chat template:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model your-vlm-model \
@@ -342,7 +356,7 @@ python3 -m sglang.benchmark.serving \
 4a) Images with custom resolution:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model your-vlm-model \
@@ -357,7 +371,7 @@ python3 -m sglang.benchmark.serving \
 4b) 1080p images with PNG format and blank content:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model your-vlm-model \
@@ -374,7 +388,7 @@ python3 -m sglang.benchmark.serving \
 5) Generated shared prefix (long system prompts + short questions):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -387,7 +401,7 @@ python3 -m sglang.benchmark.serving \
 Zipfian / power-law prefix popularity (opt-in via `--gsp-group-distribution=zipf`):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -407,7 +421,7 @@ This flag controls prefix-popularity shape only. It does not by itself reproduce
 6) Tokenized prompts (ids) for strict length control (sglang only):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -419,7 +433,7 @@ python3 -m sglang.benchmark.serving \
 7) Profiling and cache flush (sglang):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -430,7 +444,7 @@ python3 -m sglang.benchmark.serving \
 8) TensorRT-LLM streaming endpoint:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend trt \
   --base-url http://127.0.0.1:8000 \
   --model your-trt-llm-model \
@@ -442,7 +456,7 @@ python3 -m sglang.benchmark.serving \
 9) Evaluating large-scale KVCache sharing with mooncake trace (sglang only):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --model model-name \
@@ -466,8 +480,8 @@ python -m sglang.launch_server \
   --disaggregation-transfer-backend fake \
   --port 30001
 
-# Step 2: Run bench_serving with --fake-prefill
-python3 -m sglang.benchmark.serving \
+# Step 2: Run server_traffic with --fake-prefill
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30001 \
   --model meta-llama/Llama-3.1-8B-Instruct \
@@ -477,10 +491,10 @@ python3 -m sglang.benchmark.serving \
   --fake-prefill
 ```
 
-Similarly, `bench_one_batch_server` also supports `--fake-prefill`:
+Similarly, `server_batch` also supports `--fake-prefill`:
 
 ```bash Command
-python3 -m sglang.benchmark.one_batch_server \
+python3 -m sglang.benchmark.server_batch \
   --base-url http://127.0.0.1:30001 \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --batch-size 32 --input-len 1024 --output-len 256 \

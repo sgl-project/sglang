@@ -486,6 +486,28 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
+    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
+        """An image prompt is encoded in an io thread, so it must not reconfigure
+        the tokenizer on which other threads set padding between their own calls."""
+        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
+        self.addCleanup(processor.shutdown)
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|>"
+        hf.tokenizer(["Describe"], padding=True)
+
+        prompt_ids = processor._tokenize_image_prompt(
+            prompt, image_count=1, add_special_tokens=None
+        )
+
+        self.assertIsNotNone(hf.tokenizer.backend_tokenizer.padding)
+        self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
+
     def test_epd_image_identity_tracks_its_own_mrope_grid(self):
         hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         reset_context()

@@ -1,10 +1,15 @@
-"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking), the pixel transport dtype
+and where the prompt of an image request is tokenized."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
+import asyncio
+import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,11 +41,23 @@ class TestChunkByByteBudget(CustomTestCase):
         self.assertEqual(groups, [([0], False), ([1], True), ([2], False)])
 
 
+class _GpuFeature(torch.Tensor):
+    """Stands in for a CUDA tensor on a CPU runner: cpu() gives a plain tensor."""
+
+    def cpu(self):
+        return self.as_subclass(torch.Tensor)
+
+
 class TestChunkedRun(CustomTestCase):
-    def _make(self, fail_on_gpu=False, gpu_error=None):
+    def _make(self, fail_on_gpu=False, gpu_error=None, gpu_pool_bytes=None):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         proc._spatial_merge_size = 2
-        proc.mm_preprocess_cache = SimpleNamespace(enabled=True)
+        # A GPU feature transport (and no preprocess cache) when gpu_pool_bytes is set.
+        proc.mm_preprocess_cache = SimpleNamespace(enabled=gpu_pool_bytes is None)
+        proc._feature_transport = SimpleNamespace(
+            keep_mm_features_on_device=gpu_pool_bytes is not None,
+            device_feature_budget_bytes=lambda: gpu_pool_bytes,
+        )
         proc.mm_feature_transport = "default"
         proc.precompute_hash_before_cpu_transfer = False
         proc._temporary_fast_processor_cuda_pool = lambda d: __import__(
@@ -55,9 +72,10 @@ class TestChunkedRun(CustomTestCase):
             if gpu_error is not None and device != "cpu":
                 raise gpu_error()
             n = len(entries)
-            return torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(
-                -1, 1
-            ), torch.tensor([[1, 2, 2]] * n)
+            features = torch.arange(n, dtype=torch.float32).repeat_interleave(4)
+            if device != "cpu":
+                features = features.as_subclass(_GpuFeature)
+            return features.view(-1, 1), torch.tensor([[1, 2, 2]] * n)
 
         proc._run_image_processor = fake_run
         return proc, calls
@@ -96,6 +114,34 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual(g.shape, (5, 3))
         self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
         self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
+
+    def _run_five_images_in_three_chunks(self, gpu_pool_bytes):
+        proc, calls = self._make(gpu_pool_bytes=gpu_pool_bytes)
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
+            f, _ = proc._run_image_processor_chunked(
+                self._processor(), self._entries(5), {}, "cuda:0"
+            )
+        self.assertEqual(calls, [(2, "cuda:0"), (2, "cuda:0"), (1, "cuda:0")])
+        return [isinstance(feature, _GpuFeature) for feature in f]
+
+    def test_multi_chunk_outputs_stay_on_gpu_for_a_gpu_feature_transport(self):
+        """A request that needs several chunks keeps its features on GPU as a
+        one-chunk request does; on CPU they leave the GPU transport for good."""
+        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=1 << 20)
+        self.assertEqual(on_gpu, [True] * 5)
+
+    def test_multi_chunk_outputs_stay_or_move_by_whole_chunk(self):
+        """A chunk past the transport pool moves to CPU whole:
+        one image kept on GPU is a view that holds the whole chunk's output."""
+        # Each fake feature is 4 float32 rows, 16 bytes: chunks of 32, 32 and 16.
+        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=48)
+        self.assertEqual(on_gpu, [True, True, False, False, True])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
@@ -312,6 +358,127 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         sees only cuda:0, whatever --base-gpu-id says."""
         proc = self._bind(base_gpu_id=1, device_sms=[90])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+
+IMAGE_TOKEN = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+class TestImagePromptTokenization(CustomTestCase):
+    @staticmethod
+    def _make(encode):
+        processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+        processor.uses_media_artifacts_without_cache = True
+        processor._image_prompt_tokenizer = SimpleNamespace(encode=encode)
+        processor.mm_tokens = SimpleNamespace(
+            image_token=IMAGE_TOKEN,
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+        )
+        processor.io_executor = ThreadPoolExecutor(max_workers=1)
+        return processor
+
+    @staticmethod
+    def _process(processor):
+        return processor.process_mm_data_async(
+            image_data=["image"],
+            input_text=f"look {IMAGE_TOKEN}",
+            request_obj=SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            ),
+        )
+
+    def _encodes_after_request_ends_early(self, prepare, expected_error, cancel):
+        """Run one request whose tokenization is still queued behind other work
+        when the request ends, and return the prompts encoded afterwards."""
+        encoded = []
+        pool_released = threading.Event()
+
+        async def run():
+            processor = self._make(lambda text: encoded.append(text) or [7])
+            processor.io_executor.submit(pool_released.wait, 5)
+            try:
+                with patch.object(
+                    processor, "prepare_media_artifacts_without_cache", prepare
+                ):
+                    request = asyncio.ensure_future(self._process(processor))
+                    if cancel:
+                        await asyncio.sleep(0)
+                        request.cancel()
+                    with self.assertRaises(expected_error):
+                        await request
+            finally:
+                pool_released.set()
+                processor.io_executor.shutdown(wait=True)
+
+        asyncio.run(run())
+        return encoded
+
+    def test_queued_tokenization_is_dropped_when_image_preparation_fails(self):
+        async def prepare(image_data, *, content_hashes=None):
+            raise ValueError("bad image")
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(prepare, ValueError, cancel=False),
+            [],
+        )
+
+    def test_queued_tokenization_is_dropped_when_the_request_is_cancelled(self):
+        async def prepare(image_data, *, content_hashes=None):
+            await asyncio.Event().wait()
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(
+                prepare, asyncio.CancelledError, cancel=True
+            ),
+            [],
+        )
+
+    def test_prompt_is_tokenized_in_a_thread_while_images_are_prepared(self):
+        """A long prompt takes tens of milliseconds to tokenize:
+        on the event loop, after the image work, every request waits that long."""
+        loop_threads = []
+        encode_threads = []
+        encoded_during_image_work = []
+        composed_prompts = []
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            loop_threads.append(threading.current_thread())
+            encode_started = asyncio.Event()
+            image_work_running = threading.Event()
+
+            def encode(text):
+                encode_threads.append(threading.current_thread())
+                loop.call_soon_threadsafe(encode_started.set)
+                encoded_during_image_work.append(image_work_running.wait(timeout=5))
+                return [7, 8, 9]
+
+            async def prepare(image_data, *, content_hashes=None):
+                await asyncio.wait_for(encode_started.wait(), timeout=5)
+                image_work_running.set()
+                return ["artifact"]
+
+            def compose(prompt, artifacts):
+                composed_prompts.append(prompt)
+                return "composed"
+
+            processor = self._make(encode)
+            try:
+                with (
+                    patch.object(
+                        processor, "prepare_media_artifacts_without_cache", prepare
+                    ),
+                    patch.object(processor, "compose_image_artifacts", compose),
+                ):
+                    return await self._process(processor)
+            finally:
+                processor.io_executor.shutdown(wait=False)
+
+        self.assertEqual(asyncio.run(run()), "composed")
+        self.assertEqual(len(encode_threads), 1)
+        self.assertIsNot(encode_threads[0], loop_threads[0])
+        self.assertEqual(encoded_during_image_work, [True])
+        self.assertEqual(composed_prompts, [[7, 8, 9]])
 
 
 if __name__ == "__main__":
