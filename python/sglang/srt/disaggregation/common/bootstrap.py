@@ -87,6 +87,9 @@ class DeferredBootstrap:
             if state.concluded:
                 # Decode heard Success, so this registers the room's next
                 # request; it applies once this one is released.
+                # A cancelled next request will never be promoted on close().
+                if state.failed:
+                    return [endpoint], True
                 if endpoint in state.next_endpoints:
                     return None
                 if not state.next_endpoints:

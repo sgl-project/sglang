@@ -129,6 +129,15 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.close(1, self.owner, success=True)
         self.assertTrue(self.table.open(1, object()).failed)
 
+    def test_late_rank_gets_failure_while_cancelled_next_request_awaits_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.conclude(1)
+        first, late = ("decode", 1), ("decode", 2)
+        self.assertIsNone(self.table.register(1, first, fan_in=2))
+        self.assertTrue(self.table.cancel(1, first))
+        self.assertEqual(self.table.register(1, late, fan_in=2), ([late], True))
+
     def test_success_cannot_reset_cancelled_room(self):
         self.table.open(1, self.owner)
         self.table.fail(1)
