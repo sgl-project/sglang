@@ -51,6 +51,51 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
 
         super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
 
+        if self.encoder_replay:
+            from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+                dsv41_request_window_spec,
+            )
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                get_draft_swa_ring_size,
+                uses_draft_swa_ring,
+            )
+            from sglang.srt.mem_cache.dsv41_request_window import (
+                request_window_workspace_rows,
+            )
+
+            slots = self._get_num_req_slots(
+                self.requested_max_running_requests_per_worker
+            )
+            draft_tokens = self.online_c128_mtp_max_draft_tokens
+            layout = NPUDSV4KVLayout.V41_SWA_FP8 if arch35 else NPUDSV4KVLayout.V41_BF16
+            dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+            spec = dsv41_request_window_spec(
+                num_slots=slots,
+                layers=self.num_layers_total,
+                page_size=self.page_size,
+                capacity=self.sliding_window_size + draft_tokens,
+                workspace_rows=request_window_workspace_rows(
+                    slots, self.sliding_window_size, draft_tokens
+                ),
+                row_dim=dim,
+                row_dtype=dtype,
+            )
+            draft_bytes = 0
+            if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():
+                aux = kvc.spec_aux_config
+                layers = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+                ring = get_draft_swa_ring_size(
+                    self.sliding_window_size, draft_tokens, self.page_size
+                )
+                pages = (slots * ring + self.page_size + 1) // self.page_size
+                dim, dtype = v4_layout.kv_info(
+                    self.qk_nope_head_dim, self.qk_rope_head_dim
+                )
+                draft_bytes = pages * self.page_size * layers * dim * dtype.itemsize
+            self.request_window_bytes = max(
+                self.request_window_bytes, spec.nbytes + draft_bytes
+            )
+
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]
 

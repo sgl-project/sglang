@@ -2011,6 +2011,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         stage=None,
         *,
         npu=False,
+        encoder_replay=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -2026,14 +2027,14 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         _publish_config(
             self,
             dsv4_attn_backend="flashmla",
-            enable_encoder_swa_bounded_replay=False,
+            enable_encoder_swa_bounded_replay=encoder_replay,
             page_size=page_size,
             max_running_requests=2,
             speculative_algorithm=None,
             speculative_num_draft_tokens=None,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
-            chunked_prefill_size=None,
+            chunked_prefill_size=256 if encoder_replay else None,
             enable_hisparse=False,
         )
         mr.server_args = get_server_args()
@@ -2061,8 +2062,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner = pool_configurator.create_memory_pool_configurator(mr)
             # Isolate global KV and its request-scoped pair state. SWA's existing
             # ratio/cap/replay tests above cover its separate budget contract.
-            planner.swa_cap_tokens = 0
-            planner.request_window_bytes = 0
+            if not encoder_replay:
+                planner.swa_cap_tokens = 0
+                planner.request_window_bytes = 0
             planner.bytes_per_full_token = planner._get_bytes_per_full_token()
             yield planner
 
@@ -2190,6 +2192,55 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(
                 planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
             )
+
+    def test_npu_replay_budget_covers_workspace(self):
+        """Captured workspace and per-request alignment must fit the window budget."""
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+            NPURequestWindowMemory,
+            dsv41_request_window_spec,
+        )
+
+        for arch35 in (False, True):
+            with (
+                self.subTest(arch35=arch35),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=arch35,
+                ),
+                patch(
+                    "sglang.srt.mem_cache.dsv41_request_window.request_window_workspace_rows",
+                    return_value=16384,
+                ),
+                self._planner(
+                    "v41",
+                    None,
+                    128,
+                    128,
+                    [1, 2, 2],
+                    [0, 1],
+                    npu=True,
+                    encoder_replay=True,
+                ) as planner,
+            ):
+                layout = (
+                    NPUDSV4KVLayout.V41_SWA_FP8 if arch35 else NPUDSV4KVLayout.V41_BF16
+                )
+                dim, dtype = layout.kv_info(448, 64)
+                spec = dsv41_request_window_spec(
+                    num_slots=3,
+                    layers=3,
+                    page_size=128,
+                    capacity=128,
+                    workspace_rows=16384,
+                    row_dim=dim,
+                    row_dtype=dtype,
+                )
+                memory = NPURequestWindowMemory(spec, device=torch.device("cpu"))
+                allocated = (
+                    memory.state.nbytes + memory.tags.nbytes + memory.workspace.nbytes
+                )
+                self.assertGreaterEqual(planner.request_window_bytes, allocated)
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import sglang.srt.hf_transformers  # noqa: F401
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -328,6 +329,10 @@ class TestForwardCompressed(CustomTestCase):
 
 def _fb(**attrs) -> Any:
     """A ForwardBatch-shaped namespace holding the fields a case reads."""
+    attrs.setdefault(
+        "req_pool_indices",
+        torch.ones(len(attrs.get("seq_lens", [0])), dtype=torch.int64),
+    )
     return SimpleNamespace(**attrs)
 
 
@@ -348,6 +353,12 @@ def _methods_backend(**attrs) -> DeepseekV4AscendAttnBackend:
     backend._dsv4_sliding_window_size = 4
     backend.page_size = 128
     backend.forward_metadata = dsv4.ForwardMetadata()
+    backend.request_window = None
+    backend.enable_encoder_swa_bounded_replay = False
+    backend.enable_decoder_swa_bounded_replay = False
+    backend.token_to_kv_pool = SimpleNamespace(
+        request_window=None, swa_req_ring_size=None
+    )
     for key, value in attrs.items():
         setattr(backend, key, value)
     return backend
@@ -636,7 +647,7 @@ class TestGetSwaOutCacheLoc(CustomTestCase):
     def test_idle_falls_back(self):
         backend = _methods_backend()
         _fm(backend).swa_loc = torch.arange(3)
-        pool = MagicMock()
+        pool = MagicMock(swa_req_ring_size=None)
         backend.token_to_kv_pool = pool
         pool.translate_loc_from_full_to_swa.return_value = torch.tensor([7, 8, 9])
         fb = _fb(
@@ -649,7 +660,7 @@ class TestGetSwaOutCacheLoc(CustomTestCase):
     def test_shape_mismatch_falls_back(self):
         backend = _methods_backend()
         _fm(backend).swa_loc = torch.arange(2)
-        pool = MagicMock()
+        pool = MagicMock(swa_req_ring_size=None)
         backend.token_to_kv_pool = pool
         pool.translate_loc_from_full_to_swa.return_value = torch.tensor([1, 2, 3])
         fb = _fb(
@@ -2436,6 +2447,10 @@ def _replay_backend(**attrs):
     backend._dsv4_unique_compress_ratios = (4, 128)
     backend._dsv4_state_pools_by_ratio = {}
     backend.graph_metadata = {}
+    backend.request_window = None
+    backend.enable_encoder_swa_bounded_replay = False
+    backend.enable_decoder_swa_bounded_replay = False
+    backend.token_to_kv_pool = SimpleNamespace(swa_req_ring_size=None)
     for key, value in attrs.items():
         setattr(backend, key, value)
     return backend
@@ -2990,9 +3005,12 @@ class TestBackendInit(CustomTestCase):
         )
 
         def _base_init(self, model_runner, speculative_step_id=0):
-            self.token_to_kv_pool = SimpleNamespace(compress_state_pools=[])
+            self.token_to_kv_pool = SimpleNamespace(
+                compress_state_pools=[], request_window=None
+            )
 
         with (
+            get_context().override_server_args(),
             patch.object(dsv4.AscendAttnBackend, "__init__", _base_init),
             patch.object(
                 dsv4,
@@ -3047,6 +3065,7 @@ class TestRefreshGraphDsparkSparseMetadata(CustomTestCase):
         )
         return SimpleNamespace(
             fm=fm,
+            forward_batch=_fb(req_pool_indices=torch.tensor([1, 2])),
             graph_mode=_replay_mode(target_verify=True, decode=False),
             is_idle_replay=idle,
             live_seq_lens=_i32(list(live_seq_lens)),

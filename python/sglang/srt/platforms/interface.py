@@ -303,6 +303,14 @@ class SRTPlatform(DeviceMixin):
         """Whether this platform supports a draft backend for an algorithm."""
         return False
 
+    def supports_encoder_swa_bounded_replay(self) -> bool:
+        """Whether this platform can rebuild request-owned SWA windows."""
+        return False
+
+    def supports_decoder_swa_bounded_replay(self, cfg) -> bool:
+        """Whether this platform serves bounded replay with the given MoE backend."""
+        return False
+
     def support_mamba_cache_extra_buffer(self) -> bool:
         """Whether this out-of-tree platform supports Mamba cache snapshots."""
         return False

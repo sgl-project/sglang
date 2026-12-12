@@ -108,7 +108,7 @@ def window_layout(
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    if req.is_cuda and not _is_hip:
+    if req.device.type == "cuda" and not _is_hip:
         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
         group, first, last = _first_row_offsets(req)
@@ -165,13 +165,17 @@ def window_layout(
         0, group, torch.ones_like(group, dtype=torch.bool)
     )
     history_pos = (g_first[:, None] - window + lookback[None, :]).flatten()
-    history_valid = (history_pos >= 0) & g_live.repeat_interleave(window)
+    history_valid = (history_pos >= 0) & g_live.repeat_interleave(
+        window, output_size=history_rows
+    )
     if floor is not None:
         g_floor = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
             0, group, floor
         )
-        history_valid &= history_pos >= g_floor.repeat_interleave(window)
-    history_req = g_req.repeat_interleave(window)
+        history_valid &= history_pos >= g_floor.repeat_interleave(
+            window, output_size=history_rows
+        )
+    history_req = g_req.repeat_interleave(window, output_size=history_rows)
     history_loc = torch.arange(history_rows, device=device)
     history_src = torch.where(
         history_valid, history_req * capacity + history_pos % capacity, zero_row
