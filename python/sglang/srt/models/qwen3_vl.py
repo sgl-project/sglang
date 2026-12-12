@@ -817,8 +817,12 @@ class Qwen3VLMoeVisionModel(nn.Module):
                 all_weights_np[i, current_idx:end_idx] = weights[i]
             current_idx = end_idx
 
-        idx_tensor = torch.from_numpy(all_indices_np).to(device)
-        weight_tensor = torch.from_numpy(all_weights_np).to(dtype=dtype, device=device)
+        # The driver stages a pageable non-blocking copy without waiting for queued
+        # work (measured up to 2 MB); pinning it first costs more per call.
+        idx_tensor = torch.from_numpy(all_indices_np).to(device, non_blocking=True)
+        weight_tensor = (
+            torch.from_numpy(all_weights_np).to(dtype).to(device, non_blocking=True)
+        )
 
         # calculate interpolation
         pos_embeds = self.pos_embed(idx_tensor.view(-1))
@@ -1049,7 +1053,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         if not isinstance(cu_seqlens, torch.Tensor):
             cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
         else:
-            cu_seqlens = cu_seqlens.to(device=x.device, dtype=torch.int32)
+            cu_seqlens = cu_seqlens.to(torch.int32).to(x.device, non_blocking=True)
         cu_seqlens = cu_seqlens.contiguous()
 
         return self.graph_runners.run(
@@ -1276,6 +1280,10 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    # Vision attention, position embedding and rotary are per temporal patch, so
+    # a long video is encoded one temporal patch per frame group. Read from this
+    # class only: a subclass declares it once validated.
+    video_frame_group_temporal_patches = 1
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
@@ -1398,6 +1406,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+    def video_embedding_bytes_per_token(self) -> int:
+        # The weights' element size; a quantized tower can only make this an underestimate.
+        return self.visual.out_hidden_size * self.visual.dtype.itemsize
 
     # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
     def get_num_deepstack_embeddings(self) -> int:
