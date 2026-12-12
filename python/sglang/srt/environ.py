@@ -1965,6 +1965,11 @@ class Envs:
 
     # ===================================================================
     # Speculative decoding
+    # Log NGRAM precompute hit-rate stats every N forward steps; <=0 disables.
+    SGLANG_LOG_NGRAM_PRECOMPUTE_STATS_INTERVAL = EnvInt(0)
+    SGLANG_ENABLE_NGRAM_PRECOMPUTE = EnvBool(False)
+    # Fraction of early tree nodes that predict the full bonus candidate width.
+    SGLANG_NGRAM_PRECOMPUTE_WIDE_BONUS_RATIO = EnvFloat(0.5)
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
