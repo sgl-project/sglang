@@ -424,12 +424,13 @@ class TestSubclassSeams(CustomTestCase):
                 _wants_early_verify_metadata=lambda: wants,
                 _take_early_verify_metadata=take,
             )
-            slots = STAGED_SLOTS if wants else frozenset()
-            self.assertEqual(r._private_input_slots(), slots)
+            staged_slots = STAGED_SLOTS if wants else frozenset()
+            private_slots = STAGED_SLOTS | {"input_ids"} if wants else frozenset()
+            self.assertEqual(r._private_input_slots(), private_slots)
             staged = r._take_staged_inputs(
                 fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
             )
-            self.assertEqual(staged, slots)
+            self.assertEqual(staged, staged_slots)
         self.assertEqual(
             taken[0], (fb, dict(raw_bs=2, bs=4, is_ragged=False, key=("k",)))
         )

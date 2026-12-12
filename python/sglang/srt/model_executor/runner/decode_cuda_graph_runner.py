@@ -78,6 +78,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     GraphSlot,
     PaddingPolicy,
     build_decode_registry,
+    same_tensor_view,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -322,6 +323,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    # input_ids kept out of the shared pool: the DSpark draft graph may write the verify
+    # ids straight into it (the early verify metadata runner only).
+    private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
 
@@ -610,7 +614,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and _model_skips_dp_pad_rows(self.model_runner)
             else None
         )
-        self.buffers.share_buffers(exclude=self._private_input_slots())
+        private_slots = self._private_input_slots()
+        self.private_input_ids = "input_ids" in private_slots
+        self.buffers.share_buffers(exclude=private_slots)
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -717,8 +723,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _private_input_slots(self) -> frozenset:
         """Input slots kept out of the process-wide shared buffer pool."""
-        # The early verify metadata writes these slots beside the draft graph.
-        return STAGED_SLOTS if self._wants_early_verify_metadata() else frozenset()
+        # The early verify metadata writes STAGED_SLOTS beside the draft graph,
+        # and the DSpark draft graph may write verify ids into input_ids.
+        return (
+            STAGED_SLOTS | {"input_ids"}
+            if self._wants_early_verify_metadata()
+            else frozenset()
+        )
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
@@ -2219,20 +2230,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return
         # The plan-time load (or the early stage it took) filled these from the very
         # same tensors.
+        input_ids_dst = self.buffers.input_ids[: self.raw_num_token]
+        input_ids_in_place = same_tensor_view(input_ids_dst, forward_batch.input_ids)
         if (
             prefilled is None
             and self._batched_small_copy
+            and not input_ids_in_place
             and try_small_copy(
-                [
-                    self.buffers.input_ids[: self.raw_num_token],
-                    self.buffers.positions[: self.raw_num_token],
-                ],
+                [input_ids_dst, self.buffers.positions[: self.raw_num_token]],
                 [forward_batch.input_ids, forward_batch.positions],
             )
         ):
             return
-        if prefilled is None or forward_batch.input_ids is not prefilled[0]:
-            self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
+        if (
+            prefilled is None or forward_batch.input_ids is not prefilled[0]
+        ) and not input_ids_in_place:
+            input_ids_dst.copy_(forward_batch.input_ids)
         if prefilled is None or forward_batch.positions is not prefilled[1]:
             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)
         if prefilled is not None:

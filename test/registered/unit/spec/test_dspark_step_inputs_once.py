@@ -196,5 +196,60 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
         self.assertTrue(torch.equal(block, expected.to(torch.int32)))
 
 
+class TestFusedRelayBonusGather(unittest.TestCase):
+    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
+    fuse into the schedule-stream seq_lens gather behind publish_ready."""
+
+    def test_bonus_before_publish_and_take_bonus_tokens(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.runtime_context import get_context
+
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device="cpu")
+        relay.new_seq_lens.zero_()
+        relay.output_tokens.zero_()
+        fm = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
+        fm.device = torch.device("cpu")
+        fm._deferred_relay = None
+        fm.needs_confidence_relay = False
+        fm.spec_algo = SimpleNamespace(is_some=lambda: False, is_ngram=lambda: False)
+        fm._adopt_relay(relay)
+        fm._maybe_init_forward_bufs = lambda payload: None
+        fm._maybe_init_dsa_topk_indices_buf = lambda payload: None
+        fm.need_topk = fm.need_hidden_states = False
+        fm.draft_probs_buf = fm.dsa_topk_indices_buf = None
+        fm.publish_ready = object()
+        batch = SimpleNamespace(prefill_input_ids_cpu=None)
+        idx = torch.tensor([3, 7])
+        marked_bonus = torch.tensor([-1, -1])
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
+
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=torch.tensor([501, 601])))
+        self.assertFalse(fm._bonus_before_publish)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        fm.stash_bonus_tokens(idx, torch.tensor([502, 602]))
+        self.assertFalse(fm._bonus_before_publish)
+
+        pregathered = torch.tensor([999, 888])
+        fm._pregathered_bonus = (idx, pregathered)
+        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
+        self.assertIsNone(fm._pregathered_bonus)
+
+        fm._pregathered_bonus = (idx, pregathered)
+        taken = fm._take_bonus_tokens(idx.clone())
+        self.assertIsNot(taken, pregathered)
+        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertIsNone(fm._pregathered_bonus)
+
+
 if __name__ == "__main__":
     unittest.main()
