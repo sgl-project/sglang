@@ -977,6 +977,23 @@ def filter_safetensors_files_by_weight_name(
     return kept or hf_weights_files
 
 
+def load_safetensors_weight_map(
+    hf_folder: str, index_file: Optional[str]
+) -> Optional[Dict[str, str]]:
+    """Return the checkpoint index's tensor names mapped to local shard paths."""
+    if index_file is None:
+        return None
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return None
+    with open(index_path) as f:
+        weight_map = json.load(f)["weight_map"]
+    shard_paths = {
+        shard: os.path.join(hf_folder, shard) for shard in set(weight_map.values())
+    }
+    return {name: shard_paths[shard] for name, shard in weight_map.items()}
+
+
 # For models like Mistral-7B-v0.3, there are both sharded
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
@@ -990,8 +1007,8 @@ def filter_duplicate_safetensors_files(
 ) -> List[str]:
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
-    index_file_name = os.path.join(hf_folder, index_file)
-    if not os.path.isfile(index_file_name):
+    weight_map = load_safetensors_weight_map(hf_folder, index_file)
+    if weight_map is None:
         # NOTE: this is a trick of handling mistral model
         # skip the unsupported consolidated.safetensors file
         if len(hf_weights_files) == 2:
@@ -1004,11 +1021,7 @@ def filter_duplicate_safetensors_files(
 
     # Iterate through the weight_map (weight_name: safetensors files)
     # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+    weight_files_in_index = set(weight_map.values())
     # Fail fast if the index references shard files that are not on disk (e.g. an
     # incomplete or interrupted download). For subfolder-scoped loads, only
     # validate the indexed shards that match the requested source patterns.
@@ -1375,12 +1388,35 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _safetensors_shard_keys(
+    keys: Iterable[str], shard: str, weight_map: Optional[Dict[str, str]]
+) -> Iterable[str]:
+    if not weight_map:
+        yield from keys
+        return
+
+    for name in keys:
+        indexed_shard = weight_map.get(name, shard)
+        if indexed_shard == shard:
+            yield name
+        else:
+            logger.warning(
+                "Skipping Safetensors tensor %s in %s because the checkpoint "
+                "index assigns it to %s.",
+                name,
+                shard,
+                indexed_shard,
+            )
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    *,
+    weight_map: Optional[Dict[str, str]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     enable_tqdm = (
@@ -1403,11 +1439,13 @@ def safetensors_weights_iterator(
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
+                for name in _safetensors_shard_keys(
+                    sorted(result), st_file, weight_map
+                ):
                     yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
+                for name in _safetensors_shard_keys(f.keys(), st_file, weight_map):
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
@@ -1612,6 +1650,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    *,
+    weight_map: Optional[Dict[str, str]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1686,7 +1726,9 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 inflight_bytes -= size
                 fill_window()
 
-                for name in sorted(state_dict.keys()):
+                for name in _safetensors_shard_keys(
+                    sorted(state_dict), st_file, weight_map
+                ):
                     yield name, state_dict[name]
                 del state_dict
                 if drop_cache_after_load:

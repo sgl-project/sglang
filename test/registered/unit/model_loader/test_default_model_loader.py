@@ -94,6 +94,62 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 self.assertEqual(set(loaded), {"draft.weight"})
                 torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
 
+    def test_indexed_tensor_uses_its_declared_shard(self):
+        """An indexed tensor must not be overwritten by a duplicate in a later shard."""
+        indexed_shard, other_shard = sorted(self.files)
+        safetensors.torch.save_file({"weight": torch.tensor([1.0])}, indexed_shard)
+        safetensors.torch.save_file(
+            {
+                "weight": torch.tensor([2.0]),
+                "bias": torch.tensor([3.0]),
+                "unindexed": torch.tensor([4.0]),
+            },
+            other_shard,
+        )
+        with open(os.path.join(self.folder, "model.safetensors.index.json"), "w") as f:
+            json.dump(
+                {
+                    "weight_map": {
+                        "weight": os.path.basename(indexed_shard),
+                        "bias": os.path.basename(other_shard),
+                    }
+                },
+                f,
+            )
+
+        model = SimpleNamespace()
+        source = DefaultModelLoader.Source.init_new(self.config, model)
+        for use_multithread, disable_mmap in product((False, True), repeat=2):
+            with (
+                self.subTest(
+                    use_multithread=use_multithread, disable_mmap=disable_mmap
+                ),
+                patch.object(
+                    loader_mod,
+                    "get_model",
+                    return_value=SimpleNamespace(
+                        weight_loader_disable_mmap=disable_mmap,
+                        weight_loader_prefetch_checkpoints=False,
+                        weight_loader_prefetch_num_threads=1,
+                        weight_loader_drop_cache_after_load=False,
+                    ),
+                ),
+            ):
+                self.loader.load_config.model_loader_extra_config[
+                    "enable_multithread_load"
+                ] = use_multithread
+                with self.assertLogs(
+                    "sglang.srt.model_loader.weight_utils", level="WARNING"
+                ) as logs:
+                    loaded = list(self.loader._get_weights_iterator(source))
+                    values = {name: tensor.item() for name, tensor in loaded}
+                    self.assertEqual(
+                        values, {"weight": 1.0, "bias": 3.0, "unindexed": 4.0}
+                    )
+                    self.assertEqual([name for name, _ in loaded].count("weight"), 1)
+                for detail in ("weight", *self.files):
+                    self.assertIn(detail, logs.output[0])
+
     def test_unadapted_model_keeps_all_files(self):
         resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
         self.assertEqual(set(resolved[0].weight_files), set(self.files))
