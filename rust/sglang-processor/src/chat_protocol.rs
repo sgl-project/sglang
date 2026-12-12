@@ -172,10 +172,12 @@ pub fn normalize_tokenize_chat_options(body: &mut Value) -> Result<(), String> {
             *value = tokens.into();
         }
     }
-    if let Some(value) = body.get_mut("stream") {
-        *value = pydantic_bool(value)
-            .map_err(|error| format!("stream: {error}"))?
-            .into();
+    for field in ["stream", "parallel_tool_calls"] {
+        if let Some(value) = body.get_mut(field) {
+            *value = pydantic_bool(value)
+                .map_err(|error| format!("{field}: {error}"))?
+                .into();
+        }
     }
     validate_tokenize_response_format(&body["response_format"])
 }
