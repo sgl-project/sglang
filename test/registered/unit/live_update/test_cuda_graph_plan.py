@@ -322,6 +322,61 @@ class TestCudaGraphPlan(CustomTestCase):
                 Launch(grid=(16, 1, 1), block=(128, 1, 1))
             )
 
+    def test_infer_fixed_cta_grid_when_warp_count_changes(self):
+        pairs = [
+            (
+                Launch(grid=(n, 1, 3), block=(128, 1, 1)),
+                Launch(grid=(n, 1, 3), block=(64, 1, 1)),
+            )
+            for n in (24, 40)
+        ]
+        self.assertIsNone(infer_launch_override(pairs[:1]))
+        override = infer_launch_override(pairs)
+        for before, after in pairs:
+            self.assertEqual(override.resolve(before), after)
+        # Explicit block-only overrides must still preserve the thread count.
+        self.assertEqual(
+            LaunchOverride(block=(64, 1, 1)).resolve(pairs[0][0]).grid, (48, 1, 3)
+        )
+
+    def test_checked_same_symbol_swaps_require_complete_coverage(self):
+        launch = Launch(grid=(24, 1, 3), block=(128, 1, 1))
+        other = Launch(grid=(40, 1, 3), block=(128, 1, 1))
+        inv = GraphInventory(
+            kernel_nodes={"conv": 3},
+            kernel_launches={"conv": ((1, launch), (1, launch), (2, other))},
+        )
+
+        def swap(func, src):
+            return KernelSwap(
+                old=KernelRef(name="conv", func=func),
+                new=KernelRef(name="conv", func=func + 10),
+                launcher_unchanged=True,
+                canary_verified=True,
+                verified_launches=(src,),
+            )
+
+        a, b = swap(1, launch), swap(2, other)
+        valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[a, b])
+        gp = plan_graph_update(**valid)
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        for change in (
+            dict(swaps=[a]),
+            dict(swaps=[a, a, b]),
+            dict(swaps=[a, swap(2, launch)]),
+            dict(swaps=[a, msgspec.structs.replace(b, canary_verified=False)]),
+            dict(swaps=[a, msgspec.structs.replace(b, verified_launches=None)]),
+            dict(inventory=msgspec.structs.replace(inv, kernel_launches={})),
+            dict(inventory=msgspec.structs.replace(inv, kernel_nodes={"conv": 4})),
+        ):
+            with self.subTest(change=change):
+                self.assertIs(
+                    plan_graph_update(**(valid | change)).action, GraphAction.RECAPTURE
+                )
+
     def test_canary_verified_swap_covers_its_wrapper_function(self):
         wrapper = "kernels/ops/activation.py::silu_and_mul"
         model_fn = "srt/models/qwen3.py::MLP.forward"

@@ -432,8 +432,11 @@ class GraphRegistry:
         ops: Iterable[str] = (),
         regions: Iterable[str] = (),
         stages: Iterable[str] = (),
+        checked_kernels: Iterable[str] = (),
     ) -> GraphInventory:
-        names = set(names)
+        checked_kernels = set(checked_kernels)
+        names = set(names) | checked_kernels
+        launches = collections.defaultdict(list)
         stages = set(stages)
         ops = set(ops) | stages
         regions = set(regions)
@@ -457,15 +460,12 @@ class GraphRegistry:
                 for site in e.sites:
                     if site.region_signature and site.op in regions:
                         signatures[site.op].append(site.region_signature)
-            hits = (
-                {
-                    int(k.node): k.name
-                    for k in driver.kernel_nodes(e.template)
-                    if k.name in names
-                }
-                if names
-                else {}
-            )
+            hits = {}
+            for k in driver.kernel_nodes(e.template) if names else ():
+                if k.name in names:
+                    hits[int(k.node)] = k.name
+                    if k.name in checked_kernels:
+                        launches[k.name].append((k.func, k.launch))
             site_hits = (
                 {
                     int(s.node): s.op
@@ -489,6 +489,7 @@ class GraphRegistry:
         return GraphInventory(
             graphs=len(entries),
             kernel_nodes=dict(nodes),
+            kernel_launches={k: tuple(v) for k, v in launches.items()},
             pdl_in_edges=dict(pdl),
             op_sites=dict(op_sites),
             op_pdl_in_edges=dict(op_pdl),

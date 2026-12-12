@@ -139,6 +139,34 @@ class TestStatefulSwap(unittest.TestCase):
         with self.assertRaises(GraphUpdateRefused):
             verify_stateful_swap(KernelSwap(old=local, new=local), [])
 
+    def test_allocated_output_is_checked_separately(self):
+        x = torch.arange(64, dtype=torch.float32, device="cuda").view(8, 8)
+        initial = x.clone()
+
+        def old():
+            return x + 1.0
+
+        def alias():
+            x.add_(1)
+            return x
+
+        def reset():
+            x.copy_(initial)
+
+        for new, ok in (
+            (old, True),
+            (lambda: x + 2.0, False),  # same state, different output
+            (lambda: old().T, False),  # same storage, different strides
+            (alias, False),
+        ):
+            before = alias if new is alias else old
+            sample = StatefulSample(
+                "allocated", before, new, reset, lambda: (x,), allocated_output=True
+            )
+            swap = verify_stateful_swap(swap_from_probes([before], [new]), [sample])
+            self.assertEqual(not swap.mismatches, ok, swap.mismatches)
+            self.assertTrue(torch.equal(x, initial))
+
     def test_bad_fixtures_do_not_certify(self):
         x = torch.ones(32, device="cuda")
 

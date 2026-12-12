@@ -20,7 +20,10 @@ from typing import Callable, Mapping, Optional, Sequence
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
+from sglang.srt.live_update.cuda_graph.planner import (
+    launch_coverage_error,
+    plan_graph_update,
+)
 from sglang.srt.live_update.cuda_graph.probe import (
     CapturedNode,
     capture_op_params,
@@ -138,6 +141,9 @@ class CudaGraphUpdater:
             ops={s.op for s in op_swaps},
             regions={s.region for s in region_swaps},
             stages={s.op for s in op_swaps if s.stage_launches is not None},
+            checked_kernels={
+                s.old.name for s in swaps if s.verified_launches is not None
+            },
         )
 
     def plan(
@@ -569,14 +575,24 @@ class CudaGraphUpdater:
 
     def _targets(self, template, gp: GraphPlan) -> list:
         refs = [s.old for s in gp.swaps] + [e.kernel for e in gp.edits]
+        checked = {s.old.name for s in gp.swaps if s.verified_launches is not None}
         return [
             k
             for k in driver.kernel_nodes(template)
-            if any(_matches(k, r) for r in refs)
+            if any(_matches(k, r) for r in refs) or (checked and k.name in checked)
         ]
 
     def _gate(self, gp: GraphPlan, hits: list) -> None:
         reasons = []
+        # Include same-name nodes added since planning, even if their handles are
+        # not among the targets. Refuse the transaction before editing any graph.
+        for name in {s.old.name for s in gp.swaps if s.verified_launches is not None}:
+            launches = [
+                (k.func, k.launch) for _, ks in hits for k in ks if k.name == name
+            ]
+            reason = launch_coverage_error(gp.swaps, name, launches)
+            if reason:
+                raise GraphUpdateRefused(reason)
         serialized = {
             e.kernel.name for e in gp.edits if e.kind is EditKind.SERIALIZE_INPUTS
         }
