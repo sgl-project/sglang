@@ -33,7 +33,6 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InsertParams,
@@ -43,7 +42,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_disagg, get_memory
-from sglang.srt.utils.common import ceil_align, ceil_div
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -491,39 +490,35 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def chunked_req_limit(
+    @property
+    def has_preemptive_chunk_order(self) -> bool:
+        """Whether shorter waiting requests may run ahead of a continuing chunk."""
+        return self.ranker.ranks_by_prefill_work
+
+    def split_ahead_of_chunked(
         self,
+        waiting_queue: Iterable[Req],
         chunked_req: Req,
-        waiting_queue: List[Req],
-        budget: int,
-        page_size: int,
         *,
         processed_tokens: int,
-    ) -> Optional[int]:
-        """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
-        if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return None
+    ) -> tuple[List[Req], List[Req]]:
+        """Partition ``waiting_queue`` into requests that rank ahead of
+        ``chunked_req`` (and may join a continuing chunk) and the remainder."""
+        if not self.has_preemptive_chunk_order:
+            return [], list(waiting_queue)
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
         )
-        reserved = 0
+        ahead: List[Req] = []
+        behind: List[Req] = []
+        splitting = True
         for req in waiting_queue:
-            work = prefill_work(self.tree_cache, req)
-            charge = ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
-            if (
-                self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
-                break
-            reserved += charge
-        if not reserved:
-            return None
-        # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+            if splitting:
+                work = prefill_work(self.tree_cache, req)
+                if self.ranker.prefill_rank(req, work, processed_tokens) < chunked_rank:
+                    ahead.append(req)
+                    continue
+                splitting = False
+            behind.append(req)
+        return ahead, behind

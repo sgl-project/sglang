@@ -15,7 +15,6 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -239,20 +238,21 @@ class TestUniboostMatching(UniboostTestBase):
         self.assertEqual(queue[-1].rid, "long")
 
 
-class TestUniboostChunkLimit(UniboostTestBase):
-    def chunk_limit(self, planner, waiting_queue):
+class TestUniboostChunkSplit(UniboostTestBase):
+    def split_ahead(self, planner, waiting_queue):
         chunked = FakeReq("chunked", 0)
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
-        with patch.object(PrefillAdder, "_replay_len", return_value=0):
-            return planner.chunked_req_limit(
-                chunked, waiting_queue, 8192, 16, processed_tokens=0
-            )
-
-    def test_reserves_budget_for_requests_ranked_ahead(self):
-        self.assertEqual(
-            self.chunk_limit(make_planner(), [FakeReq("short", 1000)]), 8192 - 1008
+        return planner.split_ahead_of_chunked(
+            waiting_queue, chunked, processed_tokens=0
         )
+
+    def test_splits_requests_ranked_ahead_of_continuation(self):
+        short = FakeReq("short", 1000)
+        longer = FakeReq("longer", 40000)
+        ahead, behind = self.split_ahead(make_planner(), [short, longer])
+        self.assertEqual(ahead, [short])
+        self.assertEqual(behind, [longer])
 
 
 if __name__ == "__main__":

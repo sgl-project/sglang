@@ -443,6 +443,29 @@ class PrefillBudget:
         as they decode ``max_new_tokens`` more each; pools of their own commit
         only their token rows, which `total_offset` charges."""
 
+    def _offset_snapshot(self):
+        return (
+            self.total_offset,
+            self.current_offset,
+            self.swa_offset,
+            self.pending_state_slots,
+        )
+
+    def _apply_offset_delta(self, before, after) -> None:
+        self.total_offset -= after[0] - before[0]
+        self.current_offset -= after[1] - before[1]
+        self.swa_offset -= after[2] - before[2]
+        self.pending_state_slots -= after[3] - before[3]
+
+    def hold_reserve(self, *args, **kwargs):
+        """Temporarily apply ``reserve(*args, **kwargs)`` and return a release
+        callback that subtracts only the delta it added (keeping any later
+        reservations intact)."""
+        before = self._offset_snapshot()
+        self.reserve(*args, **kwargs)
+        after = self._offset_snapshot()
+        return lambda: self._apply_offset_delta(before, after)
+
 
 class SWAPrefillBudget(PrefillBudget):
     """Separate FULL/SWA partitions, including per-request SWA rings."""
@@ -1427,6 +1450,27 @@ class ChainPrefillBudget(PrefillBudget):
             )
             for name, _ in self.windows
         }
+
+    def _offset_snapshot(self):
+        return (
+            self.total_offset,
+            self.current_offset,
+            self.swa_offset,
+            self.pending_state_slots,
+            self.pending_request_rows,
+            dict(self.window_offsets),
+            dict(self.window_current_offsets),
+        )
+
+    def _apply_offset_delta(self, before, after) -> None:
+        self.total_offset -= after[0] - before[0]
+        self.current_offset -= after[1] - before[1]
+        self.swa_offset -= after[2] - before[2]
+        self.pending_state_slots -= after[3] - before[3]
+        self.pending_request_rows -= after[4] - before[4]
+        for name in self.window_offsets:
+            self.window_offsets[name] -= after[5][name] - before[5][name]
+            self.window_current_offsets[name] -= after[6][name] - before[6][name]
 
     def _load_back_demand(
         self,

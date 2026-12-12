@@ -5425,18 +5425,37 @@ class Scheduler(
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        bounded_active = self.schedule_planner.bounded_lpm_active
+        candidates = (
+            self.schedule_planner.admission_candidates(self.waiting_queue)
+            if bounded_active
+            else self.waiting_queue
+        )
+        ahead_candidates: List[Req] = []
+        behind_candidates = candidates
+        chunk_held = False
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.schedule_planner.chunked_req_limit(
-                resumed_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
-            )
-            if adder.add_chunked_req(resumed_req) is None:
-                # Its last chunk is in this batch.
-                move([resumed_req], self.prefill_launched_reqs)
+            if (
+                isinstance(self.schedule_planner, SchedulePlanner)
+                and self.schedule_planner.has_preemptive_chunk_order
+                and not bounded_active
+            ):
+                ahead_candidates, behind_candidates = (
+                    self.schedule_planner.split_ahead_of_chunked(
+                        candidates,
+                        resumed_req,
+                        processed_tokens=self.processed_tokens_counter,
+                    )
+                )
+            if ahead_candidates and adder.hold_chunked_req(resumed_req):
+                chunk_held = True
+            else:
+                ahead_candidates = []
+                behind_candidates = candidates
+                if adder.add_chunked_req(resumed_req) is None:
+                    # Its last chunk is in this batch.
+                    move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5444,14 +5463,17 @@ class Scheduler(
                 running_reqs = [*running_reqs, *self._get_all_pp_reqs()]
             running_loras = {req.lora_id for req in running_reqs if not req.finished()}
 
-            # Account for LoRAs that are already loaded in the adder, such as chunked requests
-            running_loras.update(req.lora_id for req in adder.can_run_list)
+            # Account for LoRAs that are already loaded in the adder, including a held chunk.
+            admitted_for_lora = (
+                [resumed_req, *adder.can_run_list] if chunk_held else adder.can_run_list
+            )
+            running_loras.update(req.lora_id for req in admitted_for_lora)
 
             if self.lora_drainer:
                 lora_manager = self.tp_worker.model_runner.lora_manager
                 self.lora_drainer.update_draining_state(
                     self.waiting_queue,
-                    [*running_reqs, *adder.can_run_list],
+                    [*running_reqs, *admitted_for_lora],
                     pinned_loras=(
                         {
                             uid
@@ -5477,7 +5499,9 @@ class Scheduler(
         # A parked chunk found no budget in this pass: admit no one ahead of it,
         # so no batch carries a chunked request it does not run.
         chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            not chunk_held
+            and self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
         )
         if (
             chunk_parked
@@ -5488,150 +5512,228 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
-        # Get requests from the waiting queue to a new prefill batch
-        bounded_active = self.schedule_planner.bounded_lpm_active
-        candidates = (
-            self.schedule_planner.admission_candidates(self.waiting_queue)
-            if bounded_active
-            else self.waiting_queue
+        batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list) or (
+            chunk_held and resumed_req.bidir_prefix_len >= 0
         )
-        batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
-        batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
-        for req in candidates:
-            if bounded_active and not self.schedule_planner.allows_admission(req):
-                break
-            # A spent pass budget admits no one, even before the first
-            # candidate: the resumed chunk or mixed decode rows can spend it.
-            if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
-                break
-            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
+        batch_has_embeds = any(
+            r.input_embeds is not None for r in adder.can_run_list
+        ) or (chunk_held and resumed_req.input_embeds is not None)
 
-            # A forward batch runs one pooling mode, so setwise readout requests
-            # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Admit only the first request's mode; the other stays queued.
-            # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
-            if adder.can_run_list and (
-                (req.token_indices_to_pool is not None)
-                != (adder.can_run_list[0].token_indices_to_pool is not None)
-                or (req.bidir_prefix_len >= 0 and batch_has_embeds)
-                or (req.input_embeds is not None and batch_has_bidir)
-            ):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
-
-            running_bs = len(running_batch.reqs)
-            candidate_beam_width = (
-                req.beam_group.beam_width if req.beam_group is not None else None
-            )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs,
-                candidate_beam_width,
-                running_batch=running_batch,
-                num_held_rows=num_held_rows,
-                admitted_reqs=adder.can_run_list,
-            ):
-                running_batch.batch_is_full = True
-
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
-                ):
-                    break
-
-            if (
-                self.enable_hicache_storage
-                or self.enable_lmcache
-                or self.enable_unified_cache_external_linker
-            ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
-                req.time_stats.observe_storage_prefetch_ready(prefetch_done)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
-                    if bounded_active:
-                        self.schedule_planner.mark_admission_skipped(req)
-                    continue
-                # Pop the L3-loaded span. Unified cache exposes its absolute
-                # start so cache-mode L2/L3 attribution survives L3-tail eviction.
-                loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
-                    req.cache_request_handle
-                )
-                if loaded_tokens > 0:
-                    req.storage_hit_length = loaded_tokens
-                    req.storage_hit_start = loaded_start
-                    # Cache-mode host memory is a resident L2 tier. Buffer mode
-                    # marks the staged span below once it is surfaced.
-                    req.host_hit_is_storage = False
-
-            # On a shared memory or state-aware pool, the match takes no state
-            # slot: admission prices it, and the slot is bound with the row. A
-            # request this pass leaves queued drops the copy its match staged.
-            defer_cow_slot = state_aware_admission or shares_memory(
-                self.token_to_kv_pool_allocator
-            )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
-            if adder.should_defer(req):
-                if defer_cow_slot:
-                    self._drop_unadmitted_match(req)
-                break
-            if self.enable_hicache_storage and (
-                self._prefetch_after_device_hit_loss(req)
-            ):
-                if defer_cow_slot:
-                    self._drop_unadmitted_match(req)
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
-            if self.enable_hicache_storage and buffer_pipeline is not None:
-                staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
-                req.time_stats.observe_storage_staging_ready(staging_ready)
-                if not staging_ready:
-                    if defer_cow_slot:
-                        self._drop_unadmitted_match(req)
-                    if bounded_active:
-                        self.schedule_planner.mark_admission_skipped(req)
-                    continue
-            prev_can_run_len = len(adder.can_run_list)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
-            if len(adder.can_run_list) > prev_can_run_len:
-                if req.bidir_prefix_len >= 0:
-                    batch_has_bidir = True
-                if req.input_embeds is not None:
-                    batch_has_embeds = True
-
-            if self.enable_lora:
-                running_loras.add(req.lora_id)
-
-            if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
+        # Two-phase loop when a continuing chunk is held (ahead waiters -> commit
+        # chunk -> remaining ahead + behind waiters); single pass otherwise.
+        held_chunk: Optional[Req] = resumed_req if chunk_held else None
+        cand_list = ahead_candidates if chunk_held else behind_candidates
+        while True:
+            ahead_resume_idx = 0
+            stop_after_chunk = False
+            try:
+                for idx, req in enumerate(cand_list):
+                    if held_chunk is not None:
+                        ahead_resume_idx = idx
+                    if bounded_active and not self.schedule_planner.allows_admission(
                         req
+                    ):
+                        break
+                    # A spent pass budget admits no one, even before the first
+                    # candidate: the resumed chunk or mixed decode rows can spend it.
+                    if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                        break
+                    if self.enable_lora and not self.can_schedule_lora_req(
+                        req, running_loras
+                    ):
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
+
+                    # A forward batch runs one pooling mode, so setwise readout requests
+                    # (token_indices_to_pool) cannot share a batch with last-token ones.
+                    # Admit only the first request's mode; the other stays queued.
+                    # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
+                    pool_ref = (
+                        held_chunk
+                        if held_chunk is not None
+                        else (adder.can_run_list[0] if adder.can_run_list else None)
                     )
-                # revert matched mamba idx to avoid memory leak, if req is not added.
-                # Only free if the slot was freshly allocated in this batch (not
-                # pre-existing from a session). Session-held slots have their own
-                # lifecycle and freeing them here causes double-free.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
-                if not added:
-                    self._drop_unadmitted_match(req)
-                    if res == AddReqResult.NO_TOKEN:
-                        self.prefill_admission_no_token = True
-                if res == AddReqResult.UNSCHEDULABLE and not added:
-                    # Nothing holding memory will give it back: waiting would
-                    # keep the request queued forever.
-                    unschedulable.append(req)
-                    continue
+                    if pool_ref is not None and (
+                        (req.token_indices_to_pool is not None)
+                        != (pool_ref.token_indices_to_pool is not None)
+                        or (req.bidir_prefix_len >= 0 and batch_has_embeds)
+                        or (req.input_embeds is not None and batch_has_bidir)
+                    ):
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
+
+                    running_bs = len(running_batch.reqs)
+                    candidate_beam_width = (
+                        req.beam_group.beam_width
+                        if req.beam_group is not None
+                        else None
+                    )
+                    admitted_reqs = (
+                        [held_chunk, *adder.can_run_list]
+                        if held_chunk is not None
+                        else adder.can_run_list
+                    )
+                    num_held_rows = sum(r.kv.holds_kv for r in admitted_reqs)
+                    if len(admitted_reqs) >= self.get_num_allocatable_reqs(
+                        running_bs,
+                        candidate_beam_width,
+                        running_batch=running_batch,
+                        num_held_rows=num_held_rows,
+                        admitted_reqs=admitted_reqs,
+                    ):
+                        running_batch.batch_is_full = True
+
+                    if running_batch.batch_is_full:
+                        if (
+                            not self.enable_priority_preemption
+                            or not adder.preempt_to_schedule(req, self.request_retirer)
+                        ):
+                            break
+
+                    if (
+                        self.enable_hicache_storage
+                        or self.enable_lmcache
+                        or self.enable_unified_cache_external_linker
+                    ):
+                        prefetch_done = self.tree_cache.check_prefetch_progress(
+                            req.cache_request_handle
+                        )
+                        req.time_stats.observe_storage_prefetch_ready(prefetch_done)
+                        if not prefetch_done:
+                            # skip staging requests that are ongoing prefetch
+                            if bounded_active:
+                                self.schedule_planner.mark_admission_skipped(req)
+                            continue
+                        # Pop the L3-loaded span. Unified cache exposes its absolute
+                        # start so cache-mode L2/L3 attribution survives L3-tail eviction.
+                        loaded_tokens, loaded_start = (
+                            self.tree_cache.pop_prefetch_loaded_span(
+                                req.cache_request_handle
+                            )
+                        )
+                        if loaded_tokens > 0:
+                            req.storage_hit_length = loaded_tokens
+                            req.storage_hit_start = loaded_start
+                            # Cache-mode host memory is a resident L2 tier. Buffer mode
+                            # marks the staged span below once it is surfaced.
+                            req.host_hit_is_storage = False
+
+                    # On a shared memory or state-aware pool, the match takes no state
+                    # slot: admission prices it, and the slot is bound with the row. A
+                    # request this pass leaves queued drops the copy its match staged.
+                    defer_cow_slot = state_aware_admission or shares_memory(
+                        self.token_to_kv_pool_allocator
+                    )
+                    req.init_next_round_input(
+                        self.tree_cache, defer_cow_slot=defer_cow_slot
+                    )
+                    if adder.should_defer(req):
+                        if defer_cow_slot:
+                            self._drop_unadmitted_match(req)
+                        stop_after_chunk = True
+                        break
+                    if self.enable_hicache_storage and (
+                        self._prefetch_after_device_hit_loss(req)
+                    ):
+                        if defer_cow_slot:
+                            self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
+                    if self.enable_hicache_storage and buffer_pipeline is not None:
+                        staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
+                        req.time_stats.observe_storage_staging_ready(staging_ready)
+                        if not staging_ready:
+                            if defer_cow_slot:
+                                self._drop_unadmitted_match(req)
+                            if bounded_active:
+                                self.schedule_planner.mark_admission_skipped(req)
+                            continue
+                    prev_can_run_len = len(adder.can_run_list)
+                    res = adder.add_one_req(
+                        req,
+                        has_chunked_req=(
+                            self.chunked_req is not None
+                            or adder.new_chunked_req is not None
+                        ),
+                        truncation_align_size=self.truncation_align_size,
+                    )
+                    if len(adder.can_run_list) > prev_can_run_len:
+                        if req.bidir_prefix_len >= 0:
+                            batch_has_bidir = True
+                        if req.input_embeds is not None:
+                            batch_has_embeds = True
+
+                    if self.enable_lora:
+                        running_loras.add(req.lora_id)
+
+                    if res != AddReqResult.CONTINUE:
+                        if res == AddReqResult.NO_TOKEN:
+                            running_batch.batch_is_full = (
+                                adder.batch_is_full_after_rejection(req)
+                            )
+                        # revert matched mamba idx to avoid memory leak, if req is not added.
+                        # Only free if the slot was freshly allocated in this batch (not
+                        # pre-existing from a session). Session-held slots have their own
+                        # lifecycle and freeing them here causes double-free.
+                        added = (
+                            len(adder.can_run_list) > 0
+                            and req is adder.can_run_list[-1]
+                        )
+                        if not added:
+                            self._drop_unadmitted_match(req)
+                            if res == AddReqResult.NO_TOKEN:
+                                self.prefill_admission_no_token = True
+                        if res == AddReqResult.UNSCHEDULABLE and not added:
+                            # Nothing holding memory will give it back: waiting would
+                            # keep the request queued forever.
+                            unschedulable.append(req)
+                            continue
+                        if held_chunk is not None:
+                            ahead_resume_idx = idx + 1
+                        break
+                else:
+                    if held_chunk is not None:
+                        ahead_resume_idx = len(ahead_candidates)
+            finally:
+                if held_chunk is not None:
+                    adder.release_chunked_req_hold()
+
+            if held_chunk is None:
                 break
+            held_chunk = None
+            remaining_ahead = ahead_candidates[ahead_resume_idx:]
+            if (
+                adder.add_chunked_req(
+                    resumed_req,
+                    commit_unfinished=bool(
+                        not stop_after_chunk and (remaining_ahead or behind_candidates)
+                    ),
+                )
+                is None
+            ):
+                # Its last chunk is in this batch.
+                move([resumed_req], self.prefill_launched_reqs)
+            elif (
+                self.chunked_req is not None
+                and self.chunked_req not in adder.can_run_list
+            ):
+                chunk_parked = True
+                if (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and self.has_bootstrapped_parked_chunk()
+                ):
+                    # No KV for the next chunk of a bootstrapped request: refused as well.
+                    self.prefill_admission_no_token = True
+            if stop_after_chunk or chunk_parked:
+                break
+            cand_list = (
+                [*remaining_ahead, *behind_candidates]
+                if remaining_ahead
+                else behind_candidates
+            )
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -5690,7 +5792,10 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
-        # Create a new batch
+        # Create a new batch. A parked chunk runs no chunk in this batch.
+        batch_chunked_req = (
+            self.chunked_req if self.chunked_req in can_run_set else None
+        )
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -5698,13 +5803,12 @@ class Scheduler(
             self.tree_cache,
             self.model_config,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
             has_bidir_reqs=batch_has_bidir,
         )
 
-        # A parked chunked request runs no chunk in this batch.
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            self.chunked_req in can_run_set
+            batch_chunked_req is not None
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -5728,7 +5832,7 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
                 ),
             ),
         )

@@ -13,7 +13,6 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.utils.common import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -314,47 +313,66 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         planner.ranker.sort(queue, set(), processed_tokens=3000)
         self.assertEqual(queue, [old_long, new_short])
 
-    def test_chunk_limit_reserves_whole_pages_only_for_requests_ranked_ahead(self):
-        page = 256
-        continuation = self.make_req("continuation", 16384)
+    def test_split_ahead_of_chunked_selects_shorter_requests(self):
+        continuation = self.make_req("continuation", 8192)
+        a = self.make_req("a", 512)
+        b = self.make_req("b", 1024)
+        same = self.make_req("same", 8192)
+        longer = self.make_req("longer", 16384)
+        ahead, behind = self.planner.split_ahead_of_chunked(
+            [a, b, same, longer], continuation, processed_tokens=0
+        )
+        self.assertEqual([r.rid for r in ahead], ["a", "b"])
+        self.assertEqual([r.rid for r in behind], ["same", "longer"])
 
-        def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.chunked_req_limit(
-                continuation, waiting, budget, page, processed_tokens=processed_tokens
-            )
+        ahead_empty, behind_empty = self.planner.split_ahead_of_chunked(
+            [], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_empty, [])
+        self.assertEqual(behind_empty, [])
 
-        for works in ([512, 1024], [257], [3840]):
-            with self.subTest(ranked_ahead=works):
-                waiting = [self.make_req(f"r{i}", w) for i, w in enumerate(works)]
-                cap = limit(waiting, 4096)
-                reserved = sum(ceil_div(w, page) * page for w in works)
-                self.assertEqual(cap % page, 0)
-                self.assertGreaterEqual(cap, page)
-                self.assertLessEqual(cap + reserved, 4096)
-        with self.subTest("a budget that is not a page multiple"):
-            waiting = [self.make_req("ahead", 1000)]
-            reserved = ceil_div(1000, page) * page
-            cap = limit(waiting, 4100)
-            self.assertEqual(cap % page, 0)
-            self.assertGreaterEqual(cap, page)
-            self.assertLessEqual(cap + reserved, 4100)
-        for name, waiting, budget in [
-            ("nothing waits", [], 4096),
-            ("not ranked ahead", [self.make_req("same", 16384)], 4096),
-            ("leaves the chunk no page", [self.make_req("too-large", 4096)], 4096),
-            ("budget below two pages", [self.make_req("short", 1)], 256),
-        ]:
-            with self.subTest(name):
-                self.assertIsNone(limit(waiting, budget))
+        ahead_none, behind_all = self.planner.split_ahead_of_chunked(
+            [same, longer], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_none, [])
+        self.assertEqual([r.rid for r in behind_all], ["same", "longer"])
+
+        with self.subTest("a staged storage prefix counts as cached"):
+            staged = self.make_req("staged", 4096, cached=512)
+            staged_end = {staged.cache_request_handle: 4600}
+            with patch.object(
+                self.planner.tree_cache,
+                "staged_storage_prefix_end",
+                side_effect=lambda handle: staged_end.get(handle, 0),
+            ):
+                ahead_staged, behind_staged = self.planner.split_ahead_of_chunked(
+                    [staged],
+                    self.make_req("continuation", 100),
+                    processed_tokens=0,
+                )
+            self.assertEqual(ahead_staged, [staged])
+            self.assertEqual(behind_staged, [])
+
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5
             )
+            long_cont = self.make_req("continuation", 16384)
+            new_short = self.make_req("new_short", 10)
+            new_short.arrival_processed_tokens = 3000
+            ahead_young, behind_young = aging.split_ahead_of_chunked(
+                [new_short], long_cont, processed_tokens=3000
+            )
+            self.assertEqual(ahead_young, [new_short])
+            self.assertEqual(behind_young, [])
+
             fresh_short = self.make_req("fresh_short", 10)
             fresh_short.arrival_processed_tokens = 40000
-            self.assertIsNone(
-                limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
+            ahead_aged, behind_aged = aging.split_ahead_of_chunked(
+                [fresh_short], long_cont, processed_tokens=40000
             )
+            self.assertEqual(ahead_aged, [])
+            self.assertEqual(behind_aged, [fresh_short])
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):

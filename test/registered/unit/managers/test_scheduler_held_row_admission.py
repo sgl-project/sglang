@@ -13,6 +13,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -24,6 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -53,7 +55,7 @@ class _Req:
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
-        self.kv = SimpleNamespace(holds_kv=holds_row)
+        self.kv = SimpleNamespace(holds_kv=holds_row, holds_mamba=False)
         self.beam_group = None
         self.token_indices_to_pool = None
         self.input_embeds = input_embeds
@@ -77,9 +79,15 @@ class _Adder(PrefillAdder):
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
 
-    def add_chunked_req(self, req):
-        self.can_run_list.append(req)
+    def add_chunked_req(self, req, *, commit_unfinished: bool = False):
+        self.can_run_list.insert(0, req)
         return None
+
+    def hold_chunked_req(self, req):
+        return False
+
+    def release_chunked_req_hold(self):
+        pass
 
     def budget_state(self):
         return AddReqResult.CONTINUE
@@ -92,8 +100,46 @@ class _Adder(PrefillAdder):
 class _ParkingAdder(_Adder):
     """The chunked request finds no budget and stays out of the batch."""
 
-    def add_chunked_req(self, req):
+    def add_chunked_req(self, req, *, commit_unfinished: bool = False):
         return req
+
+
+class _HoldFirstAdder(_Adder):
+    """Models Hold-First admission through Scheduler._get_new_batch_prefill_raw."""
+
+    def __init__(self, *args, chunk_finishes, ahead_fails_no_token=False, **kwargs):
+        super().__init__()
+        self.chunk_finishes = chunk_finishes
+        self.ahead_fails_no_token = ahead_fails_no_token
+        self.held = False
+        self.events = []
+
+    def hold_chunked_req(self, req):
+        self.held = True
+        self.events.append(("hold", req.rid))
+        return True
+
+    def release_chunked_req_hold(self):
+        self.held = False
+        self.events.append(("release",))
+
+    def add_chunked_req(self, req, *, commit_unfinished: bool = False):
+        self.events.append(("chunk", req.rid, commit_unfinished))
+        self.can_run_list.insert(0, req)
+        return None if self.chunk_finishes else req
+
+    def batch_is_full_after_rejection(self, req):
+        return True
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        self.events.append(("one", req.rid, has_chunked_req))
+        if self.ahead_fails_no_token and has_chunked_req:
+            return AddReqResult.NO_TOKEN
+        self.can_run_list.append(req)
+        if not has_chunked_req:
+            self.new_chunked_req = req
+            return AddReqResult.OTHER
+        return AddReqResult.CONTINUE
 
 
 class _BatchBuilt(Exception):
@@ -117,7 +163,6 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
@@ -260,6 +305,284 @@ class TestHeldRowAdmission(CustomTestCase):
                             running_batch=ScheduleBatch(reqs=[]),
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
+
+    def test_spf_hold_first_admits_ahead_finishes_chunk_and_starts_behind(self):
+        """Case 3 end-to-end in Scheduler._get_new_batch_prefill_raw:
+        ahead A runs first, L finishes and clears self.chunked_req, then behind D
+        starts chunking with has_chunked_req=False — each candidate visited once."""
+        policy = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunk = _Req(holds_row=True, rid="L", input_len=8000)
+        short = _Req(holds_row=False, rid="A", input_len=3000)
+        long_behind = _Req(holds_row=False, rid="D", input_len=60000)
+        d_inits = []
+        long_behind.init_next_round_input = lambda *a, **kw: d_inits.append(1)
+
+        s = self._scheduler([], chunk, [long_behind, short])
+        s.schedule_planner = policy
+        adders = []
+
+        def make_adder(*args, **kwargs):
+            adders.append(_HoldFirstAdder(chunk_finishes=True, *args, **kwargs))
+            return adders[-1]
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        s.get_prefill_adder_class = lambda: make_adder
+        with (
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["L", "A", "D"])
+        self.assertEqual(len(d_inits), 1)
+        self.assertIs(s.chunked_req, long_behind)
+        self.assertEqual(
+            adders[0].events,
+            [
+                ("hold", "L"),
+                ("one", "A", True),
+                ("release",),
+                ("chunk", "L", True),
+                ("one", "D", False),
+            ],
+        )
+
+    def test_spf_hold_first_skips_behind_when_ahead_hits_no_token(self):
+        """Case 3c: when ahead A hits NO_TOKEN, L still commits and finishes,
+        and behind D is not admitted over A."""
+        policy = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunk = _Req(holds_row=True, rid="L", input_len=8000)
+        short = _Req(holds_row=False, rid="A", input_len=3000)
+        long_behind = _Req(holds_row=False, rid="D", input_len=60000)
+
+        s = self._scheduler([], chunk, [long_behind, short])
+        s.schedule_planner = policy
+        adders = []
+
+        def make_adder(*args, **kwargs):
+            adders.append(
+                _HoldFirstAdder(
+                    chunk_finishes=True, ahead_fails_no_token=True, *args, **kwargs
+                )
+            )
+            return adders[-1]
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        s.get_prefill_adder_class = lambda: make_adder
+        with (
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["L"])
+        self.assertIsNone(s.chunked_req)
+        self.assertEqual(
+            adders[0].events,
+            [
+                ("hold", "L"),
+                ("one", "A", True),
+                ("release",),
+                ("chunk", "L", True),
+            ],
+        )
+
+    def test_spf_hold_first_parked_chunk_sets_prefill_admission_no_token(self):
+        """When the held continuation parks at final add_chunked_req after an
+        ahead waiter stopped at OTHER (e.g. prefill_max_requests), PD prefill
+        still marks prefill_admission_no_token and omits the parked chunk from
+        the batch."""
+        policy = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunk = _Req(holds_row=True, rid="L", input_len=8000)
+        short = _Req(holds_row=False, rid="A", input_len=3000)
+        long_behind = _Req(holds_row=False, rid="D", input_len=60000)
+
+        class _ParkAfterHoldAdder(_HoldFirstAdder):
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                self.events.append(("one", req.rid, has_chunked_req))
+                self.can_run_list.append(req)
+                return AddReqResult.OTHER
+
+            def add_chunked_req(self, req, *, commit_unfinished: bool = False):
+                self.events.append(("chunk", req.rid, commit_unfinished))
+                # Park without inserting req into can_run_list.
+                return req
+
+        s = self._scheduler([], chunk, [long_behind, short])
+        s.schedule_planner = policy
+        s.prefill_admission_no_token = False
+        s.has_bootstrapped_parked_chunk = lambda: True
+        adders = []
+        captured = {}
+
+        def make_adder(*args, **kwargs):
+            adders.append(_ParkAfterHoldAdder(chunk_finishes=False, *args, **kwargs))
+            return adders[-1]
+
+        def capture(can_run_list, *args, chunked_req=None, **kwargs):
+            captured["chunked_req"] = chunked_req
+            raise _BatchBuilt(list(can_run_list))
+
+        s.get_prefill_adder_class = lambda: make_adder
+        with (
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+            get_context().override_server_args(
+                pp_max_micro_batch_size=NUM_ROWS,
+                disaggregation_mode=DisaggregationMode.PREFILL.value,
+            ),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertTrue(s.prefill_admission_no_token)
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["A"])
+        self.assertIsNone(captured["chunked_req"])
+        self.assertIs(s.chunked_req, chunk)
+        self.assertEqual(
+            adders[0].events,
+            [
+                ("hold", "L"),
+                ("one", "A", True),
+                ("release",),
+                ("chunk", "L", True),
+            ],
+        )
+
+    def test_spf_hold_first_resumes_unvisited_ahead_waiter_before_behind(self):
+        """If the first ahead waiter returns OTHER without joining (e.g. lost
+        host hit), remaining unvisited ahead waiters run before behind_candidates."""
+        policy = SchedulePlanner(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunk = _Req(holds_row=True, rid="L", input_len=8000)
+        ahead_lost = _Req(holds_row=False, rid="A1", input_len=64)
+        ahead_tiny = _Req(holds_row=False, rid="A2", input_len=128)
+        long_behind = _Req(holds_row=False, rid="D", input_len=60000)
+
+        class _FirstAheadOtherAdder(_HoldFirstAdder):
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                self.events.append(("one", req.rid, has_chunked_req))
+                if req.rid == "A1":
+                    return AddReqResult.OTHER
+                self.can_run_list.append(req)
+                if req.rid == "D":
+                    self.new_chunked_req = req
+                    return AddReqResult.OTHER
+                return AddReqResult.CONTINUE
+
+        s = self._scheduler([], chunk, [long_behind, ahead_tiny, ahead_lost])
+        s.schedule_planner = policy
+        s._drop_unadmitted_match = Mock()
+        adders = []
+
+        def make_adder(*args, **kwargs):
+            adders.append(_FirstAheadOtherAdder(chunk_finishes=True, *args, **kwargs))
+            return adders[-1]
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        s.get_prefill_adder_class = lambda: make_adder
+        with (
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["L", "A2", "D"])
+        self.assertIs(s.chunked_req, long_behind)
+        self.assertEqual(
+            adders[0].events,
+            [
+                ("hold", "L"),
+                ("one", "A1", True),
+                ("release",),
+                ("chunk", "L", True),
+                ("one", "A2", False),
+                ("one", "D", False),
+            ],
+        )
+
+    def test_bounded_lpm_generator_exhausts_without_len(self):
+        """Admitting the last bounded-LPM generator candidate with budget left
+        must not call len() on the candidate generator."""
+        first = _Req(holds_row=False, rid="B1", input_len=64)
+        second = _Req(holds_row=False, rid="B2", input_len=64)
+        s = self._scheduler([], _Req(holds_row=True, rid="C"), [first, second])
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: NUM_ROWS)
+        s.schedule_planner = Mock(
+            bounded_lpm_active=True,
+            calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+            admission_candidates=lambda waiting: (req for req in list(waiting)),
+            allows_admission=lambda req: True,
+            mark_admission_skipped=lambda req: None,
+        )
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["B1", "B2"])
 
 
 if __name__ == "__main__":
