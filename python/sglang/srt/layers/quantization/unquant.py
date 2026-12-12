@@ -1717,6 +1717,22 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         """Restore canonical destinations for loader-free P2P/RDMA refits."""
+        # On NPU the fused MoE experts are re-packed into the FRACTAL_NZ
+        # layout after loading (see NPUUnquantMoEMethod). Before new weights
+        # are written in-place (e.g. RL weight updates), restore the ND
+        # format tag so the linear bytes are interpreted correctly. No-op
+        # when no NPU kernel is attached.
+        if _is_npu:
+            # Dispatch per-prefix to match process_weights_after_loading.
+            # NPUUnquantMoEMethod restores the ND format tag; quantized
+            # kernels (_NPUMoEMethodBase subclasses) no-op.
+            # ACLGraph callers must treat this as a graph invalidation
+            # boundary — see NPUUnquantMoEMethod.restore_weights_before_loading.
+            for prefix in ("w13", "w2"):
+                kernel = getattr(layer, f"{prefix}_kernel", None)
+                if kernel is not None:
+                    kernel.restore_weights_before_loading(layer, prefix)
+
         if not self.use_flashinfer_trtllm_moe:
             return
 

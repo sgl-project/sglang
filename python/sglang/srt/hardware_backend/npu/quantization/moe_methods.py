@@ -191,6 +191,18 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
         super().__init__()
         self.quant_config = quant_config
 
+    def restore_weights_before_loading(
+        self, layer: torch.nn.Module, weight_prefix: str
+    ) -> None:
+        """No-op for quantized kernels.
+
+        Only ``NPUUnquantMoEMethod`` needs to restore the ND format tag;
+        quantized variants (W4A8, W4A4, Int8, etc.) either re-quantize from
+        BF16 on every reload or do not use FRACTAL_NZ, so there is nothing
+        to undo here.
+        """
+        return
+
     @staticmethod
     def _set_moe_dispatch_dtype(layer: torch.nn.Module, dtype) -> None:
         """Record the dtype each path must hand to the Ascend grouped matmuls.
@@ -1257,6 +1269,31 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
     def __init__(self):
         super().__init__(quant_config=None)
         self.matmul = GroupedMatmul()
+
+    def restore_weights_before_loading(
+        self, layer: torch.nn.Module, weight_prefix: str
+    ) -> None:
+        # In-place weight reloads (e.g. RL weight updates from frameworks
+        # such as slime) write ND-linear bytes into the existing w13/w2
+        # storage. If that storage is currently tagged FRACTAL_NZ (set by
+        # process_weights_after_loading), restore the tag to ND first:
+        # MoE kernels would otherwise interpret the new bytes with the NZ
+        # layout and every expert weight would be corrupted. The post-update
+        # process_weights_after_loading re-packs the weights to NZ again.
+        #
+        # ACLGraph note: npu_format_cast returns a new tensor with a
+        # different data_ptr. We copy the result back into the existing
+        # storage to preserve the data_ptr that ACLGraph captured.
+        # However, if the weight storage was *reallocated* by the reload
+        # itself (e.g. a different tensor was assigned), the graph must be
+        # recaptured. Callers that use ACLGraph should treat
+        # update_weights_from_tensor / end_weight_update as a graph
+        # invalidation boundary.
+        weight = getattr(layer, f"{weight_prefix}_weight", None)
+        if weight is not None and weight.numel() > 0:
+            restored = npu_format_cast(weight.data, NPUACLFormat.ACL_FORMAT_ND)
+            if restored.data_ptr() != weight.data.data_ptr():
+                weight.data.copy_(restored)
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
