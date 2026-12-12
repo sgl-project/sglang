@@ -321,7 +321,7 @@ async def benchmark(
         output_len=min(test_request.output_len, 32),
         lora_name=lora_name,
         image_data=test_request.image_data,
-        extra_request_body=extra_request_body,
+        extra_request_body={**extra_request_body, **test_request.extra_request_body},
         args=args,
     )
 
