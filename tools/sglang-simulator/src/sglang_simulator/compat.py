@@ -158,9 +158,8 @@ def serving_benchmark_module_name() -> str:
 
 
 def serving_benchmark_takes_hooks(server_traffic) -> bool:
-    """Whether `run_benchmark` takes the request source and the metrics as
-    arguments. Older releases take neither, so the adapter replaces them, and
-    the argument parser, on the module instead."""
+    """Whether `run_benchmark` takes the `get_request` and `calculate_metrics`
+    hooks; older releases need them swapped on the module instead."""
     run_benchmark = getattr(server_traffic, "run_benchmark", None)
     return run_benchmark is not None and {
         "get_request",

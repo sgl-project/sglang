@@ -861,10 +861,8 @@ def run_benchmark(
         )
         args = TrafficArgs.from_namespace(args_)
 
-    # The Rust client owns the whole run, from dataset to result file, so hand
-    # it the arguments before this module sets up anything of its own. It gets
-    # the caller's object: it sends only the options the caller set, and reads
-    # Rust-only ones such as `protocol`.
+    # The Rust client runs the whole job from the caller's own object, which
+    # may carry Rust-only options such as `protocol`.
     if args.rust_client:
         from sglang.benchmark.rust_client import run_rust_benchmark
 

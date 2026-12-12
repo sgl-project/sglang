@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/6366efc67b0aedd2c1721c14385370e50b297fb3/benchmarks/benchmark_serving.py
 
-"""Options of the serving traffic benchmark: ``TrafficArgs`` and its command-line
-flags."""
+"""``TrafficArgs``: the options of the traffic benchmark and their flags."""
 
 import argparse
 import math

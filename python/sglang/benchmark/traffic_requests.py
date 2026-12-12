@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/6366efc67b0aedd2c1721c14385370e50b297fb3/benchmarks/backend_request_func.py
 
-"""Requests of the serving traffic benchmark: the request and response records,
-one async request function per backend, and the server calls around a run."""
+"""Request records, per-backend request functions and server calls of the traffic benchmark."""
 
 import argparse
 import json
