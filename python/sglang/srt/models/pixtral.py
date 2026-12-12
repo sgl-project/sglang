@@ -66,6 +66,10 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
+from sglang.srt.multimodal.mm_utils import (
+    gather_dp_encoder_embeddings,
+    get_dp_encoder_lb_assignment,
+)
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import get_device_capability, is_cuda, is_hip
 
@@ -175,9 +179,16 @@ class PixtralForConditionalGeneration(nn.Module):
                 self.language_model.prepare_context_parallel_metadata_for_dcp
             )
 
+        # Every attention-TP rank holds the whole vision stack and encodes its own
+        # share of the images.
+        self.use_data_parallel = get_mm().mm_enable_dp_encoder
+        self._shard_images_over_attn_tp = (
+            self.use_data_parallel and get_parallel().attn_tp_size > 1
+        )
         self.vision_encoder = VisionTransformer(
             self.vision_args,
             fuse_final_ar=self.vision_args.add_pre_mm_projector_layer_norm,
+            use_data_parallel=self.use_data_parallel,
         )
 
         if self.vision_args.add_pre_mm_projector_layer_norm:
@@ -191,7 +202,9 @@ class PixtralForConditionalGeneration(nn.Module):
             )
 
         self.vision_language_adapter = VisionLanguageAdapter(
-            self.vision_args, dim=self.config.text_config.hidden_size, use_tp=True
+            self.vision_args,
+            dim=self.config.text_config.hidden_size,
+            use_tp=not self.use_data_parallel,
         )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
@@ -309,6 +322,11 @@ class PixtralForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         images = [item.feature for item in items]
+        if self._shard_images_over_attn_tp:
+            return self._get_dp_sharded_image_feature(images)
+        return self._encode_images(images)
+
+    def _encode_images(self, images: List[torch.Tensor]) -> torch.Tensor:
         # Process images through vision encoder
         post_norm = (
             self.pre_mm_projector_norm
@@ -330,6 +348,59 @@ class PixtralForConditionalGeneration(nn.Module):
             )
         image_embeds = self.vision_language_adapter(image_features)
         return image_embeds
+
+    def _image_feature_rows(self, image: torch.Tensor) -> int:
+        """Rows ``_encode_images`` yields for one ``(1, C, H, W)`` image."""
+        patch_size = self.vision_args.patch_size
+        rows, cols = image.shape[-2] // patch_size, image.shape[-1] // patch_size
+        if self.vision_args.mm_projector_id == PATCH_MERGE:
+            # PatchMerger drops the patch rows and columns past a whole merge block.
+            merge = self.vision_args.spatial_merge_size
+            return (rows // merge) * (cols // merge)
+        return rows * cols
+
+    def _get_dp_sharded_image_feature(self, images: List[torch.Tensor]) -> torch.Tensor:
+        """Encode a size-balanced share of the images on each attention-TP rank, then
+        gather every rank's embeddings back in image order."""
+        # A bundled item's leading dim holds same-size images: balance them one by one.
+        units = [image[i : i + 1] for image in images for i in range(image.shape[0])]
+        patch_size = self.vision_args.patch_size
+        patches = [
+            (unit.shape[-2] // patch_size) * (unit.shape[-1] // patch_size)
+            for unit in units
+        ]
+        parallel = get_parallel()
+        item_order, rank_item_counts, _ = get_dp_encoder_lb_assignment(
+            patches, parallel.attn_tp_size
+        )
+        start = sum(rank_item_counts[: parallel.attn_tp_rank])
+        local_items = item_order[
+            start : start + rank_item_counts[parallel.attn_tp_rank]
+        ]
+        output_lengths = [self._image_feature_rows(unit) for unit in units]
+        if local_items:
+            local_embeddings = self._encode_images([units[i] for i in local_items])
+            local_embeddings = local_embeddings.reshape(-1, local_embeddings.shape[-1])
+        else:
+            local_embeddings = torch.empty(
+                (0, self.config.text_config.hidden_size),
+                dtype=self.vision_encoder.dtype,
+                device=self.vision_encoder.device,
+            )
+        expected_rows = sum(output_lengths[i] for i in local_items)
+        if local_embeddings.shape[0] != expected_rows:
+            raise RuntimeError(
+                f"Pixtral DP encoder produced {local_embeddings.shape[0]} rows for "
+                f"images {local_items}, expected {expected_rows}"
+            )
+        return gather_dp_encoder_embeddings(
+            local_embeddings,
+            output_lengths=output_lengths,
+            item_order=item_order,
+            rank_item_counts=rank_item_counts,
+            dtype=local_embeddings.dtype,
+            device=local_embeddings.device,
+        )
 
     @property
     def start_layer(self) -> int:
@@ -496,7 +567,12 @@ class PatchMerger(nn.Module):
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, fuse_final_ar: bool = False):
+    def __init__(
+        self,
+        args: VisionEncoderArgs,
+        fuse_final_ar: bool = False,
+        use_data_parallel: bool = False,
+    ):
         super().__init__()
         self.args = args
         self.patch_conv = Conv2dLayer(
@@ -507,7 +583,9 @@ class VisionTransformer(nn.Module):
             bias=False,
         )
         self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5)
-        self.transformer = Transformer(args, fuse_final_ar=fuse_final_ar)
+        self.transformer = Transformer(
+            args, fuse_final_ar=fuse_final_ar, use_data_parallel=use_data_parallel
+        )
 
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
@@ -521,6 +599,10 @@ class VisionTransformer(nn.Module):
     @property
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.parameters()).device
 
     def _get_rope_cache(self, device: torch.device) -> torch.Tensor:
         if self._rope_cache is None or self._rope_cache.device != device:
@@ -893,11 +975,16 @@ def apply_rotary_emb_vit(
 
 
 class FeedForward(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, prefix: str = ""):
+    def __init__(
+        self,
+        args: VisionEncoderArgs,
+        prefix: str = "",
+        use_data_parallel: bool = False,
+    ):
         super().__init__()
         assert args.intermediate_size is not None
         attn_tp_size = get_parallel().attn_tp_size
-        use_tp = args.intermediate_size % attn_tp_size == 0
+        use_tp = not use_data_parallel and args.intermediate_size % attn_tp_size == 0
         parallel_group = "attn_tp" if use_tp else "replicated"
         self.gate_up_proj = MergedColumnParallelLinear(
             input_size=args.hidden_size,
@@ -982,11 +1069,14 @@ class TransformerBlock(nn.Module):
         layer_id: int = 0,
         fuse_final_ar: bool = False,
         workspace_buffer: Optional[torch.Tensor] = None,
+        use_data_parallel: bool = False,
     ):
         super().__init__()
         parallel = get_parallel()
         attn_tp_size = parallel.attn_tp_size
-        use_data_parallel = (args.num_attention_heads % attn_tp_size) != 0
+        replicate_attention = (
+            use_data_parallel or (args.num_attention_heads % attn_tp_size) != 0
+        )
         self.attention = VisionAttention(
             embed_dim=args.hidden_size,
             num_heads=args.num_attention_heads,
@@ -998,15 +1088,17 @@ class TransformerBlock(nn.Module):
             flatten_batch=True,
             qkv_bias=False,
             proj_bias=False,
-            use_data_parallel=use_data_parallel,
-            use_dp_attention_reduce=not use_data_parallel,
+            use_data_parallel=replicate_attention,
+            use_dp_attention_reduce=not replicate_attention,
             customized_position_embedding_applier=_apply_pixtral_rotary_emb,
             # The prepared fp32 table or complex freqs and the int ids are used as built.
             cast_position_embeddings_for_rl=False,
             prefix=f"transformer.layers.{layer_id}.attention",
         )
         self.feed_forward = FeedForward(
-            args, prefix=f"transformer.layers.{layer_id}.feed_forward"
+            args,
+            prefix=f"transformer.layers.{layer_id}.feed_forward",
+            use_data_parallel=use_data_parallel,
         )
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
@@ -1014,8 +1106,9 @@ class TransformerBlock(nn.Module):
             get_exec().comm.flashinfer_allreduce_fusion_backend is not None
             and not parallel.attn_dp_enabled
             and attn_tp_size > 1
+            and not use_data_parallel
         )
-        self._fuse_attn_ar = ar_fusion_eligible and not use_data_parallel
+        self._fuse_attn_ar = ar_fusion_eligible and not replicate_attention
         mlp_ar_eligible = (
             ar_fusion_eligible and args.intermediate_size % attn_tp_size == 0
         )
@@ -1064,7 +1157,12 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, fuse_final_ar: bool = False):
+    def __init__(
+        self,
+        args: VisionEncoderArgs,
+        fuse_final_ar: bool = False,
+        use_data_parallel: bool = False,
+    ):
         super().__init__()
         self.layers = torch.nn.ModuleList()
         workspace_buffer = _allocate_vision_workspace()
@@ -1077,6 +1175,7 @@ class Transformer(nn.Module):
                     fuse_final_ar=(
                         fuse_final_ar and layer_id == args.num_hidden_layers - 1
                     ),
+                    use_data_parallel=use_data_parallel,
                 )
             )
         self._fuse_final_mlp_ar = bool(self.layers) and self.layers[-1]._fuse_mlp_ar_out
