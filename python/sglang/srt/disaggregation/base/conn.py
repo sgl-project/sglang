@@ -126,6 +126,9 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    # True when a paged draft KV ring uses MQA (total_kv_heads == 1) and is
+    # therefore replicated identically across attention-TP ranks.
+    draft_kv_ring_replicated: bool = False
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
