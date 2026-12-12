@@ -279,6 +279,7 @@ def _chunk_backend(*, topk, index_topk=4, index_kpool=4):
         index_topk=index_topk,
         index_kpool=index_kpool,
         alt_stream=None,
+        flashtopk_min_keys=None,
         _topk_from_kpool_logits=topk,
         _get_index_k_read_buffer=lambda pool, layer_id: None,
         _fp8_mqa_logits=IndexerKPool._fp8_mqa_logits,
@@ -538,6 +539,7 @@ class TestKPoolPerRequestChunking(CustomTestCase):
             topk_row_starts=None,
             row_chunks=(slice(0, n_rows),),
             out_rows=None,
+            max_pool_len=0,
         )
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].shape[0], n_rows)
