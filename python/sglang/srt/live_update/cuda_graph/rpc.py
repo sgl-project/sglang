@@ -1,0 +1,372 @@
+"""Development entry: run GraphStep operations on every rank through ``Engine.collective_rpc``.
+
+Until the ``/live_update`` route and ``RankUpdater`` land (Parts 1.6 and 3.2), this stands in for them. Each call
+is one commit on an idle engine, and switching a Python call site stands in for ``KernelAdapter.activate``:
+
+    engine.collective_rpc(
+        "live_update_cuda_graph", op="swap",
+        old="sglang.kernels.ops.activation.activation:silu_and_mul",
+        new="sglang.kernels.ops.activation.activation:gelu_tanh_and_mul",
+        call_site="sglang.srt.layers.activation:silu_and_mul",
+        shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
+
+Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release, call.
+
+With tensor parallelism every rank runs each op. ``swap`` and ``edit`` keep the ranks consistent: after each rank
+decides, the ranks agree (all recapture if any must, since a recapture runs collectives), and after each rank
+applies, a failure on any rank makes the others undo, so no rank keeps a change the others do not have.
+``mismatch_on_rank``, ``fail_decide_on_rank`` and ``fail_apply_on_rank`` inject a canary mismatch, a failure before
+deciding, or an apply failure on one rank, for tests. The KV cache is flushed after every op that changes what
+the graphs compute, as the Model Forward level does.
+"""
+
+from __future__ import annotations
+
+import collections
+import functools
+import importlib
+import json
+import statistics
+from typing import Callable, Optional
+
+import msgspec
+import torch
+
+from sglang.srt.live_update.cuda_graph import driver, registry
+from sglang.srt.live_update.cuda_graph.probe import (
+    probe,
+    swap_from_probes,
+    verify_swap,
+)
+from sglang.srt.live_update.cuda_graph.rank import GraphStep
+from sglang.srt.live_update.cuda_graph.spec import (
+    EditKind,
+    GraphPlan,
+    GraphUpdateRefused,
+    LaunchOverride,
+    TopologyEdit,
+    is_collective,
+)
+from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
+from sglang.srt.live_update.recorder import Stage
+
+_STEP: Optional[GraphStep] = None
+_SITES: list = []  # one per receipt on the step: (module, attr, previous callable) or None
+
+
+def _resolve(symbol: str):
+    module, attr = symbol.split(":")
+    return importlib.import_module(module), attr
+
+
+def _calls(symbol: str, p: dict) -> list[Callable[[], object]]:
+    """Calls of an (input, out) op at each shape in ``p["shapes"]``: input [rows, 2h], out [rows, h]."""
+    module, attr = _resolve(symbol)
+    fn, dtype = getattr(module, attr), getattr(torch, p.get("dtype", "bfloat16"))
+    calls = []
+    for rows, cols in p.get("shapes", [[8, 6144]]):
+        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+        calls.append(
+            functools.partial(
+                fn, x, torch.empty(rows, cols // 2, device="cuda", dtype=dtype)
+            )
+        )
+    return calls
+
+
+def _paired_calls(old: str, new: str, p: dict, shapes) -> tuple[list, list]:
+    """Calls of two (input, out) ops on the same inputs, each returning its own output."""
+    old_fn, new_fn = (getattr(*_resolve(s)) for s in (old, new))
+    dtype = getattr(torch, p.get("dtype", "bfloat16"))
+    olds, news = [], []
+    for rows, cols in shapes:
+        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+        a, b = (torch.empty(rows, cols // 2, device="cuda", dtype=dtype) for _ in "ab")
+        olds.append(lambda x=x, a=a: (old_fn(x, a), a)[1])
+        news.append(lambda x=x, b=b: (new_fn(x, b), b)[1])
+    return olds, news
+
+
+def _rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _gather(obj) -> list:
+    """``obj`` from every rank running this rpc, in rank order: the group the scheduler gathers rpc errors in."""
+    if not torch.distributed.is_initialized():
+        return [obj]
+    from sglang.srt.distributed.communication_op import (
+        control_request_all_gather_object,
+    )
+
+    return control_request_all_gather_object(obj)
+
+
+def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
+    """This rank's plan from ``inputs()`` (probes, canary), agreed with the other ranks: every rank recaptures if
+    any rank must. Every rank reaches the gather, so a rank that fails before deciding cannot hang the others."""
+    plan, error = None, None
+    try:
+        plan = msgspec.to_builtins(step.decide(plan=_kernel_plan(p), **inputs()))
+    except Exception as exc:
+        error = f"rank {_rank()}: {exc}"
+    gathered = _gather((plan, error))
+    errors = [e for _, e in gathered if e]
+    if errors:
+        raise RuntimeError("no rank changed anything: " + "; ".join(errors))
+    return step.agree([msgspec.convert(x, GraphPlan) for x, _ in gathered])
+
+
+def _kernel_plan(p: dict) -> Plan:
+    """The live-update plan of an edit that changes a kernel source (and optionally changed Python functions)."""
+    fns = tuple(
+        FunctionPlan(
+            function=f["function"],
+            level=Level.MODEL_FORWARD,
+            stages={Stage(s): () for s in f["stages"]},
+        )
+        for f in p.get("functions", ())
+    )
+    source = p.get("source", "jit_kernel/csrc/elementwise/activation.cuh")
+    return Plan(
+        level=Level.MODEL_FORWARD,
+        rerun=(Stage.GRAPHS,),
+        kernel_paths=(source,) if source else (),
+        functions=fns,
+    )
+
+
+def _commit(
+    step: GraphStep, gp, p: dict, site: Optional[tuple[str, str]] = None
+) -> dict:
+    out = dict(plan=msgspec.to_builtins(gp), applied=False)
+    if gp.release_graphs:
+        return out  # the prototype stops here; RankUpdater would release and recapture
+    receipt, error = None, None
+    try:
+        if _rank() == p.get("fail_apply_on_rank", -1):
+            raise GraphUpdateRefused("forced apply failure (fail_apply_on_rank)")
+        receipt = step.rebuild()
+    except Exception as exc:  # each rank's apply is all-or-nothing; this makes the commit so across ranks
+        error = f"rank {_rank()}: {exc}"
+    errors = [e for e in _gather(error) if e]
+    if errors:
+        if receipt is not None:
+            step.undo()
+        raise RuntimeError("commit undone on every rank: " + "; ".join(errors))
+    if site and site[0]:
+        module, attr = _resolve(site[0])
+        new_module, new_attr = _resolve(site[1])
+        _SITES.append((module, attr, getattr(module, attr)))
+        setattr(module, attr, getattr(new_module, new_attr))
+    else:
+        _SITES.append(None)
+    return dict(out, applied=True, receipt=receipt.summary())
+
+
+def _launch_override(p: dict) -> Optional[LaunchOverride]:
+    fields = {
+        k: tuple(p[k])
+        for k in ("grid", "block", "grid_mul", "grid_div")
+        if p.get(k) is not None
+    }
+    if p.get("smem") is not None:
+        fields["smem"] = int(p["smem"])
+    return LaunchOverride(**fields) if fields else None
+
+
+def _swap(step: GraphStep, p: dict) -> dict:
+    """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
+    and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE. A
+    collective kernel is probed only at ``shapes`` and never canaried: the planner recaptures it."""
+    launch = _launch_override(p)
+    infer = bool(p.get("infer_launch", False))
+    covered = tuple(p.get("covered_functions", ()))
+
+    def inputs() -> dict:
+        if _rank() == p.get("fail_decide_on_rank", -1):
+            raise RuntimeError("forced probe failure (fail_decide_on_rank)")
+        shapes = p.get("shapes", [[8, 6144]])
+        swap = swap_from_probes(
+            _calls(p["old"], p),
+            _calls(p["new"], p),
+            launch=launch,
+            infer_launch=infer,
+            pdl_safe=p.get("pdl_safe", False),
+            covered_functions=covered,
+        )
+        if is_collective(swap.old.name) or is_collective(swap.new.name):
+            # The planner recaptures; never launch one rank's copy of a collective alone.
+            return dict(swaps=[swap], compact=p.get("compact", False))
+        if p.get("canary", True):
+            cols = shapes[0][1]
+            extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
+            q = dict(p, shapes=shapes + extra)
+            swap = swap_from_probes(
+                _calls(p["old"], q),
+                _calls(p["new"], q),
+                launch=launch,
+                infer_launch=infer,
+                pdl_safe=p.get("pdl_safe", False),
+                covered_functions=covered,
+            )
+            olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
+            labels = [f"{r}x{c}" for r, c in q["shapes"]]
+            swap = verify_swap(swap, olds, news, labels=labels)
+            if _rank() == p.get("mismatch_on_rank", -1):
+                swap = msgspec.structs.replace(
+                    swap,
+                    mismatches=swap.mismatches + ("forced (mismatch_on_rank)",),
+                )
+        return dict(swaps=[swap], compact=p.get("compact", False))
+
+    gp = _decide(step, p, inputs)
+    return _commit(step, gp, p, site=(p.get("call_site"), p["new"]))
+
+
+def _edit(step: GraphStep, p: dict) -> dict:
+    def inputs() -> dict:
+        (ref, _), *_ = probe(_calls(p["kernel_of"], p)[0])
+        return dict(
+            swaps=[], edits=[TopologyEdit(kind=EditKind(p["kind"]), kernel=ref)]
+        )
+
+    return _commit(step, _decide(step, p, inputs), p)
+
+
+def _plan(step: GraphStep, p: dict) -> dict:
+    """Decision only, for a Python edit of ``function`` that ran in ``stages``."""
+    fn = FunctionPlan(
+        function=p["function"],
+        level=Level.MODEL_FORWARD,
+        stages={Stage(s): () for s in p["stages"]},
+    )
+    gp = step.decide(
+        plan=Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(fn,))
+    )
+    return dict(plan=msgspec.to_builtins(gp))
+
+
+def _compact(step: GraphStep, p: dict) -> dict:
+    receipt = step.compact()
+    _SITES.append(None)
+    return dict(receipt=receipt.summary())
+
+
+def _undo(step: GraphStep, p: dict) -> dict:
+    receipt = step.undo()
+    site = _SITES.pop()
+    if site:
+        setattr(*site)
+    return dict(undone=receipt.summary())
+
+
+def _inventory(step: GraphStep, p: dict) -> dict:
+    names = [probe(_calls(sym, p)[0])[0][0].name for sym in p.get("ops", [])]
+    return msgspec.to_builtins(step.updater.registry.inventory(names))
+
+
+def _bench(step: GraphStep, p: dict) -> dict:
+    """Median replay time of the first ``graphs`` registered graphs tagged ``tag``, in microseconds."""
+    entries = [
+        e for e in step.updater.registry.entries() if e.tag == p.get("tag", "decode")
+    ]
+    times = []
+    for e in entries[: p.get("graphs", 8)]:
+        g = e.graph()
+        for _ in range(3):
+            g.replay()
+        start, end = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        samples = []
+        for _ in range(p.get("repeats", 5)):
+            start.record()
+            for _ in range(p.get("iters", 50)):
+                g.replay()
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1e3 / p.get("iters", 50))
+        times.append(round(statistics.median(samples), 2))
+    return dict(
+        tag=p.get("tag", "decode"),
+        us=times,
+        installed=sum(1 for e in entries if e.installed),
+    )
+
+
+def _retire(step: GraphStep, p: dict) -> dict:
+    """Make all but the newest ``keep`` commits permanent; their call sites stay switched."""
+    n = step.retire(keep=p.get("keep", 0))
+    del _SITES[:n]
+    return dict(retired=n, pending=len(_SITES))
+
+
+def _references(step: GraphStep, p: dict) -> dict:
+    """Graph nodes that can still launch each kernel, pending undos included, by kernel name (``all_ranks``: also
+    every rank's counts, in rank order)."""
+    names: collections.Counter = collections.Counter()
+    for func, n in step.references().items():
+        names[driver.func_name(func)] += n
+    if p.get("all_ranks"):
+        return dict(nodes=dict(names), per_rank=_gather(dict(names)))
+    return dict(nodes=dict(names))
+
+
+def _release(step: GraphStep, p: dict) -> dict:
+    """Unload the module of the op ``kernel_of`` with the callable ``release`` once no graph can launch it.
+
+    ``release`` stands in for ``KernelAdapter.release``: it drops every reference to the module and unloads it.
+    """
+    kernels = [ref for ref, _ in probe(_calls(p["kernel_of"], p)[0])]
+    unload = getattr(*_resolve(p["release"]))
+    try:
+        result = step.release(kernels, unload)
+    except GraphUpdateRefused as exc:
+        return dict(released=False, reasons=str(exc))
+    return dict(released=True, result=result)
+
+
+def _call(step: GraphStep, p: dict) -> dict:
+    """Call ``fn`` (``module:attr``) with no arguments on every rank, e.g. a test op's counters or its release."""
+    return dict(value=getattr(*_resolve(p["fn"]))())
+
+
+_OPS = dict(
+    inventory=_inventory,
+    plan=_plan,
+    swap=_swap,
+    edit=_edit,
+    compact=_compact,
+    undo=_undo,
+    bench=_bench,
+    retire=_retire,
+    references=_references,
+    release=_release,
+    call=_call,
+)
+_READ_ONLY = ("inventory", "plan", "retire", "references", "release", "call")
+
+
+def handle(
+    params: dict,
+    *,
+    flush_cache: Optional[Callable[[], bool]] = None,
+    is_idle: Optional[Callable[[], bool]] = None,
+) -> dict:
+    global _STEP
+    if not registry.enabled():
+        raise RuntimeError(
+            "set SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 before the engine starts"
+        )
+    if is_idle is not None and not is_idle():
+        raise RuntimeError("the engine is not idle")
+    _STEP = _STEP or GraphStep()
+    result = _OPS[params["op"]](_STEP, params)
+    if params["op"] not in _READ_ONLY and flush_cache is not None:
+        flush_cache()
+    if params.get("out") and _rank() == 0:
+        with open(params["out"], "w") as f:
+            json.dump(result, f, indent=1)
+    return result

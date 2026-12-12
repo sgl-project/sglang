@@ -1,0 +1,646 @@
+"""The rule that picks what captured CUDA graphs need after a live update."""
+
+import unittest
+
+import msgspec
+
+from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
+from sglang.srt.live_update.cuda_graph.spec import (
+    EditKind,
+    GraphAction,
+    GraphInventory,
+    GraphPlan,
+    KernelRef,
+    KernelSwap,
+    Launch,
+    LaunchOverride,
+    OpSwap,
+    RegionSwap,
+    TopologyEdit,
+    infer_launch_override,
+    is_collective,
+    is_unpatchable_collective,
+)
+from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
+from sglang.srt.live_update.recorder import Stage
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+SILU = KernelRef(name="act_and_mul<silu>", func=1)
+GELU = KernelRef(name="act_and_mul<gelu_tanh>", func=2)
+INVENTORY = GraphInventory(
+    graphs=4, kernel_nodes={SILU.name: 112}, pdl_in_edges={SILU.name: 112}
+)
+
+
+def _kernel_plan() -> Plan:
+    return Plan(
+        level=Level.MODEL_FORWARD,
+        rerun=(Stage.GRAPHS,),
+        kernel_paths=("activation.cuh",),
+    )
+
+
+def _function_plan(*stages: Stage) -> Plan:
+    fn = FunctionPlan(
+        function="f.py::f", level=Level.MODEL_FORWARD, stages={s: () for s in stages}
+    )
+    return Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(fn,))
+
+
+def _swap(**kw) -> KernelSwap:
+    return KernelSwap(
+        old=SILU, new=GELU, **({"launcher_unchanged": True, "pdl_safe": True} | kw)
+    )
+
+
+class TestCudaGraphPlan(CustomTestCase):
+    def test_stage_specializations_and_round_trip(self):
+        inv = GraphInventory(
+            op_sites={"stage1": 3},
+            stage_signatures={"stage1": ("single", "batch", "single")},
+        )
+        stage = OpSwap(
+            op="stage1",
+            canary_verified=True,
+            stage_launches={"single": "transposed", "batch": "default"},
+            covered_functions=("f.py::f",),
+            covered_kernel_paths=("activation.cuh",),
+        )
+        valid = dict(plan=_kernel_plan(), inventory=inv, op_swaps=[stage])
+        gp = plan_graph_update(**valid)
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        self.assertIs(
+            plan_graph_update(
+                **(valid | dict(plan=_function_plan(Stage.GRAPHS)))
+            ).action,
+            GraphAction.PATCH,
+        )
+        for change in (
+            dict(inventory=GraphInventory()),
+            dict(inventory=msgspec.structs.replace(inv, op_sites={"stage1": 4})),
+            dict(
+                inventory=msgspec.structs.replace(
+                    inv, stage_errors={"stage1": "invalid"}
+                )
+            ),
+            dict(
+                op_swaps=[
+                    msgspec.structs.replace(
+                        stage, stage_launches={"single": "transposed"}
+                    )
+                ]
+            ),
+            dict(op_swaps=[msgspec.structs.replace(stage, canary_verified=False)]),
+            dict(op_swaps=[msgspec.structs.replace(stage, collective_verified=True)]),
+            dict(op_swaps=[msgspec.structs.replace(stage, mismatches=("batch",))]),
+            dict(op_swaps=[msgspec.structs.replace(stage, covered_kernel_paths=())]),
+            dict(op_swaps=[stage, OpSwap(op="stage2")]),
+            dict(swaps=[_swap()]),
+        ):
+            with self.subTest(change=change):
+                gp = plan_graph_update(**(valid | change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.op_swaps)
+
+    def test_region_all_signatures_verified_and_round_trip(self):
+        inv = GraphInventory(region_signatures={"rk": ("small", "large", "small")})
+        swap = RegionSwap(
+            region="rk",
+            verified={"small": "fn1", "large": "fn2"},
+            covered_functions=("f.py::f",),
+            preserve_internal_pdl=True,
+        )
+        gp = plan_graph_update(
+            plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[swap]
+        )
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertFalse(gp.release_graphs)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        self.assertEqual(gp.region_swaps, (swap,))
+
+    def test_wait_elision_needs_its_own_trace_and_cannot_cover_kernels(self):
+        inv = GraphInventory(region_signatures={"route": ("schedule:old",)})
+        swap = RegionSwap(
+            region="route",
+            schedule_only=True,
+            verified={"schedule:old": "schedule:new"},
+            covered_functions=("f.py::f",),
+        )
+
+        def decide(s):
+            return plan_graph_update(
+                plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[s]
+            )
+
+        gp = decide(swap)
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        for change in (
+            dict(schedule_only=False),
+            dict(verified={"schedule:other": "schedule:new"}),
+            dict(verified={"schedule:old": "fn"}),
+            dict(covered_kernel_paths=("mega.cuh",)),
+            dict(preserve_internal_pdl=True),
+        ):
+            with self.subTest(change=change):
+                gp = decide(msgspec.structs.replace(swap, **change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.region_swaps)
+
+    def test_regions_fail_closed(self):
+        inv = GraphInventory(region_signatures={"rk": ("a", "b")})
+        swap = RegionSwap(
+            region="rk",
+            verified={"a": "fn", "b": "fn"},
+            covered_kernel_paths=("activation.cuh",),
+        )
+        valid = dict(plan=_kernel_plan(), inventory=inv, region_swaps=[swap])
+        self.assertIs(plan_graph_update(**valid).action, GraphAction.REINSTANTIATE)
+        for change in (
+            dict(inventory=GraphInventory()),
+            dict(
+                inventory=msgspec.structs.replace(
+                    inv, region_errors={"rk": "aliased site"}
+                )
+            ),
+            dict(inventory=msgspec.structs.replace(inv, unpatchable=("stale graph",))),
+            dict(region_swaps=[msgspec.structs.replace(swap, verified={"a": "fn"})]),
+            dict(region_swaps=[msgspec.structs.replace(swap, mismatches=("b",))]),
+            dict(region_swaps=[msgspec.structs.replace(swap, covered_kernel_paths=())]),
+            dict(region_swaps=[swap, swap]),
+            dict(op_swaps=[OpSwap(op="rk")]),
+            dict(swaps=[_swap()]),
+            dict(plan=_function_plan(Stage.GRAPHS)),
+            dict(plan=msgspec.structs.replace(_kernel_plan(), rerun=(Stage.BACKENDS,))),
+        ):
+            with self.subTest(change=change):
+                gp = plan_graph_update(**(valid | change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.region_swaps)
+
+    def test_runtime_edit_keeps_graphs(self):
+        gp = plan_graph_update(plan=Plan(level=Level.RUNTIME), inventory=INVENTORY)
+        self.assertIs(gp.action, GraphAction.KEEP)
+        self.assertFalse(gp.release_graphs)
+
+    def test_function_that_ran_during_capture_recaptures(self):
+        gp = plan_graph_update(
+            plan=_function_plan(Stage.FWD, Stage.GRAPHS), inventory=INVENTORY
+        )
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertTrue(gp.release_graphs)
+
+    def test_function_that_ran_only_eagerly_keeps_graphs(self):
+        gp = plan_graph_update(plan=_function_plan(Stage.FWD), inventory=INVENTORY)
+        self.assertIs(gp.action, GraphAction.KEEP)
+
+    def test_backend_rebuild_recaptures(self):
+        plan = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.BACKENDS, Stage.GRAPHS))
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=INVENTORY).action,
+            GraphAction.RECAPTURE,
+        )
+
+    def test_kernel_build_without_swaps_recaptures(self):
+        gp = plan_graph_update(plan=_kernel_plan(), inventory=INVENTORY, swaps=None)
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+
+    def test_kernel_absent_from_graphs_keeps_graphs(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(), inventory=GraphInventory(graphs=4), swaps=[_swap()]
+        )
+        self.assertIs(gp.action, GraphAction.KEEP)
+
+    def test_same_launcher_patches(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(), inventory=INVENTORY, swaps=[_swap()], compact=True
+        )
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(gp.swaps, (_swap(),))
+        self.assertTrue(gp.compact)
+
+    def test_changed_launcher_needs_an_override(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(),
+            inventory=INVENTORY,
+            swaps=[_swap(launcher_unchanged=False)],
+        )
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        swap = _swap(launcher_unchanged=False, launch=LaunchOverride(block=(512, 1, 1)))
+        gp = plan_graph_update(plan=_kernel_plan(), inventory=INVENTORY, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.PATCH)
+
+    def test_failed_canary_recaptures(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(),
+            inventory=INVENTORY,
+            swaps=[_swap(mismatches=("1x6144", "333x6144"))],
+        )
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertIn("333x6144", gp.reasons[0])
+
+    def test_pdl_unsafe_kernel_serializes_its_inputs(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(), inventory=INVENTORY, swaps=[_swap(pdl_safe=False)]
+        )
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            gp.edits, (TopologyEdit(kind=EditKind.SERIALIZE_INPUTS, kernel=GELU),)
+        )
+        self.assertFalse(gp.compact)
+
+    def test_collective_kernel_swap_recaptures(self):
+        ar = KernelRef(name="ncclDevKernel_AllReduce_Sum_bf16_RING_LL", func=3)
+        inventory = GraphInventory(graphs=4, kernel_nodes={ar.name: 56})
+        for swap in (
+            KernelSwap(old=ar, new=GELU, launcher_unchanged=True, pdl_safe=True),
+            KernelSwap(
+                old=SILU,
+                new=KernelRef(name="cross_device_reduce_1stage<bf16>", func=4),
+                launcher_unchanged=True,
+                pdl_safe=True,
+            ),
+        ):
+            inv = inventory if swap.old is ar else INVENTORY
+            gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[swap])
+            self.assertIs(gp.action, GraphAction.RECAPTURE)
+            self.assertIn("collective", gp.reasons[0])
+
+    def test_edits_follow_the_kernels_the_graphs_launch(self):
+        def plan(kernel, inventory=INVENTORY):
+            edit = TopologyEdit(kind=EditKind.DUPLICATE, kernel=kernel)
+            return plan_graph_update(
+                plan=_kernel_plan(), inventory=inventory, swaps=[], edits=[edit]
+            )
+
+        self.assertIs(plan(SILU).action, GraphAction.REINSTANTIATE)
+        self.assertIs(plan(GELU).action, GraphAction.KEEP)  # no graph launches it
+        ar = KernelRef(name="allreduce_fusion_kernel_oneshot_lamport", func=5)
+        inventory = GraphInventory(graphs=4, kernel_nodes={ar.name: 28})
+        self.assertIs(plan(ar, inventory).action, GraphAction.RECAPTURE)
+
+    def test_collective_names(self):
+        for name in (
+            "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+            "_ZN4vllm25cross_device_reduce_1stageI13__nv_bfloat16Li4EEEvPNS_8RankDataE",
+            "allreduce_fusion_kernel_oneshot_lamport",
+            "_ZN6sglang10custom_ar14all_reduce_kernel",
+            "_ZN6sglang14dcp_topk_merge12merge_kernelILi8ELi2048ELi256EEEvNS0_6ParamsE",
+            "nvls_multicast_reduce_bf16",
+        ):
+            self.assertTrue(is_collective(name), name)
+        for name in (SILU.name, "rmsnorm_kernel", "fused_qknorm_half_warp"):
+            self.assertFalse(is_collective(name), name)
+
+    def test_launch_override_grid_scaling_and_inference(self):
+        # Halving grid per node (e.g. 2 rows/warp -> 4 rows/warp): exact across even and odd grids.
+        ov = LaunchOverride(grid_div=(2, 1, 1))
+        self.assertEqual(
+            ov.resolve(Launch(grid=(16, 1, 1), block=(128, 1, 1))),
+            Launch(grid=(8, 1, 1), block=(128, 1, 1)),
+        )
+        self.assertEqual(
+            ov.resolve(Launch(grid=(7, 1, 1), block=(128, 1, 1))),
+            Launch(grid=(4, 1, 1), block=(128, 1, 1)),
+        )
+        # Round-trips through msgspec (used by TP plan gathering).
+        gp = plan_graph_update(
+            plan=_kernel_plan(),
+            inventory=INVENTORY,
+            swaps=[_swap(launcher_unchanged=False, launch=ov)],
+        )
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(msgspec.convert(msgspec.to_builtins(gp), GraphPlan), gp)
+
+        # Infer grid_div=(2, 1, 1) from multiple probed shapes.
+        pairs = [
+            (
+                Launch(grid=(g, 1, 1), block=(128, 1, 1)),
+                Launch(grid=(-(-g // 2), 1, 1), block=(128, 1, 1)),
+            )
+            for g in (3, 16, 128)
+        ]
+        self.assertEqual(
+            infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1))
+        )
+        # Non-rational / single-point scaling is not guessed.
+        self.assertIsNone(infer_launch_override(pairs[:1]))
+        self.assertIsNone(
+            infer_launch_override(
+                [
+                    (
+                        Launch(grid=(16, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(10, 1, 1), block=(128, 1, 1)),
+                    ),
+                    (
+                        Launch(grid=(128, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(77, 1, 1), block=(128, 1, 1)),
+                    ),
+                ]
+            )
+        )
+        with self.assertRaises(ValueError):
+            LaunchOverride(grid_div=(0, 1, 1)).resolve(
+                Launch(grid=(16, 1, 1), block=(128, 1, 1))
+            )
+
+    def test_infer_fixed_cta_grid_when_warp_count_changes(self):
+        pairs = [
+            (
+                Launch(grid=(n, 1, 3), block=(128, 1, 1)),
+                Launch(grid=(n, 1, 3), block=(64, 1, 1)),
+            )
+            for n in (24, 40)
+        ]
+        self.assertIsNone(infer_launch_override(pairs[:1]))
+        override = infer_launch_override(pairs)
+        for before, after in pairs:
+            self.assertEqual(override.resolve(before), after)
+        # Explicit block-only overrides must still preserve the thread count.
+        self.assertEqual(
+            LaunchOverride(block=(64, 1, 1)).resolve(pairs[0][0]).grid, (48, 1, 3)
+        )
+
+    def test_checked_same_symbol_swaps_require_complete_coverage(self):
+        launch = Launch(grid=(24, 1, 3), block=(128, 1, 1))
+        other = Launch(grid=(40, 1, 3), block=(128, 1, 1))
+        inv = GraphInventory(
+            kernel_nodes={"conv": 3},
+            kernel_launches={"conv": ((1, launch), (1, launch), (2, other))},
+        )
+
+        def swap(func, src):
+            return KernelSwap(
+                old=KernelRef(name="conv", func=func),
+                new=KernelRef(name="conv", func=func + 10),
+                launcher_unchanged=True,
+                canary_verified=True,
+                verified_launches=(src,),
+            )
+
+        a, b = swap(1, launch), swap(2, other)
+        valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[a, b])
+        gp = plan_graph_update(**valid)
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        for change in (
+            dict(swaps=[a]),
+            dict(swaps=[a, a, b]),
+            dict(swaps=[a, swap(2, launch)]),
+            dict(swaps=[a, msgspec.structs.replace(b, canary_verified=False)]),
+            dict(swaps=[a, msgspec.structs.replace(b, verified_launches=None)]),
+            dict(inventory=msgspec.structs.replace(inv, kernel_launches={})),
+            dict(inventory=msgspec.structs.replace(inv, kernel_nodes={"conv": 4})),
+        ):
+            with self.subTest(change=change):
+                self.assertIs(
+                    plan_graph_update(**(valid | change)).action, GraphAction.RECAPTURE
+                )
+
+    def test_canary_verified_swap_covers_its_wrapper_function(self):
+        wrapper = "kernels/ops/activation.py::silu_and_mul"
+        model_fn = "srt/models/qwen3.py::MLP.forward"
+        wrap_fn = FunctionPlan(
+            function=wrapper,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        other_fn = FunctionPlan(
+            function=model_fn,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn,),
+        )
+        # Verified swap covering the edited wrapper patches cleanly.
+        verified = _swap(canary_verified=True, covered_functions=(wrapper,))
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=INVENTORY, swaps=[verified]).action,
+            GraphAction.PATCH,
+        )
+        # Wrapper-only Python dispatch edit (no .cuh change) also patches when covered and verified.
+        wrapper_only = Plan(
+            level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(wrap_fn,)
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=wrapper_only, inventory=INVENTORY, swaps=[verified]
+            ).action,
+            GraphAction.PATCH,
+        )
+        # Without canary_verified, a covered wrapper still recaptures.
+        unverified = _swap(canary_verified=False, covered_functions=(wrapper,))
+        self.assertIs(
+            plan_graph_update(
+                plan=plan, inventory=INVENTORY, swaps=[unverified]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+        # A canary mismatch or zero matching graph nodes does not exempt the wrapper.
+        failed = _swap(
+            canary_verified=True,
+            mismatches=("8x6144",),
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=INVENTORY, swaps=[failed]).action,
+            GraphAction.RECAPTURE,
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=plan, inventory=GraphInventory(graphs=4), swaps=[verified]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+        # Any uncovered Stage.GRAPHS function (e.g. model/layer code) still forces RECAPTURE.
+        mixed = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn, other_fn),
+        )
+        gp = plan_graph_update(plan=mixed, inventory=INVENTORY, swaps=[verified])
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertIn(model_fn, gp.reasons[0])
+
+    def test_untrusted_templates_recapture(self):
+        inventory = GraphInventory(
+            graphs=4, kernel_nodes={SILU.name: 112}, unpatchable=("CUDA graph dedup",)
+        )
+        gp = plan_graph_update(
+            plan=_kernel_plan(), inventory=inventory, swaps=[_swap()]
+        )
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+
+    def test_op_swap_patch_pdl_and_wrapper_exemption(self):
+        wrapper = "python/sglang/jit_kernel/norm.py:rmsnorm"
+        model_fn = "python/sglang/srt/models/qwen3.py:Qwen3DecoderLayer.forward"
+        inv = GraphInventory(graphs=4, op_sites={"rmsnorm": 112})
+        op_ok = OpSwap(
+            op="rmsnorm",
+            pdl_safe=True,
+            canary_verified=True,
+            covered_functions=(wrapper,),
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("rmsnorm.cuh",),
+            functions=(
+                FunctionPlan(
+                    function=wrapper, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+            ),
+        )
+        gp = plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_ok])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(gp.op_swaps, (op_ok,))
+        # Round-trip through msgspec (ranks exchange GraphPlan over RPC).
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        # Non-PDL-safe op with PDL in-edges escalates to REINSTANTIATE.
+        inv_pdl = GraphInventory(
+            graphs=4, op_sites={"rmsnorm": 112}, op_pdl_in_edges={"rmsnorm": 112}
+        )
+        op_nopdl = OpSwap(
+            op="rmsnorm",
+            pdl_safe=False,
+            canary_verified=True,
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=inv_pdl, op_swaps=[op_nopdl]).action,
+            GraphAction.REINSTANTIATE,
+        )
+        # Canary mismatch or uncovered Stage.GRAPHS function forces RECAPTURE.
+        op_bad = OpSwap(
+            op="rmsnorm",
+            pdl_safe=True,
+            canary_verified=True,
+            mismatches=("8x4096",),
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_bad]).action,
+            GraphAction.RECAPTURE,
+        )
+        mixed = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("rmsnorm.cuh",),
+            functions=(
+                FunctionPlan(
+                    function=wrapper, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+                FunctionPlan(
+                    function=model_fn, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+            ),
+        )
+        self.assertIs(
+            plan_graph_update(plan=mixed, inventory=inv, op_swaps=[op_ok]).action,
+            GraphAction.RECAPTURE,
+        )
+
+    def test_collective_verified_allows_jit_collective_but_never_unpatchable(self):
+        # External/proxy collectives are always unpatchable, even if collective_verified=True.
+        nccl_old = KernelRef(name="ncclDevKernel_AllReduce_SUM_f16_RING_LL", func=1)
+        nccl_new = KernelRef(name="ncclDevKernel_AllReduce_SUM_f16_RING_LL", func=2)
+        self.assertTrue(is_unpatchable_collective(nccl_old.name))
+        self.assertTrue(is_unpatchable_collective("nvshmem_alltoall_kernel"))
+        self.assertTrue(is_unpatchable_collective("deepep_dispatch_kernel"))
+        nccl_inv = GraphInventory(graphs=4, kernel_nodes={nccl_old.name: 56})
+        nccl_swap = KernelSwap(
+            old=nccl_old,
+            new=nccl_new,
+            launcher_unchanged=True,
+            pdl_safe=True,
+            canary_verified=True,
+            collective_verified=True,
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=_kernel_plan(), inventory=nccl_inv, swaps=[nccl_swap]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+
+        # JIT custom collectives (custom_all_reduce, dcp_topk_merge) recapture unless
+        # both canary_verified=True and collective_verified=True, then plan PATCH.
+        for cname in (
+            "_ZN6sglang11distributed27all_reduce_2shot_push_kernelEv",
+            "dcp_topk_merge::merge_kernel",
+        ):
+            self.assertTrue(is_collective(cname))
+            self.assertFalse(is_unpatchable_collective(cname))
+            old_r = KernelRef(name=cname, func=10)
+            new_r = KernelRef(name=cname, func=20)
+            inv = GraphInventory(graphs=4, kernel_nodes={cname: 112})
+            unverified = KernelSwap(
+                old=old_r, new=new_r, launcher_unchanged=True, pdl_safe=True
+            )
+            self.assertIs(
+                plan_graph_update(
+                    plan=_kernel_plan(), inventory=inv, swaps=[unverified]
+                ).action,
+                GraphAction.RECAPTURE,
+            )
+            half_verified = KernelSwap(
+                old=old_r,
+                new=new_r,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                collective_verified=True,
+                canary_verified=False,
+            )
+            self.assertIs(
+                plan_graph_update(
+                    plan=_kernel_plan(), inventory=inv, swaps=[half_verified]
+                ).action,
+                GraphAction.RECAPTURE,
+            )
+            verified = KernelSwap(
+                old=old_r,
+                new=new_r,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                canary_verified=True,
+                collective_verified=True,
+            )
+            gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[verified])
+            self.assertIs(gp.action, GraphAction.PATCH)
+            self.assertEqual(
+                msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+            )
+
+    def test_heaviest_vote_wins(self):
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=_function_plan(Stage.GRAPHS).functions,
+        )
+        gp = plan_graph_update(plan=plan, inventory=INVENTORY, swaps=[_swap()])
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertEqual(gp.swaps, ())
+
+
+if __name__ == "__main__":
+    unittest.main()
