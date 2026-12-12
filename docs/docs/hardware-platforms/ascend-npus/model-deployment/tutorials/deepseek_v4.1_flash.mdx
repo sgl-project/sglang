@@ -848,7 +848,7 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
   --hicache-mem-layout page_first \
   --hicache-write-policy write_through \
   --hicache-storage-backend mooncake \
-  --hicache-storage-backend-extra-config '{"master_server_address":"<IP>:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"tcp","global_segment_size":"8gb","local_hostname":"<IP>","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
+  --hicache-storage-backend-extra-config '{"master_server_address":"<IP>:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"ascend","global_segment_size":"8gb","local_hostname":"<IP>","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
   --hicache-storage-prefetch-policy timeout
 ```
 
@@ -944,7 +944,7 @@ marked **Verified** on its cookbook page.
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

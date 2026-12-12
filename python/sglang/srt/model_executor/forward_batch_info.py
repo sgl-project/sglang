@@ -503,6 +503,12 @@ def spec_mrope_token_deltas(
     return torch.cat((deltas, deltas.new_zeros(1)))[req]
 
 
+def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
+    """Extend tokens covered by the tracked mamba state, floored to the
+    chunk_size boundary the scheduler snapshots at. Works on ints and tensors."""
+    return (track_seqlen - prefix_len) // chunk_size * chunk_size
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -640,7 +646,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
-    # Joint schema head decision layouts (one per request, None if absent)
+    # Model-owned decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===
@@ -1557,7 +1563,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         """Tokens of this extend chunk covered by the tracked mamba state,
         floored to the mamba_cache_chunk_size boundary the scheduler snapshots at;
         the +1 that _force_track_h adds cancels under the floor.
-        Sole home of this math: every side state snapshotting alongside mamba calls it.
+        Every side state snapshotting alongside mamba shares mamba_track_aligned_len.
         None means tracking is skipped for this forward:
         no mask, or a prefill CUDA-graph replay without mamba_track_seqlens.
         Masked-off rows hold garbage.
@@ -1569,9 +1575,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ):
             return None
 
-        chunk_size = mamba_cache_chunk_size()
-        lens_to_track = self.mamba_track_seqlens - self.extend_prefix_lens
-        return (lens_to_track // chunk_size) * chunk_size
+        return mamba_track_aligned_len(
+            self.mamba_track_seqlens, self.extend_prefix_lens, mamba_cache_chunk_size()
+        )
 
     def contains_image_inputs(self) -> bool:
         if self.mm_inputs is None:
@@ -2327,6 +2333,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.forward_mode = self._original_forward_mode
         if self._original_batch_size is not None:
             self.batch_size = self._original_batch_size
+        # The TBO split is derived from the padded batch; drop it with the padding
+        # so a re-prepare (the rank-fault retry) rebuilds it instead of asserting.
+        self.tbo_children = None
         bs = self.batch_size
 
         # MLP-sync padding appended dummy rows after the real ones; slice the
