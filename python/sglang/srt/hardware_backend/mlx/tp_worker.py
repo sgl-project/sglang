@@ -162,11 +162,16 @@ class MlxTpModelWorker(TpModelWorker):
         if forward_mode.is_decode():
             stale_rids = self._mlx_active_rids - current_rids
             for rid in stale_rids:
-                self._mlx_runner.remove_request(rid)
-                self._req_retraction_count.pop(rid, None)
+                self.remove_request_state(rid)
             self._mlx_active_rids = current_rids
         else:
             self._mlx_active_rids |= current_rids
+
+    def remove_request_state(self, rid: str) -> None:
+        """Remove private request state after no launched forward needs it."""
+        self._mlx_runner.remove_request(rid)
+        self._mlx_active_rids.discard(rid)
+        self._req_retraction_count.pop(rid, None)
 
     def prepare_for_kv_cache_release(self, req) -> None:
         """Write the request's MLX state to the pool at the scheduler's radix
@@ -187,9 +192,7 @@ class MlxTpModelWorker(TpModelWorker):
         """
         made_at = self._req_retraction_count.get(req.rid)
         if made_at is not None and made_at != req.retraction_count:
-            del self._req_retraction_count[req.rid]
-            self._mlx_runner.remove_request(req.rid)
-            self._mlx_active_rids.discard(req.rid)
+            self.remove_request_state(req.rid)
 
     def _route_extend_request(self, rid: str, decoding_rids: set[str]) -> str:
         """Classify a request within an extend / mixed batch.
