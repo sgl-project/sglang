@@ -294,7 +294,11 @@ def _get_cu_seqlens_for_shape(batch_size: int, seqlen: int, device) -> torch.Ten
 
 
 def _padded_batch_layout(
-    cu_seqlens: torch.Tensor, bsz: int, seq_len: int, device: torch.device
+    cu_seqlens: torch.Tensor,
+    bsz: int,
+    seq_len: int,
+    device: torch.device,
+    seq_lens: Optional[torch.Tensor] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Describe a padded batch to a varlen kernel.
 
@@ -319,7 +323,10 @@ def _padded_batch_layout(
     # costs the zeroed output below, the result is the same.
     if cu_seqlens is padded_cu_seqlens:
         return None
-    seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(device=device, dtype=torch.int32)
+    if seq_lens is None:
+        seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
+            device=device, dtype=torch.int32
+        )
     return padded_cu_seqlens, seq_lens
 
 
@@ -717,7 +724,9 @@ class VisionTritonAttention(nn.Module):
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             seq_lens = forward_metadata.seq_lens
             max_seqlen = forward_metadata.max_seqlen
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
             output = None
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, seq_lens, max_seqlen]; models
@@ -802,7 +811,9 @@ class VisionFlash3Attention(nn.Module):
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
             # a runner keep passing tensors even when the graph env var is set.
@@ -970,7 +981,15 @@ class VisionTorchFlash2Attention(nn.Module):
                     cu_seqlens, bsz, seq_len, device=q.device
                 )
                 cu_seqlens_gpu = cu_seqlens_gpu.to(device=q.device, dtype=torch.int32)
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = None
+            if forward_metadata is not None or cu_seqlens is not None:
+                padded = _padded_batch_layout(
+                    cu_seqlens_gpu,
+                    bsz,
+                    seq_len,
+                    q.device,
+                    forward_metadata.seq_lens if forward_metadata is not None else None,
+                )
             if padded is not None:
                 # aten FA2 has no seqused_q/k. Match the FA3 fallback for padded rows.
                 offsets, lengths = padded
@@ -1562,11 +1581,13 @@ class VisionAttention(nn.Module):
         eager_rotary: bool = False,
         packed_input: bool = False,
         measure_backends: bool = False,
+        dp_warms_all_ranks: bool = False,
         **kwargs,
     ):
         """``measure_backends`` lets a caller-owned ``qkv_backend`` be replaced,
         per shape bucket, by a faster backend as `--mm-attention-backend auto` does."""
         super().__init__()
+        self._dp_warms_all_ranks = dp_warms_all_ranks
         self.eager_rotary = eager_rotary
         # read once, as the models that build ViT CUDA graphs read it at init
         self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
@@ -1649,12 +1670,22 @@ class VisionAttention(nn.Module):
                 print_info_once(
                     f"Multimodal attention backend not set. Use {qkv_backend}."
                 )
-            if qkv_backend == "auto":
+            if qkv_backend == "auto" or (
+                measure_backends
+                and _passed_backend is not None
+                and (
+                    not get_context().is_config_namespace_published("mm")
+                    or get_mm().mm_attention_backend is None
+                )
+            ):
                 incumbent = _default_backend(_passed_backend)
-                if not self._can_measure_backends(
-                    use_sink=use_sink, window_size=window_size
-                ):
-                    qkv_backend = incumbent
+                qkv_backend = (
+                    "auto"
+                    if self._can_measure_backends(
+                        use_sink=use_sink, window_size=window_size
+                    )
+                    else incumbent
+                )
             print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
 
             self.qkv_backend_name = qkv_backend
@@ -1821,7 +1852,8 @@ class VisionAttention(nn.Module):
             # A warmup image may reach only one DP rank. Never start a timing
             # sweep on another rank during the first live request.
             and not (
-                get_context().is_config_namespace_published("mm")
+                not self._dp_warms_all_ranks
+                and get_context().is_config_namespace_published("mm")
                 and get_mm().mm_enable_dp_encoder
                 and get_parallel().attn_tp_size > 1
             )

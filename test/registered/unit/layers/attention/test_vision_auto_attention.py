@@ -485,6 +485,39 @@ def test_no_measured_edge_keeps_default(stubbed, monkeypatch):
     assert _chosen(layer, call).best == "default"
 
 
+def test_single_distinct_edge_keeps_incumbent(stubbed, monkeypatch):
+    monkeypatch.setattr(_GoodOnLongCalls, "cost", staticmethod(lambda tokens: 0.5))
+    layer = _auto()
+    call = _call([100, 24])
+    layer.forward(**call)
+    assert _chosen(layer, call).best == "default"
+
+
+def test_dense_probe_preserves_implicit_offsets(stubbed):
+    call = _call([20, 20], bsz=2, seq_len=20, cu_seqlens=None, forward_metadata=None)
+    probe = vision_auto._synthetic_call(call, lengths=[64] * 4, host_offsets=False)
+    assert (probe["bsz"], probe["seq_len"]) == (4, 64)
+    assert probe["cu_seqlens"] is None
+
+
+@pytest.mark.parametrize("tiles", [1, 2])
+def test_cached_uniform_tiles_are_measurable(stubbed, tiles):
+    device = torch.device("cpu")
+    cu = vision._get_cu_seqlens_for_shape(tiles, 20, device=device)
+    metadata = vision.VisionAttentionMetadata.for_layout(
+        cu, max_seqlen=20, host_ends=None
+    )
+    call = _call(
+        [20] * tiles, bsz=tiles, seq_len=20, cu_seqlens=cu, forward_metadata=metadata
+    )
+    assert _auto()._measurable(call)
+    probe = vision_auto._synthetic_call(call, lengths=[64] * 4, host_offsets=False)
+    assert (probe["bsz"], probe["seq_len"]) == (4, 64)
+    assert probe["forward_metadata"].cu_seqlens is vision._get_cu_seqlens_for_shape(
+        4, 64, device=device
+    )
+
+
 def test_physical_batches_keep_their_layout(stubbed):
     layer = _auto()
     call = _call([20, 20], bsz=2, seq_len=20)

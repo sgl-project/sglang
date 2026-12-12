@@ -54,6 +54,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionBackend,
     VisionAttentionMetadata,
     VisionFlashInferAttention,
+    _get_cu_seqlens_for_shape,
     prepare_flashinfer_cudnn_vision_attention_metadata,
     resolve_precomputed_max_seqlen,
     resolve_seqlens,
@@ -412,11 +413,7 @@ class VisionAutoAttention(nn.Module):
             len(self._backends) > 1
             # Explicit offsets in a physical image batch can describe only
             # the valid rows. They cannot reuse a packed layout's decision.
-            and not (
-                call["bsz"] > 1
-                and call["seq_len"] > 1
-                and call["cu_seqlens"] is not None
-            )
+            and not (call["bsz"] > 1 and call["seq_len"] > 1 and not _dense_batch(call))
             and q.dim() == 3
             and q.dtype in _HALF_DTYPES
             and call.get("attention_mask") is None
@@ -469,6 +466,8 @@ class VisionAutoAttention(nn.Module):
             call["softmax_scale"],
             self._incumbent,
             self._backend_names,
+            _dense_batch(call),
+            call["cu_seqlens"] is None,
         )
         self._layer_shape = _LAYER_SHAPES.setdefault(shape, shape)
         return self._layer_shape
@@ -504,7 +503,7 @@ class VisionAutoAttention(nn.Module):
                 1 << (token_bucket - length_bucket),
                 equal=equal,
             )
-            if lengths is None:
+            if lengths is None or (_dense_batch(call) and not equal):
                 continue
             if not _fits(call, tokens=sum(lengths)):
                 logger.info(
@@ -548,7 +547,7 @@ class VisionAutoAttention(nn.Module):
 
         def holds(name: str) -> bool:
             extremes = points_of(name)[1:]
-            return bool(extremes) and all(
+            return len(extremes) == 2 and all(
                 _no_slower_at(point, name, incumbent=self._incumbent)
                 for point in extremes
             )
@@ -751,7 +750,7 @@ def _fits(call: dict, *, tokens: int) -> bool:
     q = call["q"]
     needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
     # A packed SDPA probe can materialize a dense boolean mask.
-    if call["bsz"] > 1 and call["seq_len"] > 1:
+    if call["seq_len"] > 1:
         needed += tokens * tokens
     free, _ = torch.cuda.mem_get_info(q.device)
     idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
@@ -816,6 +815,17 @@ def _synthetic_like(tensors: tuple[torch.Tensor, ...], tokens: int):
     )
 
 
+def _dense_batch(call: dict) -> bool:
+    # Cached offsets identify uniform InternVL tiles without a device sync.
+    return call["seq_len"] > 1 and (
+        call["cu_seqlens"] is None
+        or call["cu_seqlens"]
+        is _get_cu_seqlens_for_shape(
+            call["bsz"], call["seq_len"], device=call["q"].device
+        )
+    )
+
+
 def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
     q = call["q"]
     tokens, max_seqlen = sum(lengths), max(lengths)
@@ -823,8 +833,24 @@ def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
         (q, call["k"], call["v"]), tokens
     )
     ends = list(itertools.accumulate(lengths))
-    cu_seqlens = torch.tensor([0, *ends], dtype=torch.int32, device=q.device)
+    if call["seq_len"] == 1:
+        bsz, seq_len = tokens, 1
+    elif (call["bsz"] > 1 or _dense_batch(call)) and tokens == len(
+        lengths
+    ) * max_seqlen:
+        bsz, seq_len = len(lengths), max_seqlen
+    else:
+        bsz, seq_len = 1, tokens
     metadata = call["forward_metadata"]
+    if _dense_batch(call):
+        # A fresh offsets tensor would trigger FA2's padded Triton fallback.
+        cu_seqlens = (
+            None
+            if call["cu_seqlens"] is None and metadata is None
+            else _get_cu_seqlens_for_shape(bsz, seq_len, device=q.device)
+        )
+    else:
+        cu_seqlens = torch.tensor([0, *ends], dtype=torch.int32, device=q.device)
     if metadata is not None:
         # the caller's own metadata type, which a caller-owned kernel reads
         metadata = type(metadata).for_layout(
@@ -833,12 +859,6 @@ def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
             host_ends=ends if host_offsets else None,
         )
         cu_seqlens = metadata.cu_seqlens
-    if call["seq_len"] == 1:
-        bsz, seq_len = tokens, 1
-    elif call["bsz"] > 1 and tokens == len(lengths) * max_seqlen:
-        bsz, seq_len = len(lengths), max_seqlen
-    else:
-        bsz, seq_len = 1, tokens
     return {
         **call,
         "q": synthetic_q,
@@ -876,11 +896,13 @@ def _layer_label(layer_shape: tuple) -> str:
         scale,
         incumbent,
         backends,
+        dense,
+        implicit,
     ) = layer_shape
     return (
         f"{str(dtype).removeprefix('torch.')} {heads}x{head_dim} "
         f"strides {q_stride},{k_stride},{v_stride} scale {scale!r} {incumbent}"
-        f" backends {','.join(backends)}"
+        f" dense={dense} implicit={implicit} backends {','.join(backends)}"
     )
 
 
@@ -911,7 +933,7 @@ def _software_stack() -> dict[str, str]:
     _, driver = cuda_driver.cuDriverGetVersion()
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     stack = {
-        "layout_version": "2",
+        "layout_version": "3",
         "gpu": properties.name,
         "sm": f"{properties.major}.{properties.minor}",
         "sms": str(properties.multi_processor_count),

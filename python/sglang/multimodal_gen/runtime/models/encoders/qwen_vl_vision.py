@@ -211,6 +211,7 @@ def qwen_vl_vision_attention(
     prefix: str,
     model_name: str,
     allow_fa3: bool = False,
+    allow_autotune: bool = True,
     quant_config: Any = None,
     replicated: bool = False,
 ) -> VisionAttention:
@@ -240,5 +241,5 @@ def qwen_vl_vision_attention(
         use_data_parallel=replicated,
         eager_rotary=True,
         packed_input=True,
-        measure_backends=_measures_vision_backends(),
+        measure_backends=allow_autotune and _measures_vision_backends(),
     )
