@@ -152,6 +152,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         # Only the model/pool setup is a fixture. Verify, dispatch, ring fold and
         # conv rollback below all use the production backend and GPU kernels.
         backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend._is_dflash_draft = False
         backend.state_layer_cache = state.at_layer_idx
         backend.state_pool = SimpleNamespace(
             replayssm_is_kda=ring,

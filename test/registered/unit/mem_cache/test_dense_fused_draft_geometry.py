@@ -688,6 +688,7 @@ class TestRoutedDraftPool(CustomTestCase):
     def test_dflash_context_append_routes_normal_and_prefix_writes(self):
         """Both DFLASH materializers must retain SWA IDs through accepted-prefix commits."""
         from sglang.srt.speculative import dflash_worker_v2
+        from sglang.srt.speculative.dflash_draft_state import NoDraftState
         from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
         arena, pool, full, swa, values = self._write_fixture(symmetric=True)
@@ -701,6 +702,8 @@ class TestRoutedDraftPool(CustomTestCase):
             project_target_hidden=lambda hidden: hidden,
             prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
         )
+        worker._draft_full_attention_layers = worker.draft_model.layers
+        worker._draft_state = NoDraftState()
 
         class Materializer:
             def materialize(self, *, write_layer_kv, **kwargs):
