@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "speculative_dflash_lm_head_dtype",
 )
 # fmt: on
