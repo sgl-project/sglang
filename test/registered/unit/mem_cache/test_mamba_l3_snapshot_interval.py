@@ -48,6 +48,7 @@ def _cache(backend, interval=16, page_size=1, bigram=False):
     cache.token_to_kv_pool_allocator = Mock()
     cache.enable_mamba_extra_buffer = True
     cache.buffer_pipeline = None
+    cache.linker = None
     cache.hicache_mamba_l3_snapshot_interval = interval
     cache.hicache_storage_pass_prefix_keys = True
     cache.sidecar_pool_specs = []

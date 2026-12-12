@@ -10,7 +10,7 @@ from sglang.kernels.ops.lora.moe.activation import ActivationFn
 from sglang.srt.lora.moe import plan as ep
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +62,9 @@ def test_shared_decode_plan_respects_vendor_and_family():
     for family in ("nvfp4", "mxfp4", "fp8", "fp8_channel", "fp8_tensor", "mxfp8"):
         assert row(family, "marlin").name == "decode.shared.marlin", family
     assert row("fp8", "cutedsl").name == "decode.shared"
+    assert row("nvfp4", "cutedsl_w4a16").name == "decode.shared.cutedsl_w4a16"
+    wide = _select("nvfp4", "cutedsl_w4a16", 32, shared=True)[ep.Phase.DECODE]
+    assert wide.name == "decode.shared"
     assert row("fp8", "marlin", experts=512).name == "decode.shared.marlin"
     for vendor in ("cutedsl", "triton"):
         large_fp8 = row("fp8", vendor, experts=512)

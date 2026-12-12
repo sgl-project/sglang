@@ -20,7 +20,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"
@@ -94,7 +94,13 @@ _OWNER_SITES = {
         "allocate_spec_decode",
     ): 1,
     (*_RESOLVE, "commit_decode"): 1,
-    (*_RESOLVE, "spec_verify_ct"): 1,
+    # One verify step is counted once: by emit_decode_output when it streams a
+    # result ahead of its retire, else by the settle path.
+    (
+        "managers/scheduler_components/batch_result_processor.py",
+        "_record_spec_verify",
+        "spec_verify_ct",
+    ): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (

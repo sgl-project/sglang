@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV: bool = False
     SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION: bool = False
     SGLANG_DIFFUSION_TORCH_PROFILER_DIR: str | None = None
+    SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING: bool = False
     SGLANG_DIFFUSION_CACHE_ROOT: str = os.path.expanduser("~/.cache/sgl_diffusion")
     SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST: bool = False
     SGLANG_DIFFUSION_DISABLE_VAE_DECODER_STORE: bool = False
@@ -73,6 +74,10 @@ if TYPE_CHECKING:
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
     # 1 forces it for every exchange, 0 keeps NCCL
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None = None
+    # Ulysses Q/K/V exchange in the attention backend's own operand format when
+    # the backend offers one (UlyssesQKVFormat): the same output bytes, fewer
+    # bytes on the wire. Set 0 to exchange BF16.
+    SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT: bool = True
     # Ordinary unquantized FlashInfer Ulysses; overrides the IPC pipeline.
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool = False
@@ -333,6 +338,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_TORCH_PROFILER_DIR": _lazy_path(
         "SGLANG_DIFFUSION_TORCH_PROFILER_DIR"
     ),
+    # Opt-in for per-request torch profiling over HTTP (profile /
+    # profile_all_stages / num_profiled_timesteps). Off by default so a client
+    # cannot make the server write unbounded profiler traces to disk; the
+    # CLI and Python API (--profile) are not affected.
+    "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING": _lazy_bool(
+        "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING"
+    ),
     # Kill-switch for the courier thread that ships checkpoint-mapped layers to
     # the device off the compute thread. The courier already falls back to the
     # synchronous copy on any failure; this forces that path up front.
@@ -474,6 +486,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Ulysses / IPC all-to-all ==================
     # CUDA-IPC transport for 2-rank Ulysses all-to-all (NVLink same-node)
     "SGLANG_DIFFUSION_IPC_A2A": _lazy_bool("SGLANG_DIFFUSION_IPC_A2A", "true"),
+    "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT": _lazy_bool(
+        "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true"
+    ),
     "SGLANG_DIFFUSION_FLASHINFER_ULYSSES": _lazy_bool(
         "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false"
     ),

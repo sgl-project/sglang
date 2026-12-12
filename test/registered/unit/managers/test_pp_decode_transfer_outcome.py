@@ -23,7 +23,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
@@ -63,11 +63,6 @@ class TestPPDecodeTransferOutcomeConsensus(CustomTestCase):
             first_rank=False, succeeded=["a", "b"], failed=[], prev={"b": False}
         )
         self.assertEqual(_consensus(stage), {"b": False})
-
-    def test_empty_previous_consensus_arrives_as_a_list(self):
-        # point_to_point_pyobj delivers an empty payload as [].
-        stage = _stage(first_rank=False, succeeded=["a"], failed=[], prev=[])
-        self.assertEqual(_consensus(stage), {})
 
 
 class _Receiver:

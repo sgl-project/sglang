@@ -15,7 +15,11 @@ export const config = {
 
   supportedHardware: [
     "h100", "h200", "b200", "b300", "gb200", "gb300", "dgx-spark",
-    "mi300x", "mi325x", "mi350x", "mi355x",
+    "mi300x", "mi325x", "mi350x", "mi355x", "xeon",
+  ],
+
+  hardware: [
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
 
   variants: [
@@ -82,7 +86,7 @@ sgl-eval run gsm8k \\
     // yet, so `runModes` below hides the Docker tab on AMD.
   },
 
-  runModes: (s) => (["mi300x", "mi325x", "mi350x", "mi355x"].includes(s.hw)
+  runModes: (s) => (["mi300x", "mi325x", "mi350x", "mi355x", "xeon"].includes(s.hw)
     ? ["python"] : ["python", "docker"]),
 
   // Prefills the issue template's `model` field on "Submit verified cell".
@@ -95,6 +99,7 @@ sgl-eval run gsm8k \\
     // Both variants are served at TP=1 in the cells; TP=2 is verified on the
     // text model.
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, { value: 2, disable: { hw: ["dgx-spark"] } }] },
       ],
@@ -102,8 +107,8 @@ sgl-eval run gsm8k \\
     pdDisagg: {
       modes: [
         { id: "off",     label: "Off" },
-        { id: "prefill", label: "Prefill role", hide: { hw: ["dgx-spark"] } },
-        { id: "decode",  label: "Decode role",  hide: { hw: ["dgx-spark"] } },
+        { id: "prefill", label: "Prefill role", hide: { hw: ["dgx-spark", "xeon"] } },
+        { id: "decode",  label: "Decode role",  hide: { hw: ["dgx-spark", "xeon"] } },
       ],
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
@@ -458,6 +463,37 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--attention-backend aiter",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "1.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "vl", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",

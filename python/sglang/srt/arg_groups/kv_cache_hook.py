@@ -49,6 +49,17 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
             )
         return
 
+    # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
+    # runs after the deterministic backend check, so reject the combination here
+    # rather than silently switching decode to trtllm_mha.
+    if cfg.enable_deterministic_inference:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 does not support deterministic inference "
+            "(--enable-deterministic-inference or --rl-on-policy-target): NVFP4 "
+            "decode requires trtllm_mha, which is not batch-invariant. Use "
+            "--kv-cache-dtype fp8_e4m3 or auto."
+        )
+
     if requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
         if explicit_backend in _NVFP4_PREFILL_DEQUANT_DTYPE:
@@ -695,9 +706,17 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             "pipeline parallelism (whole-envelope transfer has no per-layer "
             "entries to subset)."
         )
-        assert cfg.speculative_algorithm is None, (
-            "--enable-unified-memory with PD disaggregation does not support "
-            "speculative decoding."
+        assert cfg.speculative_algorithm is None or (
+            cfg.disaggregation_transfer_backend == "mooncake"
+            and get_platform().is_cuda
+            and cfg.speculative_algorithm == "DFLASH"
+            and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+        ), (
+            "--enable-unified-memory with PD disaggregation supports speculative "
+            "decoding only for DFLASH on CUDA with the Mooncake transfer backend "
+            "and --speculative-draft-attention-backend trtllm_mha or fa4; every "
+            "draft layer must also share the target's sliding-window sub-pools, "
+            "which KV pool planning checks."
         )
         # This flag also selects decode's non-blocking metadata readback, which
         # records a receive as in flight before its destination is published.
@@ -1048,8 +1067,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);

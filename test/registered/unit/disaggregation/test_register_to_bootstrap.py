@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 import unittest
@@ -143,7 +143,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         by register_to_bootstrap, without going through CommonKVManager.__init__
         (which requires zmq, ServerArgs model resolution, etc.)."""
         from sglang.srt.disaggregation.common.conn import CommonKVManager
-        from sglang.srt.disaggregation.common.wire import LEGACY_VERSIONS
+        from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
 
         mgr = MagicMock(spec=CommonKVManager)
         # Bind the real method to the mock
@@ -151,6 +151,9 @@ class TestRegisterToBootstrap(CustomTestCase):
             mgr, CommonKVManager
         )
         mgr._register_topology_row = CommonKVManager._register_topology_row.__get__(
+            mgr, CommonKVManager
+        )
+        mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
             mgr, CommonKVManager
         )
 

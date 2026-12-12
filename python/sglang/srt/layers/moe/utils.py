@@ -581,7 +581,6 @@ def initialize_moe_config():
             )
     moe.tbo_token_distribution_threshold = overlap.tbo_token_distribution_threshold
     moe.disable_fp4_allgather = exec_moe.disable_flashinfer_cutlass_moe_fp4_allgather
-    moe.quantization = get_model().quantization
 
 
 class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
@@ -812,8 +811,9 @@ def shared_experts_fusion_reads_quant_config(model_class) -> bool:
 def resolve_shared_experts_config(
     model_class, hf_config, quant_config
 ) -> SharedExpertsConfig:
-    """Resolve a model layout before construction; fusion requires both hooks.
-    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``."""
+    """Resolve the model's shared-expert layout before construction.
+    Class hooks decide fusion, layer-appended columns and per-layer exceptions;
+    ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
@@ -828,10 +828,23 @@ def resolve_shared_experts_config(
         num_fused = 0
     else:
         num_fused = count_fusable(hf_config)
+    appended_by_layer = bool(
+        getattr(model_class, "shared_experts_appended_by_layer", False)
+    )
+    unfused_layers_of = getattr(model_class, "shared_experts_unfused_layers", None)
+    unfused_layers = (
+        frozenset(unfused_layers_of(hf_config))
+        if num_fused > 0 and unfused_layers_of is not None
+        else frozenset()
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
-        use_waterfill=num_fused > 0 and get_exec().moe.enable_waterfill,
+        use_waterfill=(
+            num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
+        ),
+        appended_by_layer=appended_by_layer,
+        unfused_layers=unfused_layers,
     )
 
 
@@ -932,7 +945,8 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         and get_moe_a2a_backend().is_none()
         and get_moe_runner_backend().is_flashinfer_cutlass()
         and is_dp_attention_enabled()
-        and get_flags().moe.quantization == "modelopt_fp4"
+        # The current model's own method: a draft may be quantized differently.
+        and get_model().quantization == "modelopt_fp4"
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
     )
 

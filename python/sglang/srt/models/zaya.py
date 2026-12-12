@@ -497,7 +497,7 @@ class CCA(nn.Module):
         #
         # At ``tp_size == 1`` there is nothing to shard, and on ROCm/aiter the
         # ColumnParallelLinear path selects a slower GEMM for the large-M prefill
-        # (1.6-2.25x slower than ReplicatedLinear in bench_one_batch), so the
+        # (1.6-2.25x slower than ReplicatedLinear in model_batch), so the
         # single-GPU case uses ReplicatedLinear. ``tp_size > 1`` keeps
         # ColumnParallelLinear for the per-rank head shard.
         if self.tp_size > 1:

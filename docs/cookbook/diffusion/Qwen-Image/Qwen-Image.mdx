@@ -285,6 +285,21 @@ Use `--lora-path` at startup or the [LoRA management API](/docs/sglang-diffusion
 - [`prithivMLmods/Qwen-Image-HeadshotX`](https://huggingface.co/prithivMLmods/Qwen-Image-HeadshotX)
 - [`starsfriday/Qwen-Image-EVA-LoRA`](https://huggingface.co/starsfriday/Qwen-Image-EVA-LoRA)
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image-2512 \
+  --transformer-weights-path unsloth/Qwen-Image-2512-GGUF/qwen-image-2512-Q4_K_M.gguf \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 1024x1024: `Q4_K_M` (12.4 GiB, a per-tensor mix of Q2_K to Q8_0) runs with the DiT resident at a 20.9 GB peak, 29.6 dB PSNR against BF16 with the same seed.
+
 ## 5. Benchmark
 
 Test Environment:

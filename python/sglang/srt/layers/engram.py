@@ -17,7 +17,7 @@ import mmap
 import os
 import re
 import time
-from typing import Optional, Tuple
+from typing import Optional, Protocol, Tuple
 
 import msgspec
 import numpy as np
@@ -64,6 +64,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     is_dp_gatherv_active,
+    note_dp_exchange_in_prefill_graph,
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -1372,6 +1373,19 @@ def _engram_table_is_mxfp4(config) -> bool:
     return quant == "mxfp4"
 
 
+class EngramTableBackend(Protocol):
+    """Full-table lookup without TP collectives, including unequal DP token counts."""
+
+    def install_params(self, embed: EngramEmbedding) -> None:
+        """Install parameters and checkpoint loaders before loading weights."""
+
+    def finish_load(self, label: str) -> None:
+        """Synchronize loaded rows and prepare graph metadata."""
+
+    def gather(self, indices: torch.Tensor) -> torch.Tensor:
+        """indices [..., n_hash_cols] -> bf16 [..., n_hash_cols, head_dim]."""
+
+
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
     e4m3 rows, or with `mxfp4` E2M1 pairs [rows, dim // 2] as the checkpoint
@@ -1380,8 +1394,9 @@ class EngramEmbedding(nn.Module):
     Rows are sharded over the TP group in device memory, aligned to the hash
     columns where they divide evenly (`shard_range`); --engram-config can read
     the peers' shards in place or keep the rows in host memory instead, as one
-    shard per rank or one copy per node (see _HostTable). Loading is sharded
-    in every layout: a rank writes only its own row range.
+    shard per rank or one copy per node on CUDA/HIP (see _HostTable), one
+    mapped INT8 shard per rank with host_uva on Ascend A2, or a shared
+    acc_offload pool on Ascend A3/A5. Each rank loads its own row range.
     """
 
     def __init__(
@@ -1392,6 +1407,7 @@ class EngramEmbedding(nn.Module):
         column_bounds: tuple[int, ...],
         *,
         mxfp4: bool = False,
+        layout: Optional[EngramLayout] = None,
         storage: dict | None = None,
     ):
         super().__init__()
@@ -1399,15 +1415,12 @@ class EngramEmbedding(nn.Module):
         self.mxfp4 = mxfp4
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
-        tp_rank = get_parallel().tp_rank
-        self.row_start, row_end = shard_range(
-            num_embeddings, column_bounds, tp_rank, self.tp_size
-        )
-        self.rows = row_end - self.row_start
         self.host_table: Optional[_HostTable] = None
-        self._sort_host_reads = False
+        self.npu_host_table = None
+        self._offload_backend: Optional[EngramTableBackend] = None
+        # Engram.forward reads it before every lookup; the offload route never
+        # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
-        self.peer: Optional[_PeerShards] = None
         config = resolve_engram_config(len(column_bounds) - 1)
         int8_storage = storage is not None
         if int8_storage:
@@ -1427,11 +1440,29 @@ class EngramEmbedding(nn.Module):
             }
             if any(storage.get(k) != v for k, v in expected.items()):
                 raise ValueError(f"Unsupported Engram embedding storage: {storage}")
-            if (
-                config.placement == EngramPlacement.CPU
-                or config.lookup == EngramLookup.PEER_READ
-            ):
+            if config.lookup == EngramLookup.PEER_READ:
                 raise ValueError("INT8 Engram requires device-local table shards")
+        if config.host_uva:
+            if not is_npu() or not 220 <= torch.npu.get_soc_version() < 230:
+                raise ValueError("--engram-config: host_uva requires an Ascend A2 NPU")
+            if not int8_storage:
+                raise ValueError("--engram-config: host_uva requires an INT8 table")
+        elif config.placement == EngramPlacement.CPU:
+            if int8_storage:
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+                if not is_npu_arch22():
+                    raise ValueError("INT8 Engram requires device-local table shards")
+            if is_npu():
+                self._init_offload_backend(layout, dim, layer_id, storage)
+                return
+        tp_rank = get_parallel().tp_rank
+        self.row_start, row_end = shard_range(
+            num_embeddings, column_bounds, tp_rank, self.tp_size
+        )
+        self.rows = row_end - self.row_start
+        self._sort_host_reads = False
+        self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if config.replication == EngramReplication.GROUP_SHARDS:
@@ -1459,7 +1490,27 @@ class EngramEmbedding(nn.Module):
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif config.placement == EngramPlacement.CPU:
+        # A presharded checkpoint's structural-signature pass needs only meta tensors.
+        elif config.host_uva and torch.get_default_device().type != "meta":
+            from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import (
+                NpuHostInt8Engram,
+            )
+
+            self.npu_host_table = NpuHostInt8Engram(self.rows, dim)
+            self.weight = nn.Parameter(self.npu_host_table.weight, requires_grad=False)
+            self.scale = nn.Parameter(self.npu_host_table.scale, requires_grad=False)
+            # The gather reads the registered host addresses even inside functional_call.
+            self.weight._sglang_host_mapped = True
+            self.scale._sglang_host_mapped = True
+            logger.info(
+                "NPU Engram HOST_UVA layer=%s TP=%s/%s rows=%s bytes=%s",
+                layer_id,
+                tp_rank,
+                self.tp_size,
+                self.rows,
+                self.weight.nbytes + self.scale.nbytes,
+            )
+        elif config.placement == EngramPlacement.CPU and not config.host_uva:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
             self.weight = nn.Parameter(
@@ -1481,6 +1532,26 @@ class EngramEmbedding(nn.Module):
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
+
+    def _init_offload_backend(
+        self,
+        layout: Optional[EngramLayout],
+        dim: int,
+        layer_id: int,
+        storage: dict | None = None,
+    ) -> None:
+        if self.mxfp4:
+            raise ValueError("NPU Engram offload supports INT8/FP8 tables, not MXFP4")
+        assert layout is not None, (
+            "the NPU engram host offload needs the layer's EngramLayout; "
+            "Engram must pass layout= to EngramEmbedding"
+        )
+        from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+            NpuEngramOffloadBackend,
+        )
+
+        self._offload_backend = NpuEngramOffloadBackend(layout, dim, layer_id, storage)
+        self._offload_backend.install_params(self)
 
     def _init_host_table(
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
@@ -1511,8 +1582,10 @@ class EngramEmbedding(nn.Module):
 
     @property
     def shared_host_table_without_ats(self) -> bool:
-        """The shared host layout (every row mapped here) on a GPU without ATS."""
-        return self._shared and self._sort_host_reads
+        """The shared host layout (every row mapped here) on a GPU without ATS. HIP
+        maps registered host memory in the GPU's own page tables, where the forward's
+        random host reads stall concurrent kernels."""
+        return self._shared and (self._sort_host_reads or _is_hip)
 
     def enable_scheduler_staging(self) -> None:
         """Read the rows the scheduler stages (EngramRowStager) instead of
@@ -1559,6 +1632,9 @@ class EngramEmbedding(nn.Module):
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
         it after loading."""
+        if self._offload_backend is not None:
+            self._offload_backend.finish_load(label)
+            return
         if self.peer is not None:
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
@@ -1571,6 +1647,10 @@ class EngramEmbedding(nn.Module):
         *,
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
+        if self._offload_backend is not None:
+            # Full-replica host offload: the lookup carries no collective, so
+            # the CP/DP sharding below never applies.
+            return self._offload_backend.gather(indices)
         if self.peer is not None:
             assert self.peer.ready, "engram peer shards are mapped in finish_load"
             # Every shard is mapped here: read this rank's own tokens only, which
@@ -1664,6 +1744,8 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self.new_rows(indices).zero_()
+        if self.npu_host_table is not None:
+            return self.npu_host_table.lookup(indices, self.row_start)
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
@@ -1718,6 +1800,9 @@ class EngramEmbedding(nn.Module):
             return self._dp_global_buffer_lookup(indices, forward_batch)
         if sum(sizes) == 0:
             return self.new_rows(indices)
+        # A graph that captures this exchange cannot replay next to an idle,
+        # eager DP rank (prefill_graph_tolerates_sum_len).
+        note_dp_exchange_in_prefill_graph()
         ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
         get_parallel().tp_group.all_gatherv(
             indices.contiguous(), sizes=sizes, output=ids
@@ -1927,6 +2012,7 @@ class Engram(nn.Module):
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
             mxfp4=_engram_table_is_mxfp4(config),
+            layout=layout,
             storage=storage,
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
@@ -2011,10 +2097,27 @@ class Engram(nn.Module):
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if staged is not None:
-            return self.embed.dequant_staged(
+            rows = self.embed.dequant_staged(
                 *staged[self.layer_hash_index], hash_ids.shape
             )
+            if envs.SGLANG_DEBUG_ENGRAM_STAGING.get():
+                self._check_staged(rows, hash_ids, forward_batch, cp_all_tokens)
+            return rows
         return self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+
+    def _check_staged(self, rows, hash_ids, forward_batch, cp_all_tokens) -> None:
+        """Debug: the staged rows against the table lookup of the forward's hash ids."""
+        ref = self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+        bad = int(
+            (rows.view(torch.int16) != ref.view(torch.int16)).any(-1).any(-1).sum()
+        )
+        log = logger.warning if bad else logger.info
+        log(
+            "engram staging check, layer %d: %d of %d rows differ",
+            self.layer_hash_index,
+            bad,
+            hash_ids.shape[0],
+        )
 
 
 @eager_on_graph

@@ -97,12 +97,24 @@ class SchedulerInternalStateController:
         mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
+        # Last chunks this PP prefill stage sent at forward end
+        # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND).
+        early_send = self.scheduler.disagg_prefill_early_send_stats
+        if early_send is not None:
+            state["pp_pd_prefill_early_sends"] = early_send["early"]
         state["decode_cuda_graph_bs"] = (
             self.scheduler.tp_worker.get_decode_cuda_graph_bs()
         )
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc_queue is not None:
+            state["decode_prefix_reuse"] = {
+                "published": prealloc_queue.published_destinations,
+                "prefix": prealloc_queue.prefix_destinations,
+                "prefix_tokens": prealloc_queue.prefix_destination_tokens,
+            }
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:
@@ -176,6 +188,8 @@ class SchedulerInternalStateController:
         if overrides:
             get_context().override(source="update_server_args", **overrides)
             logger.info(f"Config updated via context override: {overrides}")
+            if "pp_max_micro_batch_size" in overrides:
+                self.scheduler.init_min_free_slots_delayer()
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
