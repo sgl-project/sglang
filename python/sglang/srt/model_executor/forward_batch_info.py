@@ -31,6 +31,7 @@ import hashlib
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
+from math import lcm
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -273,6 +274,37 @@ def _elastic_should_preserve_local_token_counts(
     return uneven_token_count
 
 
+def _dspark_fixed_block_alignment(
+    batch: ForwardBatch,
+    model_runner: ModelRunner,
+    attn_tp_size: int,
+    sync_group_size: int,
+) -> Optional[int]:
+    """Align DSpark blocks using only rank-invariant state so DP counts agree."""
+    if batch.spec_algorithm is None or not batch.spec_algorithm.is_dspark():
+        return None
+    if batch.is_extend_in_batch and not batch.dp_spec_prefill_coordination_applied:
+        return None
+    is_draft_worker = bool(getattr(model_runner, "is_draft_worker", False))
+    if not is_draft_worker:
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is RaggedVerifyMode.COMPACT:
+            return None
+        if batch.dp_spec_prefill_coordination_applied:
+            prefill_mask = batch.dp_spec_prefill_coordination_prefills
+            if prefill_mask is None or len(prefill_mask) != sync_group_size:
+                return None
+    decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
+    width = decode_width_fn() if callable(decode_width_fn) else None
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 1:
+        return None
+    return lcm(attn_tp_size, width)
+
+
 def input_candidate_selectors(batch: ScheduleBatch) -> Optional[List[Optional[Any]]]:
     """The requests' input candidate selectors, or None when an extend batch
     has none: only prefill reads them."""
@@ -471,6 +503,12 @@ def spec_mrope_token_deltas(
     return torch.cat((deltas, deltas.new_zeros(1)))[req]
 
 
+def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
+    """Extend tokens covered by the tracked mamba state, floored to the
+    chunk_size boundary the scheduler snapshots at. Works on ints and tensors."""
+    return (track_seqlen - prefix_len) // chunk_size * chunk_size
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -562,6 +600,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For DP attention
     is_extend_in_batch: bool = False
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
     can_run_dp_draft_cuda_graph: bool = False
@@ -607,7 +646,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
-    # Joint schema head decision layouts (one per request, None if absent)
+    # Model-owned decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===
@@ -913,6 +952,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         """Populate per-rank token counts for DP-attention MLP synchronization."""
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        self.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
@@ -1521,7 +1563,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         """Tokens of this extend chunk covered by the tracked mamba state,
         floored to the mamba_cache_chunk_size boundary the scheduler snapshots at;
         the +1 that _force_track_h adds cancels under the floor.
-        Sole home of this math: every side state snapshotting alongside mamba calls it.
+        Every side state snapshotting alongside mamba shares mamba_track_aligned_len.
         None means tracking is skipped for this forward:
         no mask, or a prefill CUDA-graph replay without mamba_track_seqlens.
         Masked-off rows hold garbage.
@@ -1533,9 +1575,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ):
             return None
 
-        chunk_size = mamba_cache_chunk_size()
-        lens_to_track = self.mamba_track_seqlens - self.extend_prefix_lens
-        return (lens_to_track // chunk_size) * chunk_size
+        return mamba_track_aligned_len(
+            self.mamba_track_seqlens, self.extend_prefix_lens, mamba_cache_chunk_size()
+        )
 
     def contains_image_inputs(self) -> bool:
         if self.mm_inputs is None:
@@ -1589,42 +1631,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def compute_spec_mrope_positions(
         self, model_runner: ModelRunner, batch: ScheduleBatch, seq_positions=None
     ):
-        # TODO support batched deltas
-        batch_size = self.seq_lens.shape[0]
-        device = model_runner.device
-        mm_inputs = batch.multimodal_inputs
-
-        # target_verify / draft_decode read spec_info.positions; draft_extend
-        # passes its own positions (uniform num_draft_tokens per request). A
-        # ragged target verify packs verify_lens[i] positions per request.
         ragged_layout = None
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
             ragged_layout = self.ragged_verify_layout
-        seq_positions = seq_positions.reshape(-1)
-        # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
-        if all(mm_input is None for mm_input in mm_inputs):
-            self.mrope_positions = (
-                seq_positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
-            )
-            return
-        mrope_deltas = [
-            (
-                torch.zeros(1, dtype=torch.int64)
-                if mm_inputs[i] is None
-                else mm_inputs[i].mrope_position_delta.reshape(1)
-            )
-            for i in range(batch_size)
-        ]
-        token_deltas = spec_mrope_token_deltas(
-            deltas=async_h2d_stack(mrope_deltas, device=device).reshape(-1),
-            num_tokens=seq_positions.numel(),
+        self.mrope_positions = compute_spec_mrope_positions(
+            seq_positions,
+            batch.multimodal_inputs,
+            self.seq_lens.shape[0],
+            model_runner.device,
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
-        self.mrope_positions = (seq_positions + token_deltas).unsqueeze(0).repeat(3, 1)
 
+    @staticmethod
     def _expand_mrope_from_input(
-        self,
         mm_input: MultimodalInputs,
         seq_len: int,
     ) -> torch.Tensor:
@@ -1739,7 +1759,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _compute_mrope_positions_extend(
         self, model_runner: ModelRunner, batch: ScheduleBatch
     ):
-        seq_lens_cpu = self.seq_lens_cpu
+        self.mrope_positions = ForwardBatch.extend_mrope_positions_cpu(
+            batch, self.seq_lens_cpu
+        ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+
+    @staticmethod
+    def extend_mrope_positions_cpu(
+        batch: ScheduleBatch, seq_lens_cpu: torch.Tensor
+    ) -> torch.Tensor:
         batch_size = seq_lens_cpu.shape[0]
         mm_inputs = batch.multimodal_inputs
         rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
@@ -1776,22 +1803,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     # is not covered by the saved prompt positions.
                     tail_len = extend_seq_len - mrope_positions.shape[1]
                     tail_start = extend_prefix_len + mrope_positions.shape[1]
-                    text_positions = self._expand_mrope_from_input(
+                    text_positions = ForwardBatch._expand_mrope_from_input(
                         mm_input, tail_start + 1
                     ) + torch.arange(tail_len)
                     mrope_positions = torch.cat(
                         [mrope_positions, text_positions], dim=1
                     )
                 elif mrope_positions.numel() == 0:
-                    mrope_positions = self._expand_mrope_from_input(
+                    mrope_positions = ForwardBatch._expand_mrope_from_input(
                         mm_input, seq_lens_cpu[batch_idx]
                     )
             mrope_positions_list[batch_idx] = mrope_positions
 
-        self.mrope_positions = torch.cat(
-            mrope_positions_list,
-            dim=1,
-        ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
+        return torch.cat(mrope_positions_list, dim=1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
         if value == 0:
@@ -1843,10 +1867,29 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
+        # Every DP rank must preserve the same complete draft/verify blocks.
+        dspark_block_alignment = _dspark_fixed_block_alignment(
+            self, model_runner, attn_tp_size, sync_group_size
+        )
+        prefill_mask = (
+            self.dp_spec_prefill_coordination_prefills
+            if self.dp_spec_prefill_coordination_applied
+            else None
+        )
         for i in range(sync_group_size):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
+            slot_alignment = (
+                attn_tp_size
+                if dspark_block_alignment is None
+                or (
+                    prefill_mask is not None
+                    and len(prefill_mask) == sync_group_size
+                    and prefill_mask[i]
+                )
+                else dspark_block_alignment
+            )
+            global_num_tokens[i] = ceil_align(global_num_tokens[i], slot_alignment)
 
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
@@ -1889,14 +1932,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and max_len_with_idle_allowed
             and not prefill_graph_tolerates_sum_len()
         ):
-            dp_padding_mode = DpPaddingMode.MAX_LEN
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
             bucket = min(
                 size for size in prefill_cg.bs if size >= max(global_num_tokens)
             )
-            global_num_tokens = [bucket] * sync_group_size
+            prefill_runner = model_runner.prefill_cuda_graph_runner
+            if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
+                dp_real_rows, bucket
+            ):
+                dp_padding_mode = DpPaddingMode.MAX_LEN
+                global_num_tokens = [bucket] * sync_group_size
+            else:
+                self.can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
@@ -2284,6 +2333,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.forward_mode = self._original_forward_mode
         if self._original_batch_size is not None:
             self.batch_size = self._original_batch_size
+        # The TBO split is derived from the padded batch; drop it with the padding
+        # so a re-prepare (the rank-fault retry) rebuilds it instead of asserting.
+        self.tbo_children = None
         bs = self.batch_size
 
         # MLP-sync padding appended dummy rows after the real ones; slice the
@@ -2543,6 +2595,35 @@ class PPProxyTensors:
 
     def __repr__(self) -> str:
         return f"PPProxyTensors(tensors={self.tensors})"
+
+
+def compute_spec_mrope_positions(
+    seq_positions: torch.Tensor,
+    multimodal_inputs,
+    batch_size: int,
+    device,
+    *,
+    verify_lens: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build rotary axes without changing the linear positions used for KV ids."""
+    seq_positions = seq_positions.reshape(-1)
+    if multimodal_inputs is None or all(mm is None for mm in multimodal_inputs):
+        return seq_positions.to(torch.int64).flatten().unsqueeze(0).repeat(3, 1)
+    deltas = async_h2d_stack(
+        [
+            torch.zeros(1, dtype=torch.int64)
+            if multimodal_inputs[i] is None
+            else multimodal_inputs[i].mrope_position_delta.reshape(1)
+            for i in range(batch_size)
+        ],
+        device=device,
+    )
+    token_deltas = spec_mrope_token_deltas(
+        deltas=deltas.reshape(-1),
+        num_tokens=seq_positions.numel(),
+        verify_lens=verify_lens,
+    )
+    return (seq_positions + token_deltas).unsqueeze(0).repeat(3, 1)
 
 
 def compute_position(
