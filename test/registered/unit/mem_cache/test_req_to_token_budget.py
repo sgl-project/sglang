@@ -567,6 +567,93 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
             (config.max_running_requests + 1) * row_bytes, stage1_budget
         )
 
+    def test_attentionless_pp_stage_uses_req_table_size_scaling_not_two_x_rows(self):
+        # At 32 Ki context with room for 3,000 live rows (3,001 total rows) on
+        # an attention-less PP stage, the default request estimate uses only
+        # 2,048 rows at 65,536 tokens and 3,000 rows up to 192,048 tokens
+        # (int(192048 / 32768 * 512) == 3000). Bisecting via _req_table_size
+        # must keep the full 192,048-token capacity rather than capping at
+        # 2 * 3,000 = 6,000 tokens.
+        class _ZeroKVStubConfigurator(_StubPoolConfigurator):
+            def __init__(self):
+                super().__init__(cell_size=0)
+
+            def calculate_pool_sizes(
+                self, available_bytes: int, page_size: int
+            ) -> MemoryPoolConfig:
+                self.budgets_seen.append(available_bytes)
+                return MemoryPoolConfig(max_total_num_tokens=1 << 60)
+
+        context_len = 32_768
+        decode_ahead = 0
+        row_bytes = context_len * 4  # 128 KiB per row
+        stage1_budget = 3001 * row_bytes  # room for 3,000 live reqs + 1 padding row
+        peer_provisional = 262_144  # at 262,144 tokens, estimated reqs = 4,096 > 3,000
+
+        peer_values = iter([peer_provisional, peer_provisional, peer_provisional])
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            peer = next(peer_values)
+            tensor.fill_(min(int(tensor.item()), peer))
+
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _ZeroKVStubConfigurator()
+        schedule = SimpleNamespace(
+            page_size=16,
+            max_running_requests=None,
+            max_total_tokens=None,
+            mem_fraction_static=0.85,
+            prefill_only_disable_kv_cache=False,
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="null",
+            enable_pd_role_switch=False,
+            disaggregation_decode_extra_slots=0,
+        )
+        foundry = SimpleNamespace(
+            replay_saved_memory_pool_config=lambda: None,
+            record_memory_pool_config=lambda _cfg: None,
+        )
+        parallel = SimpleNamespace(
+            pp_size=2, world_group=SimpleNamespace(cpu_group=object())
+        )
+        with (
+            patch.object(kcc, "get_foundry_adapter", return_value=foundry),
+            patch.object(kcc, "get_schedule", return_value=schedule),
+            patch.object(kcc, "get_disagg", return_value=disagg),
+            patch.object(
+                kcc,
+                "get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+            patch.object(kcc, "get_parallel", return_value=parallel),
+            patch.object(kcc, "is_unlimited_ocr_v2", return_value=False),
+            patch.object(
+                kcc,
+                "get_req_to_token_row_width",
+                side_effect=lambda ctx: ctx + decode_ahead,
+            ),
+            patch.object(
+                kcc.KVCacheConfigurator,
+                "_profile_available_bytes",
+                return_value=stage1_budget,
+            ),
+            patch(
+                "sglang.srt.model_executor.pool_configurator.create_memory_pool_configurator",
+                return_value=pool_cfg,
+            ),
+            patch.object(
+                kcc.torch.distributed, "all_reduce", side_effect=_fake_all_reduce
+            ),
+        ):
+            config, _ = cfg._resolve_memory_pool_config(pre_model_load_memory=0)
+
+        self.assertEqual(config.max_total_num_tokens, 192_048)
+        self.assertEqual(config.max_running_requests, 3000)
+        self.assertLessEqual(
+            (config.max_running_requests + 1) * row_bytes, stage1_budget
+        )
+
     def test_prefill_only_disable_kv_cache_reserves_placeholder_page_bytes(self):
         # 256-token pages x 256 KiB cells -> 64 MiB placeholder page; capping
         # against 512 MiB must leave the full 64 MiB for the placeholder page.

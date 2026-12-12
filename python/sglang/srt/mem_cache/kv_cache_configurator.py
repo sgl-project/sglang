@@ -3750,19 +3750,25 @@ class KVCacheConfigurator:
 
         # A stage with zero KV bytes per token (e.g. a PP stage with no
         # attention layers) keeps the same token count even at a 0-byte KV
-        # probe, so shrinking its KV budget cannot shrink req_to_token. Carry
-        # its physical table limit into the shared token capacity instead.
+        # probe, so shrinking its KV budget cannot shrink req_to_token. Bisect
+        # over page-aligned token capacities using _req_table_size so all
+        # resolve_max_num_reqs scaling rules (default context-based estimate,
+        # explicit max_running_requests, pre-alloc rows, etc.) are honored.
         stage_token_cap = provisional_tokens
         if req_0 > available_bytes and _local_tokens(0) >= provisional_tokens:
-            rows_per_req = self._req_pool_rows(1)
-            pre_alloc_rows = self._req_pool_pre_alloc_size() or 0
-            max_total_rows = available_bytes // (row_width * 4) if row_width > 0 else 0
-            max_live_reqs = (max_total_rows - pre_alloc_rows - 1) // rows_per_req
-            if max_live_reqs <= 0:
-                stage_token_cap = 0
-            else:
-                stage_token_cap = ((2 * max_live_reqs + 1) // page_size) * page_size
-                stage_token_cap = min(stage_token_cap, provisional_tokens)
+            lo_pages = (2 + page_size - 1) // page_size
+            hi_pages = provisional_tokens // page_size
+            best_tokens = 0
+            while lo_pages <= hi_pages:
+                mid_pages = (lo_pages + hi_pages) // 2
+                cand_tokens = mid_pages * page_size
+                cand_req_bytes, _, cand_max_reqs = _req_table_size(cand_tokens)
+                if cand_max_reqs > 0 and cand_req_bytes <= available_bytes:
+                    best_tokens = cand_tokens
+                    lo_pages = mid_pages + 1
+                else:
+                    hi_pages = mid_pages - 1
+            stage_token_cap = best_tokens
 
         if get_parallel().pp_size > 1:
             tensor = torch.tensor(stage_token_cap, dtype=torch.int64)
