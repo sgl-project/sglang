@@ -664,6 +664,8 @@ class TestDisaggregationWire(unittest.TestCase):
                     num_draft_entries=0,
                     prefill_start_layer=start,
                     hidden_kv_layers=len(k_lens),
+                    hidden_full_kv_layers=None,
+                    hidden_swa_kv_layers=None,
                     state_types=[],
                     aux_data_ptrs=[],
                 )
