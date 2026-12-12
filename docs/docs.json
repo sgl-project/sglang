@@ -347,7 +347,11 @@
     },
     {
       "source": "/developer_guide/bench_serving.html",
-      "destination": "/docs/developer_guide/bench_serving"
+      "destination": "/docs/developer_guide/server_traffic"
+    },
+    {
+      "source": "/docs/developer_guide/bench_serving",
+      "destination": "/docs/developer_guide/server_traffic"
     },
     {
       "source": "/developer_guide/benchmark_and_profiling.html",
@@ -1105,7 +1109,7 @@
                 "group": "Benchmarking",
                 "pages": [
                   "docs/developer_guide/benchmark_and_profiling",
-                  "docs/developer_guide/bench_serving"
+                  "docs/developer_guide/server_traffic"
                 ]
               },
               "docs/developer_guide/evaluating_new_models",

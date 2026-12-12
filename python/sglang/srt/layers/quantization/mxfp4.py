@@ -438,6 +438,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.with_bias = False
         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
         self.use_marlin = get_moe_runner_backend().is_marlin()
+        # MXFP4 Marlin sums routes without applying an output scale.
+        self.fuse_routed_scaling_factor_in_topk = self.use_marlin
         # Weight layout, post-load processing and apply() must agree with the
         # runner create_moe_runner() builds: an explicit --moe-runner-backend
         # wins over SGLANG_USE_AITER, which only applies in auto mode.

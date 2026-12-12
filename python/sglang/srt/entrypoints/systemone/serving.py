@@ -456,6 +456,7 @@ class SystemOneServing(OpenAIServingDecisions):
         _, _, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
+            read_kwargs=request.read_kwargs,
             temperature=(
                 1.0
                 if self.decision_config is None
