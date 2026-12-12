@@ -36,7 +36,7 @@ from sglang.test.boundary_fixtures import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 NUM_LAYERS = 4
 MODELS = (
@@ -131,6 +131,9 @@ class DeferringLayer(nn.Module):
         capture = kwargs.get("capture_output")
         if capture is not None:
             capture(residual.clone())
+        captured_last_layer_outputs = kwargs.get("captured_last_layer_outputs")
+        if captured_last_layer_outputs is not None:
+            captured_last_layer_outputs.capture(residual)
         with self.layer_communicator.output.ffn_exit(
             forward_batch, stream=ResidualStream()
         ) as ffn_exit:

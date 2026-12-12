@@ -19,13 +19,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 
 
-def prepare_mu(batch, server_args):
-    tokens = (batch.height // 16) * (batch.width // 16)
-    return "mu", 1.35 if tokens >= 4096 else 0.5 + (tokens - 256) * (1.15 - 0.5) / (
-        4096 - 256
-    )
-
-
 class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "MingImagePipeline"
     _required_config_modules = [
@@ -65,7 +58,8 @@ class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
 
     def create_pipeline_stages(self, server_args):
         self.add_stage(InputValidationStage())
-        self.get_module("scheduler").register_to_config(use_dynamic_shifting=True)
+        # The official pipeline assigns config["use_dynamic_shifting"], which the
+        # scheduler never reads, so it samples with the checkpoint's static shift.
         self.get_module("scheduler").sigma_min = 0.0
         self.add_stage_factory(
             RoleType.ENCODER,
@@ -80,7 +74,7 @@ class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
             "reference_encoding_stage",
         )
         self.add_standard_latent_preparation_stage()
-        self.add_standard_timestep_preparation_stage(prepare_extra_kwargs=[prepare_mu])
+        self.add_standard_timestep_preparation_stage()
         self.add_standard_denoising_stage()
         self.add_stage_factory(
             RoleType.DECODER,

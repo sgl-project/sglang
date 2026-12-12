@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
@@ -418,15 +419,20 @@ def test_speculative_tree_paths_match_tensor_reference():
         enabled=watermark_enabled,
         candidates_host=[True, True],
     )
-    verify = GumbelEngine(states[2]).bind_verify(rows, full_mask=True)
+    verify = GumbelEngine(states[2]).bind_verify(rows)
     verify_logits = verify.apply(
         logits,
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=draft_tokens,
-        positions=positions,
-        draft_token_num=draft_token_num,
-        custom_mask=custom_mask,
+        verify_rows=VerifyRows(
+            draft_tokens=draft_tokens.view(2, draft_token_num),
+            positions=positions,
+            # The tree of `tree_rows`: 0 -> 1 -> 3 and 0 -> 2.
+            next_child=torch.tensor([[1, 3, -1, -1]] * 2, device="cuda"),
+            next_sibling=torch.tensor([[-1, 2, -1, -1]] * 2, device="cuda"),
+            custom_mask=custom_mask,
+            full_mask=True,
+        ),
         keep_logits=True,
     )
     assert torch.equal(verify_logits, reference_logits)
@@ -507,15 +513,14 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         device="cuda",
     )
     engine = GumbelEngine(state)
-    verify = engine.bind_verify(rows, full_mask=False)
+    verify = engine.bind_verify(rows)
     target_logits = verify.apply(
         logits.clone(),
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=chain_tokens,
-        positions=torch.arange(4, device="cuda").view(1, 4),
-        draft_token_num=4,
-        custom_mask=None,
+        verify_rows=VerifyRows.block(
+            chain_tokens, positions=torch.arange(4, device="cuda").view(1, 4)
+        ),
         keep_logits=False,
     )
     draft_probs = torch.softmax(
@@ -592,15 +597,14 @@ def test_chain_commit_matches_explicit_accept_index():
             max_num_reqs=3, context_window=2, max_contexts_per_req=8, device="cuda"
         )
         state.init_from_prompt(req_pool_indices, [[10, 11], [20, 21]])
-        verify = GumbelEngine(state).bind_verify(rows, full_mask=False)
+        verify = GumbelEngine(state).bind_verify(rows)
         verify.apply(
             logits.clone(),
             sampling_info=sampling_info,
             req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens,
-            positions=torch.arange(2, 6, device="cuda").repeat(2, 1),
-            draft_token_num=draft_token_num,
-            custom_mask=None,
+            verify_rows=VerifyRows.block(
+                draft_tokens, positions=torch.arange(2, 6, device="cuda").repeat(2, 1)
+            ),
             keep_logits=False,
         )
         accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")

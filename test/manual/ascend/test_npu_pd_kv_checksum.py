@@ -24,7 +24,7 @@ from typing import Dict, Optional
 
 import requests
 
-from sglang.bench_serving import get_tokenizer
+from sglang.benchmark.utils import get_tokenizer
 from sglang.test.ascend.test_ascend_utils import QWEN3_32B_WEIGHTS_PATH
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
