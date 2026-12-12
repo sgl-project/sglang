@@ -182,8 +182,9 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             if not block_quant:
                 # DeepSeekV3 routing keeps the gate's FP32 logits; others get BF16.
                 expected_dtype = (
-                    self.logits.dtype
+                    torch.float32
                     if routing_method_type == RoutingMethodType.DeepSeekV3
+                    and self.logits.dtype == torch.float32
                     else torch.bfloat16
                 )
                 self.assertEqual(routing_logits.dtype, expected_dtype)
@@ -340,6 +341,21 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         routing = fallback.topk.forward_native(torch.ones((1, 4)), self.logits)
         expected = self.logits.sigmoid().topk(2).values.sort(-1).values
         torch.testing.assert_close(routing.topk_weights.sort(-1).values, expected)
+
+
+    def test_bailing_deepseek_v3_preserves_fp32_and_casts_fp16_to_bf16(self):
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+        with set_default_torch_dtype(torch.float16):
+            block = self._bailing(grouped=True, bias=True)
+        self.logits = block.gate(torch.ones(1, 4, dtype=torch.half))
+        self.assertEqual(self.logits.dtype, torch.half)
+        self._native_output(block, block_quant=False)
+
+        block_fp32 = self._bailing(grouped=True, bias=True)
+        self.logits = block_fp32.gate(torch.ones(1, 4, dtype=torch.float32))
+        self.assertEqual(self.logits.dtype, torch.float32)
+        self._native_output(block_fp32, block_quant=False)
 
 
 if __name__ == "__main__":
