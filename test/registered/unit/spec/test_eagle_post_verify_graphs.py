@@ -16,10 +16,11 @@ greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs
 still match eager sampling. A round's outputs must survive the next round's replay,
 and the async host copy must read the round it was handed."""
 
+import os
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import torch
@@ -196,6 +197,206 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
 
 
 class TestPostVerifyGraphs(CustomTestCase):
+    def test_the_pool_is_presized_for_the_largest_batch_when_memory_allows(self):
+        """Two fp32 sampling buffers of the largest batch plus the margin, and only with
+        that much plus the spare free: otherwise 0 and the pool grows per key as on main."""
+        graphs = _worker(switch=True)._post_verify_graphs._graphs
+        self.assertIsNotNone(graphs.presize)
+        shape = dict(
+            max_requests=128, tokens_per_request=4, vocab=248320, num_buffers=2
+        )
+        nbytes = eagle_post_verify_graphs.pool_presize_bytes(
+            **shape, free_bytes=1 << 40
+        )
+        self.assertEqual(
+            nbytes, 2 * 128 * 4 * 248320 * 4 + eagle_post_verify_graphs._PRESIZE_MARGIN
+        )
+        enough = nbytes + eagle_post_verify_graphs._PRESIZE_SPARE
+        for free_bytes, want in ((enough, nbytes), (enough - 1, 0)):
+            self.assertEqual(
+                eagle_post_verify_graphs.pool_presize_bytes(
+                    **shape, free_bytes=free_bytes
+                ),
+                want,
+            )
+
+    def test_allocator_settings_that_do_not_split_the_presize_skip_it(self):
+        """Expandable segments already keep the pool small, and under max_split_size_mb
+        the presized block would never be split: both keep main's pool. Unset presizes."""
+        graphs = _worker(switch=True)._post_verify_graphs
+        unset = {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
+        for conf in (
+            {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+            {"PYTORCH_ALLOC_CONF": "Expandable_Segments: true"},
+            {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"},
+        ):
+            with (
+                patch.dict(os.environ, {**unset, **conf}),
+                patch.object(torch.cuda, "mem_get_info") as mem_get_info,
+            ):
+                self.assertEqual(graphs._pool_presize_bytes(SimpleNamespace()), 0)
+            mem_get_info.assert_not_called()
+        with (
+            patch.dict(os.environ, unset),
+            patch.object(torch.cuda, "empty_cache", side_effect=StopIteration),
+        ):
+            with self.assertRaises(StopIteration):  # went on to size the presize
+                graphs._pool_presize_bytes(SimpleNamespace())
+
+    def test_a_sharded_key_presizes_for_the_vocabulary_its_body_samples(self):
+        """A sharded body that gathers samples over the full vocabulary and keeps the
+        gathered fp32 logits in the pool: three full-vocabulary buffers, not shard ones.
+        A dense body reads its logits outside the pool (two); a shard-local one reports 0."""
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        vocab = 4 * VOCAB  # four ranks of VOCAB columns each
+        shard = VocabShard(start=0, valid=VOCAB, vocab_size=vocab)
+        staged = (
+            "draft_tokens",
+            "retrieve_index",
+            "retrieve_next_token",
+            "retrieve_next_sibling",
+            "seq_lens",
+            "req_pool_indices",
+            "temperatures",
+        )
+        slot = SimpleNamespace(
+            staged={name: torch.zeros(1) for name in staged},
+            unused_sampling_tensor=torch.empty(0),
+            facts=SamplingFacts(all_greedy=False),
+            num_requests=2,
+            tokens_per_request=TOKENS,
+            max_tree_depth=TOKENS,
+            device="cpu",
+            return_logprob=False,
+            max_top_k=None,
+        )
+
+        def sample(gather):
+            def fake(verify_view, batch, logits_output, *args, **kwargs):
+                if gather:
+                    logits_output.gather_vocab_shard()
+                return None, None, None
+
+            return fake
+
+        with (
+            patch(
+                "sglang.srt.speculative.sharded_verify.gather_full_logits",
+                lambda logits, shard, group: torch.zeros(logits.shape[0], vocab),
+            ),
+            patch(
+                "sglang.srt.layers.logits_processor.get_parallel",
+                return_value=SimpleNamespace(tp_group=None),
+            ),
+        ):
+            for vocab_shard, width, gather, want in (
+                (None, vocab, False, vocab),
+                (shard, VOCAB, False, 0),
+                (shard, VOCAB, True, vocab),
+            ):
+                slot.vocab_shard = vocab_shard
+                slot.logits = torch.zeros(2 * TOKENS, width)
+                with patch.object(
+                    eagle_post_verify_graphs, "eagle_sample", sample(gather)
+                ):
+                    sampled_vocab = eagle_post_verify_graphs._sample(slot, None)[3]
+                self.assertEqual(sampled_vocab, want)
+
+        graphs = _worker(switch=True)._post_verify_graphs
+        graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 8]
+        buffer = 8 * TOKENS * vocab * 4  # one fp32 buffer of the largest batch
+        with (
+            patch.dict(
+                os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
+            ),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
+        ):
+            for vocab_shard, num_buffers in ((shard, 3), (None, 2)):
+                slot.vocab_shard, slot.sampled_vocab = vocab_shard, sampled_vocab
+                self.assertEqual(
+                    graphs._pool_presize_bytes(slot),
+                    num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN,
+                )
+
+    def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
+        """Greedy, compact top-k and shard-local keys need no vocab-wide scratch: the
+        first dense sampled key presizes, once, before its body."""
+        events = []
+        graphs = eagle_post_verify_graphs._PostVerifyGraphs(
+            body=lambda slot: (
+                events.append(("body", slot.num_requests)) or (torch.zeros(1),)
+            ),
+            commit=lambda slot, outputs: None,
+            sim_rng=torch.Generator(),
+        )
+        graphs.presize = lambda slot: events.append(("size", slot.num_requests)) or 4096
+        native_empty = torch.empty
+
+        def empty(*args, **kwargs):
+            if kwargs.get("dtype") is torch.uint8:
+                events.append(("presize", args[0]))
+            return native_empty(*args, **kwargs)
+
+        @contextmanager
+        def graph(*args, **kwargs):
+            events.append(("capture",))
+            yield
+
+        cuda = torch.cuda
+        with (
+            patch.object(cuda, "graph_pool_handle", return_value="pool"),
+            patch.object(cuda, "Stream", MagicMock),
+            patch.object(cuda, "Event", MagicMock),
+            patch.object(cuda, "CUDAGraph", MagicMock),
+            patch.object(cuda, "current_stream", MagicMock()),
+            patch.object(cuda, "graph", graph),
+            patch.object(torch, "empty", empty),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        ):
+            for bs, greedy, max_top_k, sampled_vocab in (
+                (2, True, None, VOCAB),
+                (3, False, TOP_K, VOCAB),
+                (5, False, None, 0),
+                (4, False, None, VOCAB),
+                (9, False, None, VOCAB),
+            ):
+                graphs._capture(
+                    SimpleNamespace(
+                        num_requests=bs,
+                        facts=SamplingFacts(all_greedy=greedy),
+                        max_top_k=max_top_k,
+                        sampled_vocab=sampled_vocab,
+                        device="cpu",
+                        outputs=(torch.zeros(1),),
+                    )
+                )
+        self.assertEqual(
+            events,
+            [
+                ("capture",),
+                ("body", 2),
+                ("capture",),
+                ("capture",),
+                ("body", 3),
+                ("capture",),
+                ("capture",),
+                ("body", 5),
+                ("capture",),
+                ("size", 4),
+                ("capture",),
+                ("presize", 4096),
+                ("body", 4),
+                ("capture",),
+                ("capture",),
+                ("body", 9),
+                ("capture",),
+            ],
+        )
+
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -309,7 +510,11 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
         reference_rng = simulated_acc_len_generator(0)
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(watermark=None, model_config=None)
+                model_runner=SimpleNamespace(
+                    watermark=None,
+                    model_config=None,
+                    decode_cuda_graph_capture_bs=list(BATCH_SIZES),
+                )
             ),
             simulated_acc_len_rng=worker_rng,
         )
@@ -417,6 +622,102 @@ def _sampled(batch, *, generator):
     info.top_ks = torch.randint(2, TOP_K + 1, (bs,), device="cuda", generator=generator)
     info.top_ps = torch.full((bs,), 0.95, device="cuda")
     return SimpleNamespace(**{**vars(batch), "sampling_info": info})
+
+
+# A vocabulary whose sampling scratch is large blocks, outside the small-block pool.
+POOL_VOCAB = 32768
+POOL_BATCH_SIZES = (1, 2, 4, 8, 16)
+
+
+def _temperature_sampled(batch):
+    """The round's batch with temperature-1 sampling and no truncation on every request."""
+    bs = len(batch.seq_lens)
+    info = SimpleNamespace(**vars(batch.sampling_info))
+    info.facts = SamplingFacts()
+    info.temperatures = torch.ones((bs, 1), device="cuda")
+    info.top_ks = torch.full((bs,), 1 << 30, dtype=torch.int32, device="cuda")
+    info.top_ps = torch.ones((bs,), device="cuda")
+    return SimpleNamespace(**{**vars(batch), "sampling_info": info})
+
+
+def _pool_bytes(pool):
+    return sum(
+        seg["total_size"]
+        for seg in torch.cuda.memory_snapshot()
+        if tuple(seg.get("segment_pool_id", (0, 0))) == tuple(pool)
+    )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+@unittest.skipIf(
+    eagle_post_verify_graphs.allocator_keeps_presize_unsplit(),
+    "the allocator config keeps main's pool",
+)
+class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
+    """Presized at the first sampled capture, the graph pool takes later sampled keys of
+    larger batches in that one segment; without the presize it grows with each."""
+
+    def setUp(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
+    def _pool_bytes_per_key(self, *, presize):
+        graphs = EaglePostVerifyGraphs(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    watermark=None,
+                    model_config=None,
+                    decode_cuda_graph_capture_bs=list(POOL_BATCH_SIZES),
+                )
+            ),
+            simulated_acc_len_rng=simulated_acc_len_generator(0),
+        )
+        if not presize:
+            graphs._graphs.presize = None
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=1),
+            attn_tp_group=SimpleNamespace(world_size=1),
+        )
+        sizes = []
+        with (
+            torch.cuda.stream(torch.cuda.Stream()),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            patch.object(spec_utils, "SIMULATE_ACC_LEN", -1.0),
+            patch.object(spec_utils, "commit_mamba_states_after_verify"),
+            patch.object(
+                eagle_post_verify_graphs, "mambaish_config", return_value=None
+            ),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        ):
+            for bs in POOL_BATCH_SIZES:
+                logits_buf = torch.empty(bs * TOKENS, POOL_VOCAB, device="cuda")
+                for _ in range(ROUNDS):
+                    batch, verify_input, logits = _round(bs, generator, POOL_VOCAB)
+                    logits_buf.copy_(logits)
+                    sampled = _temperature_sampled(batch)
+                    got = graphs.run(
+                        batch=sampled,
+                        verify_input=verify_input,
+                        logits_output=SimpleNamespace(
+                            next_token_logits=logits_buf,
+                            next_token_logits_vocab_shard=None,
+                        ),
+                        can_run_cuda_graph=True,
+                    )
+                    graphs.join()
+                    self.assertIsNotNone(got)
+                sizes.append(_pool_bytes(graphs._graphs._pool))
+        return sizes
+
+    def test_later_keys_split_the_presized_segment(self):
+        # each larger key's two sampling buffers are 3.5-28 MiB here
+        presized = self._pool_bytes_per_key(presize=True)
+        self.assertLess(presized[-1] - presized[0], 8 << 20, presized)
+        grown = self._pool_bytes_per_key(presize=False)
+        self.assertGreater(grown[-1] - grown[0], 32 << 20, grown)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
@@ -724,7 +1025,11 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         bs = self.BS
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(watermark_state=None, model_config=None)
+                model_runner=SimpleNamespace(
+                    watermark_state=None,
+                    model_config=None,
+                    decode_cuda_graph_capture_bs=[bs],
+                )
             ),
             simulated_acc_len_rng=simulated_acc_len_generator(0),
         )
