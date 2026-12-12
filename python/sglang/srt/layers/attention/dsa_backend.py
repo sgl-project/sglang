@@ -608,6 +608,28 @@ def _validate_triton_sparse_mla_backend(
             )
 
 
+def _supports_mha_one_shot(
+    *,
+    hf_config,
+    attn_dcp_size: int,
+    shards_index_k: bool,
+    kv_shard_pool,
+    deterministic: bool,
+) -> bool:
+    # The dense one-shot prefill is chosen per batch (by its longest KV and its
+    # size), so under deterministic inference a request's attention kernel would
+    # follow its batchmates; every prefill stays on the sparse path instead.
+    if deterministic:
+        return False
+    # Dense MHA expands prefix KV outside the DSA metadata path. Keep
+    # sharded prefill on the sparse kernels with explicit scratch addresses.
+    return (
+        dsa_supports_dense_attention(hf_config)
+        and (attn_dcp_size == 1 or shards_index_k)
+        and kv_shard_pool is None
+    )
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -951,12 +973,12 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        # Dense MHA expands prefix KV outside the DSA metadata path. Keep
-        # sharded prefill on the sparse kernels with explicit scratch addresses.
-        self.supports_mha_one_shot: bool = (
-            dsa_supports_dense_attention(hf_config)
-            and (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
-            and self._kv_shard_pool is None
+        self.supports_mha_one_shot: bool = _supports_mha_one_shot(
+            hf_config=hf_config,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            kv_shard_pool=self._kv_shard_pool,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
