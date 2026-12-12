@@ -16,7 +16,11 @@ import logging
 
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.models.glm5_next import (
+    Glm5NextForConditionalGeneration,
+    _dsa_qproj_to_bf16,
+    _use_aiter_gfx95,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +79,11 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        super().post_load_weights(is_nextn=True, weight_names=weight_names)
+        if _use_aiter_gfx95:
+            _dsa_qproj_to_bf16(self)
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
