@@ -273,6 +273,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self.req_to_token_pool = params.req_to_token_pool
         self._enable_media_prefix = params.enable_media_prefix
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
+        # The tree core keeps the index device it is built with: host indices
+        # must be on before the tree is built.
+        self._built_host_index_state = getattr(
+            params.req_to_token_pool, "_host_index_state", None
+        )
         self.logical_page_size = params.page_size
         if self.token_to_kv_pool_allocator is not None:
             self.logical_page_size = self.token_to_kv_pool_allocator.page_size
@@ -1733,6 +1738,17 @@ class UnifiedRadixCache(BasePrefixCache):
             return DecLockRefResult()
         return self.tree_core.dec_host_lock_ref(node_id, params)
 
+    def supports_host_index_bookkeeping(self) -> bool:
+        return (
+            type(self) is UnifiedRadixCache
+            and self._built_host_index_state is not None
+            and self._built_host_index_state
+            is getattr(self.req_to_token_pool, "_host_index_state", None)
+            and self.linker is None
+            and self.cache_controller is None
+            and self.uocr_doc_reuse is None
+        )
+
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
@@ -1826,7 +1842,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     comp.cleanup_after_caching_req(req, is_finished=True)
             return
 
-        kv_indices_orig = self.req_to_token_pool.req_to_token[
+        kv_indices_orig = self.req_to_token_pool.bookkeeping_req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
         ]
 
@@ -5595,6 +5611,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def enable_uocr_doc_reuse(self, doc_reuse: DocReuse) -> None:
         """Let Unlimited-OCR v2 document windows reuse their predecessor's KV."""
+        if self.req_to_token_pool.req_to_token_host is not None:
+            raise ValueError("host indices do not support document KV reuse")
         self.uocr_doc_reuse = doc_reuse
         self.session.uocr_doc_reuse = doc_reuse
 

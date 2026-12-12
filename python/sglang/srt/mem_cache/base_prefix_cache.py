@@ -622,7 +622,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
 
         allocator = self.token_to_kv_pool_allocator
-        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
+        row = self.req_to_token_pool.bookkeeping_req_to_token[kv.req_pool_idx]
         # Adjacent pieces whose seam falls inside one (DCP-widened) page would
         # free that page twice; the allocator rejects that, so merge them first.
         global_page_size = self.logical_page_size
@@ -765,6 +765,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         path = self.path_device_indices(req.last_node)
         assert len(path) >= req.prefix_len, (req.rid, len(path), req.prefix_len)
         return path[: req.prefix_len]
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        """Whether this cache reads request rows through the host views that
+        ``use_host_indices`` keeps."""
+        return False
 
     def maybe_hand_to_session(self, req: Req) -> None:
         """A cache that keeps records across requests (a streaming session) takes

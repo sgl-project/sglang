@@ -44,6 +44,7 @@ class _FakeAllocator(BaseTokenToKVPoolAllocator):
 class _FakeReqToTokenPool:
     def __init__(self, req_to_token):
         self.req_to_token = req_to_token
+        self.bookkeeping_req_to_token = req_to_token
         self.free_slots = []
 
     def free(self, req):

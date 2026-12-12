@@ -52,6 +52,7 @@ def _retired_up_to(req: Req, frontier: int) -> int:
     keeping the window behind its latest checkpoint as the tree asks
     (`UnifiedRadixCache.swa_retain_floor`)."""
     req.kv.req_pool_idx = 0
+    table = torch.arange(frontier).reshape(1, -1)
     retire_window_rows(
         req,
         frontier,
@@ -59,7 +60,7 @@ def _retired_up_to(req: Req, frontier: int) -> int:
         sliding_window_size=WINDOW,
         page_size=1,
         req_to_token_pool=SimpleNamespace(
-            req_to_token=torch.arange(frontier).reshape(1, -1)
+            req_to_token=table, bookkeeping_req_to_token=table
         ),
         token_to_kv_pool_allocator=None,
         retain_floor=UnifiedRadixCache.swa_retain_floor(

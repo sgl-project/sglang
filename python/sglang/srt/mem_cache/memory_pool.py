@@ -73,6 +73,10 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+from sglang.srt.mem_cache.host_indices import (
+    FAILED_HOST_INDEX_VIEW,
+    HostIndexState,
+)
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -102,7 +106,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
-from sglang.srt.utils.device import get_device_sm
+from sglang.srt.utils.device import async_h2d_tensor, get_device_sm
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -512,6 +516,10 @@ class ReqToTokenPool:
     state: Optional[StateStorage] = None
     # Whether a row names its request's state slot (the hybrid tables).
     holds_state_slots: bool = False
+    # use_host_indices(): a host copy of req_to_token that every write keeps
+    # equal to it.
+    req_to_token_host: Optional[torch.Tensor] = None
+    _host_index_state: Optional[HostIndexState] = None
 
     def __init__(
         self,
@@ -545,8 +553,82 @@ class ReqToTokenPool:
         position are sized to this width."""
         return self.req_to_token.shape[1]
 
+    def supports_host_index_bookkeeping(self) -> bool:
+        return type(self) is ReqToTokenPool
+
+    def validate_host_indices(self) -> None:
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+            return
+        if not self.supports_host_index_bookkeeping():
+            raise ValueError(
+                "this request table implementation does not support host indices"
+            )
+        if (
+            self.holds_state_slots
+            or self.state is not None
+            or self.mamba_pool is not None
+            or self._aux_cache is not None
+            or self._on_alloc_rows is not None
+        ):
+            raise ValueError(
+                "host indices support request tables without state, aux slots "
+                "or row hooks"
+            )
+        if len(self.free_slots) != self.size or bool(self.req_generation.any()):
+            raise RuntimeError("use_host_indices requires a fresh request table")
+
+    def _host_index_activation_fields(self) -> tuple[str, ...]:
+        return ("req_to_token_host", "_host_index_state")
+
+    def _use_host_indices(self, state: Optional[HostIndexState] = None) -> None:
+        """Enable before first allocation; activate through ``use_host_indices``."""
+        self.validate_host_indices()
+        if self._host_index_state is not None:
+            return
+        if state is None:
+            state = HostIndexState()
+            state._owners = (self,)
+        self.req_to_token_host = torch.zeros(
+            self.req_to_token.shape, dtype=self.req_to_token.dtype
+        )
+        self._host_index_state = state
+
+    def _drop_host_index_views(self) -> None:
+        self.req_to_token_host = FAILED_HOST_INDEX_VIEW
+
+    @property
+    def bookkeeping_req_to_token(self) -> torch.Tensor:
+        if self._host_index_state is None:
+            return self.req_to_token
+        self._host_index_state.check()
+        return self.req_to_token_host
+
     def write(self, indices, values):
-        self.req_to_token[indices] = values
+        if self._host_index_state is None:
+            self.req_to_token[indices] = values
+            return
+        self._host_index_state.check()
+        staged = self._stage_host_write(indices, values)
+        with self._host_index_state.mutation():
+            self._apply_host_write(*staged)
+
+    def _stage_host_write(self, indices, values):
+        """Host and device operands of a write; mutates nothing."""
+        if not isinstance(indices, tuple):
+            indices = (indices,)
+        indices = tuple(i.cpu() if isinstance(i, torch.Tensor) else i for i in indices)
+        values = torch.as_tensor(values).to(device="cpu", dtype=self.req_to_token.dtype)
+        device = self.req_to_token.device
+        device_indices = tuple(
+            async_h2d_tensor(i, device) if isinstance(i, torch.Tensor) else i
+            for i in indices
+        )
+        return indices, values, device_indices, async_h2d_tensor(values, device)
+
+    def _apply_host_write(self, indices, values, device_indices, device_values):
+        self.req_to_token_host[indices] = values
+        self.req_to_token[device_indices] = device_values
 
     def available_size(self):
         return len(self.free_slots)
@@ -572,6 +654,8 @@ class ReqToTokenPool:
     def alloc_rows(self, need_size: int) -> Optional[List[int]]:
         """Take need_size rows and bump their generation, with no Req bound to
         them. alloc() layers Req binding on top; beam member rows have no Req."""
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         if need_size > len(self.free_slots):
             return None
         if need_size == 0:
@@ -587,6 +671,8 @@ class ReqToTokenPool:
         return select_index
 
     def free_rows(self, indices: List[int]) -> None:
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         # Per-row, so beam member rows release their aux entries too: they reach
         # alloc_aux_to_lengths via the decode batch's req_pool_indices_cpu.
         if self._aux_cache is not None:
@@ -600,6 +686,8 @@ class ReqToTokenPool:
         req.kv.req_pool_idx = None
 
     def clear(self):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         self.free_slots = list(range(1, self._alloc_size))
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a
@@ -608,10 +696,14 @@ class ReqToTokenPool:
             self._aux_cache.clear()
 
     def attach_aux_cache(self, aux_cache: Any) -> None:
+        if self._host_index_state is not None:
+            raise ValueError("host indices do not support request-table aux caches")
         assert self._aux_cache is None
         self._aux_cache = aux_cache
 
     def register_on_alloc_rows(self, hook: Callable[[List[int]], None]) -> None:
+        if self._host_index_state is not None:
+            raise ValueError("host indices do not support row allocation hooks")
         assert self._on_alloc_rows is None
         self._on_alloc_rows = hook
 

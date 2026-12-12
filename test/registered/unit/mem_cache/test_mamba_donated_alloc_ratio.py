@@ -1050,8 +1050,9 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         ucache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         ucache.disable = False
+        table = torch.arange(16, dtype=torch.int64).unsqueeze(0)
         ucache.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(16, dtype=torch.int64).unsqueeze(0)
+            req_to_token=table, bookkeeping_req_to_token=table
         )
         ucache._components_tuple = (_CaptureComp(),)
         ucache.tree_core = SimpleNamespace(is_eagle=False)

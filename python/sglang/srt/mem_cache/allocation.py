@@ -33,6 +33,10 @@ from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
     evict_from_tree_cache,
 )
+from sglang.srt.mem_cache.host_indices import (
+    context_parallel_mode,
+    validate_host_index_mode,
+)
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -45,7 +49,7 @@ from sglang.srt.utils import (
     is_xpu,
     support_triton,
 )
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d_tensor, is_pin_memory_available
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -452,6 +456,8 @@ def alloc_for_extend(
     (the last is the host/CPU mirror). ``alloc_req_slots`` raises ``RuntimeError``
     if the pool can't satisfy the batch (fail-loud — see its docstring).
     """
+    if batch.req_to_token_pool.req_to_token_host is not None:
+        return _alloc_for_extend_host(batch)
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 
@@ -647,6 +653,241 @@ def alloc_for_extend(
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 
 
+def _reject_unsupported_host_batch(batch: ScheduleBatch) -> None:
+    """Refuse modes host bookkeeping does not own, before any mutation."""
+    tree_cache = batch.tree_cache
+    if tree_cache is None or not tree_cache.supports_host_index_bookkeeping():
+        raise NotImplementedError("host indices need a prefix cache that supports them")
+    reason = context_parallel_mode()
+    if reason is not None:
+        raise NotImplementedError(f"host indices do not support {reason}")
+    # Allocation, undo and frees count allocator pages; the tree may match and
+    # retire whole multiples of them.
+    tree_page = tree_cache.page_size
+    if tree_page <= 0 or tree_page % batch.token_to_kv_pool_allocator.page_size:
+        raise NotImplementedError(
+            "host indices need a tree page that is a multiple of the allocator page"
+        )
+    if batch.model_config.is_encoder_decoder:
+        raise NotImplementedError("host indices support decoder-only models")
+    if getattr(batch, "hisparse_coordinator", None) is not None:
+        raise NotImplementedError("host indices do not support HiSparse")
+
+
+def _alloc_for_extend_host(
+    batch: ScheduleBatch,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``alloc_for_extend`` with host bookkeeping, as one transaction.
+
+    Failures before or during publication free the new pages, restore the
+    touched table cells and map entries, and release newly bound rows. A failed
+    undo, or any failure after publication, latches the shared host state and
+    releases nothing.
+    """
+    pool, allocator = batch.req_to_token_pool, batch.token_to_kv_pool_allocator
+    validate_host_index_mode(allocator, pool)
+    _reject_unsupported_host_batch(batch)
+    if batch.is_dllm():
+        raise NotImplementedError("host indices do not support DLLM KV reuse")
+    if any(req.session is not None and req.session.streaming for req in batch.reqs):
+        raise NotImplementedError("host indices do not support streaming sessions")
+    page_size = allocator.page_size
+    if not batch.reqs:
+        device_empty = torch.empty((0,), dtype=torch.int64, device=batch.device)
+        return device_empty, device_empty.clone(), torch.empty((0,), dtype=torch.int64)
+    state = pool._host_index_state
+
+    batch.maybe_evict_swa()
+
+    prefix_tensors = [_host_prefix_indices(batch, req) for req in batch.reqs]
+    prefix_lens_cpu = torch.tensor(batch.prefix_lens, dtype=torch.int64)
+    extend_lens_cpu = torch.tensor(batch.extend_lens, dtype=torch.int64)
+    seq_lens_cpu = batch.seq_lens_cpu
+    unbound = [req for req in batch.reqs if not req.kv.holds_kv]
+    rows = alloc_req_slots(
+        kv_storage_of(pool, allocator), allocator.state, batch.reqs, batch.tree_cache
+    )
+    try:
+        rows_cpu = torch.tensor(rows, dtype=torch.int64)
+        rows_device = async_h2d_tensor(rows_cpu, batch.device)
+        cells = _row_cells(rows_cpu, seq_lens_cpu)
+        previous_cells = pool.req_to_token_host[cells].clone()
+        last_loc = torch.cat(
+            [t[-1:] if len(t) else torch.full((1,), -1) for t in prefix_tensors]
+        )
+        old_tails = torch.minimum(extend_lens_cpu, (-prefix_lens_cpu) % page_size)
+        existing_locs = torch.repeat_interleave(last_loc, old_tails) + _local_offsets(
+            old_tails, start=1
+        )
+        previous_mapping = (
+            allocator.full_to_swa_index_mapping[existing_locs].clone()
+            if allocator.has_window_pool
+            else None
+        )
+        fresh = _local_offsets(extend_lens_cpu) >= torch.repeat_interleave(
+            old_tails, extend_lens_cpu
+        )
+        out_cache_loc = alloc_paged_token_slots_extend(
+            tree_cache=batch.tree_cache,
+            prefix_lens=prefix_lens_cpu,
+            prefix_lens_cpu=prefix_lens_cpu,
+            seq_lens=seq_lens_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            last_loc=last_loc,
+            extend_num_tokens=batch.extend_num_tokens,
+            req_pool_indices=rows_device,
+            batch=batch,
+        )
+        device_out_cache_loc = _publish_host_cells(
+            pool,
+            allocator,
+            cells,
+            previous_cells,
+            out_cache_loc,
+            fresh,
+            existing_locs,
+            previous_mapping,
+            batch.device,
+            prefixes=(prefix_tensors, extend_lens_cpu),
+        )
+    except BaseException:
+        if state.failed:
+            raise
+        with state.mutation():
+            bound = [req for req in unbound if req.kv.holds_kv]
+            pool.free_rows([req.kv.req_pool_idx for req in bound])
+            for req in bound:
+                req.kv.req_pool_idx = None
+        raise
+    with state.mutation():
+        for req, seq_len in zip(batch.reqs, seq_lens_cpu.tolist()):
+            req.kv.set_row_len(seq_len)
+            batch.tree_cache.maybe_hand_to_session(req)
+    return device_out_cache_loc, rows_device, rows_cpu
+
+
+def _host_prefix_indices(batch: ScheduleBatch, req: Req) -> torch.Tensor:
+    if req.kv.holds_kv:
+        row = batch.req_to_token_pool.req_to_token_host[req.kv.req_pool_idx]
+        return row[: req.prefix_len].to(torch.int64)
+    if req.prefix_len == 0:
+        return _EMPTY_PREFIX
+    indices = batch.tree_cache.prefix_device_indices(req)
+    if indices.device.type != "cpu":
+        raise RuntimeError("host indices need host prefix indices from the cache")
+    return indices
+
+
+def _local_offsets(counts: torch.Tensor, *, start: int = 0) -> torch.Tensor:
+    """``cat(arange(start, start + n) for n in counts)``."""
+    total = int(counts.sum())
+    starts = torch.repeat_interleave(counts.cumsum(0) - counts, counts)
+    return torch.arange(total) - starts + start
+
+
+def _row_cells(
+    rows: torch.Tensor, seq_lens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every cell ``[0, seq_len)`` of each row: the publication and undo set."""
+    return torch.repeat_interleave(rows, seq_lens), _local_offsets(seq_lens)
+
+
+def _row_values(
+    prefixes: list[torch.Tensor], out_cache_loc: torch.Tensor, counts: torch.Tensor
+) -> torch.Tensor:
+    """Each row's prefix slots followed by its new slots, row after row."""
+    values = []
+    for prefix, out in zip(prefixes, out_cache_loc.split(counts.tolist())):
+        values += [prefix, out]
+    return torch.cat(values)
+
+
+def _publish_host_cells(
+    pool: ReqToTokenPool,
+    allocator,
+    cells: tuple[torch.Tensor, torch.Tensor],
+    previous_cells: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    fresh: torch.Tensor,
+    existing_locs: torch.Tensor,
+    previous_mapping: Optional[torch.Tensor],
+    device,
+    *,
+    prefixes: Optional[tuple[list[torch.Tensor], torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Publish just-taken slots: write each row's prefix (``prefixes``, if
+    given) and ``out_cache_loc`` to ``cells`` of both tables, and return the
+    device copy of ``out_cache_loc``. Called right after the take: on any
+    failure, undo the cells, the map entries of ``existing_locs`` and the
+    ``fresh`` pages; a failed undo latches."""
+    try:
+        values = out_cache_loc
+        if prefixes is not None:
+            values = _row_values(prefixes[0], out_cache_loc, prefixes[1])
+        staged = pool._stage_host_write(cells, values)
+        device_out_cache_loc = async_h2d_tensor(out_cache_loc, device)
+        pool._apply_host_write(*staged)
+    except BaseException:
+
+        def restore():
+            allocator.free(out_cache_loc[fresh])
+            if previous_mapping is not None:
+                allocator.set_full_to_swa_mapping(existing_locs, previous_mapping)
+            pool.write(cells, previous_cells)
+
+        pool._host_index_state.undo(restore)
+        raise
+    return device_out_cache_loc
+
+
+def _alloc_for_decode_host(batch: ScheduleBatch, token_per_req: int) -> torch.Tensor:
+    pool, allocator = batch.req_to_token_pool, batch.token_to_kv_pool_allocator
+    validate_host_index_mode(allocator, pool)
+    _reject_unsupported_host_batch(batch)
+    if token_per_req != 1:
+        raise NotImplementedError("host indices support one-token decode steps")
+    batch.maybe_evict_swa()
+    rows, lengths = batch.req_pool_indices_cpu.clone(), batch.seq_lens_cpu.clone()
+    if not rows.numel():
+        return torch.empty((0,), dtype=torch.int64, device=batch.device)
+    table = pool.req_to_token_host
+    cells = (rows, lengths)
+    previous_cells = table[cells].clone()
+    last_loc = table[rows, lengths - 1].to(torch.int64)
+    opens_page = lengths.remainder(allocator.page_size) == 0
+    existing_locs = last_loc[~opens_page] + 1
+    previous_mapping = (
+        allocator.full_to_swa_index_mapping[existing_locs].clone()
+        if allocator.has_window_pool
+        else None
+    )
+    out_cache_loc = alloc_paged_token_slots_decode(
+        tree_cache=batch.tree_cache,
+        seq_lens=lengths + 1,
+        seq_lens_cpu=lengths + 1,
+        last_loc=last_loc,
+        token_per_req=1,
+        req_pool_indices=batch.req_pool_indices,
+        batch=batch,
+        req_to_token_write=None,
+    )
+    device_out_cache_loc = _publish_host_cells(
+        pool,
+        allocator,
+        cells,
+        previous_cells,
+        out_cache_loc,
+        opens_page,
+        existing_locs,
+        previous_mapping,
+        batch.device,
+    )
+    with pool._host_index_state.mutation():
+        for req in batch.reqs:
+            req.kv.allocate_decode(1)
+    return device_out_cache_loc
+
+
 def _alloc_extend_loc_with_kv_reuse(
     batch: ScheduleBatch,
     reuse_kv: list[bool],
@@ -774,6 +1015,8 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         out_cache_loc: allocated cache locations
     """
 
+    if batch.req_to_token_pool.req_to_token_host is not None:
+        return _alloc_for_decode_host(batch, token_per_req)
     batch.maybe_evict_swa()
 
     seq_lens_gpu = batch.seq_lens
@@ -888,6 +1131,8 @@ ALLOC_FOR_DECODE_FUNCS = defaultdict(lambda: alloc_for_decode_default)
 
 
 def alloc_for_decode(batch: ScheduleBatch, token_per_req: int) -> torch.Tensor:
+    if batch.req_to_token_pool.req_to_token_host is not None:
+        return _alloc_for_decode_host(batch, token_per_req)
     return ALLOC_FOR_DECODE_FUNCS[_device_type(batch)](batch, token_per_req)
 
 
@@ -951,6 +1196,8 @@ def alloc_for_spec_decode(
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
 ) -> None:
+    if req_to_token_pool.req_to_token_host is not None:
+        raise NotImplementedError("host indices do not support speculative allocation")
     # Nothing clamps the write below to the row: an allocation past it lands in
     # the next request's row.
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()

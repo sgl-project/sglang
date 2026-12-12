@@ -26,6 +26,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class _FakeReqToTokenPool:
     def __init__(self, req_to_token):
         self.req_to_token = req_to_token
+        self.bookkeeping_req_to_token = req_to_token
 
     def write(self, indices, values):
         self.req_to_token[indices] = values

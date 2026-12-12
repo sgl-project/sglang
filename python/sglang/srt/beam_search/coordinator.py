@@ -162,6 +162,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     def validate_and_init(self, req: Req, recv_req) -> Optional[str]:
         """Validate a beam request and attach its group; returns an error or
         None. On success the leader's row params are neutralized."""
+        if getattr(self.req_to_token_pool, "req_to_token_host", None) is not None:
+            return "Beam search is not supported with host index bookkeeping."
         user_params = req.sampling_params
         beam_width = user_params.beam_width
 

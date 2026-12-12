@@ -25,11 +25,17 @@ from sglang.kernels.ops.memory.allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.host_indices import (
+    HostIndexState,
+    check_host_index_state,
+    mutation_guard,
+)
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+_HOST = torch.device("cpu")
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
@@ -138,6 +144,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """
 
     supports_reuse_guard = True
+    # use_host_indices(): the free pages live on the host and pages are chosen
+    # there; every index tensor taken or handed out is a host tensor.
+    host_indices = False
+    _host_index_state = None
 
     def __init__(
         self,
@@ -169,6 +179,71 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 pass
         self.clear()
 
+    @property
+    def index_device(self) -> torch.device:
+        """The device of the index tensors this allocator takes and hands out."""
+        return _HOST if self.host_indices else torch.device(self.device)
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        return type(self) is PagedTokenToKVPoolAllocator
+
+    def validate_host_indices(self) -> None:
+        if not self.supports_host_index_bookkeeping():
+            raise ValueError(
+                "this allocator implementation does not support host indices"
+            )
+        if self.host_indices:
+            check_host_index_state(self)
+            return
+        if self.page_size <= 1:
+            raise ValueError("host indices require a page size greater than one")
+        if (
+            self.available_size() != self.num_pages * self.page_size
+            or self.staged_pages
+            or self.free_group is not None
+            or self.free_page_ids_group
+            or self._reuse_guard_event is not None
+            or self._staged_guard_event is not None
+        ):
+            raise RuntimeError("use_host_indices requires a fresh paged allocator")
+
+    def _host_index_activation_fields(self) -> tuple[str, ...]:
+        return (
+            "host_indices",
+            "_host_index_state",
+            "supports_fused_decode_write",
+            "free_pages",
+            "free_group",
+            "free_page_ids_group",
+            "staged_pages",
+            "num_staged_pages",
+            "_reuse_guard_event",
+            "_staged_guard_event",
+        )
+
+    def _use_host_indices(self, state: Optional[HostIndexState] = None) -> None:
+        """Enable before first allocation; activate through ``use_host_indices``."""
+        self.validate_host_indices()
+        if self.host_indices:
+            return
+        if state is None:
+            state = HostIndexState()
+            state._owners = (self,)
+        self.host_indices = True
+        self._host_index_state = state
+        self.supports_fused_decode_write = False
+        self.clear()
+
+    def _drop_host_index_views(self) -> None:
+        pass
+
+    def _host_release_ids(self, ids: torch.Tensor, floor: int) -> torch.Tensor:
+        check_host_index_state(self)
+        ids = ids.cpu()
+        if bool((ids < floor).any()):
+            raise ValueError("cannot release padding or negative token slots")
+        return ids
+
     def available_size(self):
         return (len(self.free_pages) + self.num_staged_pages) * self.page_size
 
@@ -195,6 +270,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     def alloc(self, need_size: int):
         # page-aligned allocation, returning contiguous indices of pages
+        if self.host_indices:
+            check_host_index_state(self)
         if self.debug_mode:
             assert need_size % self.page_size == 0, (
                 "The allocation size should be page-aligned"
@@ -211,7 +288,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         out_indices = (
             out_pages[:, None] * self.page_size
-            + torch.arange(self.page_size, device=self.device)
+            + torch.arange(self.page_size, device=out_pages.device)
         ).reshape(-1)
 
         return out_indices
@@ -226,6 +303,12 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         extend_num_tokens: int,
         num_new_pages: int = None,
     ):
+        device = self.device
+        if self.host_indices:
+            check_host_index_state(self)
+            prefix_lens, seq_lens = prefix_lens_cpu, seq_lens_cpu
+            last_loc = last_loc.cpu()
+            device = _HOST
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
@@ -254,10 +337,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 return None
 
         out_indices = torch.empty(
-            (extend_num_tokens,), dtype=torch.int64, device=self.device
+            (extend_num_tokens,), dtype=torch.int64, device=device
         )
 
-        if self.use_triton_kernels:
+        if self.use_triton_kernels and not self.host_indices:
             alloc_extend_kernel[(bs,)](
                 prefix_lens,
                 seq_lens,
@@ -274,7 +357,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 self.free_pages,
                 out_indices,
                 self.page_size,
-                self.device,
+                device,
             )
 
         if self.debug_mode:
@@ -301,6 +384,16 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
         swa=(swa_allocator, full_to_swa): also allocate and map the SWA slot."""
+        device = self.device
+        if self.host_indices:
+            check_host_index_state(self)
+            device = _HOST
+            seq_lens = seq_lens_cpu
+            if last_loc is None or req_to_token_write is not None or swa is not None:
+                raise ValueError(
+                    "host indices require an explicit last_loc and no fused write"
+                )
+            last_loc = last_loc.cpu()
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size
@@ -320,7 +413,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 
-        out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
+        out_indices = torch.empty((bs,), dtype=torch.int64, device=device)
         if req_to_token_write is not None:
             req_to_token, req_pool_indices = req_to_token_write
             alloc_decode_kernel[(bs,)](
@@ -337,7 +430,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 FUSED=True,
                 HAS_SWA=swa is not None,
             )
-        elif self.use_triton_kernels:
+        elif self.use_triton_kernels and not self.host_indices:
             alloc_decode_kernel[(bs,)](
                 seq_lens,
                 last_loc,
@@ -363,6 +456,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return out_indices
 
     def free(self, free_index: torch.Tensor):
+        if self.host_indices:
+            free_index = self._host_release_ids(free_index, self.page_size)
         if free_index.numel() == 0:
             return
 
@@ -383,6 +478,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
         reps = free_index[::ps]
+        if self.host_indices:
+            reps = self._host_release_ids(reps, ps)
 
         if self.debug_mode:
             # reference unique on CPU: the NPU subclass deliberately avoids device unique
@@ -395,6 +492,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     def free_page_ids(self, page_ids: torch.Tensor):
         """Free exactly these pages; no page twice, no dedup."""
+        if self.host_indices:
+            page_ids = self._host_release_ids(page_ids, 1)
         if page_ids.numel() == 0:
             return
 
@@ -425,6 +524,14 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.free_page_ids_group = []
 
     def free_group_end(self):
+        if self.host_indices:
+            check_host_index_state(self)
+            with self._host_index_state.mutation():
+                self._free_group_end()
+            return
+        self._free_group_end()
+
+    def _free_group_end(self):
         super().free_group_end()
         if self.free_page_ids_group:
             self._release_page_ids(torch.cat(self.free_page_ids_group))
@@ -435,16 +542,24 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     def clear(self):
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
-        self.free_pages = torch.arange(
-            1, self.num_pages + 1, dtype=torch.int64, device=self.device
+        if self.host_indices:
+            check_host_index_state(self)
+        free_pages = torch.arange(
+            1,
+            self.num_pages + 1,
+            dtype=torch.int64,
+            device=_HOST if self.host_indices else self.device,
         )
-        self.free_group = None
-        self.free_page_ids_group = []
-        # need_sort only: freed pages wait here, unsorted, until an alloc runs short.
-        self.staged_pages: list[torch.Tensor] = []
-        self.num_staged_pages = 0
-        self._reuse_guard_event = None
-        self._staged_guard_event = None
+        with mutation_guard(self._host_index_state):
+            self.free_pages = free_pages
+            self.free_group = None
+            self.free_page_ids_group = []
+            # need_sort only: freed pages wait here, unsorted, until an alloc
+            # runs short.
+            self.staged_pages: list[torch.Tensor] = []
+            self.num_staged_pages = 0
+            self._reuse_guard_event = None
+            self._staged_guard_event = None
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(

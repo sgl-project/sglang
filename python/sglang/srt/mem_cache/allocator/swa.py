@@ -8,11 +8,16 @@ from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+from sglang.srt.mem_cache.host_indices import (
+    FAILED_HOST_INDEX_VIEW,
+    HostIndexState,
+    mutation_guard,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect
 
 logger = logging.getLogger(__name__)
@@ -40,6 +45,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
     # subclasses that bypass this __init__ read False.
     _swa_req_ring = False
+    # use_host_indices(): full_to_swa_index_mapping is the host copy; the KV
+    # pool's device copy follows every write.
+    _device_full_to_swa = None
+    _host_index_state = None
 
     @property
     def has_window_pool(self) -> bool:
@@ -311,7 +320,76 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def get_kvcache(self):
         return self._kvcache
 
+    @property
+    def host_indices(self) -> bool:
+        return self._device_full_to_swa is not None
+
+    @property
+    def index_device(self) -> torch.device:
+        return self.full_attn_allocator.index_device
+
+    def host_index_allocators(self):
+        return self.full_attn_allocator, self.swa_attn_allocator
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        return type(self) is SWATokenToKVPoolAllocator
+
+    def validate_host_indices(self) -> None:
+        if not self.supports_host_index_bookkeeping():
+            raise ValueError(
+                "this allocator implementation does not support host indices"
+            )
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+        if self.host_indices:
+            return
+        if self.page_size <= 1 or self._swa_req_ring:
+            raise ValueError(
+                "host indices require paged full/SWA pools without a request ring"
+            )
+        for allocator in (self.full_attn_allocator, self.swa_attn_allocator):
+            allocator.validate_host_indices()
+
+    def _host_index_activation_fields(self) -> tuple[str, ...]:
+        return (
+            "_device_full_to_swa",
+            "_host_index_state",
+            "full_to_swa_index_mapping",
+            "supports_fused_decode_write",
+        )
+
+    def _use_host_indices(self, state: Optional[HostIndexState] = None) -> None:
+        """Enable before first allocation; activate through ``use_host_indices``."""
+        self.validate_host_indices()
+        if self.host_indices:
+            return
+        if state is None:
+            state = HostIndexState()
+            state._owners = (self, *self.host_index_allocators())
+        self.full_attn_allocator._use_host_indices(state)
+        self.swa_attn_allocator._use_host_indices(state)
+        self.supports_fused_decode_write = False
+        device_mapping = self.full_to_swa_index_mapping
+        host_mapping = torch.zeros(device_mapping.shape, dtype=device_mapping.dtype)
+        host_mapping[-1] = -1
+        self._host_index_state = state
+        self._device_full_to_swa = device_mapping
+        self.full_to_swa_index_mapping = host_mapping
+
+    def _drop_host_index_views(self) -> None:
+        self.full_to_swa_index_mapping = FAILED_HOST_INDEX_VIEW
+
+    def _host_release_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        self._host_index_state.check()
+        ids = ids.cpu()
+        if bool((ids < self.page_size).any()):
+            raise ValueError("cannot release padding or negative token slots")
+        return ids
+
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+            return self.full_to_swa_index_mapping[kv_indices.cpu()]
         assert self._kvcache.full_to_swa_index_mapping is not None
         return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
 
@@ -332,6 +410,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return self.translate_loc_from_full_to_swa(kv_indices)
 
     def alloc(self, need_size: int):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         assert self.page_size == 1
         if need_size > self.full_attn_allocator.available_size():
             return None
@@ -367,6 +447,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
     ):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         assert self.page_size > 1
 
         num_new_pages = get_num_new_pages(
@@ -387,6 +469,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 num_new_pages=num_new_pages,
             )
 
+        if self._host_index_state is not None:
+            return self._alloc_extend_host(
+                prefix_lens_cpu,
+                seq_lens_cpu,
+                last_loc.cpu(),
+                extend_num_tokens,
+                num_new_pages,
+            )
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
 
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
@@ -414,6 +504,54 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         return alloc_full_indices
 
+    def _alloc_extend_host(self, prefixes, lengths, last_loc, tokens, new_pages):
+        counts = lengths - prefixes
+        local = torch.arange(tokens) - torch.repeat_interleave(
+            counts.cumsum(0) - counts, counts
+        )
+        fresh = local >= torch.repeat_interleave(
+            (-prefixes).remainder(self.page_size), counts
+        )
+        full = swa = None
+        try:
+            full = self.full_attn_allocator.alloc_extend(
+                prefixes,
+                prefixes,
+                lengths,
+                lengths,
+                last_loc,
+                tokens,
+                num_new_pages=new_pages,
+            )
+            if full is None:
+                return None
+            swa_last = self.translate_loc_from_full_to_swa(last_loc)
+            swa = self.swa_attn_allocator.alloc_extend(
+                prefixes,
+                prefixes,
+                lengths,
+                lengths,
+                swa_last,
+                tokens,
+                num_new_pages=new_pages,
+            )
+            if swa is None:
+                raise RuntimeError(
+                    "window allocation failed after full-page reservation"
+                )
+            self.set_full_to_swa_mapping(full, swa)
+        except BaseException:
+
+            def restore():
+                if full is not None:
+                    self.full_attn_allocator.free(full[fresh])
+                if swa is not None:
+                    self.swa_attn_allocator.free(swa[fresh])
+
+            self._host_index_state.undo(restore)
+            raise
+        return full
+
     def alloc_extend_swa_tail(
         self,
         prefix_lens: torch.Tensor,
@@ -425,10 +563,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_tail_len: int,
     ):
         """Allocate full KV for the whole extend and SWA KV only for the tail."""
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         assert self.page_size > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
         assert 0 <= swa_tail_len <= extend_num_tokens
+
+        if self._host_index_state is not None:
+            return self._alloc_extend_swa_tail_host(
+                prefix_lens_cpu,
+                seq_lens_cpu,
+                last_loc.cpu(),
+                extend_num_tokens,
+                swa_tail_len,
+            )
 
         num_full_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
@@ -468,7 +617,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_prefix_lens_cpu = torch.zeros((1,), dtype=torch.int64)
         swa_seq_lens = async_h2d([swa_tail_len], dtype=torch.int64, device=device)
         swa_seq_lens_cpu = torch.tensor([swa_tail_len], dtype=torch.int64)
-        swa_last_loc = async_h2d([-1], dtype=torch.int64, device=device)
+        swa_last_loc = async_h2d([-1], dtype=torch.int64, device=self.index_device)
 
         alloc_swa_indices = self.swa_attn_allocator.alloc_extend(
             swa_prefix_lens,
@@ -488,6 +637,62 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.clear_full_to_swa_mapping(alloc_full_indices[:-swa_tail_len])
         return alloc_full_indices
 
+    def _alloc_extend_swa_tail_host(self, prefixes, lengths, last_loc, tokens, tail):
+        full_pages = get_num_new_pages(
+            seq_lens=lengths, page_size=self.page_size, prefix_lens=prefixes
+        )
+        swa_pages = (tail + self.page_size - 1) // self.page_size
+        if not self.new_pages_available(full_pages, swa_pages):
+            return None
+        full = swa = None
+        fresh = torch.arange(tokens) >= int((-prefixes[0]) % self.page_size)
+        try:
+            full = self.full_attn_allocator.alloc_extend(
+                prefixes,
+                prefixes,
+                lengths,
+                lengths,
+                last_loc,
+                tokens,
+                num_new_pages=full_pages,
+            )
+            if full is None:
+                return None
+            if not tail:
+                return full
+            zero, size = (
+                torch.zeros(1, dtype=torch.int64),
+                torch.tensor([tail], dtype=torch.int64),
+            )
+            swa = self.swa_attn_allocator.alloc_extend(
+                zero,
+                zero,
+                size,
+                size,
+                torch.full((1,), -1, dtype=torch.int64),
+                tail,
+                num_new_pages=swa_pages,
+            )
+            if swa is None:
+                self.full_attn_allocator.free(full[fresh])
+                return None
+            mapping = torch.zeros(
+                full.numel(), dtype=self.full_to_swa_index_mapping.dtype
+            )
+            mapping[-tail:] = swa
+            self.set_full_to_swa_mapping(full, mapping)
+        except BaseException:
+
+            def restore():
+                if full is not None:
+                    self.full_attn_allocator.free(full[fresh])
+                if swa is not None:
+                    self.swa_attn_allocator.free(swa)
+
+            self._host_index_state.undo(restore)
+            raise
+        return full
+
     def alloc_decode(
         self,
         seq_lens: torch.Tensor,
@@ -495,7 +700,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: Optional[torch.Tensor],  # last_loc for full layers
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
         assert self.page_size > 1
+        if self._host_index_state is not None:
+            if req_to_token_write is not None or last_loc is None:
+                raise ValueError("host indices do not support fused decode writes")
+            return self._alloc_decode_host(seq_lens_cpu, last_loc.cpu())
         if req_to_token_write is not None:
             return self.full_attn_allocator.alloc_decode(
                 seq_lens,
@@ -534,7 +745,38 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         return alloc_full_indices
 
+    def _alloc_decode_host(self, seq_lens: torch.Tensor, last_loc: torch.Tensor):
+        opens_page = (seq_lens - 1).remainder(self.page_size) == 0
+        full_indices = swa_indices = None
+        try:
+            full_indices = self.full_attn_allocator.alloc_decode(
+                seq_lens, seq_lens, last_loc
+            )
+            if full_indices is None:
+                return None
+            swa_last_loc = self.full_to_swa_index_mapping[last_loc]
+            swa_indices = self.swa_attn_allocator.alloc_decode(
+                seq_lens, seq_lens, swa_last_loc
+            )
+            if swa_indices is None:
+                self.full_attn_allocator.free(full_indices[opens_page])
+                return None
+            self.set_full_to_swa_mapping(full_indices, swa_indices)
+        except BaseException:
+
+            def restore():
+                if full_indices is not None:
+                    self.full_attn_allocator.free(full_indices[opens_page])
+                if swa_indices is not None:
+                    self.swa_attn_allocator.free(swa_indices[opens_page])
+
+            self._host_index_state.undo(restore)
+            raise
+        return full_indices
+
     def free(self, free_index: torch.Tensor):
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if free_index.numel() == 0:
             return
 
@@ -542,11 +784,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # SWA first: it reads the mapping, and a cache action later in this group
         # can re-point free_index at a different SWA slot.
         self.free_swa(free_index)
+        if self._host_index_state is not None:
+            with self._host_index_state.mutation():
+                self.free_full(free_index)
+            return
         self.free_full(free_index)
 
     def set_full_to_swa_mapping(
         self, full_indices: torch.Tensor, swa_indices: torch.Tensor
     ) -> None:
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+            if full_indices.numel():
+                assert full_indices.numel() == swa_indices.numel()
+                self._set_full_to_swa_mapping_host(full_indices, swa_indices)
+            return
         if full_indices.numel() == 0:
             return
         assert full_indices.numel() == swa_indices.numel()
@@ -554,7 +806,40 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_indices = swa_indices.to(self.full_to_swa_index_mapping.dtype)
         self.full_to_swa_index_mapping[full_indices] = swa_indices
 
+    def _set_full_to_swa_mapping_host(self, full_indices, swa_indices) -> None:
+        full_indices = full_indices.cpu().to(torch.int64)
+        swa_indices = swa_indices.cpu().to(self.full_to_swa_index_mapping.dtype)
+        previous = self.full_to_swa_index_mapping[full_indices].clone()
+        device = self._device_full_to_swa.device
+        device_indices = async_h2d_tensor(full_indices, device)
+        device_values = async_h2d_tensor(swa_indices, device)
+        try:
+            self._device_full_to_swa[device_indices] = device_values
+            self.full_to_swa_index_mapping[full_indices] = swa_indices
+        except BaseException:
+
+            def restore():
+                self.full_to_swa_index_mapping[full_indices] = previous
+                self._device_full_to_swa[device_indices] = async_h2d_tensor(
+                    previous, device
+                )
+
+            self._host_index_state.undo(restore)
+            raise
+
     def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+            if full_indices.numel() == 0:
+                return
+            full_indices = full_indices.cpu().to(torch.int64)
+            device_indices = async_h2d_tensor(
+                full_indices, self._device_full_to_swa.device
+            )
+            with self._host_index_state.mutation():
+                self._device_full_to_swa.index_fill_(0, device_indices, 0)
+                self.full_to_swa_index_mapping[full_indices] = 0
+            return
         if full_indices.numel() == 0:
             return
         full_indices = full_indices.to(torch.int64)
@@ -570,6 +855,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Release the SWA peers of an arbitrary slot set and clear their mapping.
         No-op for a per-request ring, which owns no paged SWA peers. Otherwise
         synchronizes at page_size > 1; kv-row segments use free_swa_segment()."""
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if self._swa_req_ring or free_index.numel() == 0:
             return
 
@@ -583,6 +870,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_indices = self.full_to_swa_index_mapping[mapping_indices]
         self.clear_full_to_swa_mapping(mapping_indices)
 
+        if self._host_index_state is not None:
+            with self._host_index_state.mutation():
+                if self.free_group is not None:
+                    self.swa_free_group.append(swa_indices)
+                else:
+                    self._release_swa(swa_indices)
+            return
+
         if self.free_group is not None:
             # Resolve ownership now. A cache action later in this group may
             # install a new mapping for the same full index.
@@ -595,6 +890,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """free_swa() for a kv-row segment; same start-alignment contract as
         free_segment(), and fixed-shape at every page size. No-op for a
         per-request ring, as in free_swa()."""
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if self._swa_req_ring or free_index.numel() == 0:
             return
         self._free_swa_pages(free_index, start_pos=start_pos)
@@ -612,6 +909,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self._swa_req_ring:
             # Ring slots are owned by the req slot, never lent by the paged
             # allocator; returning them over-credits its available_size().
+            return
+
+        if self._host_index_state is not None:
+            with self._host_index_state.mutation():
+                if self.free_group is not None:
+                    self.swa_page_ids_group.append(swa_pages)
+                else:
+                    self.swa_attn_allocator.free_page_ids(swa_pages)
             return
 
         if self.free_group is not None:
@@ -677,6 +982,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
 
     def free_full(self, free_index: torch.Tensor):
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if free_index.numel() == 0:
             return
 
@@ -693,14 +1000,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
 
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if free_index.numel() == 0:
             return
         # SWA first, as in free(): it reads the mapping that a later cache
         # action in this group may re-point.
         self.free_swa_segment(free_index, start_pos=start_pos)
+        if self._host_index_state is not None:
+            with self._host_index_state.mutation():
+                self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
+            return
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
     def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if self._host_index_state is not None:
+            free_index = self._host_release_ids(free_index)
         if free_index.numel() == 0:
             return
         expect(
@@ -718,6 +1033,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.full_attn_allocator.free_group_begin()
 
     def free_group_end(self):
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+            with self._host_index_state.mutation():
+                self._free_group_end()
+            return
+        self._free_group_end()
+
+    def _free_group_end(self):
         super().free_group_end()
         if self.swa_page_ids_group:
             swa_page_ids_group = self.swa_page_ids_group
@@ -768,13 +1091,18 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.clear()
 
     def clear(self):
-        self.swa_attn_allocator.clear()
-        self.full_attn_allocator.clear()
-        # Note: the last item is -1, we don't clear it, see the comment in __init__
-        self.full_to_swa_index_mapping[:-1].fill_(0)
-        self.free_group = None
-        self.swa_free_group = []
-        self.swa_page_ids_group = []
+        if self._host_index_state is not None:
+            self._host_index_state.check()
+        with mutation_guard(self._host_index_state):
+            self.swa_attn_allocator.clear()
+            self.full_attn_allocator.clear()
+            # Note: the last item is -1, we don't clear it, see the comment in __init__
+            self.full_to_swa_index_mapping[:-1].fill_(0)
+            if self.host_indices:
+                self._device_full_to_swa[:-1].fill_(0)
+            self.free_group = None
+            self.swa_free_group = []
+            self.swa_page_ids_group = []
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(

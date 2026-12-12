@@ -104,6 +104,13 @@ class RowUnits(msgspec.Struct, frozen=True, kw_only=True):
 class RequestTable:
     """The rows requests hold, and in each row the ids of the plan's sub-pools."""
 
+    # The module-level use_host_indices API does not support this request table.
+    req_to_token_host = None
+
+    @property
+    def bookkeeping_req_to_token(self) -> torch.Tensor:
+        return self.req_to_token
+
     def __init__(
         self,
         *,
