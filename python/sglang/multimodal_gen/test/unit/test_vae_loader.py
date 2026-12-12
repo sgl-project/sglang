@@ -177,8 +177,13 @@ class TestKeepCheckpointMapped(unittest.TestCase):
     """The mapping is for hosts that cannot afford the whole deployment."""
 
     def test_a_small_deployment_on_a_roomy_host_copies(self):
-        with unittest.mock.patch.object(
-            host_memory_budget, "host_memory_available_bytes", lambda: 64 * 1024**3
+        with (
+            unittest.mock.patch.object(
+                host_memory_budget, "host_copies_are_redundant", lambda: False
+            ),
+            unittest.mock.patch.object(
+                host_memory_budget, "host_memory_available_bytes", lambda: 64 * 1024**3
+            ),
         ):
             self.assertFalse(
                 keep_checkpoint_mapped(weight_bytes=3 * 1024**3, component="vae (VAE)"),

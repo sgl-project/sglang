@@ -667,7 +667,9 @@ class ComponentResidencyManager:
         ):
             # One pool: every byte the caching allocator keeps reserved between
             # requests is page cache the next request's streamed encoder cannot use.
-            torch.get_device_module().empty_cache()
+            empty_cache = getattr(torch.get_device_module(), "empty_cache", None)
+            if empty_cache is not None:
+                empty_cache()
             if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
                 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
                     log_host_memory_breakdown,
@@ -908,6 +910,7 @@ class ComponentResidencyManager:
             or current_platform.is_rocm()
             or current_platform.is_npu()
             or current_platform.is_xpu()
+            or current_platform.is_mps()
         )
         return is_supported_platform and current_platform.is_device_type(
             self._module_device(module)
@@ -947,9 +950,12 @@ class ComponentResidencyManager:
         )
         if not (should_empty_component_cache or released_layerwise_storage):
             return
-        if not torch.get_device_module().is_available():
+        device_module = torch.get_device_module()
+        if not device_module.is_available():
             return
-        torch.get_device_module().empty_cache()
+        empty_cache = getattr(device_module, "empty_cache", None)
+        if empty_cache is not None:
+            empty_cache()
 
     def _keep_ready_component_on_cuda(self) -> bool:
         """True if a keep-ready component still owns CUDA storage."""

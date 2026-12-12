@@ -87,6 +87,7 @@ def mock_cuda_platform(
     *,
     memory_gb: int = 80,
     available_memory_gb: int | dict[int, int] | None = None,
+    device_shares_host_memory: bool = False,
 ):
     """current_platform as an idle CUDA device of memory_gb GB, so ServerArgs resolution
     and parallelism auto-tuning run without a GPU."""
@@ -114,6 +115,10 @@ def mock_cuda_platform(
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.is_rocm",
             return_value=False,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.device_shares_host_memory",
+            return_value=device_shares_host_memory,
         ),
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
