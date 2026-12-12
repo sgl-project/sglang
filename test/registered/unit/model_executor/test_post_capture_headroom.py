@@ -3,6 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.arg_groups import overrides
 from sglang.srt.managers.scheduler_components import post_capture_transient
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -279,6 +281,90 @@ class TestPostCaptureTransient(CustomTestCase):
             self._measure(draft=True, disaggregation_mode="prefill"),
             (["prefill", "decode"], 3 * _GIB),
         )
+
+
+class TestSpeculativeStepBacking(CustomTestCase):
+    """Before finalization only the backed prefix of a post-capture pool is valid
+    memory, so every slot the synthetic batch writes must be backed in tokens; the
+    backing granularity (2 MiB VMM chunks) gives slack only when a token is small."""
+
+    _PAGE = 64
+    _REQS = 48
+
+    def _batch(self):
+        # After the extend each request holds one page; allocation starts at page 1.
+        rows = torch.zeros((self._REQS, 4 * self._PAGE), dtype=torch.int64)
+        for i in range(self._REQS):
+            rows[i, : self._PAGE] = (i + 1) * self._PAGE + torch.arange(self._PAGE)
+        return SimpleNamespace(
+            reqs=[object()] * self._REQS,
+            req_to_token_pool=SimpleNamespace(req_to_token=rows),
+            req_pool_indices=torch.arange(self._REQS),
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=self._PAGE),
+        )
+
+    def _backed(self, *, decode_step, ahead):
+        target = Mock(post_capture_active=True)
+        draft = Mock(post_capture_active=True)
+        eager = Mock(post_capture_active=False)
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(token_to_kv_pool=target)
+            ),
+            draft_worker=SimpleNamespace(
+                _draft_model_runners=lambda: [
+                    SimpleNamespace(token_to_kv_pool=draft),
+                    SimpleNamespace(token_to_kv_pool=eager),
+                ]
+            ),
+        )
+        with (
+            patch.object(
+                post_capture_transient, "get_max_decode_ahead", return_value=ahead
+            ),
+            patch.object(
+                post_capture_transient, "get_spec_decode_headroom", return_value=0
+            ),
+        ):
+            post_capture_transient._back_used_slots(
+                scheduler, self._batch(), decode_step=decode_step
+            )
+        eager.ensure_backed_tokens.assert_not_called()
+        (target_tokens,), _ = target.ensure_backed_tokens.call_args
+        (draft_tokens,), _ = draft.ensure_backed_tokens.call_args
+        self.assertEqual(target_tokens, draft_tokens)
+        return target_tokens
+
+    def test_decode_step_allocations_are_backed(self):
+        for ahead in (1, 2 * 8 + self._PAGE - 1, 3 * self._PAGE):
+            with self.subTest(ahead=ahead):
+                pages_per_req = -(-ahead // self._PAGE)
+                # The step takes the lowest free pages, right after pages 1..N.
+                last_page = self._REQS + self._REQS * pages_per_req
+                self.assertGreaterEqual(
+                    self._backed(decode_step=True, ahead=ahead),
+                    (last_page + 1) * self._PAGE,
+                )
+
+    def test_extend_backs_the_used_slots(self):
+        self.assertGreaterEqual(
+            self._backed(decode_step=False, ahead=0), (self._REQS + 1) * self._PAGE
+        )
+
+    def test_composite_pools_back_every_sub_pool(self):
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        swa = SWAKVPool.__new__(SWAKVPool)
+        swa.full_kv_pool, swa.swa_kv_pool = Mock(), Mock()
+        swa.ensure_backed_tokens(4096)
+        swa.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
+        swa.swa_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
+
+        hybrid = HybridLinearKVPool.__new__(HybridLinearKVPool)
+        hybrid.full_kv_pool = Mock()
+        hybrid.ensure_backed_tokens(4096)
+        hybrid.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gath
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -44,10 +48,20 @@ class _ProbeTreeCache(SimpleNamespace):
         pass
 
 
-def _back_used_slots(scheduler: Scheduler, batch: ScheduleBatch) -> None:
-    # Before finalization a post-capture pool backs only its first page.
+def _back_used_slots(
+    scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
+) -> None:
+    # Before finalization a post-capture pool backs only its first page. A decode
+    # step may allocate inside the worker, after this; after a clear the allocator
+    # hands out the lowest free pages, so back the most a request can hold past
+    # its committed tokens, for every request, after the used slots.
+    page_size = batch.token_to_kv_pool_allocator.page_size
+    new_pages = 0
+    if decode_step:
+        ahead = get_max_decode_ahead(page_size) + get_spec_decode_headroom(page_size)
+        new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
-    num_tokens = int(rows.max()) + 1 + batch.token_to_kv_pool_allocator.page_size
+    num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
     pools = [scheduler.tp_worker.model_runner.token_to_kv_pool]
     if scheduler.draft_worker is not None:
         pools += [
@@ -153,7 +167,7 @@ def _speculative_step(scheduler: Scheduler) -> int:
         batch.input_ids = None
         batch.prepare_for_decode()
         _prepare_launch(batch, model_runner)
-        _back_used_slots(scheduler, batch)
+        _back_used_slots(scheduler, batch, decode_step=True)
         return _peak_growth(lambda: worker.forward_batch_generation(batch))
     finally:
         model_runner.req_to_token_pool.clear()
