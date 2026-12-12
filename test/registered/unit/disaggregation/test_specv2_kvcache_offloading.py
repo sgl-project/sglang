@@ -8,6 +8,7 @@ Requires: torch, sglang (run in an environment with sglang installed)
 """
 
 import unittest
+from array import array
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -165,7 +166,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
     def test_reused_rid_does_not_share_offload_lifecycle(self):
         manager, _ = _make_manager(pool_size=32, page_size=4)
         manager.cache_controller = MagicMock()
-        manager.cache_controller.get_hash_str.return_value = "prefill_hash"
+        manager.cache_controller.get_hash_str.return_value = ["prefill_hash"]
         manager.cache_controller.write.return_value = torch.arange(
             4, 8, dtype=torch.int64
         )
@@ -321,6 +322,122 @@ class TestUncommittedAbortOffload(CustomTestCase):
                 self.assertEqual(len(freed), 1)
                 self.assertTrue(torch.equal(freed[0], torch.arange(20)))
                 self.assertIsNone(req.kv.req_pool_idx)
+
+    def test_incremental_offload_skips_noop_and_matches_concat_and_hashes(self):
+        """O(1) fast path defers prefix hashing on no-op steps and matches full-concat slices/hashes."""
+        for use_array in (True, False):
+            for prompt_len, page_size, offload_stride in (
+                (0, 4, 4),
+                (5, 4, 4),
+                (7, 4, 8),
+                (8, 4, 4),
+            ):
+                with self.subTest(
+                    use_array=use_array,
+                    prompt_len=prompt_len,
+                    page_size=page_size,
+                    offload_stride=offload_stride,
+                ):
+                    hash_calls = []
+
+                    def counting_hash(toks, prior=None, page_size=None):
+                        hash_calls.append(len(toks))
+                        return get_hash_str(toks, prior, page_size=page_size)
+
+                    manager, _ = _make_manager(pool_size=128, page_size=page_size)
+                    manager.cache_controller = MagicMock(get_hash_str=counting_hash)
+                    manager.cache_controller.write.side_effect = (
+                        lambda device_indices,
+                        node_id,
+                        extra_pools=None: device_indices.clone()
+                    )
+                    manager.decode_host_mem_pool = MagicMock()
+                    manager.request_counter = 0
+                    manager.offload_stride = offload_stride
+
+                    origin = list(range(100, 100 + prompt_len))
+                    req = _make_mock_req(
+                        req_pool_idx=0,
+                        kv_committed_len=128,
+                        kv_allocated_len=128,
+                        rid=42,
+                        origin_len=prompt_len,
+                    )
+                    req.origin_input_ids = array("q", origin) if use_array else origin
+                    req.output_ids = array("q") if use_array else []
+                    req.extra_key = "lora-x"
+                    req.cache_salt = "tenant-y"
+
+                    recorded_chunks = []
+                    recorded_hashes = []
+                    next_tok = 1000
+                    # Simulate mixed 1-token and multi-token (spec decode) steps
+                    for step_inc in (1, 1, 3, 1, 5, 2, 4, 1):
+                        for _ in range(step_inc):
+                            req.output_ids.append(next_tok)
+                            next_tok += 1
+                        ok = manager.offload_kv_cache(req)
+                        if not ok:
+                            if not recorded_chunks:
+                                self.assertEqual(hash_calls, [])
+                            continue
+                        ack_id = manager.request_counter
+                        _, _, chunk_tokens, _, _ = manager.ongoing_offload[ack_id]
+                        # Verify owned snapshot (future appends must not mutate it)
+                        snapshot = list(chunk_tokens)
+                        recorded_chunks.append((chunk_tokens, snapshot))
+                        prior = manager.offloaded_state[req].last_hash
+                        chunk_hashes = manager._compute_prefix_hash(
+                            req, chunk_tokens, prior
+                        )
+                        recorded_hashes.extend(chunk_hashes)
+                        manager.offloaded_state[req].last_hash = chunk_hashes[-1]
+
+                    for chunk_tokens, snapshot in recorded_chunks:
+                        self.assertEqual(list(chunk_tokens), snapshot)
+
+                    full_committed = list(req.origin_input_ids) + list(
+                        req.output_ids[:-1]
+                    )
+                    prefill_len = prompt_len // page_size * page_size
+                    expected_total = (
+                        (len(full_committed) - prefill_len)
+                        // offload_stride
+                        * offload_stride
+                    )
+                    total_offloaded = sum(len(s) for _, s in recorded_chunks)
+                    self.assertEqual(total_offloaded, expected_total)
+                    self.assertGreater(total_offloaded, 0)
+                    expected_inc = full_committed[
+                        prefill_len : prefill_len + expected_total
+                    ]
+                    got_inc = [t for _, s in recorded_chunks for t in s]
+                    self.assertEqual(got_inc, expected_inc)
+
+                    all_expected_hashes = get_storage_hash_str(
+                        RadixKey(
+                            full_committed[: prefill_len + expected_total],
+                            extra_key="lora-x",
+                            cache_salt="tenant-y",
+                        ),
+                        page_size=page_size,
+                    )
+                    self.assertEqual(
+                        recorded_hashes,
+                        all_expected_hashes[prefill_len // page_size :],
+                    )
+
+        # Partial trailing page parity with sequential per-page hashing
+        manager, _ = _make_manager(pool_size=16, page_size=4)
+        manager.cache_controller = MagicMock(get_hash_str=get_hash_str)
+        req = SimpleNamespace(extra_key="lora-x", cache_salt="tenant-y")
+        partial_tokens = [10, 11, 12, 13, 14, 15]
+        batched = manager._compute_prefix_hash(req, partial_tokens)
+        expected_partial = get_storage_hash_str(
+            RadixKey(partial_tokens, extra_key="lora-x", cache_salt="tenant-y"),
+            page_size=4,
+        )
+        self.assertEqual(batched, expected_partial)
 
 
 if __name__ == "__main__":
