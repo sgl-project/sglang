@@ -447,7 +447,7 @@ class KDAKernelDispatcher:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
-        intermediate_states_buffer: torch.Tensor,
+        intermediate_states_buffer: Optional[torch.Tensor],
         intermediate_state_indices: torch.Tensor,
         cache_steps: int,
         retrieve_parent_token: Optional[torch.Tensor],
@@ -600,6 +600,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
             raise ValueError(
                 "KDA FlashInfer speculative decoding only supports topk=1 "
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
+            )
+        if (
+            verify_backend.is_flashinfer()
+            and getattr(self.state_pool.mamba_cache, "replayssm_rawv", None) is not None
+        ):
+            raise ValueError(
+                "KDA FlashInfer verify does not support ReplaySSM rings "
+                "(--enable-linear-replayssm-spec); use "
+                "--linear-attn-verify-backend triton or nv_cutedsl."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
         _validate_flashinfer_kda_state_offsets(

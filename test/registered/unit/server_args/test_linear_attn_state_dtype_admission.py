@@ -210,6 +210,55 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             resolution_result(server_args, "linear_attn_decode_backend"), "flashinfer"
         )
 
+    def test_kda_replayssm_spec_handles_flashinfer_verify(self):
+        """Inherited FlashInfer verify falls back to Triton on KDA ReplaySSM
+        spec while keeping FlashInfer decode; explicit FlashInfer verify fails
+        fast. GDN ReplaySSM spec is unaffected."""
+        bailing_cfg = BailingHybridConfig(short_conv_kernel_size=4, layer_group_size=4)
+        for name, hf_config, extra in (
+            (
+                "kimi explicit decode",
+                KimiLinearConfig(),
+                {"linear_attn_decode_backend": "flashinfer"},
+            ),
+            ("bailing auto decode", bailing_cfg, {}),
+        ):
+            with self.subTest(case="inherited", model=name):
+                server_args = self._handle(
+                    hf_config=hf_config,
+                    enable_linear_replayssm_spec=True,
+                    mamba_ssm_dtype="bfloat16",
+                    **extra,
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_decode_backend"),
+                    "flashinfer",
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_verify_backend"),
+                    "triton",
+                )
+            with (
+                self.subTest(case="explicit", model=name),
+                self.assertRaisesRegex(
+                    ValueError, "--linear-attn-verify-backend flashinfer"
+                ),
+            ):
+                self._handle(
+                    hf_config=hf_config,
+                    enable_linear_replayssm_spec=True,
+                    mamba_ssm_dtype="bfloat16",
+                    linear_attn_verify_backend="flashinfer",
+                )
+
+        gdn = self._handle(
+            hf_config=Qwen3NextConfig(),
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="bfloat16",
+            linear_attn_decode_backend="flashinfer",
+        )
+        self.assertIsNone(resolution_result(gdn, "linear_attn_verify_backend"))
+
 
 if __name__ == "__main__":
     unittest.main()
