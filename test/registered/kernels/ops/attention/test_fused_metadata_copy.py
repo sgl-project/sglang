@@ -20,6 +20,7 @@ def create_test_metadata(
     max_len: int,
     max_seqlen_k: int,
     seqlens_expanded_size: int,
+    has_page_table_1: bool = True,
     has_real_page_table: bool = False,
     has_flashmla: bool = False,
     device: str = "cuda",
@@ -32,8 +33,10 @@ def create_test_metadata(
     cu_seqlens_k_src = torch.zeros(bs + 1, dtype=torch.int32, device=device)
     cu_seqlens_k_src[1:] = torch.cumsum(cache_seqlens_src, dim=0)
 
-    page_indices_src = torch.randint(
-        0, 1000, (bs, max_len), dtype=torch.int32, device=device
+    page_indices_src = (
+        torch.randint(0, 1000, (bs, max_len), dtype=torch.int32, device=device)
+        if has_page_table_1
+        else None
     )
     dsa_cache_seqlens_src = torch.randint(
         1, max_len, (seqlens_expanded_size,), dtype=torch.int32, device=device
@@ -49,7 +52,11 @@ def create_test_metadata(
     # Destination tensors
     cache_seqlens_dst = torch.zeros(bs, dtype=torch.int32, device=device)
     cu_seqlens_k_dst = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-    page_table_1_dst = torch.zeros((bs, max_len + 16), dtype=torch.int32, device=device)
+    page_table_1_dst = (
+        torch.zeros((bs, max_len + 16), dtype=torch.int32, device=device)
+        if has_page_table_1
+        else None
+    )
     dsa_cache_seqlens_dst = torch.zeros(
         seqlens_expanded_size, dtype=torch.int32, device=device
     )
@@ -124,7 +131,8 @@ def reference_copy_decode(src, dst, max_len):
     bs = src["cache_seqlens"].shape[0]
     dst["cache_seqlens"].copy_(src["cache_seqlens"])
     dst["cu_seqlens_k"][1:].copy_(src["cu_seqlens_k"][1:])
-    dst["page_table_1"][:, :max_len].copy_(src["page_indices"])
+    if src["page_indices"] is not None:
+        dst["page_table_1"][:, :max_len].copy_(src["page_indices"])
     dst["dsa_cache_seqlens"].copy_(src["dsa_cache_seqlens"])
     dst["dsa_cu_seqlens_k"][1 : bs + 1].copy_(src["dsa_cu_seqlens_k"][1 : bs + 1])
 
@@ -148,16 +156,21 @@ def reference_copy_decode(src, dst, max_len):
 
 
 @pytest.mark.parametrize(
-    "bs,has_real_page_table,has_flashmla",
+    "bs,has_page_table_1,has_real_page_table,has_flashmla",
     [
-        (bs, page, mla)
+        (bs, True, page, mla)
         for bs in (1, 2, 4, 8)
         for page in (False, True)
         for mla in (False, True)
     ]
-    + [(16, True, True), (32, True, True)],
+    + [
+        (16, True, True, True),
+        (32, True, True, True),
+        (4, False, True, True),
+        (16, False, True, False),
+    ],
 )
-def test_fused_metadata_copy(bs, has_real_page_table, has_flashmla):
+def test_fused_metadata_copy(bs, has_page_table_1, has_real_page_table, has_flashmla):
     """Test fused metadata copy kernel against reference implementation."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
@@ -177,6 +190,7 @@ def test_fused_metadata_copy(bs, has_real_page_table, has_flashmla):
         max_len=max_len,
         max_seqlen_k=max_seqlen_k,
         seqlens_expanded_size=seqlens_expanded_size,
+        has_page_table_1=has_page_table_1,
         has_real_page_table=has_real_page_table,
         has_flashmla=has_flashmla,
     )
@@ -232,6 +246,7 @@ def create_test_metadata_multi(
     bs: int,
     max_len: int,
     seqlens_expanded_size: int,
+    has_page_table_1: bool = True,
     has_real_page_table: bool = False,
     has_flashmla: bool = False,
     device: str = "cuda",
@@ -244,8 +259,10 @@ def create_test_metadata_multi(
     cu_seqlens_k_src = torch.zeros(bs + 1, dtype=torch.int32, device=device)
     cu_seqlens_k_src[1:] = torch.cumsum(cache_seqlens_src, dim=0)
 
-    page_indices_src = torch.randint(
-        0, 1000, (bs, max_len), dtype=torch.int32, device=device
+    page_indices_src = (
+        torch.randint(0, 1000, (bs, max_len), dtype=torch.int32, device=device)
+        if has_page_table_1
+        else None
     )
     dsa_cache_seqlens_src = torch.randint(
         1, max_len, (seqlens_expanded_size,), dtype=torch.int32, device=device
@@ -278,8 +295,10 @@ def create_test_metadata_multi(
     def create_dst_tensors():
         cache_seqlens_dst = torch.zeros(bs, dtype=torch.int32, device=device)
         cu_seqlens_k_dst = torch.zeros(bs + 1, dtype=torch.int32, device=device)
-        page_table_1_dst = torch.zeros(
-            (bs, max_len + 16), dtype=torch.int32, device=device
+        page_table_1_dst = (
+            torch.zeros((bs, max_len + 16), dtype=torch.int32, device=device)
+            if has_page_table_1
+            else None
         )
         dsa_cache_seqlens_dst = torch.zeros(
             seqlens_expanded_size, dtype=torch.int32, device=device
@@ -340,7 +359,8 @@ def reference_copy_for_loop(src, dst_list, bs, max_len):
         # Simulate what init_forward_metadata_replay_cuda_graph_from_precomputed does
         dst["cache_seqlens_int32"].copy_(src["cache_seqlens"])
         dst["cu_seqlens_k"][1:].copy_(src["cu_seqlens_k"][1:])
-        dst["page_table_1"][:, :max_len].copy_(src["page_indices"])
+        if src["page_indices"] is not None:
+            dst["page_table_1"][:, :max_len].copy_(src["page_indices"])
         dst["dsa_cache_seqlens_int32"].copy_(src["dsa_cache_seqlens"])
         dst["dsa_cu_seqlens_k"][1 : bs + 1].copy_(src["dsa_cu_seqlens_k"][1 : bs + 1])
 
@@ -359,16 +379,23 @@ def reference_copy_for_loop(src, dst_list, bs, max_len):
 
 
 @pytest.mark.parametrize(
-    "bs,has_real_page_table,has_flashmla",
+    "bs,has_page_table_1,has_real_page_table,has_flashmla",
     [
-        (bs, page, mla)
+        (bs, True, page, mla)
         for bs in (1, 2, 4, 8, 16)
         for page in (False, True)
         for mla in (False, True)
     ]
-    + [(32, True, True), (64, True, True)],
+    + [
+        (32, True, True, True),
+        (64, True, True, True),
+        (4, False, True, True),
+        (32, False, True, False),
+    ],
 )
-def test_fused_metadata_copy_multi(bs, has_real_page_table, has_flashmla):
+def test_fused_metadata_copy_multi(
+    bs, has_page_table_1, has_real_page_table, has_flashmla
+):
     """Test fused multi-backend metadata copy kernel against for-loop version."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
@@ -385,6 +412,7 @@ def test_fused_metadata_copy_multi(bs, has_real_page_table, has_flashmla):
         bs=bs,
         max_len=max_len,
         seqlens_expanded_size=seqlens_expanded_size,
+        has_page_table_1=has_page_table_1,
         has_real_page_table=has_real_page_table,
         has_flashmla=has_flashmla,
     )

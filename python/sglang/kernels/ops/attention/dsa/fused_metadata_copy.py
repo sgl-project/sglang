@@ -27,16 +27,22 @@ logger = logging.getLogger(__name__)
 
 @cache_once
 def _jit_fused_metadata_copy_module(
-    forward_mode: int, has_real_page_table: bool, has_flashmla: bool
+    forward_mode: int,
+    has_page_table_1: bool,
+    has_real_page_table: bool,
+    has_flashmla: bool,
 ):
     """Compile JIT module for single-backend fused metadata copy.
 
     Args:
         forward_mode: 0=DECODE, 1=TARGET_VERIFY, 2=DRAFT_EXTEND
+        has_page_table_1: Whether the wide page_size=1 page table is used
         has_real_page_table: Whether real_page_table tensors are used
         has_flashmla: Whether FlashMLA metadata tensors are used
     """
-    args = make_cpp_args(forward_mode, has_real_page_table, has_flashmla)
+    args = make_cpp_args(
+        forward_mode, has_page_table_1, has_real_page_table, has_flashmla
+    )
     try:
         return load_jit(
             "fused_metadata_copy",
@@ -52,7 +58,8 @@ def _jit_fused_metadata_copy_module(
     except Exception as e:
         logger.error(
             f"Failed to compile JIT fused metadata copy kernel "
-            f"(forward_mode={forward_mode}, has_real_page_table={has_real_page_table}, "
+            f"(forward_mode={forward_mode}, has_page_table_1={has_page_table_1}, "
+            f"has_real_page_table={has_real_page_table}, "
             f"has_flashmla={has_flashmla}): {e}"
         )
         raise
@@ -60,15 +67,16 @@ def _jit_fused_metadata_copy_module(
 
 @cache_once
 def _jit_fused_metadata_copy_multi_module(
-    has_real_page_table: bool, has_flashmla: bool
+    has_page_table_1: bool, has_real_page_table: bool, has_flashmla: bool
 ):
     """Compile JIT module for multi-backend fused metadata copy (DECODE mode only).
 
     Args:
+        has_page_table_1: Whether the wide page_size=1 page tables are used
         has_real_page_table: Whether real_page_table tensors are used
         has_flashmla: Whether FlashMLA metadata tensors are used
     """
-    args = make_cpp_args(has_real_page_table, has_flashmla)
+    args = make_cpp_args(has_page_table_1, has_real_page_table, has_flashmla)
     try:
         return load_jit(
             "fused_metadata_copy_multi",
@@ -84,7 +92,9 @@ def _jit_fused_metadata_copy_multi_module(
     except Exception as e:
         logger.error(
             f"Failed to compile JIT fused metadata copy multi kernel "
-            f"(has_real_page_table={has_real_page_table}, has_flashmla={has_flashmla}): {e}"
+            f"(has_page_table_1={has_page_table_1}, "
+            f"has_real_page_table={has_real_page_table}, "
+            f"has_flashmla={has_flashmla}): {e}"
         )
         raise
 
@@ -97,7 +107,7 @@ def _jit_fused_metadata_copy_multi_module(
 def fused_metadata_copy_cuda(
     cache_seqlens_src: torch.Tensor,
     cu_seqlens_k_src: torch.Tensor,
-    page_indices_src: torch.Tensor,
+    page_indices_src: Optional[torch.Tensor],
     dsa_cache_seqlens_src: torch.Tensor,
     seqlens_expanded_src: Optional[torch.Tensor],
     dsa_cu_seqlens_k_src: torch.Tensor,
@@ -106,7 +116,7 @@ def fused_metadata_copy_cuda(
     flashmla_metadata_src: Optional[torch.Tensor],
     cache_seqlens_dst: torch.Tensor,
     cu_seqlens_k_dst: torch.Tensor,
-    page_table_1_dst: torch.Tensor,
+    page_table_1_dst: Optional[torch.Tensor],
     dsa_cache_seqlens_dst: torch.Tensor,
     seqlens_expanded_dst: Optional[torch.Tensor],
     dsa_cu_seqlens_k_dst: torch.Tensor,
@@ -128,7 +138,8 @@ def fused_metadata_copy_cuda(
     Args:
         cache_seqlens_src: Source cache sequence lengths [bs]
         cu_seqlens_k_src: Source cumulative sequence lengths [bs+1]
-        page_indices_src: Source page indices [rows, max_len]
+        page_indices_src: Optional source page indices [rows, max_len]; None when
+            the wide page_size=1 table is dropped
         dsa_cache_seqlens_src: Source DSA cache sequence lengths [size]
         seqlens_expanded_src: Optional source expanded sequence lengths [size] (required for TARGET_VERIFY/DRAFT_EXTEND)
         dsa_cu_seqlens_k_src: Source DSA cumulative sequence lengths [size+1]
@@ -137,7 +148,8 @@ def fused_metadata_copy_cuda(
         flashmla_metadata_src: Optional source FlashMLA metadata tensor
         cache_seqlens_dst: Destination cache sequence lengths [bs]
         cu_seqlens_k_dst: Destination cumulative sequence lengths [bs+1]
-        page_table_1_dst: Destination page table [rows, stride]
+        page_table_1_dst: Optional destination page table [rows, stride]; None
+            when the wide page_size=1 table is dropped
         dsa_cache_seqlens_dst: Destination DSA cache sequence lengths [size]
         seqlens_expanded_dst: Optional destination expanded sequence lengths [size] (required for TARGET_VERIFY/DRAFT_EXTEND)
         dsa_cu_seqlens_k_dst: Destination DSA cumulative sequence lengths [size+1]
@@ -151,19 +163,27 @@ def fused_metadata_copy_cuda(
         seqlens_expanded_size: Size of expanded sequence lengths
     """
     # Determine template parameters for kernel specialization
+    has_page_table_1 = page_indices_src is not None
+    if has_page_table_1 != (page_table_1_dst is not None):
+        raise ValueError(
+            "page_indices_src and page_table_1_dst must both be None or both be "
+            f"provided, got {type(page_indices_src).__name__} and "
+            f"{type(page_table_1_dst).__name__}"
+        )
     has_real_page_table = real_page_table_src is not None
     has_flashmla = flashmla_num_splits_src is not None
 
     # Get JIT-compiled module for this configuration (cached after first use)
     module = _jit_fused_metadata_copy_module(
-        forward_mode, has_real_page_table, has_flashmla
+        forward_mode, has_page_table_1, has_real_page_table, has_flashmla
     )
 
     # Ensure all required source tensors are contiguous (required for kernel's linear indexing)
     # This matches the CHECK_INPUT checks in the verified sgl-kernel implementation
     cache_seqlens_src = cache_seqlens_src.contiguous()
     cu_seqlens_k_src = cu_seqlens_k_src.contiguous()
-    page_indices_src = page_indices_src.contiguous()
+    if page_indices_src is not None:
+        page_indices_src = page_indices_src.contiguous()
     dsa_cache_seqlens_src = dsa_cache_seqlens_src.contiguous()
     if seqlens_expanded_src is not None:
         seqlens_expanded_src = seqlens_expanded_src.contiguous()
@@ -199,7 +219,7 @@ def fused_metadata_copy_cuda(
 def fused_metadata_copy_multi_cuda(
     cache_seqlens_src: torch.Tensor,
     cu_seqlens_k_src: torch.Tensor,
-    page_indices_src: torch.Tensor,
+    page_indices_src: Optional[torch.Tensor],
     dsa_cache_seqlens_src: torch.Tensor,
     dsa_cu_seqlens_k_src: torch.Tensor,
     real_page_table_src: Optional[torch.Tensor],
@@ -207,7 +227,7 @@ def fused_metadata_copy_multi_cuda(
     flashmla_metadata_src: Optional[torch.Tensor],
     cache_seqlens_dst0: torch.Tensor,
     cu_seqlens_k_dst0: torch.Tensor,
-    page_table_1_dst0: torch.Tensor,
+    page_table_1_dst0: Optional[torch.Tensor],
     dsa_cache_seqlens_dst0: torch.Tensor,
     dsa_cu_seqlens_k_dst0: torch.Tensor,
     real_page_table_dst0: Optional[torch.Tensor],
@@ -215,7 +235,7 @@ def fused_metadata_copy_multi_cuda(
     flashmla_metadata_dst0: Optional[torch.Tensor],
     cache_seqlens_dst1: torch.Tensor,
     cu_seqlens_k_dst1: torch.Tensor,
-    page_table_1_dst1: torch.Tensor,
+    page_table_1_dst1: Optional[torch.Tensor],
     dsa_cache_seqlens_dst1: torch.Tensor,
     dsa_cu_seqlens_k_dst1: torch.Tensor,
     real_page_table_dst1: Optional[torch.Tensor],
@@ -223,7 +243,7 @@ def fused_metadata_copy_multi_cuda(
     flashmla_metadata_dst1: Optional[torch.Tensor],
     cache_seqlens_dst2: torch.Tensor,
     cu_seqlens_k_dst2: torch.Tensor,
-    page_table_1_dst2: torch.Tensor,
+    page_table_1_dst2: Optional[torch.Tensor],
     dsa_cache_seqlens_dst2: torch.Tensor,
     dsa_cu_seqlens_k_dst2: torch.Tensor,
     real_page_table_dst2: Optional[torch.Tensor],
@@ -243,7 +263,8 @@ def fused_metadata_copy_multi_cuda(
     Args:
         cache_seqlens_src: Source cache sequence lengths [bs]
         cu_seqlens_k_src: Source cumulative sequence lengths [bs+1]
-        page_indices_src: Source page indices [bs, max_len]
+        page_indices_src: Optional source page indices [bs, max_len]; None when
+            the wide page_size=1 table is dropped
         dsa_cache_seqlens_src: Source DSA cache sequence lengths [bs]
         dsa_cu_seqlens_k_src: Source DSA cumulative sequence lengths [bs+1]
         real_page_table_src: Optional source real page table [bs, cols]
@@ -251,7 +272,8 @@ def fused_metadata_copy_multi_cuda(
         flashmla_metadata_src: Optional source FlashMLA metadata tensor
         cache_seqlens_dst0-2: Destination cache sequence lengths for backends 0-2
         cu_seqlens_k_dst0-2: Destination cumulative sequence lengths for backends 0-2
-        page_table_1_dst0-2: Destination page tables for backends 0-2
+        page_table_1_dst0-2: Optional destination page tables for backends 0-2; None
+            when the wide page_size=1 table is dropped
         dsa_cache_seqlens_dst0-2: Destination DSA cache sequence lengths for backends 0-2
         dsa_cu_seqlens_k_dst0-2: Destination DSA cumulative sequence lengths for backends 0-2
         real_page_table_dst0-2: Optional destination real page tables for backends 0-2
@@ -262,17 +284,37 @@ def fused_metadata_copy_multi_cuda(
         seqlens_expanded_size: Size of expanded sequence lengths
     """
     # Determine template parameters for kernel specialization
+    page_table_1_dsts = (
+        page_table_1_dst0,
+        page_table_1_dst1,
+        page_table_1_dst2,
+    )
+    has_page_table_1 = page_indices_src is not None
+    if has_page_table_1:
+        if not all(
+            page_table_1_dst is not None for page_table_1_dst in page_table_1_dsts
+        ):
+            raise ValueError(
+                "page_indices_src is provided but page_table_1_dst0/1/2 is None"
+            )
+    elif any(page_table_1_dst is not None for page_table_1_dst in page_table_1_dsts):
+        raise ValueError(
+            "page_indices_src is None but page_table_1_dst0/1/2 is provided"
+        )
     has_real_page_table = real_page_table_src is not None
     has_flashmla = flashmla_num_splits_src is not None
 
     # Get JIT-compiled module for this configuration (cached after first use)
-    module = _jit_fused_metadata_copy_multi_module(has_real_page_table, has_flashmla)
+    module = _jit_fused_metadata_copy_multi_module(
+        has_page_table_1, has_real_page_table, has_flashmla
+    )
 
     # Ensure all source tensors are contiguous (required for kernel's linear indexing)
     # This matches the CHECK_INPUT checks in the verified sgl-kernel implementation
     cache_seqlens_src = cache_seqlens_src.contiguous()
     cu_seqlens_k_src = cu_seqlens_k_src.contiguous()
-    page_indices_src = page_indices_src.contiguous()
+    if page_indices_src is not None:
+        page_indices_src = page_indices_src.contiguous()
     dsa_cache_seqlens_src = dsa_cache_seqlens_src.contiguous()
     dsa_cu_seqlens_k_src = dsa_cu_seqlens_k_src.contiguous()
 
