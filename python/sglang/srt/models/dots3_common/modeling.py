@@ -108,6 +108,7 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    _clone_if_runai_streamed_tensor,
     _load_fused_indexer_wk,
 )
 from sglang.srt.models.dots3_common.fp8 import per_token_group_quant_einsum_fp8
@@ -2173,7 +2174,9 @@ class Dots3LanguageModelForCausalLM(nn.Module):
                             or "kv_a_proj_with_mqa" in name
                             or "g_proj" in name
                         ):
-                            cached_a_proj[name] = loaded_weight
+                            cached_a_proj[name] = _clone_if_runai_streamed_tensor(
+                                loaded_weight
+                            )
                             if "q_a_proj" in name:
                                 q_a_proj_name = name
                                 kv_a_proj_name = name.replace(
