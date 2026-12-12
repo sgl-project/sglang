@@ -62,6 +62,7 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             use_vit_decoder=True,
             vit_decoder_2d=arch.vit_decoder_2d,
             vit_decoder_kwargs=arch.vit_decoder_kwargs,
+            load_encoder=config.load_encoder,
             shift_factor=0.0,
             scaling_factor=1.0,
             pixel_norm_type="imagenet",

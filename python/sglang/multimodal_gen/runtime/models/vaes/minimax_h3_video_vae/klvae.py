@@ -1340,6 +1340,7 @@ class AutoencoderKLLegacy(AutoencoderKL):
         scaling_factor=1.0,
         # pixel normalization
         pixel_norm_type="imagenet",
+        load_encoder=True,
         # others
         **kwargs,
     ):
@@ -1385,10 +1386,12 @@ class AutoencoderKLLegacy(AutoencoderKL):
             "causal": causal_encoder,
             "use_t_isolated_gn": use_t_isolated_gn,
         }
-        self.encoder = EncoderFCN3D(**encoder_config)
+        self.encoder = EncoderFCN3D(**encoder_config) if load_encoder else None
 
         # init pointwise quant/post_quant conv
-        self.quant_conv = nn.Conv3d(z_channels * 2, 2 * embed_dim, 1)
+        self.quant_conv = (
+            nn.Conv3d(z_channels * 2, 2 * embed_dim, 1) if load_encoder else None
+        )
         post_quant_conv_cls = nn.Conv2d if vit_decoder_2d else nn.Conv3d
         self.post_quant_conv = post_quant_conv_cls(embed_dim, z_channels, 1)
 
