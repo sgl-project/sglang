@@ -5,6 +5,8 @@
 //! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+mod beam_format;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
