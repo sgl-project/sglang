@@ -24,7 +24,7 @@ NPU_TEST_RESOURCE_INFO = {
     "router_size": 1,
 }
 
-# Aligned with the MiMo-V2-Flash W8A8 PD-Sep 16k+1 TTFT 5s launch scripts
+# Aligned with the MiMo-V2-Flash W8A8 PD-Sep 16k+1k decode launch scripts
 # (mimo_p.sh / mimo_d.sh / mimo_router.sh). ASCEND_MF_STORE_URL and
 # --disaggregation-bootstrap-port are injected by the test harness.
 MIMO_V2_FLASH_W8A8_PD_SEP_PREFILL_ENVS = {
@@ -165,24 +165,28 @@ MIMO_V2_FLASH_W8A8_PD_SEP_MODEL_CONFIG = {
 }
 
 
-class TestNPUMimoV2FlashW8A81P1D16PIn16kOut1Ttft5s(
+class TestNPUMimoV2FlashW8A81P1D16PIn16kOut1kAcceptRate(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for MiMo-V2-Flash W8A8 PD separation 1p1d 16p in16k out1"""
+    """Test NPU speculative acceptance rate for MiMo-V2-Flash W8A8 PD separation 1p1d 16p"""
 
     model_config = MIMO_V2_FLASH_W8A8_PD_SEP_MODEL_CONFIG
     benchmark_tool = BENCHMARK_TOOL_DEFAULT
     dataset_name = "random"
+    # assert_metrics derives accept_rate = accept_length / --speculative-num-draft-tokens
+    # from other_args; point it at the decode instance's launch args, which carry
+    # --speculative-num-draft-tokens 4.
+    other_args = MIMO_V2_FLASH_W8A8_PD_SEP_DECODE_ARGS
     max_concurrency = 64
     num_prompts = 128
     input_len = 16000
-    output_len = 1
+    output_len = 1000
     random_range_ratio = 1
     request_rate = 0.4
-    ttft = 5000
+    accept_rate = 0.25
 
-    def test_npu_mimo_v2_flash_w8a8_1p1d_16p_in16k_out1_ttft5s(self):
-        """Run NPU performance test for MiMo-V2-Flash W8A8 PD separation"""
+    def test_npu_mimo_v2_flash_w8a8_1p1d_16p_in16k_out1k_accept_rate(self):
+        """Run NPU speculative acceptance rate test for MiMo-V2-Flash W8A8 PD separation"""
         self.run_throughput()
 
 
