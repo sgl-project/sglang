@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
@@ -9,6 +10,10 @@ from einops import rearrange
 from torch import nn
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
+    flashindexer_select_heads_fused,
+    flashindexer_select_heads_unsupported_reason,
+)
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
@@ -18,6 +23,7 @@ from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     fp8_indexer_topk,
+    halops_fp8_indexer_topk,
     is_fp8_indexer_supported,
 )
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
@@ -48,11 +54,16 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     pcg_dsa_indexer_prefill_split,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.halops_prefill_topk import (
+    halops_prefill_topk_pays_off,
+    warmup_halops_prefill_topk,
+)
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
+    can_dsa_prefill_cp_interleave,
     fp8_mqa_logits_bf16,
     gfx950_fused_indexer_runtime_ok,
     gfx950_model_shape_supported,
@@ -108,6 +119,16 @@ _FUSED_FP8_WRITER_LOGGED = False
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+
+FLASHINDEXER_TOPK_HEADS = 8
+
+
+class SampledPrefillTopk(Enum):
+    """The sampled-threshold kernel a layer's ragged prefill top-k runs (SGLANG_OPT_USE_PREFILL_LITE_TOPK)."""
+
+    LITE_TOPK = "lite_topk"
+    HALOPS = "halops"
+
 
 # Every per-call decline in _gfx950_fused_decode falls through to the standard
 # path, which is silent by construction. Without a trace, a config that turns
@@ -316,10 +337,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
     _HEAD_DIM_WITH_SF = 132
+    # The index-K format, as HALOps names it.
+    _INDEX_K_DTYPE = "fp8"
     # ROCm (AITER) parts, set by dsa_indexer_hip.init_indexer_hip
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
+    _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
@@ -342,6 +367,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         quant_config: Optional[QuantizationConfig] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
         config=None,
+        enable_flashindexer: bool = False,
     ):
         super().__init__()
         index_rope_dim = getattr(config, "index_rope_dim", None)
@@ -496,6 +522,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
+        # FlashIndexer's head-selection gate; _init_flashindexer_gate() builds both.
+        self.linear_gate: Optional[nn.Linear] = None
+        self.flashindexer_bias: Optional[nn.Parameter] = None
         # [wk | weights_proj] rows for the merged GEMM
         self._wk_gate_weight: Optional[torch.Tensor] = None
         self.num_init_tokens = self.num_local_tokens = 0
@@ -505,17 +534,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
-        # Prefill top-k from the sampled-threshold fp8 indexer (kernels/ops/attention/dsa/litetopk_prefill): 32 or 64
-        # index heads, a supported top-k and no forced init / local tokens.
-        self.use_prefill_lite_topk = (
-            envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
-            and envs.SGLANG_DSA_FUSE_TOPK.get()
-            and is_fp8_indexer_supported()
-            and self.n_heads in (32, 64)
-            and self.index_topk in (512, 1024, 2048)
-            and self.num_init_tokens == 0
-            and self.num_local_tokens == 0
-        )
+        if enable_flashindexer:
+            self._init_flashindexer_gate()
+        self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -653,6 +674,49 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.use_aiter_fused_fp8_writer and not _FUSED_FP8_WRITER_LOGGED:
             logger.info("Enabled AITER fused FP8 DSA indexer writer")
             _FUSED_FP8_WRITER_LOGGED = True
+
+    def _choose_sampled_prefill_topk(self) -> Optional[SampledPrefillTopk]:
+        """None keeps dense logits + top-k."""
+        if not (
+            envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and self.num_init_tokens == 0
+            and self.num_local_tokens == 0
+        ):
+            return None
+        num_heads = (
+            self.n_heads if self.linear_gate is None else FLASHINDEXER_TOPK_HEADS
+        )
+        if (
+            self._INDEX_K_DTYPE == "fp8"
+            and is_fp8_indexer_supported()
+            and num_heads in (32, 64)
+            and self.index_topk in (512, 1024, 2048)
+        ):
+            return SampledPrefillTopk.LITE_TOPK
+        if _is_cuda and warmup_halops_prefill_topk(
+            qkv_dtype=self._INDEX_K_DTYPE,
+            num_heads=num_heads,
+            head_dim=self.head_dim,
+            topk=self.index_topk,
+            num_sms=self.sm_count,
+        ):
+            return SampledPrefillTopk.HALOPS
+        return None
+
+    def _init_flashindexer_gate(self) -> None:
+        """The checkpoint supplies linear_gate.weight and flashindexer_bias."""
+        reason = flashindexer_select_heads_unsupported_reason(
+            self.n_heads, self.hidden_size, FLASHINDEXER_TOPK_HEADS
+        )
+        if reason is not None:
+            raise ValueError(f"FlashIndexer {reason}.")
+        self.linear_gate = nn.Linear(
+            self.hidden_size, self.n_heads, bias=False, dtype=torch.bfloat16
+        )
+        self.flashindexer_bias = nn.Parameter(
+            torch.zeros(self.n_heads, dtype=torch.float32), requires_grad=False
+        )
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         return (
@@ -1421,9 +1485,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @staticmethod
     def _pad_heads_for_deep_gemm(q_fp8, weights):
         """Pad q and weights to 32 heads when num_heads < 32,
-        so that block_q = 128/num_heads doesn't exceed seq_len_alignment(4)."""
+        so that block_q = 128/num_heads doesn't exceed seq_len_alignment(4).
+        SM100 runs FlashIndexer's 8 selected heads natively, so they stay unpadded."""
         num_heads = q_fp8.shape[1]
-        if num_heads >= 32:
+        if num_heads >= 32 or (
+            num_heads == FLASHINDEXER_TOPK_HEADS and get_platform().is_sm100
+        ):
             return q_fp8, weights, num_heads
         target_heads = 32
         q_fp8 = torch.nn.functional.pad(q_fp8, (0, 0, 0, target_heads - num_heads))
@@ -1935,6 +2002,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
         topk_result: Optional[torch.Tensor] = None,
+        x: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -2028,11 +2096,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
-        # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
-        # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
+        if self.linear_gate is not None:
+            # Once, before K-axis chunking.
+            q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
         if (
-            self.use_prefill_lite_topk
-            and max_seq_len >= 8 * self.index_topk
+            self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
@@ -2042,18 +2110,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
                 row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
-            self._prefill_lite_topk(
-                q_fp8[row_lo:row_hi],
-                weights[row_lo:row_hi],
-                k_fp8,
-                k_scale,
-                ks[row_lo:row_hi],
-                ke[row_lo:row_hi],
+            if self._sampled_prefill_topk_pays_off(
+                forward_batch,
                 metadata,
-                topk_result[row_lo:row_hi],
+                num_heads=q_fp8.shape[1],
+                max_seq_len=max_seq_len,
+                num_rows=q_offset,
                 row_lo=row_lo,
-            )
-            return topk_result
+                row_hi=row_hi,
+                num_kv_rows=k_offset,
+            ):
+                self._run_sampled_prefill_topk(
+                    q_fp8[row_lo:row_hi],
+                    weights[row_lo:row_hi],
+                    kv_fp8,
+                    ks[row_lo:row_hi],
+                    ke[row_lo:row_hi],
+                    metadata,
+                    topk_result[row_lo:row_hi],
+                    row_lo=row_lo,
+                )
+                return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
@@ -2168,9 +2245,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
+        filter_topk = (
+            _is_gfx95_supported
+            and global_topk_offset is not None
+            and dst.is_contiguous()
+            and dsa_indexer_hip.filter_topk_usable(
+                self, metadata, forward_batch, row_hi - row_lo, k_offset
+            )
+        )
+        if filter_topk and need_chunk:
+            max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
+
+            if filter_topk:
+                dsa_indexer_hip.filter_topk(
+                    self, q_fp8[start:end], weights[start:end], kv_fp8,
+                    ks[start:end], ke[start:end], global_topk_offset[start:end],
+                    dst[start - dst_base : end - dst_base],
+                )  # fmt: skip
+                start = end
+                continue
 
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
@@ -2254,34 +2352,92 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         return topk_result
 
-    def _prefill_lite_topk(
+    def _select_flashindexer_heads(
+        self, q: torch.Tensor, weights: torch.Tensor, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # q may be sliced to the unpadded token count; keep weights and x aligned.
+        tokens = q.shape[0]
+        return flashindexer_select_heads_fused(
+            q,
+            weights[:tokens],
+            self.linear_gate.weight,
+            self.flashindexer_bias,
+            x[:tokens],
+            FLASHINDEXER_TOPK_HEADS,
+        )
+
+    def _sampled_prefill_topk_pays_off(
         self,
-        q_fp8: torch.Tensor,
+        forward_batch: ForwardBatch,
+        metadata: DSAIndexerMetadata,
+        *,
+        num_heads: int,
+        max_seq_len: int,
+        num_rows: int,
+        row_lo: int,
+        row_hi: int,
+        num_kv_rows: int,
+    ) -> bool:
+        if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
+            # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
+            # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
+            return max_seq_len >= 8 * self.index_topk
+        seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
+        extend_lens_cpu = metadata.get_dsa_extend_len_cpu()
+        cp_size, cp_rank = 1, 0
+        if self.dsa_enable_prefill_cp:
+            # The work estimate follows the interleaved CP split only.
+            if not can_dsa_prefill_cp_interleave(forward_batch):
+                return False
+            seq_lens_cpu = forward_batch.seq_lens_cpu
+            extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+            cp_size, cp_rank = get_parallel().attn_cp_size, get_parallel().attn_cp_rank
+        return halops_prefill_topk_pays_off(
+            qkv_dtype=self._INDEX_K_DTYPE,
+            num_heads=num_heads,
+            topk=self.index_topk,
+            num_rows=num_rows,
+            row_lo=row_lo,
+            row_hi=row_hi,
+            num_kv_rows=num_kv_rows,
+            seq_lens_cpu=seq_lens_cpu,
+            extend_lens_cpu=extend_lens_cpu,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+        )
+
+    def _run_sampled_prefill_topk(
+        self,
+        q: torch.Tensor,
         weights: torch.Tensor,
-        k_fp8: torch.Tensor,
-        k_scale: torch.Tensor,
+        kv: Tuple[torch.Tensor, torch.Tensor],
         ks: torch.Tensor,
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
-        row_lo: int = 0,
+        row_lo: int,
     ) -> None:
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
         offsets = metadata.attn_metadata.topk_indices_offset
         row_hi = row_lo + out.shape[0]
-        fp8_indexer_topk(
-            q_fp8,
-            weights,
-            k_fp8,
-            k_scale,
-            ks,
-            ke,
-            self.index_topk,
-            out_offsets=None if offsets is None else offsets[row_lo:row_hi],
-            out=out,
-        )
+        out_offsets = None if offsets is None else offsets[row_lo:row_hi]
+        if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
+            fp8_indexer_topk(
+                q,
+                weights,
+                *kv,
+                ks,
+                ke,
+                self.index_topk,
+                out_offsets=out_offsets,
+                out=out,
+            )
+        else:
+            self._halops_prefill_topk(
+                q, weights, kv, ks, ke, out_offsets=out_offsets, out=out
+            )
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
             # Through the compact page table (as topk v2 PAGED does): no page_size=1 table needed.
             topk_page_table_transform_(
@@ -2290,6 +2446,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata.get_token_to_batch_idx()[row_lo:row_hi],
                 metadata.attn_metadata.page_size,
             )
+
+    def _halops_prefill_topk(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        kv: Tuple[torch.Tensor, torch.Tensor],
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        *,
+        out_offsets: Optional[torch.Tensor],
+        out: torch.Tensor,
+    ) -> None:
+        halops_fp8_indexer_topk(
+            q,
+            weights,
+            *kv,
+            ks,
+            ke,
+            self.index_topk,
+            num_sms=self.sm_count,
+            out_offsets=out_offsets,
+            out=out,
+        )
 
     @staticmethod
     def _dcp_gather_index_k(
@@ -2992,6 +3171,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_fp8,
                     weights,
                     metadata,
+                    x=x,
                 )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")

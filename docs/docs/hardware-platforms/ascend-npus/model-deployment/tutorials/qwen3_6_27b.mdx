@@ -238,7 +238,7 @@ The service is multimodal (`--enable-multimodal`), so the benchmark uses the mul
 
 MODEL_PATH=/path/to/Qwen3.6-27B
 
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name image \
     --backend sglang-oai-chat \
     --model "${MODEL_PATH}" \

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -28,7 +28,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
     is_in_amd_ci,
     popen_launch_server,
-    run_bench_one_batch_server,
+    run_bench_server_batch,
 )
 
 register_cuda_ci(est_time=258, stage="base-c", runner_config="4-gpu-h100")
@@ -190,7 +190,7 @@ class TestFixedBugs(unittest.TestCase):
     def test_chunked_prefill_with_small_bs(self):
         model = DEFAULT_MODEL_NAME_FOR_TEST
         server_args = ServerArgs(model_path=model)
-        bench_args = OneBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             batch_size=(1,),
             input_len=(1,),
             output_len=(1,),
@@ -206,7 +206,7 @@ class TestFixedBugs(unittest.TestCase):
             "--max-running-requests",
             2,
         ]
-        run_bench_one_batch_server(
+        run_bench_server_batch(
             model,
             DEFAULT_URL_FOR_TEST,
             server_args,
