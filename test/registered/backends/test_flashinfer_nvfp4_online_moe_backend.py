@@ -20,7 +20,6 @@ register_cuda_ci(est_time=1200, stage="nightly", runner_config="4-gpu-b200")
 class FlashinferNvFp4OnlineMoeBackendBase:
     backend = None
     model = None
-    ep_size = 4
     extra_args = []
     extra_env = {}
     eval_args = {}
@@ -43,7 +42,7 @@ class FlashinferNvFp4OnlineMoeBackendBase:
                 "--tp-size",
                 "4",
                 "--ep-size",
-                str(cls.ep_size),
+                "4",
                 "--quantization",
                 "nvfp4_online",
                 "--mem-fraction-static",
@@ -137,7 +136,6 @@ class TestFlashinferCuteDSLMoeBackendNvFp4OnlineW4A16(
 ):
     backend = "flashinfer_cutedsl"
     model = "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
-    ep_size = 2
     extra_args = [
         # Nemotron-H prefill CUDA graphs are opt-in on SM100.
         "--cuda-graph-backend-prefill",
@@ -158,7 +156,7 @@ class TestFlashinferCuteDSLMoeBackendNvFp4OnlineW4A16(
         "4",
         "--enable-dp-lm-head",
         "--moe-a2a-backend",
-        "none",
+        "flashinfer_nvlink_one_sided",
     ]
     eval_args = {"max_tokens": 16000, "temperature": 1.0, "top_p": 0.95}
     spec_accept_length_threshold = 2.5
@@ -171,6 +169,8 @@ class TestFlashinferCuteDSLMoeBackendNvFp4OnlineW4A16(
         "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1",
         "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0",
         "SGLANG_FLASHINFER_MOE_FUSED_FINALIZE": "1",
+        "SGLANG_MOE_NVFP4_DISPATCH": "0",
+        "SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "4096",
     }
 
 
