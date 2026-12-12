@@ -465,7 +465,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                     marlin_output, torch_output, atol=5e-2, rtol=0
                 )
 
-    def test_fused_marlin_moe_expert_parallelism(self):
+    def _run_expert_parallelism_test(self, *, remote_routes: bool = False):
         m_list = [1, 16, 128]
         e_list = [8, 16]
 
@@ -495,7 +495,10 @@ class TestFusedMarlinMoe(CustomTestCase):
                     w2_full = torch.randn((e, k, n), device="cuda", dtype=dtype) / 20
 
                     score = torch.randn((m, e), device="cuda", dtype=dtype)
-                    score[:, e_ids] += 10.0
+                    if remote_routes:
+                        score[0, e_ids] = -100.0
+                    else:
+                        score[:, e_ids] += 10.0
 
                     w1 = w1_full[e_ids]
                     w2 = w2_full[e_ids]
@@ -541,6 +544,12 @@ class TestFusedMarlinMoe(CustomTestCase):
                     topk_weights, topk_ids = fused_topk_torch_native(
                         a, score, topk, False
                     )
+                    if remote_routes:
+                        marlin_topk_ids = e_map[topk_ids].to(torch.int32)
+                        self.assertTrue((marlin_topk_ids == -1).any())
+                        self.assertTrue((marlin_topk_ids[0] == -1).all())
+                    else:
+                        marlin_topk_ids = topk_ids
 
                     w_ref1_full = w1_full.clone()
                     w_ref2_full = w2_full.clone()
@@ -565,7 +574,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                         scales2,
                         score,
                         topk_weights,
-                        topk_ids,
+                        marlin_topk_ids,
                         global_num_experts=e,
                         expert_map=e_map,
                         num_bits=4,
@@ -575,6 +584,19 @@ class TestFusedMarlinMoe(CustomTestCase):
                     torch.testing.assert_close(
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
+                    if remote_routes:
+                        torch.testing.assert_close(
+                            marlin_output[0],
+                            torch.zeros_like(marlin_output[0]),
+                            atol=0,
+                            rtol=0,
+                        )
+
+    def test_fused_marlin_moe_expert_parallelism(self):
+        self._run_expert_parallelism_test(remote_routes=False)
+
+    def test_fused_marlin_moe_expert_parallelism_remote_routes(self):
+        self._run_expert_parallelism_test(remote_routes=True)
 
 
 if __name__ == "__main__":

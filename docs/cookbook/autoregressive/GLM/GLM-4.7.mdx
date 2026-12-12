@@ -493,7 +493,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -506,7 +506,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency (Balanced)
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -519,7 +519,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency (Throughput-Optimized)
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -535,7 +535,7 @@ python -m sglang.benchmark.serving \
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -548,7 +548,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -561,7 +561,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -576,7 +576,7 @@ python -m sglang.benchmark.serving \
 
 - Low Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -589,7 +589,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -602,7 +602,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7 \
   --dataset-name random \
@@ -615,7 +615,7 @@ python -m sglang.benchmark.serving \
 
 **Scenario 4: Throughput (4K/1K) — NVIDIA Blackwell with NVFP4**
 
-The remaining sub-sections (§5.1.4.1 NVIDIA B200, §5.1.4.2 NVIDIA GB200) measure this scenario with `nvidia/GLM-4.7-NVFP4` weights and report the full `bench_serving` output verbatim. The same commands apply to other NVIDIA hardware after substituting the deployment line from §3.1.
+The remaining sub-sections (§5.1.4.1 NVIDIA B200, §5.1.4.2 NVIDIA GB200) measure this scenario with `nvidia/GLM-4.7-NVFP4` weights and report the full `server_traffic` output verbatim. The same commands apply to other NVIDIA hardware after substituting the deployment line from §3.1.
 
 > **Note**: These runs use EOS-enabled generation (no `--disable-ignore-eos`), so generated-token counts reflect natural model behavior rather than a strict fixed-OSL pin. Compare against other EOS-enabled runs at the same workload, not against fixed-output-length benchmarks.
 
@@ -635,7 +635,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
@@ -679,7 +679,7 @@ Median ITL (ms):                         9.05
 - Medium Concurrency (Balanced)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
@@ -723,7 +723,7 @@ Median ITL (ms):                         17.93
 - High Concurrency (Throughput-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
@@ -780,7 +780,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
@@ -824,7 +824,7 @@ Median ITL (ms):                         8.85
 - Medium Concurrency (Balanced)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
@@ -868,7 +868,7 @@ Median ITL (ms):                         16.53
 - High Concurrency (Throughput-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model nvidia/GLM-4.7-NVFP4 \
   --dataset-name random \
