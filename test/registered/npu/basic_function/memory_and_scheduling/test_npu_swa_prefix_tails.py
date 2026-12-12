@@ -1,7 +1,7 @@
 """Cover existing DeepSeek-V4.1 SWA prefix-tail sizing on the NPU path.
 
-These configuration checks run in CPU CI without loading weights or NPU
-operators.
+These configuration checks run in the CPU-hosted extra-a-test-npu suite
+without loading weights or NPU operators.
 """
 
 import unittest
@@ -17,10 +17,10 @@ from sglang.srt.model_executor.pool_configurator import (
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 
 class TestNpuDsv41SwaPrefixTails(CustomTestCase):
