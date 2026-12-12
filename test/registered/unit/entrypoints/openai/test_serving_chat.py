@@ -1853,6 +1853,143 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertTrue(processed.require_reasoning)
 
+    def test_gpt_oss_forced_tool_call_grammar_covers_the_analysis_channel(self):
+        """With --reasoning-parser gpt-oss, a required or named tool call must
+        still be reachable after the analysis channel, not only the <|call|> stop."""
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        self.chat.is_gpt_oss = False
+        self.chat.reasoning_parser = "gpt-oss"
+        self.chat.tool_call_parser = "gpt-oss"
+        self.chat._reasoning_detector = ReasoningParser(
+            model_type="gpt-oss", stream_reasoning=False
+        ).detector
+        call = (
+            "<|channel|>commentary to=functions.get_weather<|constrain|>json"
+            '<|message|>{"city": "Paris"}<|call|>'
+        )
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        strict_tool = copy.deepcopy(_WEATHER_TOOL)
+        strict_tool["function"]["strict"] = True
+        for tool_choice, tool in (
+            ("required", _WEATHER_TOOL),
+            (named, _WEATHER_TOOL),
+            ("auto", strict_tool),
+        ):
+            with self.subTest(tool_choice=tool_choice):
+                adapted, _ = self._convert_rendered_as(
+                    "<|start|>assistant",
+                    tools=[tool],
+                    tool_choice=tool_choice,
+                )
+                params = adapted.sampling_params
+                self.assertTrue(
+                    get_request_reasoning_in_grammar(params.get("custom_params"))
+                )
+                grammar = Grammar.from_structural_tag(params["structural_tag"])
+                analysis = "<|channel|>analysis<|message|>Plan<|end|>"
+                self.assertTrue(
+                    _is_grammar_accept_string(
+                        grammar, analysis + "<|start|>assistant" + call
+                    )
+                )
+                self.assertTrue(_is_grammar_accept_string(grammar, call))
+
+        # Default, non-strict auto installs no tool grammar to start early.
+        adapted, _ = self._convert_rendered_as(
+            "<|start|>assistant", tools=[_WEATHER_TOOL]
+        )
+        self.assertFalse(
+            get_request_reasoning_in_grammar(
+                adapted.sampling_params.get("custom_params")
+            )
+        )
+
+        for constraint in (
+            {"response_format": {"type": "json_object"}},
+            {"regex": "[a-z]+"},
+            {"ebnf": 'root ::= "ok"'},
+            {
+                "response_format": {
+                    "type": "structural_tag",
+                    "format": {"type": "regex", "pattern": "[a-z]+"},
+                }
+            },
+        ):
+            with self.subTest(constraint=constraint):
+                adapted, _ = self._convert_rendered_as(
+                    "<|start|>assistant", tools=[strict_tool], **constraint
+                )
+                self.assertFalse(
+                    get_request_reasoning_in_grammar(
+                        adapted.sampling_params.get("custom_params")
+                    )
+                )
+
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self._convert_rendered_as(
+                "<|start|>assistant",
+                tools=[_WEATHER_TOOL],
+                tool_choice="required",
+                response_format={"type": "json_object"},
+            )
+
+    def test_gpt_oss_parser_overrides_defer_suffix_grammar(self):
+        """Incompatible parser overrides must leave reasoning outside the tool grammar."""
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        self.chat.is_gpt_oss = True
+        for reasoning, tool_parser in (("gpt-oss", "ernie55"), ("qwen3", "gpt-oss")):
+            with self.subTest(reasoning=reasoning, tool_parser=tool_parser):
+                self.chat.reasoning_parser = reasoning
+                self.chat.tool_call_parser = tool_parser
+                self.chat._reasoning_detector = ReasoningParser(
+                    model_type=reasoning
+                ).detector
+                adapted, _ = self._convert_rendered_as(
+                    "<|start|>assistant", tools=[_WEATHER_TOOL], tool_choice="required"
+                )
+                params = adapted.sampling_params
+                self.assertIn("structural_tag", params)
+                self.assertFalse(
+                    get_request_reasoning_in_grammar(params.get("custom_params"))
+                )
+
+    def test_gpt_oss_forced_tool_output_reaches_client(self):
+        """The grammar's analysis-to-call transition must produce a client-visible call."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "gpt-oss"
+        raw = (
+            "<|channel|>analysis<|message|>Plan<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.get_weather"
+            '<|constrain|>json<|message|>{"city":"Paris"}<|call|>'
+        )
+        for text, thought in (
+            (raw, "Plan"),
+            (raw.split("<|start|>assistant", 1)[1], ""),
+        ):
+            for stream in (False, True):
+                with self.subTest(stream=stream, thought=thought):
+                    adapted, request = self._convert_rendered_as(
+                        "<|start|>assistant",
+                        stream=stream,
+                        tools=[_WEATHER_TOOL],
+                        tool_choice="required",
+                    )
+                    output = _spec_result(0)
+                    output["text"] = text
+                    calls, reasoning, content, finishes = self._chat_outcome(
+                        adapted, request, output
+                    )
+                    self.assertEqual(
+                        [(name, json.loads(args)) for name, args in calls],
+                        [("get_weather", {"city": "Paris"})],
+                    )
+                    self.assertEqual(
+                        (reasoning, content, finishes), (thought, "", ["tool_calls"])
+                    )
+
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
