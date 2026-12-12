@@ -21,7 +21,8 @@ from typing import Awaitable, Callable, List, NamedTuple, Optional
 
 import requests
 
-from sglang.benchmark.server_traffic import TrafficArgs, run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.sgl_eval_utils import run_sgl_eval

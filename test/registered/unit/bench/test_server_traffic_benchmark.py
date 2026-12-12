@@ -11,9 +11,11 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from sglang.benchmark import server_traffic
+from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.server_traffic import TrafficArgs, benchmark, set_global_args
+from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -187,7 +189,7 @@ class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
             dataset_name="custom", disable_stream=True, output_file=output_file
         )
         row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
-        with patch.object(server_traffic, "_global_args", None):
+        with patch.object(traffic_requests, "_global_args", None):
             with self.assertWarns(FutureWarning):
                 set_global_args(legacy)
             result = self._benchmark([row], "vllm-chat", False, args=None)

@@ -21,7 +21,8 @@ from transformers import AutoTokenizer
 
 from sglang.benchmark.datasets import DatasetRow
 from sglang.benchmark.datasets.mmmu import sample_mmmu_requests
-from sglang.benchmark.server_traffic import TrafficArgs, benchmark
+from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.arg_groups.overrides import resolution_projection
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import (

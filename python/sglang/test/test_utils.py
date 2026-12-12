@@ -35,7 +35,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.benchmark.server_traffic import TrafficArgs, run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.lang.global_config import global_config
 from sglang.srt.environ import envs
 from sglang.srt.utils import (

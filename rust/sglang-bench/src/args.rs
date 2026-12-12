@@ -230,7 +230,7 @@ impl Default for Args {
 }
 
 impl Backend {
-    /// The Python `_BACKEND_API_PATHS` entry.
+    /// The Python `BACKEND_API_PATHS` entry.
     pub fn api_path(self) -> &'static str {
         match self {
             Self::Sglang | Self::SglangNative => "/generate",

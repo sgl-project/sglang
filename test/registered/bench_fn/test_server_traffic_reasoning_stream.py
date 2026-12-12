@@ -14,11 +14,11 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.server_traffic import (
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
-    TrafficArgs,
     async_request_openai_chat_completions,
-    calculate_metrics,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

@@ -21,8 +21,8 @@ import requests
 
 from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
-from sglang.benchmark.server_traffic import TrafficArgs
 from sglang.benchmark.server_traffic import run_benchmark as run_serving_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (

@@ -53,7 +53,7 @@ SUPPORTED_DATASETS = frozenset({"random", "random-ids", "sharegpt"})
 #: needing conversion is handled in :func:`build_config`.
 _DIRECT_FIELDS = (
     "backend",
-    # Rust-only: ``http`` (default) or ``grpc``. `server_traffic.py` has no such
+    # Rust-only: ``http`` (default) or ``grpc``. `traffic_args.py` has no such
     # flag, so this arrives only from a programmatic caller.
     "protocol",
     "base_url",

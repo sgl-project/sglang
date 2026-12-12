@@ -6,11 +6,11 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.server_traffic import (
+from sglang.benchmark.server_traffic import wrap_multi_turn_request_func
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
-    TrafficArgs,
     async_request_openai_chat_completions,
-    wrap_multi_turn_request_func,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
