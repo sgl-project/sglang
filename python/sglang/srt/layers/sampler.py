@@ -64,6 +64,7 @@ if is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 _use_aiter = use_aiter()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
@@ -98,6 +99,17 @@ def _trace_e2e_sampler(stage: str, **fields) -> None:
         rank = "rank=unknown"
     details = " ".join(f"{key}={value}" for key, value in fields.items())
     print(f"SGLANG_TRACE_SAMPLER_E2E {rank} stage={stage} {details}", flush=True)
+
+
+def _all_reduce_min_max(tensor: torch.Tensor, op, group) -> None:
+    if not _is_xpu:
+        dist.all_reduce(tensor, op=op, group=group)
+        return
+    world_size = dist.get_world_size(group)
+    gathered = tensor.new_empty(world_size * tensor.numel())
+    dist.all_gather_into_tensor(gathered, tensor.contiguous().view(-1), group=group)
+    reduce = torch.amin if op == dist.ReduceOp.MIN else torch.amax
+    tensor.copy_(reduce(gathered.view(world_size, *tensor.shape), dim=0))
 
 
 class _SamplingMaskCapture(NamedTuple):
@@ -585,14 +597,14 @@ class Sampler(nn.Module):
         # All replicas must make the same request-abort decision.
         if dist.is_initialized():
             if dist.get_world_size(self.tp_sync_group) > 1:
-                dist.all_reduce(
+                _all_reduce_min_max(
                     statuses, op=dist.ReduceOp.MAX, group=self.tp_sync_group
                 )
             if (
                 self.cp_sync_group is not None
                 and dist.get_world_size(self.cp_sync_group) > 1
             ):
-                dist.all_reduce(
+                _all_reduce_min_max(
                     statuses, op=dist.ReduceOp.MAX, group=self.cp_sync_group
                 )
 
@@ -749,7 +761,7 @@ class Sampler(nn.Module):
             # A 1-rank all-reduce is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.
             if dist.get_world_size(self.tp_sync_group) > 1:
-                torch.distributed.all_reduce(
+                _all_reduce_min_max(
                     batch_next_token_ids,
                     op=dist.ReduceOp.MIN,
                     group=self.tp_sync_group,
