@@ -440,6 +440,46 @@ class ServingChatTestCase(CustomTestCase):
                 chat._process_messages(request, is_multimodal=False)
                 self.assertEqual(request.skip_special_tokens, skip_special_tokens)
 
+    def test_kv_hints_reach_the_engine_request(self):
+        envelope = {
+            "protocol_version": "0.1",
+            "message_id": "msg-1",
+            "actions": [
+                {
+                    "action_id": "a-1",
+                    "action_type": "sglang.prefetch",
+                    "action_version": "1",
+                    "payload": {"keys": ["k-1"]},
+                }
+            ],
+        }
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            input_ids=[1, 2, 3],
+            kv_hints=envelope,
+        )
+
+        adapted, _ = self.chat._convert_to_internal_request(request)
+        self.assertEqual(adapted.kv_hints, envelope)
+
+        adapted.normalize_batch_and_arguments()
+        (action,) = adapted.kv_hints.actions
+        self.assertEqual(action.action_type, "sglang.prefetch")
+
+    def test_malformed_kv_hints_envelope_is_rejected(self):
+        """A bad envelope from the chat route must fail as a 400, not a 500."""
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            input_ids=[1, 2, 3],
+            kv_hints={"message_id": "msg-1"},
+        )
+
+        adapted, _ = self.chat._convert_to_internal_request(request)
+        with self.assertRaisesRegex(ValueError, "Malformed kv_hints envelope"):
+            adapted.normalize_batch_and_arguments()
+
     # ------------- common fixtures -------------
     @classmethod
     def setUpClass(cls):

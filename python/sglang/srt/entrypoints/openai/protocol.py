@@ -416,6 +416,10 @@ class CompletionRequest(PDRoutingFields):
     cache_salt: Optional[Union[List[str], str]] = None
     # Priority for the request
     priority: Optional[int] = None
+    # Versioned KV-hint envelope for this request's prefix; the engine
+    # validates its shape and hands it to the storage backends that consume
+    # hints.
+    kv_hints: Optional[Dict[str, Any]] = None
 
     # For custom metric labels
     custom_labels: Optional[Dict[str, str]] = None
@@ -1170,6 +1174,10 @@ class ChatCompletionRequest(PDRoutingFields):
     cache_salt: Optional[Union[List[str], str]] = None
     # Priority for the request
     priority: Optional[int] = None
+    # Versioned KV-hint envelope for this request's prefix; the engine
+    # validates its shape and hands it to the storage backends that consume
+    # hints.
+    kv_hints: Optional[Dict[str, Any]] = None
 
     # OpenAI/SGLang default sampling parameters
     _DEFAULT_SAMPLING_PARAMS = {

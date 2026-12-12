@@ -117,6 +117,33 @@ class ServingCompletionTestCase(unittest.TestCase):
         self.assertEqual(internal.cache_salt, "tenant-a")
         self.assertEqual(internal.extra_key, "classification")
 
+    def test_kv_hints_reach_the_engine_request(self):
+        envelope = {
+            "protocol_version": "0.1",
+            "message_id": "msg-1",
+            "actions": [
+                {
+                    "action_id": "a-1",
+                    "action_type": "sglang.prefetch",
+                    "action_version": "1",
+                    "payload": {"keys": ["k-1"]},
+                }
+            ],
+        }
+        req = CompletionRequest(
+            model="x",
+            prompt=[1, 2, 3, 4],
+            max_tokens=1,
+            kv_hints=envelope,
+        )
+
+        internal, _ = self.sc._convert_to_internal_request(req)
+        self.assertEqual(internal.kv_hints, envelope)
+
+        internal.normalize_batch_and_arguments()
+        (action,) = internal.kv_hints.actions
+        self.assertEqual(action.action_type, "sglang.prefetch")
+
     def test_single_request_rejects_batched_cache_salt(self):
         req = CompletionRequest(
             model="x",
