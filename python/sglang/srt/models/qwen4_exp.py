@@ -16,6 +16,20 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.elementwise.qwen4_gate import (
+    can_fuse_qwen4_gate_reduce,
+    can_fuse_qwen4_norm_gate_norm,
+    fused_qwen4_gate_reduce,
+    fused_qwen4_norm_gate_norm,
+)
+from sglang.kernels.ops.mamba.qwen4_short_conv import (
+    can_fuse_qwen4_decode_conv,
+    can_fuse_qwen4_varlen_conv,
+    can_fuse_qwen4_verify_conv,
+    fused_qwen4_decode_conv,
+    fused_qwen4_varlen_conv,
+    fused_qwen4_verify_conv,
+)
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -533,7 +547,7 @@ def _ple_track_targets(
         return None
 
     rows = batch.lengths.shape[0]
-    track_indices = track_indices[:rows]
+    track_indices = track_indices[:rows].clamp(min=0)
     dst = torch.where(track_mask[:rows], track_indices, torch.zeros_like(track_indices))
 
     if batch.mode.is_decode():
@@ -578,10 +592,6 @@ def _use_qwen4_varlen_prefill(
         or query_start_loc is None
     ):
         return False
-    from sglang.kernels.ops.mamba.qwen4_short_conv import (
-        can_fuse_qwen4_varlen_conv,
-    )
-
     return can_fuse_qwen4_varlen_conv(
         x,
         weight,
@@ -591,6 +601,14 @@ def _use_qwen4_varlen_prefill(
         req_indices,
         token_offsets,
         dilation,
+    )
+
+
+def _is_standard_ple_norm(
+    norm: Optional[nn.Module], hidden_size: int, hc_count: int
+) -> bool:
+    return isinstance(norm, Qwen4ExpPLEGroupedNorm) and (
+        norm.group_size == hidden_size or (norm.group_size is None and hc_count == 1)
     )
 
 
@@ -622,10 +640,11 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            not _is_npu
+            _is_cuda
             and x.is_cuda
             and self._jit_group_size is not None
             and x.dtype in (torch.bfloat16, torch.float16)
+            and self.weight.dtype == x.dtype
         ):
             from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import (
                 grouped_gemma_rmsnorm,
@@ -1292,24 +1311,23 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
 
-        if _use_qwen4_varlen_prefill(
-            batch.mode,
-            batch.query_start_loc,
-            x,
-            self.conv1d.weight,
-            conv_state,
-            batch.state_indices,
-            batch.req_indices,
-            batch.token_offsets,
-            self.short_conv_dilation,
-        ):
-            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-                fused_qwen4_varlen_conv,
+        if (
+            _use_qwen4_varlen_prefill(
+                batch.mode,
+                batch.query_start_loc,
+                x,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.req_indices,
+                batch.token_offsets,
+                self.short_conv_dilation,
             )
-
+            and self.ple_embedding.enable_ple_fusion
+        ):
             track = _ple_track_targets(forward_batch, batch)
             track_indices, track_offsets = track if track is not None else (None, None)
-            conv_output = fused_qwen4_varlen_conv(
+            return fused_qwen4_varlen_conv(
                 x,
                 self.conv1d.weight,
                 conv_state,
@@ -1320,29 +1338,37 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
                 track_indices=track_indices,
                 track_offsets=track_offsets,
+                apply_silu=True,
             )
-            return F.silu(conv_output)
 
         if batch.use_decode_fast_path:
+            track = _ple_track_targets(forward_batch, batch)
+            track_indices = track[0] if track is not None else None
+            if (
+                _is_cuda
+                and self.ple_embedding.enable_ple_fusion
+                and can_fuse_qwen4_decode_conv(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    track_indices=track_indices,
+                )
+            ):
+                return fused_qwen4_decode_conv(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    track_indices=track_indices,
+                )
+
             # With tokens_per_seq=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
-            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-                can_fuse_qwen4_short_conv_state,
-                fused_qwen4_short_conv_state,
-            )
-
-            fused_state = can_fuse_qwen4_short_conv_state(
-                conv_state, batch.state_indices, x
-            )
-            if fused_state:
-                conv_input = fused_qwen4_short_conv_state(
-                    conv_state, batch.state_indices, x
-                )
-            else:
-                state = conv_state.index_select(0, batch.state_indices).to(
-                    dtype=x.dtype
-                )
-                conv_input = torch.cat([state, x.unsqueeze(-1)], dim=-1)
+            state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
+            conv_input = torch.cat([state, x.unsqueeze(-1)], dim=-1)
             # The NPU kernel is graph-capturable and returns [B, C] directly.
             if _is_npu:
                 conv_output = ple_short_conv(
@@ -1360,12 +1386,9 @@ class Qwen4ExpPLELayer(nn.Module):
                     groups=self.conv_channels,
                 ).squeeze(-1)
             next_state = conv_input[:, :, batch.tokens_per_seq :]
-            if not fused_state:
-                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
 
-            track = _ple_track_targets(forward_batch, batch)
             if track is not None:
-                track_indices, _ = track
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
@@ -1555,6 +1578,103 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             self._prefetch_state = None
 
+    def _try_fused_short_conv_residual(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        forward_batch: ForwardBatch,
+        batch: _PLEBatch,
+    ) -> Optional[torch.Tensor]:
+        if not (_is_cuda and self.ple_embedding.enable_ple_fusion and x.shape[0]):
+            return None
+        short_conv = get_token_to_kv_pool().layer_router.read(
+            self.layer_id, SHORT_CONV_PART
+        )
+        conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
+        if batch.mode.is_target_verify():
+            intermediate_cache = short_conv.view.layer_intermediate_cache(
+                short_conv.view_layer_id
+            )
+            if can_fuse_qwen4_verify_conv(
+                x,
+                residual,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.valid_tokens,
+                batch.tokens_per_seq,
+                self.short_conv_dilation,
+                intermediate_cache,
+                intermediate_state_indices=batch.intermediate_state_indices,
+            ):
+                return fused_qwen4_verify_conv(
+                    x,
+                    residual,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    batch.valid_tokens,
+                    batch.tokens_per_seq,
+                    self.short_conv_dilation,
+                    intermediate_cache,
+                    intermediate_state_indices=batch.intermediate_state_indices,
+                )
+            return None
+        if batch.use_decode_fast_path:
+            track = _ple_track_targets(forward_batch, batch)
+            track_indices = track[0] if track is not None else None
+            if can_fuse_qwen4_decode_conv(
+                x,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                self.short_conv_dilation,
+                residual=residual,
+                track_indices=track_indices,
+            ):
+                return fused_qwen4_decode_conv(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    residual=residual,
+                    track_indices=track_indices,
+                )
+            return None
+        if (
+            _use_qwen4_varlen_prefill(
+                batch.mode,
+                batch.query_start_loc,
+                x,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.req_indices,
+                batch.token_offsets,
+                self.short_conv_dilation,
+            )
+            and self.ple_embedding.enable_ple_fusion
+        ):
+            track = _ple_track_targets(forward_batch, batch)
+            track_indices, track_offsets = track if track is not None else (None, None)
+            return fused_qwen4_varlen_conv(
+                x,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.query_start_loc,
+                batch.req_indices,
+                batch.token_offsets,
+                self.short_conv_dilation,
+                track_indices=track_indices,
+                track_offsets=track_offsets,
+                apply_silu=True,
+                residual=residual,
+                valid_tokens=batch.valid_tokens,
+            )
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1585,73 +1705,50 @@ class Qwen4ExpPLELayer(nn.Module):
             )
         key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
-        key_normed = self._apply_ple_norm(self.norm_key, key)
-        query_normed = self._apply_ple_norm(self.norm_query, query)
-        from sglang.kernels.ops.elementwise.qwen4_gate import (
-            can_fuse_qwen4_gate_reduce,
-            fused_qwen4_gate_reduce,
-        )
-
-        fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-            and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
-        )
-        if fused_gate_reduce:
-            gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+        if (
+            _is_cuda
+            and self.ple_embedding.enable_ple_fusion
+            and _is_standard_ple_norm(self.norm_key, hidden_size, hc_count)
+            and _is_standard_ple_norm(self.norm_query, hidden_size, hc_count)
+            and _is_standard_ple_norm(self.norm_conv, hidden_size, hc_count)
+            and can_fuse_qwen4_norm_gate_norm(
+                key,
+                query,
+                value,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+            )
+        ):
+            gated_value, gated_value_normed = fused_qwen4_norm_gate_norm(
+                key,
+                query,
+                value,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+                key_eps=self.norm_key.eps,
+                query_eps=self.norm_query.eps,
+                conv_eps=self.norm_conv.eps,
+            )
         else:
-            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-            gate = gate / math.sqrt(hidden_size)
-            fused_gate_value = False
-            if batch.use_decode_fast_path:
-                from sglang.kernels.ops.elementwise.qwen4_gate import (
-                    can_fuse_qwen4_gate_value,
-                    fused_qwen4_gate_value,
-                )
-
-                fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
-            if fused_gate_value:
-                gated_value = fused_qwen4_gate_value(gate, value)
+            key_normed = self._apply_ple_norm(self.norm_key, key)
+            query_normed = self._apply_ple_norm(self.norm_query, query)
+            if (
+                _is_cuda
+                and self.ple_embedding.enable_ple_fusion
+                and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+            ):
+                gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
             else:
+                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+                gate = gate / math.sqrt(hidden_size)
                 gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
                 gate = torch.sigmoid(gate)
                 gated_value = gate * value.unsqueeze(-2)
-        gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+            gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-        ):
-            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-                can_fuse_qwen4_verify_conv,
-                fused_qwen4_verify_conv,
-            )
-
-            short_conv = get_token_to_kv_pool().layer_router.read(
-                self.layer_id, SHORT_CONV_PART
-            )
-            intermediate_cache = short_conv.view.layer_intermediate_cache(
-                short_conv.view_layer_id
-            )
-            conv_args = (
-                gated_value_normed,
-                gated_value,
-                self.conv1d.weight,
-                short_conv.view.layer_cache(short_conv.view_layer_id),
-                batch.state_indices,
-                batch.valid_tokens,
-                batch.tokens_per_seq,
-                self.short_conv_dilation,
-                intermediate_cache,
-            )
-            if can_fuse_qwen4_verify_conv(*conv_args):
-                output = fused_qwen4_verify_conv(
-                    *conv_args,
-                    intermediate_state_indices=batch.intermediate_state_indices,
-                )
-                return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:
             full_conv_input = layernorm_sp.all_gather_token_rows(
                 gated_value_normed,
@@ -1677,6 +1774,11 @@ class Qwen4ExpPLELayer(nn.Module):
                     torch.zeros_like(output),
                 )
             return output
+        fused_output = self._try_fused_short_conv_residual(
+            gated_value_normed, gated_value, forward_batch, batch
+        )
+        if fused_output is not None:
+            return _pad_token_rows(fused_output, batch.physical_tokens)
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
