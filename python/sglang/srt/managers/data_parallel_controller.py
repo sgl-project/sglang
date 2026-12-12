@@ -21,6 +21,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
@@ -483,7 +484,8 @@ class DataParallelController:
 
         threads = []
         sockets = []
-        ready_events = []
+        ready_futures = []
+        spawn_barrier = threading.Barrier(get_parallel().num_dp_ranks)
         for dp_rank in range(get_parallel().num_dp_ranks):
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
@@ -494,13 +496,20 @@ class DataParallelController:
             # We hold it first so that the next dp worker gets a different port
             sockets.append(bind_port(tmp_port_args.nccl_port))
 
-            ready_event = threading.Event()
-            ready_events.append(ready_event)
+            ready = Future()
+            ready_futures.append(ready)
 
             # Create a thread for each worker
             thread = threading.Thread(
                 target=self.launch_tensor_parallel_group_thread,
-                args=(server_args, tmp_port_args, base_gpu_id, dp_rank, ready_event),
+                args=(
+                    server_args,
+                    tmp_port_args,
+                    base_gpu_id,
+                    dp_rank,
+                    ready,
+                    spawn_barrier,
+                ),
             )
             threads.append(thread)
             base_gpu_id += (
@@ -524,8 +533,8 @@ class DataParallelController:
         # Start all threads
         for thread in threads:
             thread.start()
-        for event in ready_events:
-            event.wait()
+        for ready in ready_futures:
+            ready.result()
 
     def launch_tensor_parallel_group_thread(
         self,
@@ -533,10 +542,22 @@ class DataParallelController:
         port_args: PortArgs,
         base_gpu_id: int,
         dp_rank: int,
-        ready_event: threading.Event,
+        ready: Future,
+        spawn_barrier: threading.Barrier,
     ):
-        self.launch_tensor_parallel_group(server_args, port_args, base_gpu_id, dp_rank)
-        ready_event.set()
+        try:
+            self.launch_tensor_parallel_group(
+                server_args,
+                port_args,
+                base_gpu_id,
+                dp_rank,
+                spawn_barrier=spawn_barrier,
+            )
+        except Exception as exc:
+            ready.set_exception(exc)
+            spawn_barrier.abort()
+            return
+        ready.set_result(None)
 
         # This thread cannot be closed because otherwise the `kill_itself_when_parent_died`
         # function in scheduler.py will kill the scheduler.
@@ -743,6 +764,8 @@ class DataParallelController:
         base_gpu_id: int,
         dp_rank: int | None,
         worker_ports: list[int] | None = None,
+        *,
+        spawn_barrier: threading.Barrier | None = None,
     ):
         if not get_parallel().attn_dp_enabled:
             logger.info(f"Launch DP{dp_rank} starting at GPU #{base_gpu_id}.")
@@ -752,6 +775,7 @@ class DataParallelController:
         )
 
         scheduler_pipe_readers = []
+        scheduler_inits = []
 
         pp_size_per_node = max(get_parallel().pp_size // get_parallel().nnodes, 1)
         nnodes_per_pp_rank = max(get_parallel().nnodes // get_parallel().pp_size, 1)
@@ -847,20 +871,27 @@ class DataParallelController:
                     )
                     if self.prelaunched_schedulers is not None:
                         _, reader = self.prelaunched_schedulers[pp_rank, tp_rank]
-                        reader.send((scheduler_args, display_ranks))
                     else:
-                        reader, writer = mp.Pipe(duplex=False)
+                        reader, writer = mp.Pipe(duplex=True)
                         proc = mp.Process(
-                            target=self.run_scheduler_process_func,
-                            args=(*scheduler_args, writer, *display_ranks),
+                            target=run_scheduler_process_with_init_pipe,
+                            args=(self.run_scheduler_process_func, writer),
                         )
-                        with (
-                            memory_saver_adapter.configure_subprocess(),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
-                        ):
-                            proc.start()
+                        try:
+                            with (
+                                memory_saver_adapter.configure_subprocess(),
+                                numa_utils.configure_subprocess(server_args, gpu_id),
+                            ):
+                                proc.start()
+                        finally:
+                            writer.close()
                         self.scheduler_procs.append(proc)
                 scheduler_pipe_readers.append(reader)
+                scheduler_inits.append((reader, scheduler_args, display_ranks))
+
+        if spawn_barrier is not None:
+            spawn_barrier.wait()
+        send_scheduler_inits(scheduler_inits)
 
         # Wait for model to finish loading
         scheduler_info = []
@@ -1048,6 +1079,20 @@ class DataParallelController:
                     # Per-request, e.g. a retired-slot pin; other errors still raise.
                     logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
                     self._abort_undispatchable(recv_req, str(exc))
+
+
+def send_scheduler_inits(scheduler_inits):
+    if len(scheduler_inits) == 1:
+        pipe, scheduler_args, display_ranks = scheduler_inits[0]
+        pipe.send((scheduler_args, display_ranks))
+    elif scheduler_inits:
+        with ThreadPoolExecutor(max_workers=len(scheduler_inits)) as pool:
+            sends = [
+                pool.submit(pipe.send, (scheduler_args, display_ranks))
+                for pipe, scheduler_args, display_ranks in scheduler_inits
+            ]
+            for send in sends:
+                send.result()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
