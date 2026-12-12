@@ -25,6 +25,7 @@ high mode. BF16 probabilities round differently from SDPA.
 Install is all-or-nothing and fail-closed.
 """
 
+import os
 from types import MethodType
 
 import torch
@@ -472,6 +473,9 @@ def _install_decoder_fast_paths(
         decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
     )
     register_vae_fast_path_gate(vae, gate)
+    if torch.version.hip is not None:
+        # without it MIOpen returns NCHW, so every fused GroupNorm+SiLU declines
+        os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
     logger.info(
         "%s: installed quality-gated decoder fast paths "
         "(channels_last dispatch, %d fused upsamplers, %d fast attention "

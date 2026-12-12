@@ -23,6 +23,7 @@ import torch.nn as nn
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
+    FUSED_GATE_RMSNORM_FP32,
     FUSED_LINEAR_GELU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
@@ -214,6 +215,8 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # Ideogram's reference keeps the norm statistics in fp32; the
     # BF16-native kernel rounds them, which lowers accumulation precision
     ("high", FUSED_GATE_RMSNORM),
+    # the same sites with FP32 statistics and modulation, one rounding per output
+    ("lossless", FUSED_GATE_RMSNORM_FP32),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),
