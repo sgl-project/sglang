@@ -3698,8 +3698,8 @@ class KVCacheConfigurator:
 
     def _reserve_req_to_token_budget(
         self, available_bytes: int, *, configurator: MemoryPoolConfigurator
-    ) -> tuple[int, int, int, int]:
-        """Return ``(kv_budget_bytes, req_pool_bytes, rows, row_width)``.
+    ) -> tuple[int, int, int, int, Optional[int]]:
+        """Return ``(kv_budget_bytes, req_pool_bytes, rows, row_width, cap_tokens)``.
 
         ``_init_pools`` allocates ``req_to_token`` before the KV pools out of
         the same free GPU memory that ``available_bytes`` was profiled against,
@@ -3719,11 +3719,12 @@ class KVCacheConfigurator:
         page_size = get_schedule().page_size
         row_width = get_req_to_token_row_width(self.model_config.context_len)
         provisional = configurator.calculate_pool_sizes(available_bytes, page_size)
-        provisional_tokens = self._apply_token_constraints(
+        initial_provisional_tokens = self._apply_token_constraints(
             provisional.max_total_num_tokens
         )
+        provisional_tokens = initial_provisional_tokens
         if provisional_tokens < 2:
-            return available_bytes, 0, 0, row_width
+            return available_bytes, 0, 0, row_width, None
 
         def _req_table_size(token_capacity: int) -> tuple[int, int, int]:
             max_reqs = KVCacheConfigurator.resolve_max_num_reqs(
@@ -3739,27 +3740,75 @@ class KVCacheConfigurator:
                 tokens = configurator.calculate_pool_sizes(
                     budget_bytes, page_size
                 ).max_total_num_tokens
-            except RuntimeError:
+            except (RuntimeError, ValueError):
                 return 0
             return min(tokens, provisional_tokens)
 
         req_0, rows_0, max_reqs_0 = _req_table_size(provisional_tokens)
         if req_0 <= 0 or max_reqs_0 <= 0:
-            return available_bytes, 0, 0, row_width
+            return available_bytes, 0, 0, row_width, None
+
+        # A stage with zero KV bytes per token (e.g. a PP stage with no
+        # attention layers) keeps the same token count even at a 0-byte KV
+        # probe, so shrinking its KV budget cannot shrink req_to_token. Carry
+        # its physical table limit into the shared token capacity instead.
+        stage_token_cap = provisional_tokens
+        if req_0 > available_bytes and _local_tokens(0) >= provisional_tokens:
+            rows_per_req = self._req_pool_rows(1)
+            pre_alloc_rows = self._req_pool_pre_alloc_size() or 0
+            max_total_rows = available_bytes // (row_width * 4) if row_width > 0 else 0
+            max_live_reqs = (max_total_rows - pre_alloc_rows - 1) // rows_per_req
+            if max_live_reqs <= 0:
+                stage_token_cap = 0
+            else:
+                stage_token_cap = ((2 * max_live_reqs + 1) // page_size) * page_size
+                stage_token_cap = min(stage_token_cap, provisional_tokens)
+
+        if get_parallel().pp_size > 1:
+            tensor = torch.tensor(stage_token_cap, dtype=torch.int64)
+            torch.distributed.all_reduce(
+                tensor,
+                op=torch.distributed.ReduceOp.MIN,
+                group=get_parallel().world_group.cpu_group,
+            )
+            shared_token_cap = tensor.item()
+        else:
+            shared_token_cap = stage_token_cap
+
+        if shared_token_cap < 2:
+            min_req_bytes, min_rows, _ = self._req_to_token_pool_bytes_for_reqs(1)
+            raise ValueError(
+                f"The req_to_token pool requires at least "
+                f"{min_req_bytes / (1 << 30):.2f} GB "
+                f"({min_rows} rows x {row_width} cols x 4 B), leaving no GPU "
+                f"memory for a usable KV cache within the available "
+                f"{available_bytes / (1 << 30):.2f} GB budget under "
+                f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
+                f"Raise --mem-fraction-static, reduce --max-running-requests, "
+                f"or lower --context-length."
+            )
+
+        cap_tokens: Optional[int] = None
+        if shared_token_cap < initial_provisional_tokens:
+            provisional_tokens = shared_token_cap
+            cap_tokens = shared_token_cap
+            req_0, rows_0, max_reqs_0 = _req_table_size(provisional_tokens)
+            if req_0 <= 0 or max_reqs_0 <= 0:
+                return available_bytes, 0, 0, row_width, cap_tokens
 
         best: Optional[tuple[int, int, int]] = None
         min_failing: Optional[tuple[int, int]] = None
         lo = 0
         hi = available_bytes
 
-        if req_0 < available_bytes:
+        if req_0 <= available_bytes:
             kv_budget = available_bytes - req_0
             tokens_1 = _local_tokens(kv_budget)
             if tokens_1 >= 2:
                 req_1, rows_1, max_reqs_1 = _req_table_size(tokens_1)
                 if max_reqs_1 > 0:
                     if req_1 == req_0:
-                        return kv_budget, req_0, rows_0, row_width
+                        return kv_budget, req_0, rows_0, row_width, cap_tokens
                     best = (kv_budget, req_1, rows_1)
                     lo = kv_budget + 1
                     hi = available_bytes - req_1
@@ -3799,18 +3848,23 @@ class KVCacheConfigurator:
                 f"or lower --context-length."
             )
         kv_budget_bytes, req_pool_bytes, req_rows = best
-        return kv_budget_bytes, req_pool_bytes, req_rows, row_width
+        return kv_budget_bytes, req_pool_bytes, req_rows, row_width, cap_tokens
 
     def _cap_max_num_reqs_to_budget(
-        self, max_num_reqs: int, available_bytes: int
+        self,
+        max_num_reqs: int,
+        available_bytes: int,
+        *,
+        placeholder_bytes: int = 0,
     ) -> int:
         """Bound ``max_num_reqs`` by the physical table budget for no-op KV pools.
 
         With ``--prefill-only-disable-kv-cache``, ``NoOpMHATokenToKVPool`` keeps
-        ``max_total_num_tokens`` purely as a logical admission limit and skips
-        physical KV buffers, while ``req_to_token`` is still physically
-        allocated on GPU. Check the table directly against ``available_bytes``
-        so the logical KV pool keeps its full admission limit.
+        ``max_total_num_tokens`` purely as a logical admission limit and only
+        allocates a single placeholder page across its layers, while
+        ``req_to_token`` is physically allocated on GPU. Reserve the
+        placeholder bytes and bound the table against ``available_bytes``
+        directly so the logical KV pool keeps its full admission limit.
         """
         if max_num_reqs <= 0 or available_bytes <= 0:
             return max_num_reqs
@@ -3819,9 +3873,10 @@ class KVCacheConfigurator:
         )
         if row_width <= 0:
             return max_num_reqs
+        table_budget_bytes = max(available_bytes - max(placeholder_bytes, 0), 0)
         rows_per_req = self._req_pool_rows(1)
         pre_alloc_rows = self._req_pool_pre_alloc_size() or 0
-        max_total_rows = available_bytes // (row_width * 4)
+        max_total_rows = table_budget_bytes // (row_width * 4)
         max_live_reqs = (max_total_rows - pre_alloc_rows - 1) // rows_per_req
         if get_parallel().pp_size > 1:
             tensor = torch.tensor(max_live_reqs, dtype=torch.int64)
@@ -3838,7 +3893,7 @@ class KVCacheConfigurator:
                 f"The req_to_token pool requires at least "
                 f"{min_req_bytes / (1 << 30):.2f} GB "
                 f"({min_rows} rows x {row_width} cols x 4 B), which exceeds "
-                f"the available {available_bytes / (1 << 30):.2f} GB budget "
+                f"the available {table_budget_bytes / (1 << 30):.2f} GB budget "
                 f"under --mem-fraction-static="
                 f"{get_schedule().mem_fraction_static}. Raise "
                 f"--mem-fraction-static, reduce --max-running-requests, "
@@ -3858,7 +3913,7 @@ class KVCacheConfigurator:
                 capped_bytes / (1 << 30),
                 capped_rows,
                 row_width,
-                available_bytes / (1 << 30),
+                table_budget_bytes / (1 << 30),
                 req_pool_bytes / (1 << 30),
                 req_rows,
             )
@@ -3895,8 +3950,9 @@ class KVCacheConfigurator:
             and not self.is_draft_worker
         )
         kv_budget_bytes = available_bytes
+        cap_tokens: Optional[int] = None
         if self.req_to_token_pool is None and not noop_kv_pool and not fused_sparse_kv:
-            kv_budget_bytes, req_pool_bytes, req_rows, row_width = (
+            kv_budget_bytes, req_pool_bytes, req_rows, row_width, cap_tokens = (
                 self._reserve_req_to_token_budget(
                     available_bytes, configurator=configurator
                 )
@@ -3910,13 +3966,22 @@ class KVCacheConfigurator:
                     row_width,
                 )
 
-        config = self.config_from_budget(kv_budget_bytes)
+        config = (
+            self.config_from_budget(kv_budget_bytes, cap_tokens=cap_tokens)
+            if cap_tokens is not None
+            else self.config_from_budget(kv_budget_bytes)
+        )
         config.max_running_requests = self.resolve_max_num_reqs(
             config.max_total_num_tokens
         )
         if noop_kv_pool and self.req_to_token_pool is None and not fused_sparse_kv:
+            placeholder_bytes = (
+                getattr(configurator, "_cell_size", 0) * get_schedule().page_size
+            )
             config.max_running_requests = self._cap_max_num_reqs_to_budget(
-                config.max_running_requests, available_bytes
+                config.max_running_requests,
+                available_bytes,
+                placeholder_bytes=placeholder_bytes,
             )
         budget = self.sparse_kv_budget_plan
         if budget is not None:
