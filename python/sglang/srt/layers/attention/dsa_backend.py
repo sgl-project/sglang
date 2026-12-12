@@ -94,6 +94,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
+    select_dsa_metadata_copy_keys,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
@@ -5886,9 +5887,14 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
             return
 
-        # Use multi-backend fused copy when we have 3 or more backends
-        # This is 3x faster than calling the single-backend copy 3 times
-        if self.speculative_num_steps > 3:
+        keys = select_dsa_metadata_copy_keys(
+            self.speculative_num_steps,
+            draft_chain=False,
+            kpool_fusion=False,
+            has_real_page_table=precomputed.real_page_table is not None,
+            has_flashmla=precomputed.flashmla_metadata is not None,
+        )
+        if keys and len(keys[0]) == 2:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_multi_cuda,
