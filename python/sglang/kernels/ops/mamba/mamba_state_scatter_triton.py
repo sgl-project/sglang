@@ -569,6 +569,7 @@ def fused_conv_window_scatter_with_mask(
 
 _CONV_MULTI_MAX_TYPES = 8
 _CONV_MULTI_META_COLS = 12
+_CONV_MULTI_META_CACHE_SIZE = 8
 _conv_multi_meta_cache: dict = {}
 
 
@@ -741,7 +742,8 @@ def fused_conv_window_scatter_multi(
                 for dst, src in pairs
             ),
         )
-        _conv_multi_meta_cache.clear()
+        if len(_conv_multi_meta_cache) >= _CONV_MULTI_META_CACHE_SIZE:
+            _conv_multi_meta_cache.clear()
         _conv_multi_meta_cache[key] = cached
     meta, total_blocks, contiguous = cached
 
