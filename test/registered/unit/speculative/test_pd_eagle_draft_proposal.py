@@ -6,12 +6,14 @@ not the distribution the token was drawn from. With rejection sampling on
 that missing proposal with the steps it drafts itself.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_disaggregation
 from sglang.srt.speculative.eagle_disaggregation import (
@@ -35,23 +37,36 @@ def _spec(rejection_sampling=True, multi_layer=False):
     )
 
 
-def _batch(tokens):
+def _batch(tokens, *, seeds=None, hf_config=None):
     # One entry per request: a token, or the token chain of multi-layer EAGLE.
     chains = [list(t) if isinstance(t, tuple) else [t] for t in tokens]
+    seed_list = [None] * len(chains) if seeds is None else seeds
     reqs = [
         SimpleNamespace(
             output_topk_p=[0.25] * len(chain),
             output_topk_index=chain,
             hidden_states_tensor=torch.full((4,), float(i)),
-            output_dsa_topk_indices=None,
+            output_dsa_topk_indices=seed,
         )
-        for i, chain in enumerate(chains)
+        for i, (chain, seed) in enumerate(zip(chains, seed_list, strict=True))
     ]
+    num_reqs = len(chains)
+    req_to_token = torch.arange(1, num_reqs * 4 + 1, dtype=torch.int32).reshape(
+        num_reqs, 4
+    )
+    seq_lens = torch.full((num_reqs,), 3, dtype=torch.int32)
     return SimpleNamespace(
         reqs=reqs,
         device="cpu",
-        # A model without DSA seed metadata: no MTP index sharing.
-        model_config=SimpleNamespace(vocab_size=VOCAB, hf_config=SimpleNamespace()),
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=4),
+        req_pool_indices=torch.arange(num_reqs, dtype=torch.int64),
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.clone(),
+        # Default to a model without DSA seed metadata: no MTP index sharing.
+        model_config=SimpleNamespace(
+            vocab_size=VOCAB,
+            hf_config=SimpleNamespace() if hf_config is None else hf_config,
+        ),
     )
 
 
@@ -101,6 +116,128 @@ class TestPdEagleDraftProposal(CustomTestCase):
             committed[x] += q_draft[x] * accept
             committed += q_draft[x] * (1 - accept) * residual
         torch.testing.assert_close(committed, p)
+
+    def test_dsa_seedless_batch_cuda_graph_compatibility(self):
+        dsa_hf_config = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_share_for_mtp_iteration=True,
+            index_topk=3,
+        )
+        neg_seeds = [
+            torch.tensor([0, 1, -1], dtype=torch.int32),
+            torch.tensor([-1, -1, -1], dtype=torch.int32),
+        ]
+        spec = _spec(rejection_sampling=False)
+        cases = (
+            (
+                "decode_default_on",
+                [None, None],
+                "decode",
+                False,
+                True,
+                False,
+                None,
+                True,
+            ),
+            (
+                "dropped_neg_seed_default_on",
+                neg_seeds,
+                "decode",
+                False,
+                True,
+                False,
+                None,
+                True,
+            ),
+            (
+                "decode_opt_out",
+                [None, None],
+                "decode",
+                False,
+                True,
+                False,
+                False,
+                False,
+            ),
+            (
+                "role_switch_prefill",
+                [None, None],
+                "prefill",
+                True,
+                True,
+                False,
+                None,
+                True,
+            ),
+            (
+                "aggregated_scoped_off",
+                [None, None],
+                "null",
+                False,
+                True,
+                False,
+                None,
+                False,
+            ),
+            (
+                "non_cuda_scoped_off",
+                [None, None],
+                "decode",
+                False,
+                False,
+                False,
+                None,
+                False,
+            ),
+            (
+                "sail_scoped_off",
+                [None, None],
+                "decode",
+                False,
+                True,
+                True,
+                None,
+                False,
+            ),
+        )
+        with patch.object(eagle_disaggregation, "get_spec", return_value=spec):
+            for (
+                name,
+                seeds,
+                disagg_mode,
+                role_switch,
+                cuda,
+                sail,
+                flag,
+                expect_compat,
+            ) in cases:
+                with (
+                    self.subTest(case=name),
+                    get_context().override_server_args(
+                        disable_overlap_schedule=True,
+                        disaggregation_mode=disagg_mode,
+                        enable_pd_role_switch=role_switch,
+                    ),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.utils.is_cuda",
+                        return_value=cuda,
+                    ),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.utils.is_sail",
+                        return_value=sail,
+                    ),
+                    (
+                        envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(flag)
+                        if flag is not None
+                        else contextlib.nullcontext()
+                    ),
+                ):
+                    batch = _batch((3, 7), seeds=seeds, hf_config=dsa_hf_config)
+                    out = build_eagle_disagg_draft_input(
+                        batch, torch.tensor([1, 2]), future_map=None
+                    )
+                    self.assertIsNone(out.dsa_topk_indices)
+                    self.assertEqual(out.cuda_graph_compatible, expect_compat)
 
 
 if __name__ == "__main__":
