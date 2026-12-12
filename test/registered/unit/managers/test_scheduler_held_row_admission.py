@@ -74,6 +74,7 @@ class _Adder(PrefillAdder):
         self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
+        self.preempt_aborted = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
 

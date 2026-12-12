@@ -135,6 +135,7 @@ class TestAllPPLoras(CustomTestCase):
         adder = SimpleNamespace(
             can_run_list=[],
             preempt_list=[],
+            preempt_aborted=[],
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
         )
