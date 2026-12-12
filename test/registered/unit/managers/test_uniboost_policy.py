@@ -245,7 +245,7 @@ class TestUniboostChunkLimit(UniboostTestBase):
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
         with patch.object(PrefillAdder, "_replay_len", return_value=0):
-            return planner.plan_chunked_req(
+            return planner.chunked_req_tokens(
                 chunked, waiting_queue, 8192, 16, processed_tokens=0
             )
 

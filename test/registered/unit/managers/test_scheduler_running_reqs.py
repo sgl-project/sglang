@@ -387,7 +387,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.can_run_list = []
                 self.preempt_list = []
                 self.chunked_req_waits = False
-                self.skipped_chunked_req = None
+                self.counted_reqs = []
 
             def budget_state(self):
                 return AddReqResult.CONTINUE

@@ -4983,8 +4983,8 @@ class Scheduler(
             # only finished requests to running_batch.
             reqs_to_exclude.add(self.chunked_req)
 
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV, so nothing to stash.
+            # A chunk that ran nothing this pass (it found no budget, or was
+            # skipped) leaves extend_end at prefix_len: no new KV to stash.
             if (
                 not self.chunked_req.pp_linker_verdict_pending
                 and self.chunked_req.extend_end > self.chunked_req.prefix_len
@@ -5407,7 +5407,7 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            chunk_tokens = self.schedule_planner.plan_chunked_req(
+            chunk_tokens = self.schedule_planner.chunked_req_tokens(
                 resumed_req,
                 self.waiting_queue,
                 adder.chunk_budget,
@@ -5454,7 +5454,7 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A parked chunk found no memory in this pass: admit no one ahead of it.
+        # A parked chunk could not run this pass: admit no one ahead of it.
         # One given 0 tokens has its rest reserved and lets others in, if the
         # pass has chunk budget left.
         chunk_waits = adder.chunked_req_waits

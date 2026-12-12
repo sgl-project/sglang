@@ -363,7 +363,7 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                chunk_tokens = planner.plan_chunked_req(
+                chunk_tokens = planner.chunked_req_tokens(
                     continuation,
                     waiting,
                     adder.chunk_budget,
@@ -472,7 +472,7 @@ class TestPrefillAdder(CustomTestCase):
                         )
                     else:
                         self.assertEqual(adder.chunk_budget, 0)
-                        self.assertIs(adder.skipped_chunked_req, req)
+                        self.assertEqual(adder.counted_reqs, [req])
                         self.assertFalse(adder.chunked_req_waits)
 
     def test_sharded_continuation_ends_on_a_page(self):

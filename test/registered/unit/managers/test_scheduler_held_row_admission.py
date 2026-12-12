@@ -79,10 +79,10 @@ class _Adder(PrefillAdder):
         self.rem_chunk_tokens = 0
         self.dllm_config = None
         self.chunked_req_waits = False
-        self.skipped_chunked_req = None
+        self.counted_reqs = []
 
     def _add_chunked_req(self, req, chunk_tokens):
-        self.can_run_list.append(req)
+        self._admit(req)
         return None
 
     # The budget charges are test_prefill_adder's.
@@ -102,7 +102,7 @@ class _Adder(PrefillAdder):
         return AddReqResult.CONTINUE
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
-        self.can_run_list.append(req)
+        self._admit(req)
         return AddReqResult.CONTINUE
 
 
@@ -135,7 +135,7 @@ class TestHeldRowAdmission(CustomTestCase):
             admission_candidates=lambda waiting: iter(waiting),
         )
         # 0 tokens skips the chunk; any other count runs it.
-        s.schedule_planner.plan_chunked_req.return_value = 0 if skip else 8192
+        s.schedule_planner.chunked_req_tokens.return_value = 0 if skip else 8192
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None

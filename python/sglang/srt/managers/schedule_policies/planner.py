@@ -499,7 +499,7 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def plan_chunked_req(
+    def chunked_req_tokens(
         self,
         chunked_req: Req,
         waiting_queue: List[Req],

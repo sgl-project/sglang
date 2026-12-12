@@ -288,7 +288,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            chunk_tokens = planner.plan_chunked_req(
+            chunk_tokens = planner.chunked_req_tokens(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
             self.assertEqual(chunk_tokens, 32)

@@ -287,7 +287,12 @@ class PrefillAdder:
             num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
 
-        self.can_run_list = []
+        # The requests this pass runs.
+        self.can_run_list: List[Req] = []
+        # The requests that hold this pass's budget: those it runs, and a
+        # chunked request it skips. Request rows, adapters, the decode
+        # projection and the idle checks count them.
+        self.counted_reqs: List[Req] = []
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
@@ -296,8 +301,6 @@ class PrefillAdder:
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
-        # The unfinished chunked request the planner skipped this pass.
-        self.skipped_chunked_req: Optional[Req] = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -409,14 +412,10 @@ class PrefillAdder:
             req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         )
 
-    @property
-    def counted_reqs(self) -> List[Req]:
-        """The requests that hold this pass's budget: those it runs, and a
-        skipped chunked request. Request rows, adapters, the decode projection
-        and the idle checks count them."""
-        if self.skipped_chunked_req is None:
-            return self.can_run_list
-        return [*self.can_run_list, self.skipped_chunked_req]
+    def _admit(self, req: Req) -> None:
+        """Run ``req`` this pass; what runs also holds the pass's budget."""
+        self.can_run_list.append(req)
+        self.counted_reqs.append(req)
 
     @property
     def rem_total_tokens(self):
@@ -873,7 +872,7 @@ class PrefillAdder:
         truncated = cand_extend_input_len > _rem_tokens
         new_len = min(cand_extend_input_len, _rem_tokens)
         req.extend_end = req.prefix_len + new_len
-        self.can_run_list.append(req)
+        self._admit(req)
 
         # Update budget: reserve max_new_tokens only if not truncated. A budget
         # pricing demands reserves only the rows past this block the request may
@@ -926,7 +925,7 @@ class PrefillAdder:
         waits and closes this pass."""
         if chunk_tokens == 0:
             self._reserve_chunked_rest(req)
-            self.skipped_chunked_req = req
+            self.counted_reqs.append(req)
             return req
         result = self._add_chunked_req(req, chunk_tokens)
         if result is req and not any(r is req for r in self.can_run_list):
@@ -934,8 +933,9 @@ class PrefillAdder:
         return result
 
     def _reserve_chunked_rest(self, req: Req) -> None:
-        """Reserve a skipped chunked request's unfinished rest and decode, so
-        the requests admitted after it cannot take the KV it still needs."""
+        """Reserve a skipped chunked request's unfinished rest and decode, with
+        the per-request overhead a chunk charges, so the requests admitted after
+        it cannot take the KV it still needs."""
         self._update_prefill_budget(
             0,
             0,
@@ -1043,7 +1043,7 @@ class PrefillAdder:
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
-        self.can_run_list.append(req)
+        self._admit(req)
         self._update_prefill_budget(
             prefix_tokens,
             req.extend_len,
@@ -1565,7 +1565,7 @@ class PrefillAdder:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
-        self.can_run_list.append(req)
+        self._admit(req)
         if admission.is_chunked:
             self.new_chunked_req = req
         self._update_prefill_budget(

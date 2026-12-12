@@ -323,7 +323,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 16384)
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.plan_chunked_req(
+            return planner.chunked_req_tokens(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
             )
 
@@ -366,7 +366,7 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0) == 0
+            planner.chunked_req_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
             for _ in range(passes)
         ]
 

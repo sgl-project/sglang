@@ -53,7 +53,7 @@ class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
 
 class TestMixedChunkedPrefillSkipped(TestMixedChunkedPrefill):
     """The unfinished chunked prefill is skipped at random passes, running no
-    chunk while other requests are admitted, and resumes later."""
+    chunk that pass, and resumes later, under the strict memory check."""
 
     @classmethod
     def setUpClass(cls):
