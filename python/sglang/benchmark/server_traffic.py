@@ -28,7 +28,7 @@ import uuid
 import warnings
 from argparse import ArgumentParser
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, Union
@@ -79,7 +79,18 @@ TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) a
     shutil.which("gnuplot") is not None
 )
 
-global args
+# Set only by the deprecated set_global_args.
+_global_args = None
+
+
+def _args_or_global(args: Optional["TrafficArgs"]) -> "TrafficArgs":
+    """The options a caller passed, else those of the deprecated
+    set_global_args, else the defaults."""
+    if args is not None:
+        return args
+    if _global_args is None:
+        return TrafficArgs()
+    return TrafficArgs.from_namespace(_global_args)
 
 
 def _create_bench_client_session():
@@ -107,6 +118,8 @@ class RequestFuncInput:
     extra_request_body: Dict[str, Any]
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
+    # Not in the repr: --print-requests prints each input.
+    args: Optional["TrafficArgs"] = field(default=None, repr=False)
 
 
 @dataclass
@@ -147,9 +160,9 @@ def get_auth_headers() -> Dict[str, str]:
         return {}
 
 
-def get_request_headers() -> Dict[str, str]:
+def get_request_headers(args: "TrafficArgs") -> Dict[str, str]:
     headers = get_auth_headers()
-    if h := getattr(args, "header", None):
+    if h := args.header:
         headers.update(parse_custom_headers(h))
     return headers
 
@@ -190,6 +203,7 @@ async def async_request_trt_llm(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
 ) -> RequestFuncOutput:
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
     assert api_url.endswith("generate_stream")
 
@@ -299,6 +313,7 @@ async def async_request_openai_completions(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
 ) -> RequestFuncOutput:
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
     assert api_url.endswith("completions"), (
         "OpenAI Completions API URL must end with 'completions'."
@@ -338,7 +353,7 @@ async def async_request_openai_completions(
         if request_func_input.image_data:
             payload.update({"image_data": request_func_input.image_data})
 
-        headers = get_request_headers()
+        headers = get_request_headers(args)
         if request_func_input.routing_key:
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
@@ -368,7 +383,7 @@ async def async_request_openai_completions(
                             data = json.loads(chunk)
                             _record_server_prompt_len(data, output)
 
-                            if getattr(args, "cache_report", False):
+                            if args.cache_report:
                                 _extract_cache_from_sglext(data, output)
 
                             # NOTE: Some completion API might have a last
@@ -431,13 +446,14 @@ async def async_request_openai_chat_completions(
         RequestFuncOutput: Output of the request, including generated text,
                            latency, TTFT, ITL, and success status.
     """
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
     assert api_url.endswith("chat/completions"), (
         "OpenAI Chat Completions API URL must end with 'chat/completions'."
     )
 
     # TODO put it to other functions when `pbar` logic is refactored
-    if getattr(args, "print_requests", False):
+    if args.print_requests:
         rid = str(uuid.uuid4())
         input_partial = deepcopy(request_func_input)
         input_partial.prompt = "..."
@@ -494,7 +510,7 @@ async def async_request_openai_chat_completions(
             payload["model"] = request_func_input.lora_name
             payload["lora_path"] = request_func_input.lora_name
 
-        headers = get_request_headers()
+        headers = get_request_headers(args)
         if request_func_input.routing_key:
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
@@ -538,7 +554,7 @@ async def async_request_openai_chat_completions(
                         output.spec_cap_lens_histogram = (
                             _meta_info.get("spec_cap_lens_histogram", []) or []
                         )
-                        if getattr(args, "cache_report", False):
+                        if args.cache_report:
                             _extract_cache_from_sglext(response_json, output)
                     else:
                         # Streaming response
@@ -560,7 +576,7 @@ async def async_request_openai_chat_completions(
                                 )
                                 _record_server_prompt_len(data, output)
 
-                                if getattr(args, "cache_report", False):
+                                if args.cache_report:
                                     _extract_cache_from_sglext(data, output)
 
                                 choices = data.get("choices") or []
@@ -604,7 +620,7 @@ async def async_request_openai_chat_completions(
             output.error = "".join(traceback.format_exception(*exc_info))
 
     # TODO put it to other functions when `pbar` logic is refactored
-    if getattr(args, "print_requests", False):
+    if args.print_requests:
         curr_t = time.time()
         output_partial = deepcopy(output)
         output_partial.generated_text = "..."
@@ -621,6 +637,7 @@ async def async_request_truss(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
 ) -> RequestFuncOutput:
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
 
     prompt = request_func_input.prompt
@@ -636,7 +653,7 @@ async def async_request_truss(
             "ignore_eos": not args.disable_ignore_eos,
             **request_func_input.extra_request_body,
         }
-        headers = get_request_headers()
+        headers = get_request_headers(args)
 
         output = RequestFuncOutput.init_new(request_func_input)
 
@@ -701,6 +718,7 @@ async def async_request_sglang_generate(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
 ) -> RequestFuncOutput:
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
     prompt = request_func_input.prompt
 
@@ -731,7 +749,7 @@ async def async_request_sglang_generate(
         if request_func_input.image_data:
             payload["image_data"] = request_func_input.image_data
 
-        headers = get_request_headers()
+        headers = get_request_headers(args)
         if request_func_input.routing_key:
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
@@ -778,7 +796,7 @@ async def async_request_sglang_generate(
                             # want to check a token was generated
                             _record_server_prompt_len(data, output)
 
-                            if getattr(args, "cache_report", False):
+                            if args.cache_report:
                                 _meta = data.get("meta_info") or {}
                                 output.cached_tokens = _meta.get("cached_tokens", 0)
                                 output.cached_tokens_details = _meta.get(
@@ -831,6 +849,7 @@ async def async_request_openai_embeddings(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
 ) -> RequestFuncOutput:
+    args = _args_or_global(request_func_input.args)
     api_url = request_func_input.api_url
 
     async with _create_bench_client_session() as session:
@@ -845,7 +864,7 @@ async def async_request_openai_embeddings(
 
         payload.update(request_func_input.extra_request_body)
 
-        headers = get_request_headers()
+        headers = get_request_headers(args)
         if request_func_input.routing_key:
             headers[ROUTING_KEY_HEADER] = request_func_input.routing_key
 
@@ -884,17 +903,20 @@ async def async_request_gserver(
     raise NotImplementedError()
 
 
-async def async_request_profile(api_url: str) -> RequestFuncOutput:
+async def async_request_profile(
+    api_url: str, args: Optional["TrafficArgs"] = None
+) -> RequestFuncOutput:
+    args = _args_or_global(args)
     async with _create_bench_client_session() as session:
         output = RequestFuncOutput()
         try:
             if api_url.endswith("/start_profile"):
-                num_steps = getattr(args, "profile_num_steps", None)
-                profile_by_stage = getattr(args, "profile_by_stage", None)
+                num_steps = args.profile_num_steps
+                profile_by_stage = args.profile_by_stage
                 if profile_by_stage and num_steps is None:
                     num_steps = 5
 
-                output_dir = getattr(args, "profile_output_dir", None)
+                output_dir = args.profile_output_dir
                 if output_dir is None:
                     output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
                 output_dir = Path(os.path.abspath(os.path.normpath(output_dir))) / str(
@@ -904,26 +926,23 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
                 output_dir = str(output_dir)
 
                 body = {
-                    "activities": getattr(args, "profile_activities", []),
+                    "activities": list(args.profile_activities),
                     "num_steps": num_steps,
                     "profile_by_stage": profile_by_stage,
-                    "profile_stages": getattr(args, "profile_stages", None),
+                    "profile_stages": args.profile_stages,
                     "output_dir": output_dir,
-                    "profile_prefix": getattr(args, "profile_prefix", None),
+                    "profile_prefix": args.profile_prefix,
                 }
             else:
                 # stop_profile doesn't need any parameters
                 body = {}
             print(f"async_request_profile {api_url=} {body=}")
             # Add optional profiling parameters if provided
-            if (
-                hasattr(args, "profile_start_step")
-                and args.profile_start_step is not None
-            ):
+            if args.profile_start_step is not None:
                 body["start_step"] = str(args.profile_start_step)
-            if hasattr(args, "profile_steps") and args.profile_steps is not None:
+            if args.profile_steps is not None:
                 body["num_steps"] = str(args.profile_steps)
-            headers = admin_auth_headers(getattr(args, "admin_api_key", None))
+            headers = admin_auth_headers(args.admin_api_key)
             async with session.post(
                 url=api_url, json=body, headers=headers
             ) as response:
@@ -961,12 +980,15 @@ def _build_profile_urls(
     return profile_urls
 
 
-async def _call_profile_pd(profile_urls: List[Tuple[str, str]], mode: str) -> None:
+async def _call_profile_pd(
+    profile_urls: List[Tuple[str, str]], mode: str, args: "TrafficArgs"
+) -> None:
     """Call profile endpoint (start/stop) on PD separated workers.
 
     Args:
         profile_urls: List of (worker_type, url) tuples
         mode: "start" or "stop"
+        args: The benchmark's options, for the profile request body.
     """
     endpoint = "/start_profile" if mode == "start" else "/stop_profile"
     action = "Starting" if mode == "start" else "Stopping"
@@ -975,7 +997,7 @@ async def _call_profile_pd(profile_urls: List[Tuple[str, str]], mode: str) -> No
     print(f"{action} profiler...")
 
     for worker_type, url in profile_urls:
-        profile_output = await async_request_profile(api_url=url + endpoint)
+        profile_output = await async_request_profile(api_url=url + endpoint, args=args)
         if profile_output.success:
             print(f"Profiler {action_past} for {worker_type} worker at {url}")
         else:
@@ -1377,7 +1399,7 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
             # which a streamed response only carries when asked for. Default the
             # key rather than the object, so a user's stream_options still gets
             # it, while an explicit include_usage=false is kept.
-            if not args.disable_stream:
+            if not _args_or_global(inner_input.args).disable_stream:
                 body = inner_input.extra_request_body
                 options = body.get("stream_options") or {}
                 options.setdefault("include_usage", True)
@@ -1431,7 +1453,9 @@ async def benchmark(
     mooncake_num_rounds=1,
     profile_prefill_url: Optional[List[str]] = None,
     profile_decode_url: Optional[List[str]] = None,
+    args: Optional["TrafficArgs"] = None,
 ):
+    args = _args_or_global(args)
     if backend in ASYNC_REQUEST_FUNCS:
         request_func = ASYNC_REQUEST_FUNCS[backend]
     else:
@@ -1509,6 +1533,7 @@ async def benchmark(
         lora_name=lora_name,
         image_data=test_request.image_data,
         extra_request_body=extra_request_body,
+        args=args,
     )
 
     # Run warmup requests
@@ -1551,7 +1576,7 @@ async def benchmark(
             base_url,
             backend,
             flush_cache_timeout,
-            getattr(args, "admin_api_key", None),
+            args.admin_api_key,
         )
 
     await asyncio.sleep(1.0)
@@ -1570,11 +1595,11 @@ async def benchmark(
     if profile:
         if pd_separated:
             if pd_profile_urls:
-                await _call_profile_pd(pd_profile_urls, "start")
+                await _call_profile_pd(pd_profile_urls, "start", args)
         else:
             print("Starting profiler...")
             profile_output = await async_request_profile(
-                api_url=base_url + "/start_profile"
+                api_url=base_url + "/start_profile", args=args
             )
             if profile_output.success:
                 print("Profiler started")
@@ -1646,6 +1671,7 @@ async def benchmark(
             extra_request_body=merged_extra_body,
             timestamp=request.timestamp,
             routing_key=request.routing_key,
+            args=args,
         )
 
         tasks.append(
@@ -1658,17 +1684,15 @@ async def benchmark(
         outputs = [x for output in outputs for x in output]
 
     # Stop profiler (only if profile_steps was not provided, as it auto-stops)
-    if profile and not (
-        hasattr(args, "profile_steps") and args.profile_steps is not None
-    ):
+    if profile and args.profile_steps is None:
         if pd_separated:
             if pd_profile_urls:
-                await _call_profile_pd(pd_profile_urls, "stop")
+                await _call_profile_pd(pd_profile_urls, "stop", args)
         else:
-            if getattr(args, "profile_num_steps", None) is None:
+            if args.profile_num_steps is None:
                 print("Stopping profiler...")
                 profile_output = await async_request_profile(
-                    api_url=base_url + "/stop_profile"
+                    api_url=base_url + "/stop_profile", args=args
                 )
                 if profile_output.success:
                     print("Profiler stopped")
@@ -1716,8 +1740,7 @@ async def benchmark(
             outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
         )
     steady_state = None
-    # Callers of benchmark() build their own namespaces, without this flag.
-    steady_state_ratio = getattr(args, "steady_state_concurrency_ratio", None)
+    steady_state_ratio = args.steady_state_concurrency_ratio
     if steady_state_ratio is not None:
         try:
             steady_state = calculate_steady_state_metrics(
@@ -1908,7 +1931,7 @@ async def benchmark(
     ):
         result = {
             # Arguments
-            "tag": getattr(args, "tag", None),
+            "tag": args.tag,
             "backend": args.backend,
             "dataset_name": args.dataset_name,
             "request_rate": "trace" if use_trace_timestamps else request_rate,
@@ -2029,71 +2052,42 @@ def has_chat_template(tokenizer) -> bool:
 
 
 def set_global_args(args_: argparse.Namespace):
-    """Set the global args."""
-    global args
-    args = args_
+    """Deprecated: pass a ``TrafficArgs`` as ``benchmark(args=...)`` or
+    ``RequestFuncInput(args=...)`` instead."""
+    warnings.warn(
+        "set_global_args is deprecated and will be removed in a future release; "
+        "pass a TrafficArgs as benchmark(args=...) or RequestFuncInput(args=...).",
+        FutureWarning,
+        stacklevel=2,
+    )
+    global _global_args
+    _global_args = args_
 
 
-def run_benchmark(args_: argparse.Namespace):
-    global args
-    args = args_
+def run_benchmark(args_: "TrafficArgs"):
+    if isinstance(args_, TrafficArgs):
+        # A copy, so resolving the port, the model and the like leaves the
+        # caller's options as they were.
+        args = replace(args_)
+    else:
+        warnings.warn(
+            "run_benchmark takes a TrafficArgs; an argparse.Namespace or "
+            "SimpleNamespace is deprecated and will be rejected in a future release.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        args = TrafficArgs.from_namespace(args_)
 
     # The Rust client owns the whole run, from dataset to result file, so hand
-    # it the arguments before this module sets up anything of its own.
-    if getattr(args, "rust_client", False):
+    # it the arguments before this module sets up anything of its own. It gets
+    # the caller's object: it sends only the options the caller set, and reads
+    # Rust-only ones such as `protocol`.
+    if args.rust_client:
         from sglang.benchmark.rust_client import run_rust_benchmark
 
-        return run_rust_benchmark(args)
+        return run_rust_benchmark(args_)
 
-    # Set default value for max_concurrency if not present
-    if not hasattr(args, "max_concurrency"):
-        args.max_concurrency = None
-
-    # Set default value for warmup_requests if not present
-    if not hasattr(args, "warmup_requests"):
-        args.warmup_requests = 1
-
-    if not hasattr(args, "output_details"):
-        args.output_details = False
-
-    if not hasattr(args, "tokenize_prompt"):
-        args.tokenize_prompt = False
-
-    if not hasattr(args, "plot_throughput"):
-        args.plot_throughput = False
-
-    if not hasattr(args, "top_logprobs_num"):
-        args.top_logprobs_num = 0
-    if not hasattr(args, "token_ids_logprob"):
-        args.token_ids_logprob = None
-    if not hasattr(args, "logprob_start_len"):
-        args.logprob_start_len = -1
-    if not hasattr(args, "return_logprob"):
-        args.return_logprob = False
-
-    if not hasattr(args, "temperature"):
-        args.temperature = 0.0
-    if not hasattr(args, "top_p"):
-        args.top_p = 1.0
-
-    if not hasattr(args, "use_trace_timestamps"):
-        args.use_trace_timestamps = False
-    if not hasattr(args, "mooncake_slowdown_factor"):
-        args.mooncake_slowdown_factor = 1.0
-
-    if not hasattr(args, "mooncake_num_rounds"):
-        args.mooncake_num_rounds = 1
-
-    if not hasattr(args, "served_model_name"):
-        args.served_model_name = None
-
-    if not hasattr(args, "cache_report"):
-        args.cache_report = False
-
-    if not hasattr(args, "goodput"):
-        args.goodput = None
-
-    if getattr(args, "print_requests", False):
+    if args.print_requests:
         assert args.backend == "sglang-oai-chat"  # only support this now
 
     print(f"benchmark_args={args}")
@@ -2115,7 +2109,7 @@ def run_benchmark(args_: argparse.Namespace):
             extra_request_body["return_cached_tokens_details"] = True
 
     # Inject bootstrap fields for fake decode benchmarking
-    if getattr(args, "fake_prefill", False):
+    if args.fake_prefill:
         extra_request_body["bootstrap_host"] = FAKE_BOOTSTRAP_HOST
         extra_request_body["bootstrap_room"] = 0
 
@@ -2233,12 +2227,6 @@ def run_benchmark(args_: argparse.Namespace):
         )
     input_requests = get_dataset(args, tokenizer, model_id)
 
-    # compatible with SimpleNamespace
-    if not hasattr(args, "flush_cache"):
-        args.flush_cache = False
-    if not hasattr(args, "flush_cache_timeout"):
-        args.flush_cache_timeout = _DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT
-
     # Prepare LoRA arguments
     lora_request_distribution = (
         args.lora_request_distribution if args.lora_name is not None else None
@@ -2273,8 +2261,9 @@ def run_benchmark(args_: argparse.Namespace):
             use_trace_timestamps=args.use_trace_timestamps,
             mooncake_slowdown_factor=args.mooncake_slowdown_factor,
             mooncake_num_rounds=args.mooncake_num_rounds,
-            profile_prefill_url=getattr(args, "profile_prefill_url", None),
-            profile_decode_url=getattr(args, "profile_decode_url", None),
+            profile_prefill_url=args.profile_prefill_url,
+            profile_decode_url=args.profile_decode_url,
+            args=args,
         )
     )
 
@@ -2325,7 +2314,7 @@ def _goodput_slo(pair: str) -> Tuple[str, float]:
 
 
 def _validate_parsed_gsp_args(
-    parser: argparse.ArgumentParser, args: argparse.Namespace
+    parser: argparse.ArgumentParser, args: "TrafficArgs"
 ) -> None:
     """Reject unsupported GSP argument combinations at parse time.
 
@@ -2335,14 +2324,14 @@ def _validate_parsed_gsp_args(
     failure.
     """
     if (
-        getattr(args, "dataset_name", None) == "generated-shared-prefix"
-        and getattr(args, "tokenize_prompt", False)
-        and getattr(args, "gsp_num_turns", 1) > 1
+        args.dataset_name == "generated-shared-prefix"
+        and args.tokenize_prompt
+        and args.gsp_num_turns > 1
     ):
         parser.error("--tokenize-prompt requires --gsp-num-turns=1")
 
-    distribution = getattr(args, "gsp_group_distribution", None)
-    alpha = getattr(args, "gsp_zipf_alpha", None)
+    distribution = args.gsp_group_distribution
+    alpha = args.gsp_zipf_alpha
     if distribution == "zipf" and alpha is None:
         parser.error(
             "--gsp-group-distribution=zipf requires --gsp-zipf-alpha "
@@ -2360,443 +2349,539 @@ class _TrafficEndpointArgs(ServerEndpointArgs):
     BACKENDS = tuple(ASYNC_REQUEST_FUNCS)
 
 
+@dataclass
+class TrafficArgs(
+    ServerProfileArgs,
+    LoraArgs,
+    RequestArgs,
+    DatasetArgs,
+    _TrafficEndpointArgs,
+):
+    host: str = "0.0.0.0"
+    port: Optional[int] = None
+    ready_check_timeout_sec: int = 60
+    dataset_offset: int = 0
+    agentic_max_turns: Optional[int] = None
+    speed_bench_category: Optional[str] = None
+    speed_bench_output_len: int = 512
+    model: Optional[str] = None
+    served_model_name: Optional[str] = None
+    tokenizer: Optional[str] = None
+    num_prompts: int = 1000
+    sharegpt_output_len: Optional[int] = None
+    sharegpt_context_len: Optional[int] = None
+    random_input_len: int = 1024
+    random_output_len: int = 1024
+    random_range_ratio: float = 0.0
+    image_count: int = 1
+    image_resolution: str = "1080p"
+    random_image_count: bool = False
+    image_format: str = "jpeg"
+    image_content: str = "random"
+    request_rate: float = float("inf")
+    use_trace_timestamps: bool = False
+    max_concurrency: Optional[int] = None
+    output_file: Optional[str] = None
+    output_details: bool = False
+    goodput: Optional[List[Tuple[str, float]]] = None
+    print_requests: bool = False
+    disable_tqdm: bool = False
+    disable_stream: bool = False
+    top_logprobs_num: int = 0
+    token_ids_logprob: Optional[List[int]] = None
+    logprob_start_len: int = -1
+    return_routed_experts: bool = False
+    cache_report: bool = False
+    top_p: float = 1.0
+    extra_request_body: Optional[str] = None
+    admin_api_key: Optional[str] = None
+    plot_throughput: bool = False
+    steady_state_concurrency_ratio: Optional[float] = None
+    profile_num_steps: Optional[int] = None
+    profile_stages: Optional[List[str]] = None
+    prompt_suffix: str = ""
+    pd_separated: bool = False
+    profile_prefill_url: Optional[List[str]] = None
+    profile_decode_url: Optional[List[str]] = None
+    flush_cache: bool = False
+    flush_cache_timeout: float = _DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT
+    warmup_requests: int = 1
+    tokenize_prompt: bool = False
+    gsp_prompts_per_group: int = 16
+    gsp_range_ratio: float = 1.0
+    gsp_fast_prepare: bool = False
+    gsp_send_routing_key: bool = False
+    gsp_num_turns: int = 1
+    gsp_ordered: bool = False
+    gsp_group_distribution: str = "uniform"
+    gsp_zipf_alpha: Optional[float] = None
+    mooncake_slowdown_factor: float = 1.0
+    mooncake_num_rounds: int = 1
+    mooncake_workload: str = "conversation"
+    tag: Optional[str] = None
+    header: Optional[List[str]] = None
+    rust_client: bool = False
+    rust_worker_threads: Optional[int] = None
+
+    @classmethod
+    def from_namespace(cls, namespace: Any) -> "TrafficArgs":
+        """The options a namespace sets, each one it lacks at its default."""
+        return cls(
+            **{
+                f.name: getattr(namespace, f.name)
+                for f in fields(cls)
+                if hasattr(namespace, f.name)
+            }
+        )
+
+    @classmethod
+    def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
+        # Each option group adds its flags through its own class rather than
+        # through super(), so they keep their place among traffic's own flags.
+        _TrafficEndpointArgs.add_cli_args(parser)
+        parser.add_argument(
+            "--host", type=str, default=cls.host, help="Default host is 0.0.0.0."
+        )
+        parser.add_argument(
+            "--port",
+            type=int,
+            help="If not set, the default port is configured according to its default value for different LLM Inference Engines.",
+        )
+        parser.add_argument(
+            "--ready-check-timeout-sec",
+            type=int,
+            default=cls.ready_check_timeout_sec,
+            help="Maximum time in seconds to wait for the server to be ready before benchmarking. Set to 0 to skip. Default: 60.",
+        )
+        DatasetArgs.add_cli_args(parser)
+        parser.add_argument(
+            "--dataset-offset",
+            type=int,
+            default=cls.dataset_offset,
+            help="Rotate the conversation list by this many entries before sampling "
+            "(agentic-trace dataset), so successive sweep steps start on fresh "
+            "conversations.",
+        )
+        parser.add_argument(
+            "--agentic-max-turns",
+            type=int,
+            default=cls.agentic_max_turns,
+            help="Cap each conversation to at most this many turns (agentic-trace "
+            "dataset). Default: use all turns in the trace.",
+        )
+        parser.add_argument(
+            "--speed-bench-category",
+            type=str,
+            default=cls.speed_bench_category,
+            choices=["low_entropy", "mixed", "high_entropy"],
+            help="Category filter for the speed-bench dataset.",
+        )
+        parser.add_argument(
+            "--speed-bench-output-len",
+            type=int,
+            default=cls.speed_bench_output_len,
+            help="Fixed output length for speed-bench requests (default: 512).",
+        )
+        parser.add_argument(
+            "--model",
+            type=str,
+            help="Name or path of the model. If not set, the default model will request /v1/models for conf.",
+        )
+        parser.add_argument(
+            "--served-model-name",
+            type=str,
+            help="The name of the model as served by the serving service. If not set, this defaults to the value of --model.",
+        )
+        parser.add_argument(
+            "--tokenizer",
+            type=str,
+            help="Name or path of the tokenizer. If not set, using the model conf.",
+        )
+        parser.add_argument(
+            "--num-prompts",
+            type=int,
+            default=cls.num_prompts,
+            help="Number of prompts to process. Default is 1000.",
+        )
+        parser.add_argument(
+            "--sharegpt-output-len",
+            type=int,
+            default=cls.sharegpt_output_len,
+            help="Output length for each request. Overrides the output length from the ShareGPT dataset.",
+        )
+        parser.add_argument(
+            "--sharegpt-context-len",
+            type=int,
+            default=cls.sharegpt_context_len,
+            help="The context length of the model for the ShareGPT dataset. Requests longer than the context length will be dropped.",
+        )
+        parser.add_argument(
+            "--random-input-len",
+            type=int,
+            default=cls.random_input_len,
+            help="Number of input tokens per request, used only for random and image dataset.",
+        )
+        parser.add_argument(
+            "--random-output-len",
+            default=cls.random_output_len,
+            type=int,
+            help="Number of output tokens per request, used only for random and image dataset.",
+        )
+        parser.add_argument(
+            "--random-range-ratio",
+            type=float,
+            default=cls.random_range_ratio,
+            help="Range of sampled ratio of input/output length, "
+            "used only for random and image dataset.",
+        )
+        # image dataset args
+        parser.add_argument(
+            "--image-count",
+            type=int,
+            default=cls.image_count,
+            help="Number of images per request (only available with the image dataset)",
+        )
+        parser.add_argument(
+            "--image-resolution",
+            type=str,
+            default=cls.image_resolution,
+            help=(
+                "Resolution of images for image dataset. "
+                "Supports presets 4k/1080p/720p/360p, custom 'heightxwidth' "
+                "(e.g., 1080x1920), or random 'random:<min_h>x<min_w>-<max_h>x<max_w>' "
+                "bounds (e.g., random:256x256-1024x1024)."
+            ),
+        )
+        parser.add_argument(
+            "--random-image-count",
+            action="store_true",
+            help="Enable Random Image Count",
+        )
+        parser.add_argument(
+            "--image-format",
+            type=str,
+            default=cls.image_format,
+            help=("Format of images for image dataset. Supports jpeg and png."),
+        )
+        parser.add_argument(
+            "--image-content",
+            type=str,
+            default=cls.image_content,
+            help=("Content for images for image dataset. Supports random and blank."),
+        )
+        parser.add_argument(
+            "--request-rate",
+            type=_parse_request_rate,
+            default=cls.request_rate,
+            help="Number of requests per second. If this is inf, then all the requests are sent at time 0. "
+            "Otherwise, we use Poisson process to synthesize the request arrival times. Default is inf.",
+        )
+        parser.add_argument(
+            "--use-trace-timestamps",
+            action="store_true",
+            help="Use timestamps from the trace file for request scheduling. Only valid for 'mooncake' dataset.",
+        )
+        parser.add_argument(
+            "--max-concurrency",
+            type=int,
+            default=cls.max_concurrency,
+            help="Maximum number of concurrent requests. This can be used "
+            "to help simulate an environment where a higher level component "
+            "is enforcing a maximum number of concurrent requests. While the "
+            "--request-rate argument controls the rate at which requests are "
+            "initiated, this argument will control how many are actually allowed "
+            "to execute at a time. This means that when used in combination, the "
+            "actual request rate may be lower than specified with --request-rate, "
+            "if the server is not processing requests fast enough to keep up.",
+        )
+        parser.add_argument("--output-file", type=str, help="Output JSONL file name.")
+        parser.add_argument(
+            "--output-details",
+            action="store_true",
+            help="Output details of benchmarking.",
+        )
+        parser.add_argument(
+            "--goodput",
+            nargs="+",
+            type=_goodput_slo,
+            default=cls.goodput,
+            metavar="KEY:VALUE",
+            help="SLOs for goodput as KEY:VALUE pairs in milliseconds, with KEY in "
+            f"{', '.join(GOODPUT_SLO_METRICS)}, e.g. --goodput ttft:500 tpot:50. A request "
+            "counts toward goodput only if it succeeds and meets every given SLO.",
+        )
+        parser.add_argument(
+            "--print-requests",
+            action="store_true",
+            help="Print requests immediately during benchmarking. Useful to quickly realize issues.",
+        )
+        parser.add_argument(
+            "--disable-tqdm",
+            action="store_true",
+            help="Specify to disable tqdm progress bar.",
+        )
+        parser.add_argument(
+            "--disable-stream",
+            action="store_true",
+            help="Disable streaming mode.",
+        )
+        RequestArgs.add_cli_args(parser)
+        parser.add_argument(
+            "--top-logprobs-num",
+            type=int,
+            default=cls.top_logprobs_num,
+            help="Number of top logprobs to return per token. Only used with --return-logprob.",
+        )
+        parser.add_argument(
+            "--token-ids-logprob",
+            type=int,
+            nargs="+",
+            default=cls.token_ids_logprob,
+            help="Token IDs to probe logprobs for. E.g. --token-ids-logprob 1 2 10 100 1000. Only used with --return-logprob.",
+        )
+        parser.add_argument(
+            "--logprob-start-len",
+            type=int,
+            default=cls.logprob_start_len,
+            help="Start position for returning input logprobs. -1 means no input logprobs, 0 means all. Only used with --return-logprob.",
+        )
+        parser.add_argument(
+            "--return-routed-experts",
+            action="store_true",
+            help="Return routed experts.",
+        )
+        parser.add_argument(
+            "--cache-report",
+            action="store_true",
+            help="Collect and display cache hit statistics after the benchmark. "
+            "Supported with sglang backends (native, oai, oai-chat).",
+        )
+        parser.add_argument(
+            "--top-p",
+            type=float,
+            default=cls.top_p,
+            help="Nucleus sampling parameter.",
+        )
+        parser.add_argument(
+            "--extra-request-body",
+            metavar='{"key1": "value1", "key2": "value2"}',
+            type=str,
+            help="Append given JSON object to the request payload. You can use this to specify "
+            "additional generate params like sampling params.",
+        )
+        ServerProfileArgs.add_cli_args(parser)
+        parser.add_argument(
+            "--admin-api-key",
+            type=str,
+            default=cls.admin_api_key,
+            help="The server's --admin-api-key, which --profile requires and "
+            "--flush-cache uses when the server has one (default: SGLANG_ADMIN_API_KEY).",
+        )
+        parser.add_argument(
+            "--plot-throughput",
+            action="store_true",
+            help="Plot throughput and concurrent requests over time. Requires termplotlib and gnuplot.",
+        )
+        parser.add_argument(
+            "--steady-state-concurrency-ratio",
+            type=_unit_interval_float,
+            default=cls.steady_state_concurrency_ratio,
+            help=(
+                "Also report metrics over the steady state: the longest continuous "
+                "interval whose concurrency is at least this fraction of peak "
+                "concurrency, which leaves out ramp-up and drain. Must be in (0, 1]."
+            ),
+        )
+        parser.add_argument(
+            "--profile-num-steps", type=int, default=cls.profile_num_steps
+        )
+        parser.add_argument("--profile-stages", nargs="+", default=cls.profile_stages)
+        LoraArgs.add_cli_args(parser)
+        parser.add_argument(
+            "--prompt-suffix",
+            type=str,
+            default=cls.prompt_suffix,
+            help="Suffix applied to the end of all user prompts, followed by assistant prompt suffix.",
+        )
+        parser.add_argument(
+            "--pd-separated",
+            action="store_true",
+            help="Benchmark PD disaggregation server",
+        )
+
+        # Create a mutually exclusive group for profiling URLs
+        # In PD separated mode, prefill and decode workers must be profiled separately
+        profile_url_group = parser.add_mutually_exclusive_group()
+        profile_url_group.add_argument(
+            "--profile-prefill-url",
+            type=str,
+            nargs="*",
+            default=cls.profile_prefill_url,
+            help="URL(s) of the prefill worker(s) for profiling in PD separated mode. "
+            "Can specify multiple URLs: --profile-prefill-url http://localhost:30000 http://localhost:30001. "
+            "NOTE: Cannot be used together with --profile-decode-url. "
+            "In PD separated mode, prefill and decode workers must be profiled separately.",
+        )
+        profile_url_group.add_argument(
+            "--profile-decode-url",
+            type=str,
+            nargs="*",
+            default=cls.profile_decode_url,
+            help="URL(s) of the decode worker(s) for profiling in PD separated mode. "
+            "Can specify multiple URLs: --profile-decode-url http://localhost:30010 http://localhost:30011. "
+            "NOTE: Cannot be used together with --profile-prefill-url. "
+            "In PD separated mode, prefill and decode workers must be profiled separately.",
+        )
+        parser.add_argument(
+            "--flush-cache",
+            action="store_true",
+            help="Flush the cache before running the benchmark",
+        )
+        parser.add_argument(
+            "--flush-cache-timeout",
+            type=_finite_positive_float,
+            default=cls.flush_cache_timeout,
+            help="Maximum seconds to wait for an SGLang server to become idle before flushing the cache",
+        )
+        parser.add_argument(
+            "--warmup-requests",
+            type=int,
+            default=cls.warmup_requests,
+            help="Number of warmup requests to run before the benchmark",
+        )
+        parser.add_argument(
+            "--tokenize-prompt",
+            action="store_true",
+            help="Use integer ids instead of string for inputs. Useful to control prompt lengths accurately",
+        )
+
+        group = argument_group(parser, GSP_ARGUMENT_GROUP)
+        group.add_argument(
+            "--gsp-prompts-per-group",
+            type=int,
+            default=cls.gsp_prompts_per_group,
+            help="Number of prompts per system prompt group for generated-shared-prefix dataset",
+        )
+        group.add_argument(
+            "--gsp-range-ratio",
+            type=float,
+            # WARN: The default 1.0 is for backward compatibility, and is different from the default 0.0 for random dataset
+            default=cls.gsp_range_ratio,
+            help="Range of sampled ratio of input/output length, used only for gsp dataset.",
+        )
+        group.add_argument(
+            "--gsp-fast-prepare",
+            action="store_true",
+            help="Speedup preparing by removing statistics computation, which will make some output statistics inaccurate but suitable for pressure tests.",
+        )
+        group.add_argument(
+            "--gsp-send-routing-key",
+            action="store_true",
+            help="Send routing key in requests via X-SGL-Routing-Key header. Requests with the same prefix share the same routing key.",
+        )
+        group.add_argument(
+            "--gsp-num-turns",
+            type=int,
+            default=cls.gsp_num_turns,
+            help="Number of turns for multi-turn conversations. If > 1, each prompt becomes a list of questions sharing the same system prefix.",
+        )
+        group.add_argument(
+            "--gsp-ordered",
+            action="store_true",
+            help="Keep requests in order without shuffling. By default, requests are shuffled randomly.",
+        )
+        group.add_argument(
+            "--gsp-group-distribution",
+            type=str,
+            choices=["uniform", "zipf"],
+            default=cls.gsp_group_distribution,
+            help=(
+                "Prefix-group sampling distribution for generated-shared-prefix. "
+                "'uniform' (default) assigns each group an equal number of requests. "
+                "'zipf' samples each request's group by rank with "
+                "p(rank) = (1/rank**alpha) / sum_k(1/k**alpha); rank starts at 1 "
+                "and group index 0 is the hottest. Requires --gsp-zipf-alpha "
+                "(a finite float > 0) when set to 'zipf'. Total request count is "
+                "still num_groups * prompts_per_group, identical to uniform mode; "
+                "only the per-request group assignment changes. The on-disk "
+                "dataset cache uses a distinct key per (group_distribution, "
+                "zipf_alpha), so uniform-mode caches are never mixed with "
+                "zipf-mode caches and zipf runs with different alpha use "
+                "separate files."
+            ),
+        )
+        group.add_argument(
+            "--gsp-zipf-alpha",
+            type=_finite_positive_float,
+            default=cls.gsp_zipf_alpha,
+            help=(
+                "Zipf exponent alpha for --gsp-group-distribution=zipf, with "
+                "p(rank) = (1/rank**alpha) / sum_k(1/k**alpha) and rank starting "
+                "at 1. Must be a finite float strictly greater than 0; larger "
+                "values concentrate requests on lower-ranked (hotter) groups."
+            ),
+        )
+        mooncake_group = parser.add_argument_group("mooncake dataset arguments")
+        mooncake_group.add_argument(
+            "--mooncake-slowdown-factor",
+            type=float,
+            default=cls.mooncake_slowdown_factor,
+            help="Slowdown factor for replaying the mooncake trace. "
+            "A value of 2.0 means the replay is twice as slow. "
+            "NOTE: --request-rate is IGNORED in mooncake mode.",
+        )
+        mooncake_group.add_argument(
+            "--mooncake-num-rounds",
+            type=int,
+            default=cls.mooncake_num_rounds,
+            help="Number of conversation rounds for each session in the mooncake dataset. "
+            "A value > 1 will enable true multi-turn session benchmarking.",
+        )
+        mooncake_group.add_argument(
+            "--mooncake-workload",
+            type=str,
+            default=cls.mooncake_workload,
+            choices=[
+                "mooncake",
+                "conversation",
+                "synthetic",
+                "toolagent",
+            ],
+            help="Underlying workload for the mooncake dataset.",
+        )
+        parser.add_argument(
+            "--tag", type=str, default=cls.tag, help="The tag to be dumped to output."
+        )
+        parser.add_argument(
+            "--header",
+            type=str,
+            nargs="+",
+            default=cls.header,
+            help="Custom HTTP headers in Key=Value format. Example: --header MyHeader=MY_VALUE MyAnotherHeader=myanothervalue",
+        )
+        parser.add_argument(
+            "--rust-client",
+            action="store_true",
+            help="Run through the Rust client (sglang.srt.rust_extensions._bench), "
+            "which parses each response stream on its own thread instead of one "
+            "shared asyncio thread. Same metrics and result keys; fewer backends "
+            "and datasets (see rust/sglang-bench/README.md). For a command line "
+            "that skips this module's model-tooling imports entirely, run "
+            "`python -m sglang.benchmark.rust_client` instead.",
+        )
+        parser.add_argument(
+            "--rust-worker-threads",
+            type=int,
+            default=cls.rust_worker_threads,
+            help="Response-stream parsing threads for --rust-client. "
+            "Defaults to the available parallelism.",
+        )
+
+
 def cli_main():
     parser = ArgumentParser(description="Benchmark the online serving throughput.")
-    _TrafficEndpointArgs.add_cli_args(parser)
-    parser.add_argument(
-        "--host", type=str, default="0.0.0.0", help="Default host is 0.0.0.0."
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        help="If not set, the default port is configured according to its default value for different LLM Inference Engines.",
-    )
-    parser.add_argument(
-        "--ready-check-timeout-sec",
-        type=int,
-        default=60,
-        help="Maximum time in seconds to wait for the server to be ready before benchmarking. Set to 0 to skip. Default: 60.",
-    )
-    DatasetArgs.add_cli_args(parser)
-    parser.add_argument(
-        "--dataset-offset",
-        type=int,
-        default=0,
-        help="Rotate the conversation list by this many entries before sampling "
-        "(agentic-trace dataset), so successive sweep steps start on fresh "
-        "conversations.",
-    )
-    parser.add_argument(
-        "--agentic-max-turns",
-        type=int,
-        default=None,
-        help="Cap each conversation to at most this many turns (agentic-trace "
-        "dataset). Default: use all turns in the trace.",
-    )
-    parser.add_argument(
-        "--speed-bench-category",
-        type=str,
-        default=None,
-        choices=["low_entropy", "mixed", "high_entropy"],
-        help="Category filter for the speed-bench dataset.",
-    )
-    parser.add_argument(
-        "--speed-bench-output-len",
-        type=int,
-        default=512,
-        help="Fixed output length for speed-bench requests (default: 512).",
-    )
-    parser.add_argument(
-        "--model",
-        type=str,
-        help="Name or path of the model. If not set, the default model will request /v1/models for conf.",
-    )
-    parser.add_argument(
-        "--served-model-name",
-        type=str,
-        help="The name of the model as served by the serving service. If not set, this defaults to the value of --model.",
-    )
-    parser.add_argument(
-        "--tokenizer",
-        type=str,
-        help="Name or path of the tokenizer. If not set, using the model conf.",
-    )
-    parser.add_argument(
-        "--num-prompts",
-        type=int,
-        default=1000,
-        help="Number of prompts to process. Default is 1000.",
-    )
-    parser.add_argument(
-        "--sharegpt-output-len",
-        type=int,
-        default=None,
-        help="Output length for each request. Overrides the output length from the ShareGPT dataset.",
-    )
-    parser.add_argument(
-        "--sharegpt-context-len",
-        type=int,
-        default=None,
-        help="The context length of the model for the ShareGPT dataset. Requests longer than the context length will be dropped.",
-    )
-    parser.add_argument(
-        "--random-input-len",
-        type=int,
-        default=1024,
-        help="Number of input tokens per request, used only for random and image dataset.",
-    )
-    parser.add_argument(
-        "--random-output-len",
-        default=1024,
-        type=int,
-        help="Number of output tokens per request, used only for random and image dataset.",
-    )
-    parser.add_argument(
-        "--random-range-ratio",
-        type=float,
-        default=0.0,
-        help="Range of sampled ratio of input/output length, "
-        "used only for random and image dataset.",
-    )
-    # image dataset args
-    parser.add_argument(
-        "--image-count",
-        type=int,
-        default=1,
-        help="Number of images per request (only available with the image dataset)",
-    )
-    parser.add_argument(
-        "--image-resolution",
-        type=str,
-        default="1080p",
-        help=(
-            "Resolution of images for image dataset. "
-            "Supports presets 4k/1080p/720p/360p, custom 'heightxwidth' "
-            "(e.g., 1080x1920), or random 'random:<min_h>x<min_w>-<max_h>x<max_w>' "
-            "bounds (e.g., random:256x256-1024x1024)."
-        ),
-    )
-    parser.add_argument(
-        "--random-image-count",
-        action="store_true",
-        help="Enable Random Image Count",
-    )
-    parser.add_argument(
-        "--image-format",
-        type=str,
-        default="jpeg",
-        help=("Format of images for image dataset. Supports jpeg and png."),
-    )
-    parser.add_argument(
-        "--image-content",
-        type=str,
-        default="random",
-        help=("Content for images for image dataset. Supports random and blank."),
-    )
-    parser.add_argument(
-        "--request-rate",
-        type=_parse_request_rate,
-        default=float("inf"),
-        help="Number of requests per second. If this is inf, then all the requests are sent at time 0. "
-        "Otherwise, we use Poisson process to synthesize the request arrival times. Default is inf.",
-    )
-    parser.add_argument(
-        "--use-trace-timestamps",
-        action="store_true",
-        help="Use timestamps from the trace file for request scheduling. Only valid for 'mooncake' dataset.",
-    )
-    parser.add_argument(
-        "--max-concurrency",
-        type=int,
-        default=None,
-        help="Maximum number of concurrent requests. This can be used "
-        "to help simulate an environment where a higher level component "
-        "is enforcing a maximum number of concurrent requests. While the "
-        "--request-rate argument controls the rate at which requests are "
-        "initiated, this argument will control how many are actually allowed "
-        "to execute at a time. This means that when used in combination, the "
-        "actual request rate may be lower than specified with --request-rate, "
-        "if the server is not processing requests fast enough to keep up.",
-    )
-    parser.add_argument("--output-file", type=str, help="Output JSONL file name.")
-    parser.add_argument(
-        "--output-details", action="store_true", help="Output details of benchmarking."
-    )
-    parser.add_argument(
-        "--goodput",
-        nargs="+",
-        type=_goodput_slo,
-        default=None,
-        metavar="KEY:VALUE",
-        help="SLOs for goodput as KEY:VALUE pairs in milliseconds, with KEY in "
-        f"{', '.join(GOODPUT_SLO_METRICS)}, e.g. --goodput ttft:500 tpot:50. A request "
-        "counts toward goodput only if it succeeds and meets every given SLO.",
-    )
-    parser.add_argument(
-        "--print-requests",
-        action="store_true",
-        help="Print requests immediately during benchmarking. Useful to quickly realize issues.",
-    )
-    parser.add_argument(
-        "--disable-tqdm",
-        action="store_true",
-        help="Specify to disable tqdm progress bar.",
-    )
-    parser.add_argument(
-        "--disable-stream",
-        action="store_true",
-        help="Disable streaming mode.",
-    )
-    RequestArgs.add_cli_args(parser)
-    parser.add_argument(
-        "--top-logprobs-num",
-        type=int,
-        default=0,
-        help="Number of top logprobs to return per token. Only used with --return-logprob.",
-    )
-    parser.add_argument(
-        "--token-ids-logprob",
-        type=int,
-        nargs="+",
-        default=None,
-        help="Token IDs to probe logprobs for. E.g. --token-ids-logprob 1 2 10 100 1000. Only used with --return-logprob.",
-    )
-    parser.add_argument(
-        "--logprob-start-len",
-        type=int,
-        default=-1,
-        help="Start position for returning input logprobs. -1 means no input logprobs, 0 means all. Only used with --return-logprob.",
-    )
-    parser.add_argument(
-        "--return-routed-experts",
-        action="store_true",
-        help="Return routed experts.",
-    )
-    parser.add_argument(
-        "--cache-report",
-        action="store_true",
-        help="Collect and display cache hit statistics after the benchmark. "
-        "Supported with sglang backends (native, oai, oai-chat).",
-    )
-    parser.add_argument(
-        "--top-p",
-        type=float,
-        default=1.0,
-        help="Nucleus sampling parameter.",
-    )
-    parser.add_argument(
-        "--extra-request-body",
-        metavar='{"key1": "value1", "key2": "value2"}',
-        type=str,
-        help="Append given JSON object to the request payload. You can use this to specify "
-        "additional generate params like sampling params.",
-    )
-    ServerProfileArgs.add_cli_args(parser)
-    parser.add_argument(
-        "--admin-api-key",
-        type=str,
-        default=None,
-        help="The server's --admin-api-key, which --profile requires and "
-        "--flush-cache uses when the server has one (default: SGLANG_ADMIN_API_KEY).",
-    )
-    parser.add_argument(
-        "--plot-throughput",
-        action="store_true",
-        help="Plot throughput and concurrent requests over time. Requires termplotlib and gnuplot.",
-    )
-    parser.add_argument(
-        "--steady-state-concurrency-ratio",
-        type=_unit_interval_float,
-        default=None,
-        help=(
-            "Also report metrics over the steady state: the longest continuous "
-            "interval whose concurrency is at least this fraction of peak "
-            "concurrency, which leaves out ramp-up and drain. Must be in (0, 1]."
-        ),
-    )
-    parser.add_argument("--profile-num-steps", type=int, default=None)
-    parser.add_argument("--profile-stages", nargs="+", default=None)
-    LoraArgs.add_cli_args(parser)
-    parser.add_argument(
-        "--prompt-suffix",
-        type=str,
-        default="",
-        help="Suffix applied to the end of all user prompts, followed by assistant prompt suffix.",
-    )
-    parser.add_argument(
-        "--pd-separated",
-        action="store_true",
-        help="Benchmark PD disaggregation server",
-    )
-
-    # Create a mutually exclusive group for profiling URLs
-    # In PD separated mode, prefill and decode workers must be profiled separately
-    profile_url_group = parser.add_mutually_exclusive_group()
-    profile_url_group.add_argument(
-        "--profile-prefill-url",
-        type=str,
-        nargs="*",
-        default=None,
-        help="URL(s) of the prefill worker(s) for profiling in PD separated mode. "
-        "Can specify multiple URLs: --profile-prefill-url http://localhost:30000 http://localhost:30001. "
-        "NOTE: Cannot be used together with --profile-decode-url. "
-        "In PD separated mode, prefill and decode workers must be profiled separately.",
-    )
-    profile_url_group.add_argument(
-        "--profile-decode-url",
-        type=str,
-        nargs="*",
-        default=None,
-        help="URL(s) of the decode worker(s) for profiling in PD separated mode. "
-        "Can specify multiple URLs: --profile-decode-url http://localhost:30010 http://localhost:30011. "
-        "NOTE: Cannot be used together with --profile-prefill-url. "
-        "In PD separated mode, prefill and decode workers must be profiled separately.",
-    )
-    parser.add_argument(
-        "--flush-cache",
-        action="store_true",
-        help="Flush the cache before running the benchmark",
-    )
-    parser.add_argument(
-        "--flush-cache-timeout",
-        type=_finite_positive_float,
-        default=_DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
-        help="Maximum seconds to wait for an SGLang server to become idle before flushing the cache",
-    )
-    parser.add_argument(
-        "--warmup-requests",
-        type=int,
-        default=1,
-        help="Number of warmup requests to run before the benchmark",
-    )
-    parser.add_argument(
-        "--tokenize-prompt",
-        action="store_true",
-        help="Use integer ids instead of string for inputs. Useful to control prompt lengths accurately",
-    )
-
-    group = argument_group(parser, GSP_ARGUMENT_GROUP)
-    group.add_argument(
-        "--gsp-prompts-per-group",
-        type=int,
-        default=16,
-        help="Number of prompts per system prompt group for generated-shared-prefix dataset",
-    )
-    group.add_argument(
-        "--gsp-range-ratio",
-        type=float,
-        # WARN: The default 1.0 is for backward compatibility, and is different from the default 0.0 for random dataset
-        default=1.0,
-        help="Range of sampled ratio of input/output length, used only for gsp dataset.",
-    )
-    group.add_argument(
-        "--gsp-fast-prepare",
-        action="store_true",
-        help="Speedup preparing by removing statistics computation, which will make some output statistics inaccurate but suitable for pressure tests.",
-    )
-    group.add_argument(
-        "--gsp-send-routing-key",
-        action="store_true",
-        help="Send routing key in requests via X-SGL-Routing-Key header. Requests with the same prefix share the same routing key.",
-    )
-    group.add_argument(
-        "--gsp-num-turns",
-        type=int,
-        default=1,
-        help="Number of turns for multi-turn conversations. If > 1, each prompt becomes a list of questions sharing the same system prefix.",
-    )
-    group.add_argument(
-        "--gsp-ordered",
-        action="store_true",
-        help="Keep requests in order without shuffling. By default, requests are shuffled randomly.",
-    )
-    group.add_argument(
-        "--gsp-group-distribution",
-        type=str,
-        choices=["uniform", "zipf"],
-        default="uniform",
-        help=(
-            "Prefix-group sampling distribution for generated-shared-prefix. "
-            "'uniform' (default) assigns each group an equal number of requests. "
-            "'zipf' samples each request's group by rank with "
-            "p(rank) = (1/rank**alpha) / sum_k(1/k**alpha); rank starts at 1 "
-            "and group index 0 is the hottest. Requires --gsp-zipf-alpha "
-            "(a finite float > 0) when set to 'zipf'. Total request count is "
-            "still num_groups * prompts_per_group, identical to uniform mode; "
-            "only the per-request group assignment changes. The on-disk "
-            "dataset cache uses a distinct key per (group_distribution, "
-            "zipf_alpha), so uniform-mode caches are never mixed with "
-            "zipf-mode caches and zipf runs with different alpha use "
-            "separate files."
-        ),
-    )
-    group.add_argument(
-        "--gsp-zipf-alpha",
-        type=_finite_positive_float,
-        default=None,
-        help=(
-            "Zipf exponent alpha for --gsp-group-distribution=zipf, with "
-            "p(rank) = (1/rank**alpha) / sum_k(1/k**alpha) and rank starting "
-            "at 1. Must be a finite float strictly greater than 0; larger "
-            "values concentrate requests on lower-ranked (hotter) groups."
-        ),
-    )
-    mooncake_group = parser.add_argument_group("mooncake dataset arguments")
-    mooncake_group.add_argument(
-        "--mooncake-slowdown-factor",
-        type=float,
-        default=1.0,
-        help="Slowdown factor for replaying the mooncake trace. "
-        "A value of 2.0 means the replay is twice as slow. "
-        "NOTE: --request-rate is IGNORED in mooncake mode.",
-    )
-    mooncake_group.add_argument(
-        "--mooncake-num-rounds",
-        type=int,
-        default=1,
-        help="Number of conversation rounds for each session in the mooncake dataset. "
-        "A value > 1 will enable true multi-turn session benchmarking.",
-    )
-    mooncake_group.add_argument(
-        "--mooncake-workload",
-        type=str,
-        default="conversation",
-        choices=[
-            "mooncake",
-            "conversation",
-            "synthetic",
-            "toolagent",
-        ],
-        help="Underlying workload for the mooncake dataset.",
-    )
-    parser.add_argument(
-        "--tag", type=str, default=None, help="The tag to be dumped to output."
-    )
-    parser.add_argument(
-        "--header",
-        type=str,
-        nargs="+",
-        default=None,
-        help="Custom HTTP headers in Key=Value format. Example: --header MyHeader=MY_VALUE MyAnotherHeader=myanothervalue",
-    )
-    parser.add_argument(
-        "--rust-client",
-        action="store_true",
-        help="Run through the Rust client (sglang.srt.rust_extensions._bench), "
-        "which parses each response stream on its own thread instead of one "
-        "shared asyncio thread. Same metrics and result keys; fewer backends "
-        "and datasets (see rust/sglang-bench/README.md). For a command line "
-        "that skips this module's model-tooling imports entirely, run "
-        "`python -m sglang.benchmark.rust_client` instead.",
-    )
-    parser.add_argument(
-        "--rust-worker-threads",
-        type=int,
-        default=None,
-        help="Response-stream parsing threads for --rust-client. "
-        "Defaults to the available parallelism.",
-    )
-    args = parser.parse_args()
+    TrafficArgs.add_cli_args(parser)
+    args = TrafficArgs.from_cli_args(parser.parse_args())
     if args.rust_worker_threads is not None and not args.rust_client:
         parser.error("--rust-worker-threads requires --rust-client")
     if args.rust_client:
