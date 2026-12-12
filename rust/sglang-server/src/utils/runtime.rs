@@ -244,6 +244,10 @@ impl Runtime {
         self.core.begin_drain(force);
     }
 
+    pub fn set_cancel_retirement_scope(&self, verdict: &str) {
+        self.core.set_cancel_retirement_scope(verdict);
+    }
+
     /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).
     pub fn finish_custom_warmups(&self) {
         self.core.finish_custom_warmups();
@@ -2534,12 +2538,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Every abort by rid reaches the package's abort hook, from each entry:
-    /// `/abort_request`, an abort another DP rank's listener relays
-    /// (`/internal/peer`), and the gRPC `Abort`. An `abort_all` or an empty
-    /// rid names no request, and does not.
+    /// Named HTTP, peer, and gRPC aborts reach the package hook. A repeated
+    /// wait-mode operation does not notify the package again.
     #[test]
-    fn every_abort_by_rid_reaches_the_abort_hook() {
+    fn retirement_capture_and_legacy_abort_notify_package_hook() {
         use crate::message::ids::Rid;
         use crate::message::io_struct::{AbortReq, ControlRequest};
         use std::io::Write;
@@ -2606,11 +2608,28 @@ mod tests {
                 let request = proto::AbortRequest {
                     rid: rid.into(),
                     abort_all,
+                    ..Default::default()
                 };
                 client.abort(request).await.expect("Abort RPC");
             }
+            rt.set_cancel_retirement_scope("");
+            for _ in 0..2 {
+                let err = client
+                    .abort(proto::AbortRequest {
+                        rid: "package-only".into(),
+                        wait_for_retirement_ms: Some(0),
+                        cancellation_id: "op-package-only".into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            }
         });
-        assert_eq!(*named.0.lock().unwrap(), ["http", "relayed", "grpc"]);
+        assert_eq!(
+            *named.0.lock().unwrap(),
+            ["http", "relayed", "grpc", "package-only"]
+        );
         rt.request_shutdown();
     }
 

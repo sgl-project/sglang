@@ -14,6 +14,7 @@
 
 import dataclasses
 import faulthandler
+import heapq
 import logging
 import math
 import os
@@ -169,6 +170,8 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
+    CancellationRetirementOutput,
+    CancellationRetirementReq,
     CheckpointReqInput,
     CheckWeightsReqInput,
     ClearHiCacheReqInput,
@@ -391,6 +394,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
@@ -510,6 +514,27 @@ STEP_MAX_US = 2_000_000
 # DP-balancing writer and the router-facing socket.
 LOAD_STALL_REFRESH_S = 0.05
 
+# Retain operation identities, including completed results, for bounded retries.
+CANCELLATION_RETIREMENT_MAX_ENTRIES = 256
+CANCELLATION_RETIREMENT_TTL_S = 300.0
+CANCELLATION_RETIREMENT_MAX_ROUTES = 8
+CANCELLATION_RETIREMENT_RETRY_S = 0.5
+
+
+@dataclasses.dataclass
+class _CancellationRetirement:
+    cancellation_id: str
+    rid: str
+    request_instance_id: str
+    expires_at: float
+    req: Optional[Req] = None
+    replies: Dict[Tuple[Optional[str], Optional[str]], CancellationRetirementReq] = (
+        dataclasses.field(default_factory=dict)
+    )
+    status: Optional[str] = None
+    reason: str = ""
+    next_retry_at: float = 0.0
+
 
 @dataclasses.dataclass(frozen=True)
 class _MultimodalInputBroadcast:
@@ -558,6 +583,10 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # __new__-built test schedulers compute the static scope on demand; real
+    # initialization snapshots both the opt-in and the capability verdict.
+    enable_cancel_retirement_receipts: bool = False
+    _cancel_retirement_static_scope: Optional[str] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -875,6 +904,8 @@ class Scheduler(
         self.init_batch_result_processor()
 
         self.init_internal_state()
+
+        self.maybe_init_cancel_retirement_static_scope()
 
         self.init_rank_consensus_checker()
 
@@ -1609,6 +1640,9 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
+        # Whether the deferred chunk abort captured one object: a receipt's
+        # cancellation retries against it, legacy dispatch prefix-matches.
+        self._pending_chunked_abort_targeted = False
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -2219,6 +2253,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (CancellationRetirementReq, self.handle_cancellation_retirement),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -2633,6 +2668,8 @@ class Scheduler(
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
         """
+        if self.enable_cancel_retirement_receipts:
+            self._check_cancellation_retirements()
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
             released = self.uocr_runtime.released
@@ -3895,6 +3932,7 @@ class Scheduler(
                 routing_key=recv_req.routing_key,
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
+                request_instance_id=recv_req.request_instance_id,
                 http_worker_ipc=recv_req.http_worker_ipc,
                 dllm_config=self.dllm_config,
                 time_stats=recv_req.time_stats,
@@ -4887,16 +4925,26 @@ class Scheduler(
             # it. Drop the marker once the request is actually gone.
             if req.finished() or not req.kv.holds_kv:
                 self._pending_chunked_abort_req = None
+                self._pending_chunked_abort_targeted = False
+                if self.enable_cancel_retirement_receipts:
+                    self._check_cancellation_retirements()
                 return
             # The request moved to another scheduler queue after abort_request
             # deferred it, so retry against its current location.
+            target = (
+                req if getattr(self, "_pending_chunked_abort_targeted", False) else None
+            )
             self._pending_chunked_abort_req = None
+            self._pending_chunked_abort_targeted = False
+            # Only receipt cancellation captures an object. Legacy prefix and
+            # PD transport dispatch retain their existing retry semantics.
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
-                )
+                ),
+                target=target,
             )
             return
 
@@ -4913,7 +4961,10 @@ class Scheduler(
         )
 
         self._pending_chunked_abort_req = None
+        self._pending_chunked_abort_targeted = False
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
+        if self.enable_cancel_retirement_receipts:
+            self._check_cancellation_retirements()
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -5924,6 +5975,10 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        # Requests finish only in a step's processing; a receipt only resolves
+        # once the request left every scheduler queue and host step.
+        if self.enable_cancel_retirement_receipts:
+            self._check_cancellation_retirements()
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
@@ -7398,10 +7453,412 @@ class Scheduler(
             inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
 
-    def _abort_waiting(self, recv_req: AbortReq) -> None:
+    def _cancellation_retirement_cache_supported(self) -> bool:
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cache = self.tree_cache
+        if type(cache) not in (RadixCache, UnifiedRadixCache):
+            return False
+        allocator = cache.token_to_kv_pool_allocator
+        # UnifiedRadixCache is also the default tree over ordinary static pools.
+        # Limit receipts to the same request-row/token owners as the old tree;
+        # unified arenas, recurrent state and custom allocators need other fences.
+        if (
+            type(cache.req_to_token_pool) is not ReqToTokenPool
+            or type(allocator)
+            not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator)
+            or allocator.storage is not None
+            or allocator.state is not None
+        ):
+            return False
+        if type(cache) is RadixCache:
+            return True
+        if (
+            type(cache) is not UnifiedRadixCache
+            or set(cache.components) != {ComponentType.FULL}
+            or type(cache.components[ComponentType.FULL]) is not FullComponent
+            or cache.components[ComponentType.FULL].slot.family != TREE_TOKEN
+            or cache.enable_session_radix_cache
+            or cache.cache_controller is not None
+            or cache.linker is not None
+        ):
+            return False
+        # Custom cores may introduce owners beyond the built-in release path.
+        if cache._tree_core_backend == "python":
+            from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+                UnifiedTreeCore,
+            )
+
+            return type(cache.tree_core) is UnifiedTreeCore
+        if cache._tree_core_backend == "rust":
+            # A live Rust core has already loaded its extension at construction.
+            from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
+
+            return type(cache.tree_core) is RustUnifiedTreeCore
+        return False
+
+    def _init_cancellation_retirement_storage(self) -> None:
+        self._cancellation_retirements = {}
+        self._cancellation_retirement_pending = {}
+        self._cancellation_retirement_completed = deque()
+        self._cancellation_retirement_retries = []
+
+    def _ensure_cancellation_retirement_storage(self) -> None:
+        if not hasattr(self, "_cancellation_retirements"):
+            self._init_cancellation_retirement_storage()
+
+    def maybe_init_cancel_retirement_static_scope(self) -> None:
+        self.enable_cancel_retirement_receipts = (
+            envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+        )
+        if self.enable_cancel_retirement_receipts:
+            self._init_cancellation_retirement_storage()
+        self._cancel_retirement_static_scope = (
+            self._cancellation_retirement_static_scope_error()
+        )
+
+        if self.rust_server is not None:
+            self.rust_server.server.set_cancel_retirement_scope(
+                self._cancel_retirement_static_scope
+            )
+
+    def _cancellation_retirement_static_scope_error(self) -> str:
+        if not self.enable_cancel_retirement_receipts:
+            return "feature_disabled"
+        parallel = get_parallel()
+        if any(
+            getattr(parallel, name) != 1
+            for name in (
+                "nnodes",
+                "tp_size",
+                "dp_size",
+                "pp_size",
+                "attn_cp_size",
+                "dcp_size",
+                "attn_dp_size",
+            )
+        ):
+            return "distributed_scheduler"
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            return "disaggregated_scheduler"
+        if (
+            not self._cancellation_retirement_cache_supported()
+            or self.enable_hierarchical_cache
+            or self.enable_hicache_storage
+            or self.enable_lmcache
+            or self.enable_session_radix_cache
+            or self.is_hybrid_swa
+            or self.is_hybrid_ssm
+            or self.enable_hisparse
+            or get_memory().enable_unified_cache_external_linker
+            or get_memory().radix_cache_backend is not None
+            or self.tree_cache.req_to_token_pool.holds_state_slots
+            or self.decode_offload_manager is not None
+        ):
+            return "unsupported_cache_ownership"
+        if use_mlx():
+            return "unsupported_mlx_backend"
+        if (
+            not self.spec_algorithm.is_none()
+            or self.dllm_config is not None
+            or self.uocr_runtime is not None
+            or self.model_config.is_multimodal
+            or self.mm_receiver is not None
+        ):
+            return "unsupported_execution_mode"
+        return ""
+
+    def _cancellation_retirement_scope_error(self, req: Optional[Req] = None) -> str:
+        static_scope = self._cancel_retirement_static_scope
+        if static_scope is None:
+            # Small __new__-built test schedulers deliberately skip full init.
+            static_scope = self._cancellation_retirement_static_scope_error()
+        if static_scope:
+            return static_scope
+        if req is not None and (
+            req.session is not None
+            or req.session_id is not None
+            or req.beam_group is not None
+            or req.sampling_params.n != 1
+            or req.multimodal_inputs is not None
+            or req.input_embeds is not None
+            or req.lora_id is not None
+            or req.kv.holds_mamba
+            or req.kv.retraction_backup is not None
+            or req.kv.restore_done_event is not None
+        ):
+            return "unsupported_request_ownership"
+        return ""
+
+    def _reply_cancellation_retirement(
+        self, recv_req: CancellationRetirementReq, status: str, reason: str = ""
+    ) -> bool:
+        try:
+            self.send_control_output(
+                CancellationRetirementOutput(
+                    rid=recv_req.rid,
+                    cancellation_id=recv_req.cancellation_id,
+                    request_instance_id=recv_req.request_instance_id,
+                    status=status,
+                    reason=reason,
+                ),
+                recv_req,
+            )
+            return True
+        except Exception:
+            # A lost optional receipt must not interrupt inference. Keep the
+            # route so a later scheduler step can redeliver the cached result.
+            logger.warning(
+                "Failed to send cancellation retirement receipt", exc_info=True
+            )
+            return False
+
+    def _schedule_cancellation_retirement_retry(
+        self, entry: _CancellationRetirement, due_at: float
+    ) -> None:
+        entry.next_retry_at = due_at
+        heapq.heappush(
+            self._cancellation_retirement_retries,
+            (due_at, entry.cancellation_id, id(entry)),
+        )
+
+    def _complete_cancellation_retirement(
+        self, entry: _CancellationRetirement, status: str, reason: str = ""
+    ) -> None:
+        now = time.monotonic()
+        entry.status, entry.reason = status, reason
+        entry.req = None
+        entry.expires_at = now + CANCELLATION_RETIREMENT_TTL_S
+        self._cancellation_retirement_pending.pop(entry.cancellation_id, None)
+        self._cancellation_retirement_completed.append(
+            (entry.expires_at, entry.cancellation_id, id(entry))
+        )
+        replies, entry.replies = entry.replies, {}
+        for route, recv_req in replies.items():
+            if not self._reply_cancellation_retirement(recv_req, status, reason):
+                entry.replies[route] = recv_req
+        if entry.replies:
+            self._schedule_cancellation_retirement_retry(
+                entry, now + CANCELLATION_RETIREMENT_RETRY_S
+            )
+
+    def _check_cancellation_retirement(
+        self, entry: _CancellationRetirement, now: float
+    ) -> None:
+        if entry.status is not None:
+            return
+        if now >= entry.expires_at:
+            self._complete_cancellation_retirement(entry, "unknown", "receipt_expired")
+            return
+        req = entry.req
+        if req is None or not (
+            (req.finished() or req.retraction_aborted)
+            and req.inflight_steps == 0
+            and req.penalty_index is None
+            and not req.kv.holds_kv
+            and not req.kv.holds_mamba
+            and req.kv.is_kv_released
+            and req.lock is None
+        ):
+            return
+        if scope_error := self._cancellation_retirement_scope_error():
+            self._complete_cancellation_retirement(entry, "unsupported", scope_error)
+        elif req.owner_list is None and self._pending_chunked_abort_req is not req:
+            self._complete_cancellation_retirement(entry, "retired")
+
+    def _check_cancellation_retirements(self) -> None:
+        """Poll only pending entries, due reply retries and due expiry."""
+        if not self._cancellation_retirements:
+            return
+        entries = self._cancellation_retirements
+        now = time.monotonic()
+
+        completed = self._cancellation_retirement_completed
+        while completed and completed[0][0] <= now:
+            expires_at, operation, entry_id = completed.popleft()
+            entry = entries.get(operation)
+            if (
+                entry is not None
+                and id(entry) == entry_id
+                and entry.expires_at == expires_at
+            ):
+                entries.pop(operation, None)
+                entry.replies.clear()
+
+        retries = self._cancellation_retirement_retries
+        while retries and retries[0][0] <= now:
+            due_at, operation, entry_id = heapq.heappop(retries)
+            entry = entries.get(operation)
+            if (
+                entry is None
+                or id(entry) != entry_id
+                or entry.status is None
+                or not entry.replies
+                or entry.next_retry_at != due_at
+            ):
+                continue
+            for route, recv_req in list(entry.replies.items()):
+                if self._reply_cancellation_retirement(
+                    recv_req, entry.status, entry.reason
+                ):
+                    entry.replies.pop(route, None)
+            if entry.replies:
+                self._schedule_cancellation_retirement_retry(
+                    entry, now + CANCELLATION_RETIREMENT_RETRY_S
+                )
+
+        if self._cancellation_retirement_pending:
+            for entry in list(self._cancellation_retirement_pending.values()):
+                self._check_cancellation_retirement(entry, now)
+
+    def _iter_cancellation_retirement_candidates(self):
+        for requests in self.request_lists().values():
+            yield from requests
+        batches = self._collect_inflight_batches()
+        # Result intake may run between launches even without continuous input
+        # polling. Include each launch's immutable snapshot in identity lookup.
+        for item in self.result_queue:
+            # Overlap-MLX stores backend-specific pending jobs in this queue.
+            if isinstance(item, tuple) and len(item) == 2:
+                batches.append(item[0])
+        for batch in batches:
+            if batch is not None:
+                yield from batch.reqs
+                yield from getattr(batch, "launched_reqs", None) or ()
+        if self._pending_chunked_abort_req is not None:
+            yield self._pending_chunked_abort_req
+
+    def _find_cancellation_retirement_target(
+        self, target_rid: str, request_instance_id: str, *, native: bool
+    ) -> Optional[Req]:
+        match = None
+        for req in self._iter_cancellation_retirement_candidates():
+            instance_id = req.request_instance_id
+            if instance_id is None and native:
+                # Rust ingress gives each generation its own internal RID.
+                instance_id = req.rid
+            if (
+                req.rid != target_rid
+                or instance_id != request_instance_id
+                or not request_instance_id
+            ):
+                continue
+            if req is match:
+                continue
+            if match is not None:
+                # Two identity-distinct matches are already enough to reject.
+                return None
+            match = req
+        return match
+
+    def handle_cancellation_retirement(
+        self, recv_req: CancellationRetirementReq
+    ) -> None:
+        """Cancel one captured request instance, then observe its retirement."""
+        self._ensure_cancellation_retirement_storage()
+        if self.enable_cancel_retirement_receipts:
+            self._check_cancellation_retirements()
+        entries = self._cancellation_retirements
+        target_rid = (
+            recv_req.rid if recv_req.target_rid is None else recv_req.target_rid
+        )
+        # An IPC worker may have multiple concurrent control correlations.
+        route = (recv_req.http_worker_ipc, recv_req.rid)
+        if (entry := entries.get(recv_req.cancellation_id)) is not None:
+            if (entry.rid, entry.request_instance_id) != (
+                target_rid,
+                recv_req.request_instance_id,
+            ):
+                self._reply_cancellation_retirement(
+                    recv_req, "unknown", "operation_conflict"
+                )
+            elif entry.status is not None:
+                if self._reply_cancellation_retirement(
+                    recv_req, entry.status, entry.reason
+                ):
+                    entry.replies.pop(route, None)
+                elif (
+                    route in entry.replies
+                    or len(entry.replies) < CANCELLATION_RETIREMENT_MAX_ROUTES
+                ):
+                    # Reuse the existing retry queue without extending the
+                    # receipt TTL or postponing other outstanding deliveries.
+                    if not entry.replies:
+                        self._schedule_cancellation_retirement_retry(
+                            entry,
+                            time.monotonic() + CANCELLATION_RETIREMENT_RETRY_S,
+                        )
+                    entry.replies[route] = recv_req
+            elif (
+                route in entry.replies
+                or len(entry.replies) < CANCELLATION_RETIREMENT_MAX_ROUTES
+            ):
+                entry.replies[route] = recv_req
+            else:
+                self._reply_cancellation_retirement(
+                    recv_req, "unknown", "too_many_waiters"
+                )
+            return
+        if len(entries) >= CANCELLATION_RETIREMENT_MAX_ENTRIES:
+            # Preserve completed bindings and any pending receipt deliveries.
+            self._reply_cancellation_retirement(recv_req, "unknown", "receipt_capacity")
+            return
+        entry = _CancellationRetirement(
+            cancellation_id=recv_req.cancellation_id,
+            rid=target_rid,
+            request_instance_id=recv_req.request_instance_id,
+            expires_at=time.monotonic() + CANCELLATION_RETIREMENT_TTL_S,
+            replies={route: recv_req},
+        )
+        entries[recv_req.cancellation_id] = entry
+        self._cancellation_retirement_pending[recv_req.cancellation_id] = entry
+        if scope_error := self._cancellation_retirement_scope_error():
+            self._complete_cancellation_retirement(entry, "unsupported", scope_error)
+            return
+
+        req = self._find_cancellation_retirement_target(
+            target_rid,
+            recv_req.request_instance_id,
+            native=recv_req.target_rid is not None,
+        )
+        if req is None:
+            self._complete_cancellation_retirement(
+                entry, "unknown", "request_instance_not_found"
+            )
+            return
+        allowed = {
+            ListKind.WAITING,
+            ListKind.CHUNKED,
+            ListKind.DECODING,
+            ListKind.PREFILL_LAUNCHED,
+        }
+        owner_kind = req.owner_list.kind if req.owner_list is not None else None
+        if owner_kind is not None and owner_kind not in allowed:
+            self._complete_cancellation_retirement(
+                entry, "unsupported", "unsupported_request_queue"
+            )
+            return
+        if scope_error := self._cancellation_retirement_scope_error(req):
+            self._complete_cancellation_retirement(entry, "unsupported", scope_error)
+            return
+        entry.req = req
+        self.abort_request(AbortReq(rid=req.rid), target=req, check_retirements=False)
+        self._check_cancellation_retirement(entry, time.monotonic())
+
+    def _abort_waiting(self, recv_req: AbortReq, target: Optional[Req] = None) -> None:
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
-        for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
+        if target is not None:
+            requests = [target] if target.owner_list is self.waiting_queue else []
+        else:
+            requests = [r for r in self.waiting_queue if recv_req.matches(r.rid)]
+        for req in requests:
             if is_prefill:
                 # A PD prefill request may hold KV its sender still reads; abort
                 # the sender before that KV is freed.
@@ -7413,12 +7870,17 @@ class Scheduler(
             )
             logger.debug(f"Abort queued request. {req.rid=}")
 
-    def _abort_chunked(self, recv_req: AbortReq) -> None:
+    def _abort_chunked(self, recv_req: AbortReq, target: Optional[Req] = None) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
         the next schedule."""
         if (chunked_req := self.chunked_req) is not None:
-            if recv_req.matches(chunked_req.rid):
+            if (
+                chunked_req is target
+                if target is not None
+                else recv_req.matches(chunked_req.rid)
+            ):
                 self._pending_chunked_abort_req = chunked_req
+                self._pending_chunked_abort_targeted = target is not None
                 if recv_req.rid != chunked_req.rid:
                     # Matched by prefix only: the reason belongs to another
                     # request, so keep whatever this one already recorded.
@@ -7429,16 +7891,28 @@ class Scheduler(
                     status_code=reason.get("status_code"),
                 )
 
-    def abort_request(self, recv_req: AbortReq):
-        # Encoder waiters were already aborted in arrival order by
-        # mm_receiver.process_waiting_requests; scanning them again here would
-        # also hit requests that arrived after this AbortReq.
-        for request_list in self.request_lists().values():
-            request_list.abort(recv_req)
+    def abort_request(
+        self,
+        recv_req: AbortReq,
+        target: Optional[Req] = None,
+        check_retirements: bool = True,
+    ):
+        if target is None:
+            # Encoder waiters were already aborted in arrival order by
+            # mm_receiver.process_waiting_requests; scanning them again here would
+            # also hit requests that arrived after this AbortReq.
+            for request_list in self.request_lists().values():
+                request_list.abort(recv_req)
+        else:
+            self._abort_waiting(recv_req, target)
+            self._abort_chunked(recv_req, target)
 
-        # Delete requests in the running batch
-        for req in self.collect_inflight_reqs():
-            if not req.finished() and recv_req.matches(req.rid):
+        # Delete requests in the running batch. An exact target needs no
+        # second set of every live request merely to select itself again.
+        running = (target,) if target is not None else self.collect_inflight_reqs()
+        for req in running:
+            matches = req is target if target is not None else recv_req.matches(req.rid)
+            if not req.finished() and matches:
                 # A running request is finished through `request_finish` and
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
@@ -7452,6 +7926,8 @@ class Scheduler(
                     )
                 else:
                     req.request_finish(FINISH_ABORT())
+        if check_retirements and self.enable_cancel_retirement_receipts:
+            self._check_cancellation_retirements()
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")

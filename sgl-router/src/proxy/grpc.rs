@@ -320,6 +320,7 @@ impl Drop for AbortOnDrop {
                 let abort = client.abort(proto::AbortRequest {
                     rid,
                     abort_all: false,
+                    ..Default::default()
                 });
                 match tokio::time::timeout(Duration::from_secs(5), abort).await {
                     Ok(Ok(_)) => {}

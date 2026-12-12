@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::{SetOnce, mpsc, watch};
 
 use crate::message::config::{DisaggregationMode, ServerArgs};
-use crate::message::finish_reason::{AbortReason, FinishKind};
+use crate::message::finish_reason::{AbortReason, FinishKind, FinishReason};
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::{
@@ -27,6 +27,7 @@ use crate::utils::threads::ThreadPanics;
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
+use super::retirement::RetirementRegistry;
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
     AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
@@ -60,8 +61,7 @@ pub(crate) struct CoreConfig {
     /// A model package's admission check, run on every client generation
     /// before media prefetch.
     pub(crate) generate_validator: Option<Arc<dyn GenerateValidator>>,
-    /// A model package's hook, told of every abort that names live requests
-    /// ([`CoreHandle::abort`]).
+    /// A model package's named cancellation hook (see [`AbortHook`]).
     pub(crate) abort_hook: Option<Arc<dyn AbortHook>>,
 }
 
@@ -179,6 +179,7 @@ pub(super) struct CoreInner {
     /// once here; shared by every `CoreHandle` clone and protocol adapter.
     pub(super) instance_id: String,
     pub(super) generations: Generations,
+    pub(super) retirements: RetirementRegistry,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
     pub(super) request_log: Option<Arc<RequestLog>>,
     /// The DP rank the local scheduler answers for, and the targets for the rest.
@@ -224,6 +225,7 @@ impl CoreHandle {
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 generations: Generations::default(),
+                retirements: RetirementRegistry::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
                 dp_rank,
@@ -456,7 +458,7 @@ impl CoreHandle {
                 }
                 // Intake took the event before the abort ran: the request is
                 // sent, and the call ends on the scheduler's answer.
-                Cancellation::Scheduler => Ok(()),
+                Cancellation::Retired | Cancellation::Scheduler => Ok(()),
             },
             result = self.inner.intake_tx.send_async(TmEvent::Intake { request, admission }) => result,
         };
@@ -526,7 +528,7 @@ enum Wake {
 
 impl RuntimeCall {
     pub(super) async fn recv(&mut self) -> Option<ResponseItem> {
-        let mut item = loop {
+        let item = loop {
             let abort_deadline = self.abort_deadline;
             let wake = tokio::select! {
                 biased;
@@ -549,6 +551,14 @@ impl RuntimeCall {
                     self.abort_deadline =
                         Some(tokio::time::Instant::now() + SCHEDULER_ABORT_DEADLINE);
                 }
+                Wake::Cancelled(Cancellation::Retired) => {
+                    break Some(
+                        self.response_rx
+                            .recv()
+                            .await
+                            .unwrap_or(ResponseItem::Error(Error::Disconnected)),
+                    );
+                }
                 Wake::Cancelled(cancellation) => break Some(self.cancelled_item(cancellation)),
                 Wake::Item(Some(item)) => break Some(item),
                 // A cancellation can tear the response sink down before its
@@ -566,23 +576,37 @@ impl RuntimeCall {
                 }
             }
         };
-        self.observe(item.as_ref());
-        if let Some(item) = &mut item {
-            self.name_client_rid(item);
-        }
-        item
+        item.map(|item| self.finish_received(item))
     }
 
     pub(super) fn try_recv(&mut self) -> Result<ResponseItem, mpsc::error::TryRecvError> {
-        let mut item = match self.generation.as_mut().and_then(Generation::try_cancelled) {
+        let item = match self.generation.as_mut().and_then(Generation::try_cancelled) {
             Some(cancellation @ (Cancellation::Error | Cancellation::Unstarted)) => {
                 self.cancelled_item(cancellation)
             }
+            Some(Cancellation::Retired) => match self.response_rx.try_recv() {
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    ResponseItem::Error(Error::Disconnected)
+                }
+                other => other?,
+            },
             Some(Cancellation::Scheduler) | None => self.response_rx.try_recv()?,
         };
-        self.observe(Some(&item));
+        Ok(self.finish_received(item))
+    }
+
+    fn finish_received(&mut self, mut item: ResponseItem) -> ResponseItem {
+        // Metrics, request logs and clients must all observe the same terminal.
+        if let ResponseItem::Done(output) = &item
+            && let Some(FinishReason::Known(FinishKind::Abort(abort))) = &output.finish_reason
+            && abort.status_code.is_none()
+            && self.admission.retirement_requested()
+        {
+            item = ResponseItem::Error(Error::Disconnected);
+        }
+        self.observe(&item);
         self.name_client_rid(&mut item);
-        Ok(item)
+        item
     }
 
     /// The scheduler knows a request by the rid this server sent it, which
@@ -609,8 +633,8 @@ impl RuntimeCall {
     /// finish reason Python's scheduler writes and what the request last
     /// reported, adds no tokens, and is marked as ended outside the output
     /// stream, as the scheduler marks an abort it answers from its queue.
-    fn cancelled_item(&self, cancellation: Cancellation) -> ResponseItem {
-        if cancellation == Cancellation::Error {
+    fn cancelled_item(&mut self, cancellation: Cancellation) -> ResponseItem {
+        if matches!(cancellation, Cancellation::Error | Cancellation::Retired) {
             return ResponseItem::Error(Error::Disconnected);
         }
         let last = &self.last_output;
@@ -636,8 +660,8 @@ impl RuntimeCall {
         })
     }
 
-    fn observe(&mut self, item: Option<&ResponseItem>) {
-        if let Some(ResponseItem::Frame(output)) = item {
+    fn observe(&mut self, item: &ResponseItem) {
+        if let ResponseItem::Frame(output) = item {
             let last = &mut self.last_output;
             last.prompt_tokens = output.prompt_tokens;
             last.cached_tokens = output.cached_tokens;
@@ -650,7 +674,7 @@ impl RuntimeCall {
                 last.cached_tokens_details = Some(details.clone());
             }
         }
-        if item.is_some_and(|item| self.expected_response.is_terminal(item)) {
+        if self.expected_response.is_terminal(item) {
             self.in_flight = false;
             if let Some(generation) = &mut self.generation {
                 generation.complete();

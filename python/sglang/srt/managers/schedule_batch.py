@@ -258,12 +258,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if req.to_finish is None:
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -308,20 +309,24 @@ def _retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
-    # No backup or rebuild exists and the device KV is already freed.
-    if get_disagg().disaggregation_mode != "decode":
-        message = unresumable_abort_message()
-        status_code = HTTPStatus.SERVICE_UNAVAILABLE
-    elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
-        message = "Retraction host KV pool exhausted. Aborting the request."
-        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-    else:
-        message = (
-            "Retracted under decode memory pressure without a KV backup. Retry later."
-        )
-        status_code = HTTPStatus.SERVICE_UNAVAILABLE
-    req.request_finish(FINISH_ABORT(message, status_code=status_code))
-    logger.warning("retract_decode: aborted request %s: %s", req.rid, message)
+    if req.to_finish is None:
+        # No backup or rebuild exists and the device KV is already freed.
+        if get_disagg().disaggregation_mode != "decode":
+            message = unresumable_abort_message()
+            status_code = HTTPStatus.SERVICE_UNAVAILABLE
+        elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
+            message = "Retraction host KV pool exhausted. Aborting the request."
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        else:
+            message = (
+                "Retracted under decode memory pressure without a KV "
+                "backup. Retry later."
+            )
+            status_code = HTTPStatus.SERVICE_UNAVAILABLE
+        req.request_finish(FINISH_ABORT(message, status_code=status_code))
+    logger.warning(
+        "retract_decode: aborted request %s: %s", req.rid, req.to_finish.message
+    )
     return False
 
 

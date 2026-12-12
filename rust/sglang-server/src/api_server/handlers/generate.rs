@@ -146,7 +146,7 @@ impl CoreHandle {
         tokio::select! {
             biased;
             cancellation = generation.cancelled() => {
-                if cancellation == Cancellation::Error {
+                if matches!(cancellation, Cancellation::Error | Cancellation::Retired) {
                     return Err(CoreError::Cancelled("request aborted".into()));
                 }
                 // Submission observes the same cancellation and ends the call
@@ -298,17 +298,23 @@ impl CoreHandle {
         Ok(calls)
     }
 
-    /// Cancel active generations by public ID, or all active generations,
-    /// ending each call as `ending` says. The admission gate and internal IDs
-    /// keep cancellation safe across preprocessing, queueing, duplicate public
-    /// IDs, and ID reuse. Every entry's abort comes here, and one by a
-    /// non-empty `rid` tells the package's [`crate::AbortHook`] before anything
-    /// ends.
-    pub(crate) fn abort(&self, rid: Option<&str>, ending: AbortEnding) -> bool {
-        if let (Some(hook), Some(rid)) = (&self.inner.abort_hook, rid)
+    /// Notify the model package of a named abort.
+    pub(super) fn notify_named_abort(&self, rid: &str) {
+        if let Some(hook) = &self.inner.abort_hook
             && !rid.is_empty()
         {
             hook.named_abort(rid);
+        }
+    }
+
+    /// Cancel active generations by public ID, or all active generations,
+    /// ending each call as `ending` says. The admission gate and internal IDs
+    /// keep cancellation safe across preprocessing, queueing, duplicate public
+    /// IDs, and ID reuse. The package hook hears a named abort before it ends
+    /// any call. Wait-mode gRPC aborts use the retirement handler.
+    pub(crate) fn abort(&self, rid: Option<&str>, ending: AbortEnding) -> bool {
+        if let Some(rid) = rid {
+            self.notify_named_abort(rid);
         }
         self.inner
             .generations
@@ -705,6 +711,9 @@ pub struct Aborted {
 pub(super) enum Cancellation {
     /// End now with a cancelled error; the runtime is told to drop the request.
     Error,
+    /// An accepted generation retired. Its deregistration is ordered after queued
+    /// scheduler output on its detokenizer shard. Read that output before ending.
+    Retired,
     /// End now on a frontend abort output: Intake never claimed the request.
     Unstarted,
     /// The scheduler was asked to abort the request and keeps its response
@@ -722,6 +731,12 @@ struct Entry {
     admission: RequestAdmission,
     /// The cancellation, and whether it was an abort of all generations.
     cancelled: oneshot::Sender<(Cancellation, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureError {
+    NotFound,
+    Ambiguous,
 }
 
 impl Generations {
@@ -758,6 +773,27 @@ impl Generations {
         }
     }
 
+    /// Bind the wait-mode terminal convention to one exact live generation.
+    /// Nothing changes on an unknown or ambiguous public ID.
+    pub(super) fn capture_for_retirement(
+        &self,
+        public_rid: &str,
+    ) -> Result<(Rid, RequestAdmission), CaptureError> {
+        let entries = self.0.lock().unwrap();
+        let Some(group) = entries.get(public_rid) else {
+            return Err(CaptureError::NotFound);
+        };
+        let mut requests = group.iter();
+        match (requests.next(), requests.next()) {
+            (Some((rid, entry)), None) => {
+                entry.admission.request_retirement();
+                Ok((rid.clone(), entry.admission.clone()))
+            }
+            (Some(_), Some(_)) => Err(CaptureError::Ambiguous),
+            _ => Err(CaptureError::NotFound),
+        }
+    }
+
     fn abort(
         &self,
         rid: Option<&str>,
@@ -767,6 +803,44 @@ impl Generations {
         // Detach a snapshot under the lock, then notify outside it. Completion
         // and a new request reusing the same public ID cannot remove each other.
         Self::notify(self.detach(rid), rid.is_none(), ending, abort_tx)
+    }
+
+    /// Detach the exact captured generation. A pending admission must be fenced
+    /// before detaching; accepted work requires a positive scheduler receipt.
+    /// Its internal RID cannot be reused, even when the public RID is reused.
+    pub(super) fn notify_retired(
+        &self,
+        rid: &Rid,
+        pending: Option<&RequestAdmission>,
+        abort_tx: &flume::Sender<AbortSource>,
+    ) -> bool {
+        let entry = {
+            let mut entries = self.0.lock().unwrap();
+            let Some(group) = entries.get_mut(rid.client_facing()) else {
+                return false;
+            };
+            if pending.is_some_and(|admission| !admission.cancel_if_pending()) {
+                return false;
+            }
+            let Some(entry) = group.remove(rid) else {
+                return false;
+            };
+            if group.is_empty() {
+                entries.remove(rid.client_facing());
+            }
+            entry
+        };
+        let cancellation = if pending.is_some() {
+            Cancellation::Error // no detokenizer sink exists for a fenced admission
+        } else {
+            let _ = entry.admission.cancel_requires_abort();
+            Cancellation::Retired
+        };
+        // Local deregistration reaches the generation's own detokenizer shard
+        // after outputs already dispatched there, even if the receipt used another.
+        let _ = entry.cancelled.send((cancellation, false));
+        let _ = abort_tx.send(AbortSource::Local(rid.clone()));
+        true
     }
 
     /// The entries an abort of `rid`, or of all, selects, taken out of the
@@ -949,7 +1023,7 @@ impl PendingGeneration {
     /// Resolves once an explicit cancellation selects the generation.
     pub(crate) async fn cancelled(&mut self) -> Aborted {
         let ending = match self.generation.cancelled().await {
-            Cancellation::Error => AbortEnding::CancelledError,
+            Cancellation::Error | Cancellation::Retired => AbortEnding::CancelledError,
             Cancellation::Unstarted | Cancellation::Scheduler => AbortEnding::AbortFinishReason,
         };
         Aborted {
@@ -1644,6 +1718,30 @@ mod tests {
         }
     }
 
+    /// Intake can consume a blocked submission and the scheduler can confirm
+    /// retirement before the submitter wakes. Its already queued output survives.
+    #[tokio::test]
+    async fn explicit_abort_retirement_preserves_output_before_submitter_resumes() {
+        let (intake_tx, intake_rx) = flume::bounded(0);
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let handle = test_handle(intake_tx, abort_tx, 8);
+        let mut submit =
+            Box::pin(handle.generate(public_request("blocked"), ReceivedAs::without_headers()));
+        assert!(futures::poll!(submit.as_mut()).is_pending());
+        let request = accept_intake(intake_rx.recv().unwrap());
+        assert!(handle.inner.generations.notify_retired(
+            &request.rid,
+            None,
+            &handle.inner.abort_tx
+        ));
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent::default()))
+            .unwrap();
+        let mut call = submit.await.unwrap();
+        assert!(matches!(call.recv().await, Some(CoreEvent::Finished(_))));
+    }
+
     /// An explicit cancellation is published before its backend abort, which
     /// lets Intake tear down the response sink. A call that then finds its
     /// sink closed ends on the cancellation, not as a truncated response.
@@ -1835,16 +1933,15 @@ mod tests {
         assert_eq!(ended().await.ok(), Some(DrainEnd::Drained));
     }
 
-    /// An `/abort_request` that ends a call before Intake claims it records
-    /// no finished request: the request never ran, as for an abort the
-    /// scheduler answers from its queue.
+    /// Frontend-fenced aborts and scheduler aborts normalized to a stream error
+    /// must not increment the successful request counter in either read path.
     #[tokio::test]
-    async fn unstarted_abort_request_records_no_finished_request() {
+    async fn explicit_abort_paths_record_no_finished_request() {
         let dir = std::env::temp_dir().join(format!("core-unstarted-abort-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::message::config::MetricsConfig::for_dir(&dir);
         let metrics = Arc::new(FrontendMetrics::new(&config, DisaggregationMode::Null).unwrap());
-        let (intake_tx, _intake_rx) = flume::bounded(0);
+        let (intake_tx, intake_rx) = flume::bounded(0);
         let handle = CoreHandle::new(
             intake_tx,
             flume::unbounded().0,
@@ -1871,6 +1968,39 @@ mod tests {
         let mut call = submit.await.unwrap();
         assert!(matches!(call.recv().await, Some(CoreEvent::Finished(_))));
         drop(call);
+
+        for drain_ready in [false, true] {
+            let (call, intake) = tokio::join!(
+                handle.generate(public_request("forwarded"), ReceivedAs::without_headers()),
+                intake_rx.recv_async(),
+            );
+            let mut call = call.unwrap();
+            let request = accept_intake(intake.unwrap());
+            handle
+                .inner
+                .generations
+                .capture_for_retirement("forwarded")
+                .unwrap();
+            request
+                .sink
+                .try_send(ResponseItem::Done(ChunkEvent {
+                    finish_reason: Some(
+                        serde_json::from_value(serde_json::json!({"type":"abort"})).unwrap(),
+                    ),
+                    completion_tokens: 1,
+                    ..Default::default()
+                }))
+                .unwrap();
+            let event = if drain_ready {
+                let mut events = vec![];
+                call.drain_ready(&mut events);
+                assert_eq!(events.len(), 1);
+                events.pop().unwrap()
+            } else {
+                call.recv().await.unwrap()
+            };
+            assert!(matches!(event, CoreEvent::Failed(CoreError::Cancelled(_))));
+        }
 
         metrics.flush().unwrap();
         let files = crate::utils::prometheus::read_dir_files(&dir).unwrap();

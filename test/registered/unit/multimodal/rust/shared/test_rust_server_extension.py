@@ -1321,6 +1321,60 @@ class TestRustServerExtension(CustomTestCase):
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())
 
+    def test_admit_preserves_generation_request_instance_id_from_the_wire(self):
+        """The scheduler resolves a missing Rust instance ID only for cancellation."""
+        import msgspec
+
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        rid = "internal-rid#abc123def"
+        bridge = RustServer(Mock(), http_port=0)
+        bridge._multimodal_enabled = False
+
+        rust_wire = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text=None,
+            input_ids=None,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            request_instance_id=None,
+        )
+        admitted = bridge._admit(
+            msgspec.msgpack.encode(rust_wire),
+            {"input_ids": array("q", [1, 2, 3]).tobytes()},
+        )
+        self.assertEqual(admitted.rid, rid)
+        self.assertIsNone(admitted.request_instance_id)
+
+        http_wire = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text=None,
+            input_ids=None,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            request_instance_id="http-minted-uuid",
+        )
+        admitted_http = bridge._admit(
+            msgspec.msgpack.encode(http_wire),
+            {"input_ids": array("q", [1]).tobytes()},
+        )
+        self.assertEqual(admitted_http.request_instance_id, "http-minted-uuid")
+
     def test_external_encoder_starts_a_language_worker_without_an_mm_pool(self):
         extension = ModuleType("server")
         extension.Server = Mock()
