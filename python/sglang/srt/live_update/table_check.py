@@ -58,6 +58,7 @@ POST_CAPTURE_CALLS: frozenset[tuple[str, str]] = frozenset(
         ("model_runner", "post_capture_elastic_ep_recover"),
         ("model_runner", "post_capture_resize_kv_pool"),
         ("model_runner", "prewarm_sampling"),
+        ("self", "init_min_free_slots_delayer"),
         ("self", "init_streams"),
         ("spec_algorithm", "is_dflash_family"),
         ("spec_algorithm", "is_none"),
