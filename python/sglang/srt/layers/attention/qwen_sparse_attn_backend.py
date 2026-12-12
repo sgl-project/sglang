@@ -45,7 +45,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_decode_splitk_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
-    sparse_gqa_packed_decode_triton,
+    sparse_gqa_paged_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
@@ -79,6 +79,14 @@ _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
 # works: FA3 only needs a contiguous last dim.
 _FA3_PAGE_TABLE_ALIGN = 64
+
+
+def _use_triton_packed_decode(device: torch.device) -> bool:
+    # ROCm has no FlashAttention varlen path here. The vendored FA4 CuTe kernels
+    # used on CUDA require SM90+, so pre-Hopper GPUs use the Triton path.
+    return is_hip() or (
+        device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 9
+    )
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -2462,17 +2470,41 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
-        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
             valid_counts = metadata.topk_valid_counts
+        else:
+            valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
+        # FA2 is not published for every torch/CUDA wheel, and the vendored FA4
+        # CuTe kernels need SM90+. The paged Triton kernel below only needs plain
+        # Triton, and it reads the selected rows out of the KV pool through their
+        # slots, so the packed copy the varlen path needs is never built.
+        if _use_triton_packed_decode(q.device):
+            if valid_counts is None:
+                raise RuntimeError("QSA CUDA graph decode metadata is incomplete")
+            qwen_sparse_valid_counts_triton(
+                sequence_lens, topk_indices, valid_counts, batch, topk
+            )
+            output = sparse_gqa_paged_decode_triton(
+                q,
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                valid_counts,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
+        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
+        if metadata.is_cuda_graph:
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
             cu_seqlens_q = metadata.fa2_cu_seqlens_q
             if valid_counts is None or cu_seqlens_k is None or cu_seqlens_q is None:
                 raise RuntimeError("QSA CUDA graph FA2 metadata is incomplete")
         else:
-            valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
             cu_seqlens_k = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
             cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
         qwen_sparse_fa2_cu_seqlens_triton(
@@ -2509,25 +2541,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
-            relative_indices = torch.arange(
-                topk, dtype=torch.int32, device=q.device
-            ).expand(batch, -1)
-            relative_indices = relative_indices.masked_fill(
-                relative_indices >= valid_counts[:, None], -1
-            ).contiguous()
-            output = sparse_gqa_packed_decode_triton(
-                q.contiguous(),
-                packed_k,
-                packed_v,
-                relative_indices,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                valid_counts,
-                layer.scaling,
-            )
-            return output.reshape(q.shape[0], -1)
-
         flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
         output = flash_attn_varlen_func(
             q=q,

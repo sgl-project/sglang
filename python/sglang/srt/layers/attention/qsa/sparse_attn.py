@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -435,13 +436,11 @@ def sparse_gqa_fwd_interface_triton_ck(
 
 
 def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
-    """Run one packed sparse-attention row per request without a host sync.
+    """Run the existing packed sparse decode path.
 
-    Reuses the chunk-prefill kernel at a fixed query length of one, so graph
-    capture never hits the ``.item()`` that the general interface needs to
-    derive ``max_q``.
+    Kept for callers and tests of the pre-Hopper routing fallback (#56286); the
+    paged path below avoids materializing the packed K/V copy.
     """
-
     k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
@@ -483,6 +482,402 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         SLOT_INDICES=False,
         num_warps=warps,
         num_stages=stages,
+    )
+    return out
+
+
+@triton.jit
+def _sparse_gqa_paged_decode_split(
+    q,
+    k,
+    v,
+    out,
+    slots,
+    kv_lens,
+    part_acc,
+    part_max,
+    part_sum,
+    scale,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sk_d: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    sv_d: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    ss_m: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    DIRECT: tl.constexpr,
+):
+    """One ``topk`` slice x one (request, KV head) group of a decode row.
+
+    Row ``batch`` owns the pool slots of its selected tokens in ``slots[batch]``,
+    ``kv_lens[batch]`` of them valid, so K/V are read in place from the pool and
+    no packed copy per decode step is needed.
+
+    ``NUM_SPLITS`` programs share one row's ``topk`` reduction, each keeping its
+    own running max / normalizer / accumulator, because one program per row
+    leaves the GPU idle at the batch sizes decode actually runs at. ``DIRECT``
+    skips the partial buffers when the row is not split.
+    """
+    split = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    row_limit = ((kv_len + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    kept = offs_h < GROUP_SIZE
+    q_values = tl.load(
+        q
+        + batch * sq_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=kept[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    slot_row = slots + batch * ss_m
+    # -1e30 rather than -inf: a split that owns no tokens must combine as a zero
+    # contribution, and exp2(-inf - -inf) would be NaN.
+    max_value = tl.full([BLOCK_M], -1e30, tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(split * BLOCK_N, row_limit, NUM_SPLITS * BLOCK_N):
+        current = start + offs_n
+        in_range = current < kv_len
+        token = tl.load(slot_row + current, mask=in_range, other=-1)
+        valid = in_range & (token >= 0)
+        # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
+        token = token.to(tl.int64)
+        keys = tl.load(
+            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+            mask=valid[None, :],
+            other=0.0,
+        )
+        values = tl.load(
+            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+            mask=valid[:, None],
+            other=0.0,
+        )
+        # The pool can be FP8 while Q is bf16; QSA stores unscaled K/V, so a
+        # plain cast supports both and keeps the packed-callers' dtype.
+        keys = keys.to(q_values.dtype)
+        values = values.to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    if DIRECT:
+        tl.store(
+            out
+            + batch * so_m
+            + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+            + offs_d[None, :] * so_d,
+            accumulator / normalizer[:, None],
+            mask=kept[:, None],
+        )
+    else:
+        base = split * NUM_ROWS + batch_group
+        slot = (base * GROUP_SIZE + offs_h) * HEAD_DIM
+        tl.store(
+            part_acc + slot[:, None] + offs_d[None, :], accumulator, mask=kept[:, None]
+        )
+        tl.store(part_max + base * GROUP_SIZE + offs_h, max_value, mask=kept)
+        tl.store(part_sum + base * GROUP_SIZE + offs_h, normalizer, mask=kept)
+
+
+@triton.jit
+def _sparse_gqa_paged_decode_combine(
+    part_acc,
+    part_max,
+    part_sum,
+    out,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """Fold the ``NUM_SPLITS`` partial softmaxes of one decode row into ``out``."""
+    batch_group = tl.program_id(0)
+    d_block = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = d_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    kept = offs_h < GROUP_SIZE
+    acc_mask = kept[:, None] & (offs_d[None, :] < HEAD_DIM)
+    max_value = tl.full([BLOCK_M], -1e30, tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, BLOCK_D], tl.float32)
+    for split in range(0, NUM_SPLITS):
+        base = split * NUM_ROWS + batch_group
+        slot = (base * GROUP_SIZE + offs_h) * HEAD_DIM
+        part_m = tl.load(part_max + base * GROUP_SIZE + offs_h, mask=kept, other=-1e30)
+        part_l = tl.load(part_sum + base * GROUP_SIZE + offs_h, mask=kept, other=0.0)
+        part_a = tl.load(
+            part_acc + slot[:, None] + offs_d[None, :], mask=acc_mask, other=0.0
+        )
+        next_max = tl.maximum(max_value, part_m)
+        alpha = tl.math.exp2(max_value - next_max)
+        beta = tl.math.exp2(part_m - next_max)
+        accumulator = accumulator * alpha[:, None] + part_a * beta[:, None]
+        normalizer = normalizer * alpha + part_l * beta
+        max_value = next_max
+    tl.store(
+        out
+        + batch * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        accumulator / normalizer[:, None],
+        mask=acc_mask,
+    )
+
+
+@lru_cache(maxsize=None)
+def _cuda_shared_memory_optin(device_index: int) -> Optional[int]:
+    """Return the opt-in dynamic shared-memory limit for NVIDIA CUDA devices."""
+    if torch.version.hip is not None:
+        # The byte table below was calibrated on NVIDIA/Hopper-generation PTX
+        # lowering; do not apply it to AMD's shared-memory accounting.
+        return None
+    props = torch.cuda.get_device_properties(device_index)
+    return getattr(
+        props, "shared_memory_per_block_optin", props.shared_memory_per_block
+    )
+
+
+def _decode_shared_memory_estimate(
+    block_n: int, num_stages: int, head_dim: int, block_m: int
+) -> int:
+    """Conservative byte estimate for the paged decode split kernel.
+
+    Measured on A100 / Triton 3.8 / head_dim=256 / block_m=16 with two stages:
+    BLOCK_N=128, 64, 32, 16 use 143360, 76032, 42112 and 25152 bytes.  The
+    terms below deliberately over-estimate those values and scale with the Q
+    tile and head dimension.  FP8 K/V only need less staging than the bf16
+    upper bound used here.
+    """
+    return (
+        4 * head_dim * block_n
+        + 4 * block_m * head_dim
+        + 64 * block_n * (num_stages - 1)
+    )
+
+
+def _decode_launch_config(
+    rows: int,
+    head_dim: int = 256,
+    block_m: int = 16,
+    shared_memory_limit: Optional[int] = None,
+):
+    """Choose split count and an SM-capable tile for paged QSA decode.
+
+    A100 / bf16 / head_dim=256 / topk=2048, kernel time for one layer:
+    rows 8 -> 8 splits 32us (1 split 70us), rows 16 -> 4 splits 47us (73us),
+    rows 32 -> 4 splits 71us (83us), rows 64 -> 1 split 111us (2 splits 113us),
+    rows 128 -> 1 split 192us. Past ~64 rows the row grid already fills the
+    device and the fp32 partial traffic only adds work.
+
+    At rows >= 64 the 128-wide/two-stage tile requests 143360 bytes, which
+    exceeds the 101376-byte opt-in limit on SM86/SM89.  Fall back to smaller
+    tiles instead of failing during CUDA graph capture.  In batch-invariant
+    mode both the split count and tile are fixed for every batch size: changing
+    either one with ``rows`` changes the reduction order of an otherwise
+    identical row.
+    """
+    deterministic = is_batch_invariant_mode_enabled()
+    num_splits = 1 if deterministic else max(1, min(8, 64 // max(rows, 1)))
+    preferred_block_n = 64 if deterministic or rows < 64 else 128
+
+    if shared_memory_limit is None and torch.cuda.is_available():
+        shared_memory_limit = _cuda_shared_memory_optin(torch.cuda.current_device())
+
+    block_ns = []
+    for value in (preferred_block_n, 128, 64, 32, 16, 8):
+        if value not in block_ns:
+            block_ns.append(value)
+
+    for block_n in block_ns:
+        for num_stages in (2, 1):
+            if shared_memory_limit is not None:
+                required = _decode_shared_memory_estimate(
+                    block_n, num_stages, head_dim, block_m
+                )
+                if required > shared_memory_limit:
+                    continue
+            return num_splits, block_n, 4, num_stages
+
+    raise RuntimeError(
+        "No shared-memory configuration fits the paged QSA decode kernel: "
+        f"rows={rows}, head_dim={head_dim}, block_m={block_m}, "
+        f"limit={shared_memory_limit}"
+    )
+
+
+@triton.jit
+def _resolve_decode_slots(
+    indices,
+    slots,
+    req_to_token,
+    req_indices,
+    kv_lens,
+    topk,
+    si_m,
+    ss_m,
+    sr_m,
+    BLOCK: tl.constexpr,
+):
+    """``slots[row, j] = req_to_token[req[row], indices[row, j]]``, -1 where the
+    entry is out of range; one program per (row, column block): a single program
+    per row leaves all but one SM idle when decode runs a handful of rows."""
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    length = tl.load(kv_lens + row)
+    in_range = cols < topk
+    token = tl.load(indices + row * si_m + cols, mask=in_range, other=-1)
+    valid = in_range & (token >= 0) & (cols < length)
+    req = tl.load(req_indices + row).to(tl.int64)
+    slot = tl.load(
+        req_to_token + req * sr_m + tl.where(valid, token, 0), mask=valid, other=-1
+    )
+    tl.store(slots + row * ss_m + cols, slot, mask=in_range)
+
+
+def sparse_gqa_paged_decode_triton(
+    q, k_cache, v_cache, req_to_token, req_indices, indices, kv_lens, scale
+):
+    """Sparse GQA decode that reads K/V in place from the KV pool.
+
+    ``indices`` hold each row's ``topk`` selected positions inside its request
+    (``req_indices[row]`` picks the ``req_to_token`` row) and ``kv_lens`` their
+    valid counts, so the selected K/V rows are read from the pool directly and no
+    packed copy is built per decode step. Resolving the slots in a pass of their
+    own keeps a second dependent load out of the attention loop (see
+    ``sparse_gqa_paged_prefill_triton``).
+    """
+    num_q_heads, head_dim = q.shape[1], q.shape[2]
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    block_m = max(16, triton.next_power_of_2(group_size))
+    batch, topk = indices.shape
+    rows = batch * num_kv_heads
+    slots = torch.empty((batch, topk), dtype=torch.int32, device=q.device)
+    block = 512
+    _resolve_decode_slots[(batch, triton.cdiv(topk, block))](
+        indices,
+        slots,
+        req_to_token,
+        req_indices,
+        kv_lens,
+        topk,
+        indices.stride(0),
+        slots.stride(0),
+        req_to_token.stride(0),
+        BLOCK=block,
+        num_warps=4,
+    )
+    num_splits, block_n, warps, stages = _decode_launch_config(
+        rows, head_dim=head_dim, block_m=block_m
+    )
+    direct = num_splits == 1
+    out = torch.empty_like(q)
+    if direct:
+        # The single-split kernel normalizes in place, so the partial buffers it
+        # only writes when split are left unallocated and borrow ``out``.
+        part_acc = part_max = part_sum = out
+    else:
+        part_acc = torch.empty(
+            num_splits * rows * group_size * head_dim,
+            dtype=torch.float32,
+            device=q.device,
+        )
+        part_max = torch.empty(
+            num_splits * rows * group_size, dtype=torch.float32, device=q.device
+        )
+        part_sum = torch.empty(
+            num_splits * rows * group_size, dtype=torch.float32, device=q.device
+        )
+    _sparse_gqa_paged_decode_split[(num_splits, rows)](
+        q,
+        k_cache,
+        v_cache,
+        out,
+        slots,
+        kv_lens,
+        part_acc,
+        part_max,
+        part_sum,
+        scale,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_cache.stride(2),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_cache.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        slots.stride(0),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        NUM_ROWS=rows,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS=num_splits,
+        DIRECT=direct,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    if direct:
+        return out
+    block_d = 64
+    _sparse_gqa_paged_decode_combine[(rows, triton.cdiv(head_dim, block_d))](
+        part_acc,
+        part_max,
+        part_sum,
+        out,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        NUM_ROWS=rows,
+        BLOCK_M=block_m,
+        BLOCK_D=block_d,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS=num_splits,
+        num_warps=4,
     )
     return out
 
@@ -1119,5 +1514,6 @@ __all__ = [
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
     "sparse_gqa_packed_decode_triton",
+    "sparse_gqa_paged_decode_triton",
     "sparse_gqa_paged_prefill_triton",
 ]
