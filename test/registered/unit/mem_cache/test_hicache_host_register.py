@@ -2,6 +2,7 @@ import ctypes
 import gc
 import os
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,8 +16,10 @@ from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    HostTensorAllocator,
     _cuda_host_register,
     _cuda_host_unregister,
+    alloc_with_host_register,
     alloc_with_pin_memory_xpu,
 )
 from sglang.srt.mem_cache.storage.mmap import mmap_allocator
@@ -368,6 +371,75 @@ class TestHiCacheHostRegister(unittest.TestCase):
         # An empty tensor has data_ptr() == 0 on every backend and is not a failure.
         empty = _FakeBuffer(0, 0)
         self.assertIs(alloc(empty), empty)
+
+
+class _RecordingAllocator(HostTensorAllocator):
+    """Allocates plain memory and records whether a NUMA scope was open."""
+
+    def __init__(self, state):
+        super().__init__()
+        self.state = state
+        self.open_at_allocate = None
+
+    def allocate(self, dims, dtype, device):
+        self.open_at_allocate = self.state["open"]
+        return torch.empty(dims, dtype=dtype)
+
+
+class _ExternalAllocator(_RecordingAllocator):
+    faults_pages_in_process = False
+
+
+class TestHostPoolNumaPlacement(unittest.TestCase):
+    """alloc_with_host_register places the pool on its GPU's NUMA node."""
+
+    def _alloc(self, *, node, allocator_cls=_RecordingAllocator):
+        state = {"open": 0, "scopes": [], "open_at_pin": None}
+        allocator = allocator_cls(state)
+
+        @contextmanager
+        def fake_scope(target):
+            state["scopes"].append(target)
+            state["open"] += 1
+            try:
+                yield "preferred"
+            finally:
+                state["open"] -= 1
+
+        def fake_pin(buffer, granularity):
+            state["open_at_pin"] = state["open"]
+
+        with (
+            mock.patch.object(host_common, "_host_pool_numa_node", return_value=node),
+            mock.patch.object(host_common.numa_utils, "allocate_on_node", fake_scope),
+            mock.patch.object(host_common, "_cuda_host_register", fake_pin),
+            mock.patch.object(
+                host_common, "_uses_hip_owned_host_memory", return_value=False
+            ),
+        ):
+            buffer = alloc_with_host_register(
+                (1024,),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=True,
+                allocator=allocator,
+            )
+        self.assertEqual(buffer.numel(), 1024)
+        # The policy must be in force while pages are faulted, by the
+        # allocator's prefault or by pinning.
+        expected_open = len(state["scopes"])
+        self.assertEqual(allocator.open_at_allocate, expected_open)
+        self.assertEqual(state["open_at_pin"], expected_open)
+        return state["scopes"]
+
+    def test_no_node_allocates_without_a_policy(self):
+        self.assertEqual(self._alloc(node=None), [])
+
+    def test_gpu_node_is_preferred_for_the_allocation(self):
+        self.assertEqual(self._alloc(node=3), [3])
+
+    def test_allocator_that_does_not_fault_its_pages_is_left_alone(self):
+        self.assertEqual(self._alloc(node=3, allocator_cls=_ExternalAllocator), [])
 
 
 if __name__ == "__main__":

@@ -450,6 +450,192 @@ def _can_set_mempolicy() -> bool:
         return False
 
 
+# Linux memory policy modes (include/uapi/linux/mempolicy.h).
+_MPOL_DEFAULT = 0
+_MPOL_PREFERRED = 1
+_MPOL_BIND = 2
+# Flags get_mempolicy may OR into the returned mode.
+_MPOL_F_RELATIVE_NODES = 1 << 14
+_MPOL_MODE_FLAGS = (1 << 15) | _MPOL_F_RELATIVE_NODES | (1 << 13)
+# get_mempolicy flag: return the nodes the thread may allocate on.
+_MPOL_F_MEMS_ALLOWED = 1 << 2
+# Node mask width for the mempolicy syscalls: at least the kernel's node count.
+_MEMPOLICY_MAX_NODES = 1024
+_mempolicy_refused_nodes: set = set()
+
+
+def gpu_numa_node_for_host_memory(
+    server_args: ServerArgs, gpu_id: int
+) -> Optional[int]:
+    """The NUMA node a GPU's pinned host memory belongs on, or None if unknown.
+
+    Unlike get_numa_node_if_available this needs no numactl and never guesses:
+    a GPU that reports several nodes gets none, since a wrong node is worse for
+    memory that can never move than no placement at all.
+    """
+    if server_args.numa_node is not None:
+        # --numa-node is indexed by the launcher's GPU index. With one visible
+        # device per process every worker sees gpu_id 0, so its entry is
+        # unknown here unless there is only one.
+        if (
+            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get()
+            and len(server_args.numa_node) > 1
+        ):
+            logger.warning(
+                "--numa-node cannot be matched to this worker's GPU with "
+                "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1; HiCache host memory is "
+                "placed by first touch."
+            )
+            return None
+        return server_args.numa_node[gpu_id]
+    if not envs.SGLANG_AUTO_NUMA_BIND.get() or not _is_cuda:
+        return None
+    if not os.path.isdir("/sys/devices/system/node/node1"):
+        return None
+    # NVML resolves the logical index through CUDA_VISIBLE_DEVICES, so this is
+    # correct after device reindexing too.
+    nodes = _query_numa_node_for_gpu(gpu_id)
+    return nodes[0] if len(nodes) == 1 else None
+
+
+def _allowed_nodes(libnuma, words: int) -> Optional[list[int]]:
+    """Nodes this thread may allocate on (its cpuset.mems), or None if unreadable."""
+    allowed = (ctypes.c_ulong * words)()
+    if (
+        libnuma.get_mempolicy(
+            None,
+            allowed,
+            ctypes.c_ulong(_MEMPOLICY_MAX_NODES),
+            None,
+            ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED),
+        )
+        != 0
+    ):
+        return None
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    return [n for n in range(words * bits) if allowed[n // bits] >> (n % bits) & 1]
+
+
+def _bind_is_replaceable(mode: int, bind_mask, node: int, allowed: list[int]) -> bool:
+    """Whether preferring ``node`` instead of this MPOL_BIND changes nothing but
+    where in the allowed nodes the pages land.
+
+    True only when the bind holds every allowed node (so it constrains nothing),
+    ``node`` is one of them, and there is more than one (with a single allowed
+    node the bind already places the pages there). A relative bind's mask counts
+    positions in cpuset.mems, not nodes, so it is never compared and always kept.
+    """
+    if mode & _MPOL_F_RELATIVE_NODES or node not in allowed or len(allowed) < 2:
+        return False
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    return all(bind_mask[n // bits] >> (n % bits) & 1 for n in allowed)
+
+
+@contextmanager
+def allocate_on_node(node: int):
+    """Prefer NUMA ``node`` for memory first touched inside the block.
+
+    Sets the calling thread's memory policy to MPOL_PREFERRED for the block and
+    restores the previous one afterwards. Threads started inside inherit it, so
+    a buffer that is prefaulted in the block, by this thread or by helpers it
+    starts, lands on ``node`` whatever CPUs the process runs on, and spills
+    onto other nodes when ``node`` is full.
+
+    The scope never makes placement stricter or looser than the process's own
+    binding: a thread already under MPOL_BIND (``numactl --membind``) keeps it
+    unchanged, unless the bind covers every node the thread may use, which
+    constrains nothing and would place the buffer on the CPUs' node (see
+    _bind_is_replaceable for when such a bind is still kept). A ``node``
+    outside cpuset.mems cannot be reached: the policy is left as it is and the
+    failure is reported like a refused policy. Yields the mode in effect,
+    "preferred" or "existing bind", or None when no policy could be set (no
+    libnuma, seccomp without SYS_NICE, node outside cpuset.mems).
+    """
+    libnuma = get_libnuma()
+    applied = None
+    changed = False
+    unreachable = False
+    saved_mode = ctypes.c_int(_MPOL_DEFAULT)
+    words = _MEMPOLICY_MAX_NODES // (ctypes.sizeof(ctypes.c_ulong) * 8)
+    saved_mask = (ctypes.c_ulong * words)()
+    if libnuma is not None and libnuma.numa_available() >= 0:
+        have_saved = (
+            libnuma.get_mempolicy(
+                ctypes.byref(saved_mode),
+                saved_mask,
+                ctypes.c_ulong(_MEMPOLICY_MAX_NODES),
+                None,
+                ctypes.c_ulong(0),
+            )
+            == 0
+        )
+        allowed = _allowed_nodes(libnuma, words) if have_saved else None
+        unreachable = allowed is not None and node not in allowed
+        if (
+            have_saved
+            and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND
+            and (
+                unreachable
+                or allowed is None
+                or not _bind_is_replaceable(saved_mode.value, saved_mask, node, allowed)
+            )
+        ):
+            applied = "existing bind"
+        elif have_saved and not unreachable:
+            bits = ctypes.sizeof(ctypes.c_ulong) * 8
+            mask = (ctypes.c_ulong * words)()
+            mask[node // bits] = 1 << (node % bits)
+            # The kernel reads maxnode - 1 bits.
+            if (
+                libnuma.set_mempolicy(
+                    ctypes.c_int(_MPOL_PREFERRED),
+                    mask,
+                    ctypes.c_ulong(_MEMPOLICY_MAX_NODES + 1),
+                )
+                == 0
+            ):
+                applied = "preferred"
+                changed = True
+    reason = None
+    if libnuma is not None and unreachable:
+        reason = (
+            f"NUMA node {node} is outside this process's cpuset.mems {allowed}; "
+            "host memory follows the existing memory policy."
+        )
+    elif applied is None:
+        reason = (
+            f"Could not set a memory policy for NUMA node {node} (libnuma "
+            "missing, set_mempolicy blocked by seccomp, or the node is outside "
+            "cpuset.mems); host memory is placed by first touch."
+        )
+    if reason is not None and (
+        envs.SGLANG_CRASH_ON_NUMA_BIND_FAILURE.get()
+        or node not in _mempolicy_refused_nodes
+    ):
+        # Deduplicate fallback warnings, but do not suppress a fatal failure.
+        _handle_numa_bind_failure(node, reason=reason)
+        _mempolicy_refused_nodes.add(node)
+    try:
+        yield applied
+    finally:
+        if changed:
+            if saved_mode.value == _MPOL_DEFAULT:
+                restored = libnuma.set_mempolicy(
+                    ctypes.c_int(_MPOL_DEFAULT), None, ctypes.c_ulong(0)
+                )
+            else:
+                restored = libnuma.set_mempolicy(
+                    saved_mode,
+                    saved_mask,
+                    ctypes.c_ulong(_MEMPOLICY_MAX_NODES + 1),
+                )
+            if restored != 0:
+                logger.warning(
+                    f"Could not restore the memory policy after allocating on NUMA "
+                    f"node {node}; later allocations of this thread stay on it."
+                )
+
+
 def _is_numa_available() -> bool:
     """
     Check if NUMA is available and not already configured externally.
