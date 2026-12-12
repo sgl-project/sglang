@@ -3510,6 +3510,26 @@ class TestHiCacheArgs(CustomTestCase):
                     resolution_result(args, "optimistic_prefill_attempts"), expected
                 )
 
+    def test_npu_keeps_layer_first_rewrite_for_storage_backends(self):
+        # Ascend picks its own host layout after this hook, so an explicit
+        # layer_first must not fail here.
+        args = self._make_args(
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="mooncake",
+            hicache_mem_layout="layer_first",
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.hicache_hook.get_platform",
+                return_value=SimpleNamespace(is_npu=True, is_integrated_gpu=False),
+            ),
+            patch(
+                "sglang.srt.arg_groups.hicache_hook.use_mla_backend", return_value=True
+            ),
+        ):
+            handle_hicache(args)
+        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_first")
+
     def test_hicache_io_backend_and_mem_layout_compatibility(self):
         cases = [
             {
@@ -3548,8 +3568,16 @@ class TestHiCacheArgs(CustomTestCase):
                     "hicache_io_backend": "direct",
                     "hicache_mem_layout": "layer_first",
                 },
-                "expected_io_backend": "direct",
-                "expected_mem_layout": "page_first_direct",
+                "expected_error": "layer_first is not supported by the mooncake",
+            },
+            {
+                "name": "mooncake_with_default_layout",
+                "overrides": {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "mooncake",
+                },
+                "expected_io_backend": "kernel",
+                "expected_mem_layout": "page_first",
             },
             {
                 "name": "kvcr_kernel_with_layer_first",
@@ -3559,8 +3587,18 @@ class TestHiCacheArgs(CustomTestCase):
                     "hicache_io_backend": "kernel",
                     "hicache_mem_layout": "layer_first",
                 },
-                "expected_io_backend": "kernel",
-                "expected_mem_layout": "page_first",
+                "expected_error": "layer_first is not supported by the kvcr",
+            },
+            {
+                # layer_first derived for decode host receive, not typed.
+                "name": "mooncake_with_decode_host_receive",
+                "overrides": {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "mooncake",
+                    "disaggregation_mode": "decode",
+                    "disaggregation_decode_host_receive_threshold": 0.5,
+                },
+                "expected_error": "cannot share the layer_first decode host pool",
             },
             {
                 "name": "dcp_mooncake_layer_first",
@@ -3615,7 +3653,6 @@ class TestHiCacheArgs(CustomTestCase):
                     "enable_unified_memory": True,
                     "hicache_storage_backend": "mooncake",
                     "hicache_io_backend": "direct",
-                    "hicache_mem_layout": "layer_first",
                 },
                 "expected_io_backend": "kernel",
                 "expected_mem_layout": "page_first",
@@ -3642,6 +3679,10 @@ class TestHiCacheArgs(CustomTestCase):
                     "sglang.srt.arg_groups.hicache_hook.use_mla_backend",
                     return_value=True,
                 ):
+                    if "expected_error" in case:
+                        with self.assertRaisesRegex(ValueError, case["expected_error"]):
+                            handle_hicache(args)
+                        continue
                     handle_hicache(args)
                 self._assert_hicache_fields(
                     args,

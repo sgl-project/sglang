@@ -37,8 +37,8 @@ per replica instead (see Shared replicated KV).
 ## Configuration
 
 Enable hierarchical caching and choose `--hicache-storage-backend kvcr`. KVCR
-needs a `page_first` or `page_first_direct` host layout; a `layer_first`
-request is switched to the page-first layout matching `--hicache-io-backend`.
+needs a `page_first` or `page_first_direct` host layout; startup fails if
+`--hicache-mem-layout layer_first` is set with the `kernel` or `direct` io backend.
 Supply inline JSON through `--hicache-storage-backend-extra-config`, for
 example:
 

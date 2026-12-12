@@ -423,6 +423,21 @@ def resolve_storage_layout_compatibility(server_args: Any):
         # Keep current behavior for unknown backends (e.g., kernel_ascend).
         new_layout = cfg.hicache_mem_layout
 
+    # The raw field holds what the operator typed; the decode host-receive
+    # path derives layer_first itself and keeps the rewrite below. Ascend
+    # resolves its own layouts later, so it keeps the rewrite too.
+    if (
+        cfg.hicache_storage_backend in ("mooncake", "kvcr")
+        and new_layout != "layer_first"
+        and server_args.hicache_mem_layout == "layer_first"
+        and not get_platform().is_npu
+    ):
+        raise ValueError(
+            "--hicache-mem-layout layer_first is not supported by the "
+            f"{cfg.hicache_storage_backend} storage backend; use page_first, or "
+            "page_first_direct with --hicache-io-backend direct."
+        )
+
     declare_resolution(
         server_args,
         "_resolve_storage_layout_compatibility",
