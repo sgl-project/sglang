@@ -220,6 +220,66 @@ _GDN_FUSED_QKVZBA_RATIOS = (
 )
 
 
+_VISUAL_PARAM_PREFIXES = ("visual.", "model.visual.")
+_GPTQ_QUANT_CONFIG_NAMES = frozenset({"gptq", "gptq_marlin"})
+_MODELOPT_QUANT_CONFIG_NAMES = frozenset(
+    {"modelopt", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"}
+)
+_EXTRA_BIAS_SUFFIXES = (".bias", "_bias")
+_EXTRA_SCALE_SUFFIXES = (
+    ".k_scale",
+    "_k_scale",
+    ".v_scale",
+    "_v_scale",
+    ".weight_scale",
+    "_weight_scale",
+    ".input_scale",
+    "_input_scale",
+)
+
+
+def _is_visual_param(name: str) -> bool:
+    return name.startswith(_VISUAL_PARAM_PREFIXES)
+
+
+def _is_gptq_quant_config(quant_config: Optional[QuantizationConfig]) -> bool:
+    get_name = getattr(quant_config, "get_name", None)
+    if not callable(get_name):
+        return False
+    quant_name = get_name()
+    if quant_name in _GPTQ_QUANT_CONFIG_NAMES:
+        return True
+    if quant_name == "moe_wna16":
+        return getattr(quant_config, "linear_quant_method", None) == "gptq"
+    if quant_name == "auto-round":
+        return getattr(quant_config, "packing_format", None) == "auto_round:auto_gptq"
+    return False
+
+
+def _is_modelopt_quant_config(quant_config: Optional[QuantizationConfig]) -> bool:
+    get_name = getattr(quant_config, "get_name", None)
+    return callable(get_name) and get_name() in _MODELOPT_QUANT_CONFIG_NAMES
+
+
+def _should_ignore_missing_extra_param(
+    name: str,
+    quant_config: Optional[QuantizationConfig],
+    ignore_suffixes: Tuple[str, ...],
+) -> bool:
+    """Return True when a missing checkpoint tensor is an expected extra quant param."""
+    if (
+        quant_config is None
+        or _is_visual_param(name)
+        or not name.endswith(ignore_suffixes)
+    ):
+        return False
+    if name.endswith(_EXTRA_BIAS_SUFFIXES):
+        return _is_gptq_quant_config(quant_config)
+    if name.endswith(_EXTRA_SCALE_SUFFIXES):
+        return _is_modelopt_quant_config(quant_config)
+    return False
+
+
 def _disable_shared_experts_fusion() -> bool:
     return is_shared_experts_fusion_disabled()
 
@@ -1794,6 +1854,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self._quant_config = quant_config
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 
@@ -2029,7 +2090,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name:
+            if _is_visual_param(name):
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -2070,10 +2131,14 @@ class Qwen3_5ForCausalLM(nn.Module):
                 break
             else:
                 validate_quant_param_compatibility(name, params_dict)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
                 if name not in params_dict:
+                    # Skip loading extra bias for GPTQ models.
+                    if _should_ignore_missing_extra_param(
+                        name,
+                        getattr(self, "_quant_config", getattr(self, "quant_config", None)),
+                        (".bias",),
+                    ):
+                        continue
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2219,7 +2284,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name:
+            if _is_visual_param(name):
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -2377,18 +2442,26 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                         continue
 
                     validate_quant_param_compatibility(name, params_dict)
-                    # Skip loading extra parameters for GPTQ/modelopt models.
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
+                    if name not in params_dict:
+                        # Skip loading extra parameters for GPTQ/modelopt models.
+                        if _should_ignore_missing_extra_param(
+                            name,
+                            getattr(
+                                self,
+                                "_quant_config",
+                                getattr(self, "quant_config", None),
+                            ),
+                            ignore_suffixes,
+                        ):
+                            continue
+                        logger.warning(f"Parameter {name} not found in params_dict")
                         continue
 
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(f"Parameter {name} not found in params_dict")
+                    param = params_dict[name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
         return loaded_params
@@ -2528,7 +2601,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if weight_name not in name:
                     continue
 
-                if "visual" in name or "mlp.experts" in name:
+                if _is_visual_param(name) or "mlp.experts" in name:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2546,17 +2619,20 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
-                if "visual" in name:
+                if _is_visual_param(name):
                     # adapt to VisionAttention
                     name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
                     name = name.replace(r"model.visual.", r"visual.")
 
                 validate_quant_param_compatibility(name, params_dict)
-                # print(name, loaded_weight.shape)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
                 if name not in params_dict:
+                    # Skip loading extra bias for GPTQ models.
+                    if _should_ignore_missing_extra_param(
+                        name,
+                        getattr(self, "_quant_config", getattr(self, "quant_config", None)),
+                        (".bias",),
+                    ):
+                        continue
                     logger.warning(f"Parameter {name} not found in params_dict")
                     continue
                 param = params_dict[name]
@@ -2836,7 +2912,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
                     continue
-                if "visual" in name:
+                if _is_visual_param(name):
                     continue
 
                 # We have mlp.experts[0].gate_proj in the checkpoint.
@@ -2868,7 +2944,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
-                    if "visual" in name or self.config.encoder_only:
+                    if _is_visual_param(name) or self.config.encoder_only:
                         continue
                     # Anyway, this is an expert weight and should not be
                     # attempted to load as other weights later
@@ -2965,24 +3041,32 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         # This is an expert weight but not mapped to this rank, skip all remaining processing
                         continue
 
-                    if "visual" in name:
+                    if _is_visual_param(name):
                         # adapt to VisionAttention
                         name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
                         name = name.replace(r"model.visual.", r"visual.")
 
                     validate_quant_param_compatibility(name, params_dict)
-                    # Skip loading extra parameters for GPTQ/modelopt models.
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
+                    if name not in params_dict:
+                        # Skip loading extra parameters for GPTQ/modelopt models.
+                        if _should_ignore_missing_extra_param(
+                            name,
+                            getattr(
+                                self,
+                                "_quant_config",
+                                getattr(self, "quant_config", None),
+                            ),
+                            ignore_suffixes,
+                        ):
+                            continue
+                        logger.warning(f"Parameter {name} not found in params_dict")
                         continue
 
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(f"Parameter {name} not found in params_dict")
+                    param = params_dict[name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
         self._routed_experts_weights_of_layer = LazyValue(
