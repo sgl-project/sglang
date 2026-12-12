@@ -4,7 +4,7 @@ import io
 import json
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
@@ -20,6 +20,13 @@ from sglang.test.test_utils import (
 MOCK_MLA_MODEL_PATH = DEFAULT_MLA_MODEL_NAME_FOR_TEST
 MOCK_MLA_MODEL_ARGS: tuple[str, ...] = (
     "--trust-remote-code",
+    "--json-model-override-args",
+    json.dumps({"num_hidden_layers": 2}),
+)
+
+# DeepSeek-V3.2's config with two (dense) layers: DSA latent rows and index keys.
+MOCK_DSA_MODEL_PATH = "deepseek-ai/DeepSeek-V3.2"
+MOCK_DSA_MODEL_ARGS: tuple[str, ...] = (
     "--json-model-override-args",
     json.dumps({"num_hidden_layers": 2}),
 )
@@ -118,6 +125,7 @@ def run_mock_model_bench_server_traffic(
     random_input_len: int = 6144,
     random_output_len: int = 1024,
     model_path: str = MOCK_MODEL_PATH,
+    extra_env: Mapping[str, str] | None = None,
 ) -> MockModelBenchResult:
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -129,10 +137,13 @@ def run_mock_model_bench_server_traffic(
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=mock_model_server_args(*extra_server_args),
-            env=mock_model_server_env(
-                input_check_enabled=input_check_enabled,
-                token_check_enabled=token_check_enabled,
-            ),
+            env={
+                **mock_model_server_env(
+                    input_check_enabled=input_check_enabled,
+                    token_check_enabled=token_check_enabled,
+                ),
+                **(extra_env or {}),
+            },
             return_stdout_stderr=(stdout_buf, stderr_buf),
         )
 

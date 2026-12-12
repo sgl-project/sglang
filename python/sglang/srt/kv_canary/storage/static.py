@@ -12,6 +12,7 @@ from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_kv_row_sources,
+    make_paged_source,
     make_row_source,
     resolve_real_kv_read_bytes,
 )
@@ -46,6 +47,7 @@ _SERVED_POOLS: set[type] = {
     MHATokenToKVPoolFP4,
     MHATokenToKVPoolMXFP8,
     MLATokenToKVPool,
+    DSATokenToKVPool,
     SWAKVPool,
     HybridLinearKVPool,
     DeepSeekV4TokenToKVPool,
@@ -142,10 +144,15 @@ class StaticCanaryStorage:
             )
         logger.info(
             "kv-canary static storage: pool=%s read_bytes=%d bands=%s "
-            "kv_token_id_vs_position_offset=%d carriage=%s",
+            "sources=%s kv_token_id_vs_position_offset=%d carriage=%s",
             type(pool).__name__,
             resolve_real_kv_read_bytes(config),
             [band.kind.name for band in storage.bands()],
+            # Per band, each source's segments x bytes read per segment.
+            [
+                [f"{s.num_segments}x{s.read_bytes}" for s in band.real_kv_sources]
+                for band in storage.bands()
+            ],
             kv_token_id_vs_position_offset,
             storage.carriage(),
         )
@@ -183,24 +190,137 @@ def _band(
 def _slots_and_sources(
     pool: KVCache, *, sub_pool: str, view: object, read_bytes: int, fold_v: bool
 ) -> tuple[int, tuple[RealKvSource, ...]]:
-    """A view's slot count and the rows its labels fingerprint: the first
-    layer's K rows (and V rows when folded) of an MHA view, the first layer's
-    latent rows of an MLA view."""
-    if isinstance(view, MHAKVView):
-        sources = make_kv_row_sources(
-            k_buffer=view.k_buffer[0],
-            v_buffer=view.v_buffer[0],
-            read_bytes=read_bytes,
-            fold_v=fold_v,
+    """A view's slot count and the bytes its labels fingerprint: the first
+    layer's K (and V when folded) of an MHA view, the first layer's latent rows
+    of an MLA view, and a DSA view's index keys too."""
+    if not isinstance(view, (MHAKVView, MLAKVView)):
+        raise NotImplementedError(
+            f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its rows "
+            f"in a {type(view).__name__}; labels cover MHA and MLA rows only"
         )
-        return int(view.k_buffer[0].shape[0]), sources
-    if isinstance(view, MLAKVView):
-        sources = make_row_source(layer_buffer=view.kv_buffer[0], read_bytes=read_bytes)
-        return int(view.kv_buffer[0].shape[0]), sources
-    raise NotImplementedError(
-        f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its rows "
-        f"in a {type(view).__name__}; labels cover MHA and MLA rows only"
+    # The pool's slots: an HND or vectorized_5d buffer's leading dim counts pages.
+    num_slots = view.size + view.page_size
+    if isinstance(view, MHAKVView):
+        return num_slots, _mha_sources(view, read_bytes=read_bytes, fold_v=fold_v)
+    sources = make_row_source(
+        layer_buffer=_first_kept_layer(view.kv_buffer), read_bytes=read_bytes
     )
+    if isinstance(view, DSATokenToKVPool):
+        sources += _index_key_source(view, read_bytes=read_bytes)
+    return num_slots, sources
+
+
+def _mha_sources(
+    view: MHAKVView, *, read_bytes: int, fold_v: bool
+) -> tuple[RealKvSource, ...]:
+    """The first layer's K, and V when folded, in the pool's layout: a row
+    per slot (NHD), one segment per head (HND), or a 16-byte segment per head
+    and chunk (vectorized_5d; K only)."""
+    layout = view.kv_cache_layout
+    k_buffer, v_buffer = view.k_buffer[0], view.v_buffer[0]
+    if layout == "nhd":
+        return make_kv_row_sources(
+            k_buffer=k_buffer, v_buffer=v_buffer, read_bytes=read_bytes, fold_v=fold_v
+        )
+    if layout == "hnd":
+        sources = _head_segments(
+            k_buffer, page_size=view.page_size, read_bytes=read_bytes
+        )
+        if fold_v:
+            sources += _head_segments(
+                v_buffer, page_size=view.page_size, read_bytes=read_bytes
+            )
+        return sources
+    if layout == "vectorized_5d":
+        if fold_v and read_bytes:
+            # The gate refuses it: a token's V elements sit 16 bytes apart.
+            raise NotImplementedError(
+                "kv-canary: the vectorized_5d layout's V rows cannot be fingerprinted"
+            )
+        return _chunk_segments(
+            k_buffer, page_size=view.page_size, read_bytes=read_bytes
+        )
+    raise NotImplementedError(f"kv-canary: no label sources for the {layout} layout")
+
+
+def _head_segments(
+    buffer: torch.Tensor, *, page_size: int, read_bytes: int
+) -> tuple[RealKvSource, ...]:
+    """An HND buffer ``[pages, heads, page_size, head_dim]``: a slot's row is
+    one segment per head, a page's rows of one head apart."""
+    if buffer.dim() != 4 or buffer.shape[2] != page_size:
+        raise NotImplementedError(
+            f"kv-canary: an hnd pool's buffer {tuple(buffer.shape)} is not "
+            f"[pages, heads, {page_size}, head_dim]"
+        )
+    _, heads, _, head_dim = buffer.shape
+    head_bytes = head_dim * buffer.element_size()
+    return make_paged_source(
+        buffer=buffer,
+        page_size=page_size,
+        num_bytes_per_token=head_bytes,
+        read_bytes=read_bytes,
+        num_segments=heads,
+        segment_stride_bytes=page_size * head_bytes,
+    )
+
+
+def _chunk_segments(
+    buffer: torch.Tensor, *, page_size: int, read_bytes: int
+) -> tuple[RealKvSource, ...]:
+    """A vectorized_5d K buffer ``[pages, heads, head_dim // x, page_size, x]``,
+    ``x`` elements a 16-byte chunk: a slot's row is one chunk per head and
+    chunk index, in row order."""
+    if (
+        buffer.dim() != 5
+        or buffer.shape[3] != page_size
+        or buffer.shape[4] * buffer.element_size() != 16
+    ):
+        raise NotImplementedError(
+            f"kv-canary: a vectorized_5d pool's {buffer.dtype} K buffer "
+            f"{tuple(buffer.shape)} is not [pages, heads, head_dim // x, {page_size}, x] "
+            "with 16-byte rows of x"
+        )
+    _, heads, chunks, _, x = buffer.shape
+    chunk_bytes = x * buffer.element_size()
+    return make_paged_source(
+        buffer=buffer,
+        page_size=page_size,
+        num_bytes_per_token=chunk_bytes,
+        read_bytes=read_bytes,
+        num_segments=heads * chunks,
+        segment_stride_bytes=page_size * chunk_bytes,
+    )
+
+
+def _index_key_source(
+    pool: DSATokenToKVPool, *, read_bytes: int
+) -> tuple[RealKvSource, ...]:
+    """A DSA pool's index keys: a page row keeps its slots' keys, then their
+    4-byte scales, which are not fingerprinted."""
+    if read_bytes == 0:
+        return ()
+    if pool.index_kpool != 1 or pool.index_k_fp4:
+        # The gate refuses them: a key covers several slots, or keeps its own layout.
+        raise NotImplementedError(
+            f"kv-canary: DSA index keys with index_kpool={pool.index_kpool}, "
+            f"index_k_fp4={pool.index_k_fp4}"
+        )
+    return make_paged_source(
+        buffer=_first_kept_layer(pool.index_key_cache.buffer),
+        page_size=pool.page_size,
+        num_bytes_per_token=pool.index_key_bytes_per_token,
+        read_bytes=read_bytes,
+    )
+
+
+def _first_kept_layer(buffers: list[torch.Tensor]) -> torch.Tensor:
+    """The first layer with rows of its own: a DSA layer that reads another
+    layer's latent rows or top-k keeps a 0-row placeholder."""
+    for buffer in buffers:
+        if buffer.shape[0] > 0:
+            return buffer
+    raise NotImplementedError("kv-canary: no layer of this sub-pool keeps rows")
 
 
 def _retraction_carried(pool: KVCache) -> bool:

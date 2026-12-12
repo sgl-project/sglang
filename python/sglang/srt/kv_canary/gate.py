@@ -19,6 +19,7 @@ from sglang.srt.environ import envs
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     HybridLinearKVPool,
     MHATokenToKVPool,
     MLATokenToKVPool,
@@ -32,6 +33,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.config import CanaryConfig
@@ -55,8 +57,10 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     decode_retraction_backup: Optional[str] = None
     decode_host_receive_threshold: float = 1.0
     disagg_staging_buffer: bool = False
-    # What the labels' fingerprints cover (--kv-canary-real-data).
+    # What the labels' fingerprints cover (--kv-canary-real-data,
+    # SGLANG_KV_CANARY_ENABLE_MHA_V).
     real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE
+    fold_v_into_fingerprint: bool = False
 
     @classmethod
     def from_runtime(cls, *, canary: CanaryConfig) -> CanaryGateConfig:
@@ -77,6 +81,7 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
             disagg_staging_buffer=envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
             real_kv_hash_mode=canary.real_kv_hash_mode,
+            fold_v_into_fingerprint=canary.fold_v_into_fingerprint,
         )
 
 
@@ -226,12 +231,14 @@ def _family_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
         return _window_refusals(pool, config=config)
     if isinstance(pool, HybridLinearKVPool):
         return [
-            *_sub_pool_refusals(pool.full_kv_pool, owner="hybrid linear attention"),
+            *_sub_pool_refusals(
+                pool.full_kv_pool, owner="hybrid linear attention", config=config
+            ),
             *_untested_with(
                 "hybrid linear attention", config=config, pp=True, spec=True
             ),
         ]
-    return _layout_refusals(pool)
+    return _rows_refusals(pool, config=config)
 
 
 def _deepseek_v4_refusals(
@@ -257,8 +264,12 @@ def _window_refusals(pool: SWAKVPool, *, config: CanaryGateConfig) -> list[str]:
     if pool.swa_req_ring_size is not None or pool.request_window is not None:
         return ["a per-request sliding-window ring"]
     reasons = [
-        *_sub_pool_refusals(pool.full_kv_pool, owner="sliding-window attention"),
-        *_sub_pool_refusals(pool.swa_kv_pool, owner="sliding-window attention"),
+        *_sub_pool_refusals(
+            pool.full_kv_pool, owner="sliding-window attention", config=config
+        ),
+        *_sub_pool_refusals(
+            pool.swa_kv_pool, owner="sliding-window attention", config=config
+        ),
     ]
     if isinstance(pool.swa_kv_pool, MLATokenToKVPool):
         reasons += _untested_with(
@@ -271,17 +282,60 @@ def _window_refusals(pool: SWAKVPool, *, config: CanaryGateConfig) -> list[str]:
     return reasons
 
 
-def _sub_pool_refusals(sub_pool: object, *, owner: str) -> list[str]:
+def _sub_pool_refusals(
+    sub_pool: object, *, owner: str, config: CanaryGateConfig
+) -> list[str]:
     if not StaticCanaryStorage.serves(sub_pool):
         return [f"{owner} over the {type(sub_pool).__name__} pool"]
-    return _layout_refusals(sub_pool)
+    return _rows_refusals(sub_pool, config=config)
 
 
-def _layout_refusals(pool: object) -> list[str]:
-    # The labels are indexed per token slot; HND and 5-D rows are not.
-    if isinstance(pool, MHATokenToKVPool) and pool.kv_cache_layout != "nhd":
-        return [f"the {pool.kv_cache_layout} KV cache layout"]
+def _rows_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
+    """What the labels cannot fingerprint in one sub-pool's rows, or have not
+    run with yet."""
+    if isinstance(pool, MHATokenToKVPool):
+        return _mha_layout_refusals(pool, config=config)
+    if isinstance(pool, DSATokenToKVPool):
+        return _dsa_refusals(pool, config=config)
     return []
+
+
+def _mha_layout_refusals(
+    pool: MHATokenToKVPool, *, config: CanaryGateConfig
+) -> list[str]:
+    layout = pool.kv_cache_layout
+    if layout == "nhd":
+        return []
+    if layout not in ("hnd", "vectorized_5d"):
+        return [f"the {layout} KV cache layout"]
+    reasons = []
+    hashing = config.real_kv_hash_mode is not RealKvHashMode.NONE
+    if layout == "vectorized_5d" and hashing and config.fold_v_into_fingerprint:
+        reasons.append(
+            "SGLANG_KV_CANARY_ENABLE_MHA_V with the vectorized_5d KV cache layout: "
+            "a token's V elements are not 16-byte loads"
+        )
+    # An HND pool refuses PD and the retraction backup's CPU copy itself.
+    reasons += _untested_with(
+        f"the {layout} KV cache layout",
+        config=config,
+        pd=layout == "vectorized_5d",
+        pp=True,
+        spec=True,
+    )
+    return reasons
+
+
+def _dsa_refusals(pool: DSATokenToKVPool, *, config: CanaryGateConfig) -> list[str]:
+    reasons = []
+    if config.real_kv_hash_mode is not RealKvHashMode.NONE:
+        mode = f"--kv-canary-real-data {config.real_kv_hash_mode.name.lower()}"
+        if pool.index_kpool > 1:
+            reasons.append(f"{mode} with DSA index keys pooled over several tokens")
+        if is_hip():
+            reasons.append(f"{mode} with DSA on ROCm: AITER lays index keys out itself")
+    reasons += _untested_with("DSA", config=config, pd=True, pp=True, spec=True)
+    return reasons
 
 
 def _untested_with(

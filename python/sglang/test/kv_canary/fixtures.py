@@ -42,7 +42,10 @@ class FakeMHAPool(MHAKVView):
     layer_num: int
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    # A pool holds size + page_size slots, the first page padding.
+    size: int
     page_size: int = 1
+    kv_cache_layout: str = "nhd"
     start_layer: int = 0
     # The retraction CPU copy the canary wraps; a fake pool never backs up.
     cpu_offloading_chunk_size: int = 8192
@@ -74,6 +77,9 @@ class FakeMHAPool(MHAKVView):
 class FakeSwaSubPool(MHAKVView):
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    size: int
+    page_size: int = 1
+    kv_cache_layout: str = "nhd"
     # The retraction CPU copy the canary wraps; a fake pool never backs up.
     cpu_offloading_chunk_size: int = 8192
 
@@ -148,7 +154,9 @@ def make_mha_pool(
         torch.zeros(num_slots, dim, dtype=torch.float16, device=device)
         for _ in range(layer_num)
     ]
-    return FakeMHAPool(layer_num=layer_num, k_buffer=k_layers, v_buffer=v_layers)
+    return FakeMHAPool(
+        layer_num=layer_num, k_buffer=k_layers, v_buffer=v_layers, size=num_slots - 1
+    )
 
 
 def make_swa_pool(
@@ -168,6 +176,7 @@ def make_swa_pool(
             torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
             for _ in range(layer_num)
         ],
+        size=full_slots - 1,
     )
     swa = FakeSwaSubPool(
         k_buffer=[
@@ -178,6 +187,7 @@ def make_swa_pool(
             torch.zeros(swa_slots, dim, dtype=torch.float16, device=device)
             for _ in range(layer_num)
         ],
+        size=swa_slots - 1,
     )
     lut = torch.full((full_slots + 1,), -1, dtype=torch.int64, device=device)
     lut[:swa_slots] = torch.arange(swa_slots, dtype=torch.int64, device=device)

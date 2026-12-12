@@ -3,11 +3,17 @@ from __future__ import annotations
 import dataclasses
 import unittest
 from types import SimpleNamespace
+from typing import Callable, NamedTuple, Optional
 from unittest import mock
 
 import torch
 
-from sglang.kernels.ops.kv_canary.consts import MAX_REAL_KV_SOURCES, RealKvHashMode
+from sglang.kernels.ops.kv_canary.consts import (
+    MAX_REAL_KV_SOURCES,
+    VIOLATION_FIELD_SLOT_IDX,
+    RealKvHashMode,
+    splitmix64,
+)
 from sglang.kernels.ops.kv_canary.verify import (
     CANARY_SLOT_BYTES,
     CanaryLaunchTag,
@@ -16,15 +22,19 @@ from sglang.kernels.ops.kv_canary.verify import (
     VerifyPlan,
     launch_canary_verify_kernel,
 )
+from sglang.kernels.ops.kv_canary.write import launch_canary_write_kernel
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.utils import check_state_wire
+from sglang.srt.environ import envs
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     HybridLinearKVPool,
     MHATokenToKVPool,
     MHATokenToKVPoolMXFP8,
@@ -34,7 +44,15 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kernels.kv_canary._canary_helpers import (
+    FakeViolationLog,
+    make_verify_plan,
+    make_write_plan,
+    read_slot_fields,
+    to_signed_int64,
+)
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     make_base_config,
@@ -98,11 +116,12 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
 
 class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
     def test_bands_follow_the_layer_router(self):
-        """One band per token sub-pool the layer router lists, in its order:
-        label rows per slot of that sub-pool, a fingerprint over the whole of
-        its first layer's K rows (an MLA sub-pool's latent rows, K and V in one),
-        the window band translating through the pool's table. PD carries every
-        band, the retraction backup all but a window's over MLA; a hybrid's state
+        """One band per token sub-pool the layer router lists, in its order,
+        with a label row per slot of that sub-pool: an HND or vectorized_5d
+        buffer's leading dim counts pages, and labels sized by it would be
+        written past their end. The window band translates through the pool's
+        table. PD carries every band; the retraction backup only a CPU copy the
+        label wrapper handles. A hybrid's state
         is not labelled."""
         config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
         for name, pool in _served_pools(self.device):
@@ -117,13 +136,10 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                 sub_pools = router.sub_pools()
                 self.assertEqual(len(storage.bands()), len(sub_pools))
                 for band, sub_pool in zip(storage.bands(), sub_pools, strict=True):
-                    rows = _first_layer_rows(router.view(sub_pool.name))
+                    view = router.view(sub_pool.name)
                     window = sub_pool.name == IdSpaceKind.SLIDING_WINDOW
                     self.assertIs(band.kind, PoolKind.SWA if window else PoolKind.FULL)
-                    self.assertEqual(band.labels.shape[0], rows.shape[0])
-                    (source,) = band.real_kv_sources
-                    self.assertEqual(source.tensor.data_ptr(), rows.data_ptr())
-                    self.assertEqual(source.read_bytes, rows[0].nbytes)
+                    self.assertEqual(band.labels.shape[0], view.size + view.page_size)
                     if window:
                         self.assertIs(
                             band.id_translation.table, pool.full_to_swa_index_mapping
@@ -131,10 +147,9 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                         self.assertEqual(band.id_translation.unit_tokens, 1)
                     else:
                         self.assertIsNone(band.id_translation)
-                # A window restore would index an MLA chunk, one tensor, as rows.
                 self.assertEqual(
                     storage.carriage(),
-                    CanaryCarriage(pd=True, retraction=name != "window over mla"),
+                    CanaryCarriage(pd=True, retraction=name in _RETRACTION_CARRIED),
                 )
 
     def test_deepseek_v4_window_labels_cover_the_reserved_logical_page(self):
@@ -153,6 +168,79 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
             kv_token_id_vs_position_offset=0,
         )
         self.assertGreaterEqual(band.labels.shape[0], 128 + 64)
+
+    def test_a_label_fingerprints_its_tokens_bytes_in_row_order(self):
+        """The fingerprint the write kernel stores for a slot folds every byte
+        its token keeps in the band's first layer, in the order of the token's
+        NHD row: its K in any layout, its latent row, and a DSA token's index
+        key after it. So it equals the fingerprint of the same K stored NHD."""
+        config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
+        for name, pool in _served_pools(self.device):
+            with self.subTest(pool=name):
+                bands = attach_bands(
+                    pool=pool,
+                    config=config,
+                    device=self.device,
+                    kv_token_id_vs_position_offset=0,
+                )
+                router = pool.layer_router
+                for band, sub_pool in zip(bands, router.sub_pools(), strict=True):
+                    view = router.view(sub_pool.name)
+                    _randomize_first_layer(view, seed=len(name))
+                    # Two tokens of the first real page, one of the last page.
+                    slots = [
+                        view.page_size,
+                        view.page_size + 1,
+                        view.size + view.page_size - 1,
+                    ]
+                    _seal_chain(band, slots=slots, mode=RealKvHashMode.ALL)
+                    for slot in slots:
+                        _, _, _, stored = read_slot_fields(
+                            canary_buf=band.labels, slot_idx=slot
+                        )
+                        self.assertEqual(
+                            stored,
+                            to_signed_int64(_fold_by_hand(_token_bytes(view, slot))),
+                            f"slot {slot}",
+                        )
+
+
+class TestFingerprintsThroughThePoolsWriters(PoolPatcherHelper, CustomTestCase):
+    """Real pools written through their own writers. A change confined to a
+    later head (HND), a later 16-byte chunk (vectorized_5d) or the index key
+    (DSA) of one token is reported for that token only, and rewriting its
+    neighbours leaves its fingerprint unchanged."""
+
+    def test_a_change_in_a_later_segment_is_reported_for_its_token_only(self):
+        for case in _segmented_cases(self.device):
+            with self.subTest(case=case.name):
+                (band,) = attach_bands(
+                    pool=case.pool,
+                    config=dataclasses.replace(
+                        self.config,
+                        real_kv_hash_mode=RealKvHashMode.ALL,
+                        fold_v_into_fingerprint=case.fold_v,
+                    ),
+                    device=self.device,
+                    kv_token_id_vs_position_offset=0,
+                )
+                # Three neighbours inside one page.
+                slots = [case.pool.page_size + i for i in (1, 2, 3)]
+                rows = case.new_rows(len(slots))
+                case.write(slots, rows)
+                _seal_chain(band, slots=slots, mode=RealKvHashMode.ALL)
+                self.assertEqual(_reported_slots(band, slots=slots), [])
+
+                rows[[0, 2]] = case.new_rows(2)
+                case.write(slots, rows)
+                self.assertEqual(
+                    _reported_slots(band, slots=slots), [slots[0], slots[2]]
+                )
+
+                _seal_chain(band, slots=slots, mode=RealKvHashMode.ALL)
+                case.change_later_segment(rows[1])
+                case.write(slots, rows)
+                self.assertEqual(_reported_slots(band, slots=slots), [slots[1]])
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
@@ -288,35 +376,83 @@ def _mla_pool(device) -> MLATokenToKVPool:
     )
 
 
-def _mha_pool(device, pool_class: type = MHATokenToKVPool, dtype=torch.bfloat16):
+def _mha_pool(
+    device,
+    pool_class: type = MHATokenToKVPool,
+    dtype=torch.bfloat16,
+    page_size: int = 1,
+    layout: Optional[str] = None,
+):
     return pool_class(
         size=32,
-        page_size=1,
+        page_size=page_size,
         head_num=2,
         head_dim=64,
         dtype=dtype,
         layer_num=2,
         device=device,
         enable_memory_saver=False,
+        kv_cache_layout=layout,
     )
 
 
-def _window_pool(device, *, mla: bool) -> SWAKVPool:
+def _vectorized_5d_pool(device) -> MHATokenToKVPool:
+    """ROCm's AITER layout, built as AITER would build it: its buffers and its
+    writer are plain torch and Triton. A page is 8 bf16 chunks of 16 bytes."""
+    with (
+        mock.patch.object(memory_pool, "_use_aiter", True),
+        envs.SGLANG_AITER_KV_CACHE_LAYOUT.override("vectorized_5d"),
+    ):
+        return _mha_pool(device, page_size=8)
+
+
+# Index keys of 128 fp8 bytes per token; DSA pages hold 64 tokens on CUDA.
+_DSA_KWARGS = {"index_head_dim": 128, "kv_cache_dim": 96}
+_DSA_PAGE_SIZE = 64
+
+
+def _no_dcp():
+    # A DSA pool sizes its index keys by the decode context-parallel width.
+    return get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0)
+
+
+def _dsa_pool(device) -> DSATokenToKVPool:
+    with _no_dcp():
+        return DSATokenToKVPool(
+            size=2 * _DSA_PAGE_SIZE,
+            page_size=_DSA_PAGE_SIZE,
+            kv_lora_rank=64,
+            dtype=torch.bfloat16,
+            qk_rope_head_dim=32,
+            layer_num=2,
+            device=device,
+            enable_memory_saver=False,
+            **_DSA_KWARGS,
+        )
+
+
+def _window_pool(device, *, mla: bool, dsa: bool = False) -> SWAKVPool:
+    page_size = _DSA_PAGE_SIZE if dsa else 1
+    size = 2 * page_size if dsa else 32
     if mla:
-        common = {"page_size": 1, "device": device, "enable_memory_saver": False}
+        common = {
+            "page_size": page_size,
+            "device": device,
+            "enable_memory_saver": False,
+        }
         mla_kwargs = {**common, "kv_lora_rank": 64, "qk_rope_head_dim": 32}
         kwargs = dict(
-            full_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_class=DSATokenToKVPool if dsa else MLATokenToKVPool,
             swa_kv_pool_class=MLATokenToKVPool,
-            full_kv_pool_kwargs=mla_kwargs,
+            full_kv_pool_kwargs={**mla_kwargs, **(_DSA_KWARGS if dsa else {})},
             swa_kv_pool_kwargs=mla_kwargs,
         )
     else:
         kwargs = {}
     pool = SWAKVPool(
-        size=32,
-        size_swa=16,
-        page_size=1,
+        size=size,
+        size_swa=size // 2,
+        page_size=page_size,
         dtype=torch.bfloat16,
         head_num=0 if mla else 2,
         head_dim=0 if mla else 64,
@@ -325,42 +461,267 @@ def _window_pool(device, *, mla: bool) -> SWAKVPool:
         device=device,
         **kwargs,
     )
-    pool.register_mapping(torch.zeros(33, dtype=torch.int64, device=device))
+    pool.register_mapping(
+        torch.zeros(size + page_size, dtype=torch.int64, device=device)
+    )
     return pool
 
 
-def _hybrid_linear_pool(device, *, mla: bool) -> HybridLinearKVPool:
+def _hybrid_linear_pool(device, *, mla: bool, dsa: bool = False) -> HybridLinearKVPool:
     mla_kwargs = {"use_mla": True, "kv_lora_rank": 64, "qk_rope_head_dim": 32}
+    dsa_kwargs = {"use_dsa": True, **_DSA_KWARGS}
+    page_size = _DSA_PAGE_SIZE if dsa else 1
     return HybridLinearKVPool(
-        size=32,
+        size=2 * page_size if dsa else 32,
         dtype=torch.bfloat16,
-        page_size=1,
+        page_size=page_size,
         head_num=2,
         head_dim=64,
         full_attention_layer_ids=[1, 3],
         device=device,
         mamba_pool=None,
         **(mla_kwargs if mla else {}),
+        **(dsa_kwargs if dsa else {}),
     )
 
 
+# The pools whose CPU copy carries their labels: an HND pool refuses its copy,
+# a vectorized_5d one indexes its pages by slot, DSA's is a dict, and a window
+# restore would index an MLA chunk, one tensor, as rows.
+_RETRACTION_CARRIED = frozenset(
+    ("mha", "mxfp8", "mla", "window", "hybrid linear", "hybrid linear over mla")
+)
+
+
 def _served_pools(device) -> tuple[tuple[str, object], ...]:
-    return (
+    pools = (
         ("mha", _mha_pool(device)),
         (
             "mxfp8",
             _mha_pool(device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn),
         ),
+        ("hnd", _mha_pool(device, page_size=4, layout="hnd")),
+        ("vectorized_5d", _vectorized_5d_pool(device)),
         ("mla", _mla_pool(device)),
         ("window", _window_pool(device, mla=False)),
         ("window over mla", _window_pool(device, mla=True)),
         ("hybrid linear", _hybrid_linear_pool(device, mla=False)),
         ("hybrid linear over mla", _hybrid_linear_pool(device, mla=True)),
     )
+    if is_hip():
+        # The gate refuses byte hashing over DSA on ROCm, whose index keys AITER lays out.
+        return pools
+    with _no_dcp():
+        return (
+            *pools,
+            ("dsa", _dsa_pool(device)),
+            ("window over dsa", _window_pool(device, mla=True, dsa=True)),
+            (
+                "hybrid linear over dsa",
+                _hybrid_linear_pool(device, mla=True, dsa=True),
+            ),
+        )
 
 
-def _first_layer_rows(view) -> torch.Tensor:
-    return view.kv_buffer[0] if isinstance(view, MLATokenToKVPool) else view.k_buffer[0]
+def _randomize_first_layer(view, *, seed: int) -> None:
+    generator = torch.Generator(device=DEFAULT_DEVICE).manual_seed(seed)
+    if isinstance(view, MLATokenToKVPool):
+        buffers = [view.kv_buffer[0]]
+        if isinstance(view, DSATokenToKVPool):
+            buffers.append(view.index_key_cache.buffer[0])
+    else:
+        buffers = [view.k_buffer[0], view.v_buffer[0]]
+    for buffer in buffers:
+        buffer.view(torch.uint8).random_(generator=generator)
+
+
+def _token_bytes(view, slot: int) -> list[bytes]:
+    """What a token keeps in a sub-pool's first layer, read by plain indexing
+    on each layout, in the order of its NHD row: its K, or its latent row and
+    then its index key (a DSA page keeps its tokens' keys before their scales)."""
+    page, offset = divmod(slot, view.page_size)
+    if isinstance(view, MLATokenToKVPool):
+        rows = [view.kv_buffer[0][slot]]
+        if isinstance(view, DSATokenToKVPool):
+            keys = view.index_key_cache.buffer[0][page, : view.page_size * 128]
+            rows.append(keys.view(view.page_size, 128)[offset])
+    elif view.kv_cache_layout == "hnd":
+        rows = [view.k_buffer[0][page, :, offset]]
+    elif view.kv_cache_layout == "vectorized_5d":
+        rows = [view.k_buffer[0][page, :, :, offset]]
+    else:
+        rows = [view.k_buffer[0][slot]]
+    return [
+        bytes(row.contiguous().view(torch.uint8).flatten().tolist()) for row in rows
+    ]
+
+
+def _fold_by_hand(sources: list[bytes]) -> int:
+    """The fingerprint's definition: each source's bytes as little-endian 8-byte
+    words folded with splitmix64, then the sources folded in order."""
+    acc = 0
+    for raw in sources:
+        source_hash = 0
+        for start in range(0, len(raw), 8):
+            word = int.from_bytes(raw[start : start + 8], "little")
+            source_hash = splitmix64(source_hash ^ word)
+        acc = splitmix64(acc ^ source_hash)
+    return acc
+
+
+def _context(
+    band, *, log: FakeViolationLog, mode: RealKvHashMode
+) -> VerifyOrWriteContext:
+    return VerifyOrWriteContext(
+        canary_buf=band.labels,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
+        violation_ring=log.ring,
+        violation_write_index=log.write_index,
+        slot_run_counter=log.slot_run_counter,
+        kernel_run_counter=log.kernel_run_counter,
+        real_kv_sources=band.real_kv_sources,
+        real_kv_hash_mode=mode,
+        enable_chain_position_assert=log.enable_chain_position_assert,
+    )
+
+
+def _seal_chain(band, *, slots: list[int], mode: RealKvHashMode) -> None:
+    """Writes whole labels for ``slots`` as one request's chain, fingerprints
+    included, with the band's sources."""
+    device = band.labels.device
+    log = FakeViolationLog.allocate(device=device)
+    launch_canary_write_kernel(
+        context=_context(band, log=log, mode=mode),
+        plan=make_write_plan(
+            write_offsets=[0, len(slots)],
+            seed_slot_indices=[-1],
+            num_valid_reqs=1,
+            device=device,
+        ),
+        input_ids=torch.arange(100, 100 + len(slots), device=device),
+        positions=torch.arange(len(slots), device=device),
+        out_cache_loc=torch.tensor(slots, dtype=torch.int64, device=device),
+        enable_write_input_assert=False,
+        expected_input_tokens=None,
+        expected_input_positions=None,
+    )
+    assert int(log.write_index[0].item()) == 0
+
+
+def _reported_slots(band, *, slots: list[int]) -> list[int]:
+    """The slots of the chain ``_seal_chain`` wrote whose verify reports a
+    violation, in byte-hashing mode."""
+    device = band.labels.device
+    log = FakeViolationLog.allocate(device=device)
+    launch_canary_verify_kernel(
+        context=_context(band, log=log, mode=RealKvHashMode.ALL),
+        plan=make_verify_plan(
+            slot_indices=slots,
+            positions=list(range(len(slots))),
+            prev_slot_indices=[-1, *slots[:-1]],
+            device=device,
+        ),
+        check_verify_expected_token=False,
+    )
+    num_violations = int(log.write_index[0].item())
+    return sorted(log.ring[:num_violations, VIOLATION_FIELD_SLOT_IDX].tolist())
+
+
+class _SegmentedCase(NamedTuple):
+    name: str
+    pool: object
+    fold_v: bool
+    # Rows to write for n tokens, and how the pool's own writer stores them.
+    new_rows: Callable[[int], torch.Tensor]
+    write: Callable[[list[int], torch.Tensor], None]
+    # Changes one token's row in a segment after its first.
+    change_later_segment: Callable[[torch.Tensor], None]
+
+
+def _segmented_cases(device) -> list[_SegmentedCase]:
+    def kv_rows(n: int) -> torch.Tensor:
+        # [tokens, K or V, heads, head_dim]
+        return torch.randn(n, 2, 2, 64, dtype=torch.bfloat16, device=device)
+
+    def kv_writer(pool):
+        def write(slots: list[int], rows: torch.Tensor) -> None:
+            pool.set_kv_buffer(
+                SimpleNamespace(layer_id=0),
+                torch.tensor(slots, dtype=torch.int64, device=device),
+                rows[:, 0].contiguous(),
+                rows[:, 1].contiguous(),
+            )
+
+        return write
+
+    def change_last_head(k_or_v: int):
+        def change(row: torch.Tensor) -> None:
+            row[k_or_v, -1] = torch.randn_like(row[k_or_v, -1])
+
+        return change
+
+    def change_last_chunk(row: torch.Tensor) -> None:
+        # The last 16-byte chunk of K's last head: 8 bf16 elements.
+        row[0, -1, -8:] = torch.randn_like(row[0, -1, -8:])
+
+    hnd = _mha_pool(device, page_size=4, layout="hnd")
+    hnd_v = _mha_pool(device, page_size=4, layout="hnd")
+    vectorized_5d = _vectorized_5d_pool(device)
+    cases = [
+        _SegmentedCase(
+            name="hnd, a later head of K",
+            pool=hnd,
+            fold_v=False,
+            new_rows=kv_rows,
+            write=kv_writer(hnd),
+            change_later_segment=change_last_head(0),
+        ),
+        _SegmentedCase(
+            name="hnd, a later head of V folded in",
+            pool=hnd_v,
+            fold_v=True,
+            new_rows=kv_rows,
+            write=kv_writer(hnd_v),
+            change_later_segment=change_last_head(1),
+        ),
+        _SegmentedCase(
+            name="vectorized_5d, a later 16-byte chunk of K",
+            pool=vectorized_5d,
+            fold_v=False,
+            new_rows=kv_rows,
+            write=kv_writer(vectorized_5d),
+            change_later_segment=change_last_chunk,
+        ),
+    ]
+    if is_hip():
+        return cases
+    dsa = _dsa_pool(device)
+
+    def index_key_rows(n: int) -> torch.Tensor:
+        return torch.randint(0, 256, (n, 128), dtype=torch.uint8, device=device)
+
+    def write_index_keys(slots: list[int], rows: torch.Tensor) -> None:
+        dsa.set_index_k_scale_buffer(
+            layer_id=0,
+            loc=torch.tensor(slots, dtype=torch.int64, device=device),
+            index_k=rows.view(torch.float8_e4m3fn),
+            index_k_scale=torch.ones(len(slots), 1, device=device),
+        )
+
+    def change_key_tail(row: torch.Tensor) -> None:
+        row[-1] ^= 0xFF
+
+    return [
+        *cases,
+        _SegmentedCase(
+            name="dsa, the index key",
+            pool=dsa,
+            fold_v=False,
+            new_rows=index_key_rows,
+            write=write_index_keys,
+            change_later_segment=change_key_tail,
+        ),
+    ]
 
 
 def _request_table():
