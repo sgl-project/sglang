@@ -34,6 +34,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
+from sglang.srt.runtime_context import get_exec
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
 
@@ -128,6 +129,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
     ngram_embedding_info: Optional[NgramEmbeddingInfo]
     rids_int: Optional[torch.Tensor]
     bootstrap_room_ids_int: Optional[torch.Tensor]
+    mamba_sr_keys: Optional[torch.Tensor]
 
     @classmethod
     def create(
@@ -239,6 +241,12 @@ class DecodeInputBuffers(ForwardInputBuffers):
             else:
                 rids_int = None
                 bootstrap_room_ids_int = None
+            # GDN state stochastic rounding: per-row request keys.
+            mamba_sr_keys = (
+                torch.zeros((max_bs,), dtype=torch.int64)
+                if get_exec().mamba.enable_mamba_cache_stochastic_rounding
+                else None
+            )
 
         seq_lens_cpu = torch.full(
             (max_bs,),
@@ -269,6 +277,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
             ngram_embedding_info=ngram_embedding_info,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            mamba_sr_keys=mamba_sr_keys,
         )
 
 

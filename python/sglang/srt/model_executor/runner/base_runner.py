@@ -198,6 +198,12 @@ def _allocate_decode_buffers(
         else:
             rids_int = None
             bootstrap_room_ids_int = None
+        # GDN state stochastic rounding: per-row request keys.
+        mamba_sr_keys = (
+            torch.zeros((max_bs,), dtype=torch.int64)
+            if get_exec().mamba.enable_mamba_cache_stochastic_rounding
+            else None
+        )
 
     seq_lens_cpu = torch.full(
         (max_bs,),
@@ -228,6 +234,7 @@ def _allocate_decode_buffers(
         ngram_embedding_info=ngram_embedding_info,
         rids_int=rids_int,
         bootstrap_room_ids_int=bootstrap_room_ids_int,
+        mamba_sr_keys=mamba_sr_keys,
     )
 
 
@@ -755,6 +762,11 @@ class BaseRunner(ABC):
             if buffers.bootstrap_room_ids_int is not None
             else None
         )
+        mamba_sr_keys = (
+            buffers.mamba_sr_keys[:batch_size]
+            if buffers.mamba_sr_keys is not None
+            else None
+        )
 
         forward_batch = ForwardBatch(
             forward_mode=capture_forward_mode,
@@ -794,6 +806,7 @@ class BaseRunner(ABC):
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            mamba_sr_keys=mamba_sr_keys,
         )
         mr.runner_ids.bind_runner_slots(forward_batch)
 

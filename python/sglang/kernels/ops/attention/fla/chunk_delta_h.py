@@ -14,6 +14,13 @@ from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_offsets,
 )
 from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
+from sglang.kernels.ops.attention.fla.sr_store import (
+    SR_BF16,
+    SR_FP16,
+    SR_OFF,
+    _as_int32,
+    sr_convert_tile,
+)
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
     is_nvidia_hopper,
@@ -49,7 +56,7 @@ GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
     key=["H", "K", "V", "BT", "USE_GK", "NT_BUCKET"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "sr_layer_id", "sr_seed", "sr_hv_offset"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -82,6 +89,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     NT_BUCKET: tl.constexpr,
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
+    sr_key,
+    sr_positions,
+    sr_layer_id,
+    sr_seed,
+    sr_hv_offset,
+    sr_dbg,
+    SR_MODE: tl.constexpr = 0,
+    SR_ROUNDS: tl.constexpr = 10,
+    SR_DUMP_X: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -310,17 +326,100 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # epilogue
     if INPLACE_UPDATE and valid_state:
-        p_ht = ht + o_v[:, None] * K + o_k1[None, :]
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_h1)
-        if K > 64:
-            p_ht = ht + o_v[:, None] * K + o_k2[None, :]
-            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_h2)
-        if K > 128:
-            p_ht = ht + o_v[:, None] * K + o_k3[None, :]
-            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_h3)
-        if K > 192:
-            p_ht = ht + o_v[:, None] * K + o_k4[None, :]
-            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_h4)
+        if SR_MODE == 0:
+            p_ht = ht + o_v[:, None] * K + o_k1[None, :]
+            tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_h1)
+            if K > 64:
+                p_ht = ht + o_v[:, None] * K + o_k2[None, :]
+                tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_h2)
+            if K > 128:
+                p_ht = ht + o_v[:, None] * K + o_k3[None, :]
+                tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_h3)
+            if K > 192:
+                p_ht = ht + o_v[:, None] * K + o_k4[None, :]
+                tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_h4)
+        else:
+            # Stochastic rounding keyed by (request key, server seed, position of the
+            # sequence's last token, layer, element); element map as in sr_store.py.
+            key_req = (tl.load(sr_key + i_n).to(tl.int64) & 0xFFFFFFFF).to(tl.uint32)
+            pos = tl.load(sr_positions + eos - 1)
+            e_v = ((sr_hv_offset + i_h).to(tl.int64) * V + o_v) * K
+            p_x = sr_dbg + index * (H * V * K) + i_h * V * K + o_v[:, None] * K
+            p_ht = ht + o_v[:, None] * K + o_k1[None, :]
+            y = sr_convert_tile(
+                b_h1,
+                e_v,
+                BV,
+                64,
+                key_req,
+                sr_seed,
+                pos,
+                sr_layer_id,
+                sr_dbg,
+                SR_MODE,
+                SR_ROUNDS,
+                False,
+            )
+            tl.store(p_ht, y, mask=m_h1)
+            if SR_DUMP_X:  # debug only: the exact fp32 value this compilation rounded
+                tl.store(p_x + o_k1[None, :], b_h1, mask=m_h1)
+            if K > 64:
+                p_ht = ht + o_v[:, None] * K + o_k2[None, :]
+                y = sr_convert_tile(
+                    b_h2,
+                    e_v + 64,
+                    BV,
+                    64,
+                    key_req,
+                    sr_seed,
+                    pos,
+                    sr_layer_id,
+                    sr_dbg,
+                    SR_MODE,
+                    SR_ROUNDS,
+                    False,
+                )
+                tl.store(p_ht, y, mask=m_h2)
+                if SR_DUMP_X:
+                    tl.store(p_x + o_k2[None, :], b_h2, mask=m_h2)
+            if K > 128:
+                p_ht = ht + o_v[:, None] * K + o_k3[None, :]
+                y = sr_convert_tile(
+                    b_h3,
+                    e_v + 128,
+                    BV,
+                    64,
+                    key_req,
+                    sr_seed,
+                    pos,
+                    sr_layer_id,
+                    sr_dbg,
+                    SR_MODE,
+                    SR_ROUNDS,
+                    False,
+                )
+                tl.store(p_ht, y, mask=m_h3)
+                if SR_DUMP_X:
+                    tl.store(p_x + o_k3[None, :], b_h3, mask=m_h3)
+            if K > 192:
+                p_ht = ht + o_v[:, None] * K + o_k4[None, :]
+                y = sr_convert_tile(
+                    b_h4,
+                    e_v + 192,
+                    BV,
+                    64,
+                    key_req,
+                    sr_seed,
+                    pos,
+                    sr_layer_id,
+                    sr_dbg,
+                    SR_MODE,
+                    SR_ROUNDS,
+                    False,
+                )
+                tl.store(p_ht, y, mask=m_h4)
+                if SR_DUMP_X:
+                    tl.store(p_x + o_k4[None, :], b_h4, mask=m_h4)
 
 
 def chunk_gated_delta_rule_fwd_h(
@@ -339,6 +438,15 @@ def chunk_gated_delta_rule_fwd_h(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
+    # Stochastic rounding of the final-state store (GDN prefill; see fla/sr_store.py).
+    sr_key: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    layer_id: int = 0,
+    sr_seed: int = 0,
+    sr_rounds: int = 0,
+    hv_offset: int = 0,
+    sr_debug: Optional[torch.Tensor] = None,
+    sr_debug_mode: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -370,6 +478,40 @@ def chunk_gated_delta_rule_fwd_h(
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
     h = k.new_empty(B, NT, H, V, K)
+
+    sr_mode = SR_OFF
+    if sr_key is not None:
+        if positions is None:
+            raise ValueError("Stochastic rounding needs `positions`.")
+        if initial_state is None or not inplace_update or gk is not None:
+            raise ValueError(
+                "Stochastic rounding is implemented for the GDN in-place final-state "
+                "store only (initial_state given, inplace_update=True, no gk)."
+            )
+        if initial_state.dtype == torch.bfloat16:
+            sr_mode = SR_BF16
+        elif initial_state.dtype == torch.float16:
+            sr_mode = SR_FP16
+        else:
+            raise ValueError(
+                f"Stochastic rounding needs a bf16/fp16 state pool (got {initial_state.dtype})."
+            )
+        if sr_key.dtype not in (torch.int32, torch.int64) or sr_key.shape[0] < N:
+            raise ValueError(
+                "`sr_key` must be an int32/int64 tensor with one key per sequence."
+            )
+        if positions.shape[0] < B * T:
+            raise ValueError("`positions` must have one entry per token.")
+        if sr_debug_mode not in (None, "dump_x"):
+            raise ValueError(
+                "chunk final-state SR supports sr_debug_mode None or 'dump_x'."
+            )
+        if K % 64 != 0:
+            raise ValueError("chunk final-state SR needs K % 64 == 0.")
+    else:
+        sr_key = positions = initial_state_indices
+    if sr_debug is None:
+        sr_debug = initial_state_indices
 
     v_new = torch.empty_like(u) if save_new_value else None
 
@@ -409,5 +551,14 @@ def chunk_gated_delta_rule_fwd_h(
         NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
         USE_EXP2=use_exp2,
         TRACK_STATE=track_state is not None,
+        sr_key=sr_key,
+        sr_positions=positions,
+        sr_layer_id=layer_id,
+        sr_seed=_as_int32(sr_seed),
+        sr_hv_offset=hv_offset,
+        sr_dbg=sr_debug,
+        SR_MODE=sr_mode,
+        SR_ROUNDS=sr_rounds if sr_rounds > 0 else 10,
+        SR_DUMP_X=sr_debug_mode == "dump_x",
     )
     return h, v_new
