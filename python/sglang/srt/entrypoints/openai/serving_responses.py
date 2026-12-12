@@ -3005,12 +3005,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        # A required JSON array starts at the first generated token, even
+        # when the template prefills <think>. There is no </think> to wait for.
         inline_think_splitter = (
             _InlineThinkSplitter(self._inline_think_tokens()[1], True)
             if (
                 token_stream is None
                 and reasoning_parser_obj is None
-                and tool_parser is not None
+                and isinstance(tool_parser, FunctionCallParser)
                 and request._inline_reasoning_open
             )
             else None
