@@ -177,6 +177,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     apply_muse_spark_env_defaults(server_args)
 
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import (
+        apply_nemotron_shortcut_launch_defaults,
+    )
+
+    apply_nemotron_shortcut_launch_defaults(server_args)
+
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,
         handle_indexer_kv_cache_compatibility,

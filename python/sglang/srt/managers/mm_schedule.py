@@ -34,9 +34,9 @@ embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
 
 
-def init_mm_embedding_cache(max_size: int = 0):
+def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
     global embedding_cache
-    embedding_cache = MultiModalStaticCache(max_size)
+    embedding_cache = MultiModalStaticCache(max_size, host_size)
 
 
 def clear_mm_embedding_cache() -> None:
@@ -713,7 +713,7 @@ def _is_deferred(item: MultimodalDataItem) -> bool:
     )
 
 
-def _can_split_video(item: MultimodalDataItem) -> bool:
+def _can_group_video(item: MultimodalDataItem) -> bool:
     if (
         not item.is_video()
         or item.precomputed_embeddings is not None
@@ -729,7 +729,7 @@ def _can_split_video(item: MultimodalDataItem) -> bool:
     span_tokens = {end - start + 1 for start, end in item.offsets}
     # One placeholder run per temporal patch, all of one size.
     return (
-        t > 1
+        t >= 1
         and len(item.offsets) == t
         and len(span_tokens) == 1
         and (h * w) % span_tokens.pop() == 0
@@ -741,6 +741,7 @@ class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
     owner_rid: Optional[str]
     items: List[Any]
     split: List[bool]
+    clip_runs: Dict[int, int]
     temporal_patches_per_group: int
     chunk_start: int
     chunk_end: int
@@ -769,17 +770,48 @@ def _plan_frame_groups(
     bytes_per_token = data_embedding_func.__self__.video_embedding_bytes_per_token()
     if tokens * bytes_per_token <= embedding_cache.max_size:
         return None
-    split = [_can_split_video(item) for item in items]
+    chunk_start = req_info.extend_prefix_len
+    chunk_end = chunk_start + req_info.extend_seq_len
+    eligible = [_can_group_video(item) for item in items]
+    split = [ok and len(item.offsets) > 1 for item, ok in zip(items, eligible)]
     if not any(split):
         return None
+
+    clip_runs = {}
+    if (
+        len(items) > 1
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
+    ):
+        single_shard = (
+            not get_mm().mm_enable_dp_encoder or get_parallel().attn_tp_size == 1
+        )
+        run_start = 0
+        for i, (item, ok) in enumerate(zip(items, eligible)):
+            if (
+                not ok
+                or item.offsets[0][0] < chunk_start
+                or item.offsets[-1][1] >= chunk_end
+            ):
+                run_start = i + 1
+                continue
+            if i > run_start:
+                # A complete one-patch clip can join its neighbors. Exclude
+                # packed clips from the separate whole-video cache lookup.
+                split[i - 1] = split[i] = True
+                clip_runs[run_start] = i + 1
+            elif split[i] and single_shard:
+                # Return the tower output directly when no sharding is needed.
+                clip_runs[i] = i + 1
     return _FrameGroupRequest(
         req_idx=req_info.req_idx,
         owner_rid=owner_rid,
         items=items,
         split=split,
+        clip_runs=clip_runs,
         temporal_patches_per_group=temporal_patches,
-        chunk_start=req_info.extend_prefix_len,
-        chunk_end=req_info.extend_prefix_len + req_info.extend_seq_len,
+        chunk_start=chunk_start,
+        chunk_end=chunk_end,
     )
 
 
@@ -974,8 +1006,20 @@ def _encode_frame_group_request(
         )
     )
     slices = []
-    for item, split in zip(request.items, request.split):
-        if split:
+    run_end = 0
+    for i, (item, split) in enumerate(zip(request.items, request.split)):
+        if i < run_end:
+            continue
+        if i in request.clip_runs:
+            # These rows are already in prompt order. The request exceeds the
+            # cache budget, so keep the pack together and out of the shared LRU.
+            run_end = request.clip_runs[i]
+            slices.append(
+                _encode_frame_group_pack(
+                    data_embedding_func, request.items[i:run_end], device
+                )
+            )
+        elif split:
             slices.extend(
                 _video_chunk_by_frame_group(data_embedding_func, item, request, device)
             )
