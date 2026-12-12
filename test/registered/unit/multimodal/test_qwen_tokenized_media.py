@@ -413,6 +413,55 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     )
                     self.assertEqual(actual, expected)
 
+    def test_qwen_vl_literal_image_in_native_prompt(self):
+        """A native placeholder and literal <image> must consume only one image."""
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(
+            _qwen3_vl_config(), server_args, hf_processor, None
+        )
+        self.addCleanup(processor.shutdown)
+        images = [Image.new("RGB", (64, 64))]
+        native = "<|vision_start|><|image_pad|><|vision_end|>"
+        mixed = f"{native} Describe the text <image>"
+        tokenizer = hf_processor.tokenizer
+        tokenizer.add_tokens(["<image>"])
+        literal_id = tokenizer.convert_tokens_to_ids("<image>")
+        for prompt, preserve_literal in (
+            (mixed, True),
+            (tokenizer.encode(mixed, add_special_tokens=False), True),
+            ("Describe <image>", False),
+        ):
+            with self.subTest(prompt=prompt):
+                request_kwargs = (
+                    {"text": prompt}
+                    if isinstance(prompt, str)
+                    else {"input_ids": prompt}
+                )
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=images,
+                        input_text=prompt,
+                        request_obj=GenerateReqInput(
+                            image_data=images, **request_kwargs
+                        ),
+                    )
+                )
+                self.assertEqual(len(output.mm_items), 1)
+                self.assertEqual(len(output.mm_items[0].offsets), 1)
+                self.assertEqual(literal_id in output.input_ids, preserve_literal)
+
     def test_serving_output_matches_legacy_processor(self):
         """A model moved to token space must hand the scheduler the legacy output.
 
