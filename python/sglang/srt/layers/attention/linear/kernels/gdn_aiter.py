@@ -15,6 +15,7 @@ class AiterGDNKernel(TritonGDNKernel):
     def __init__(self):
         from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_mtp_sglang
 
+        super().__init__()
         self._gdr_mtp = flydsl_gdr_mtp_sglang
 
     def target_verify(
