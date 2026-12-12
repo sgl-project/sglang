@@ -1512,6 +1512,254 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                             state["meta_overlap_args"], {"block_m": 16, "threshold": 1}
                         )
 
+    @staticmethod
+    def _fake_situ(x, out=None, beta=4.0, linear_beta=None):
+        half = x.shape[-1] // 2
+        g, u = x[..., :half].float(), x[..., half:].float()
+        res = (g * torch.sigmoid(beta * g) * u).bfloat16()
+        return res if out is None else out.copy_(res)
+
+    @classmethod
+    def _int8_activation_cases(cls, rows, *, plain_kw, swiglu_limit):
+        from sglang.test.kernels.int8_quant_ref import swiglu_fp32_ref
+
+        def make_gu(h):
+            row = [12.0, -4.0] * (h // 2) + [2.0, -3.0] * (h // 2)
+            return torch.tensor([row] * rows, dtype=torch.bfloat16)
+
+        gu8, gu12 = make_gu(8), make_gu(12)
+        g_clip = gu8[:, :8].float().clamp(max=7.0)
+        g_alpha = (
+            g_clip
+            * torch.sigmoid(g_clip * 1.702)
+            * (gu8[:, 8:].float().clamp(-7.0, 7.0) + 1.0)
+        ).bfloat16()
+        return (
+            (8, plain_kw, True, swiglu_fp32_ref(gu8, swiglu_limit), gu8),
+            (12, plain_kw, False, swiglu_fp32_ref(gu12, swiglu_limit).bfloat16(), gu12),
+            (8, {"activation": "situ"}, False, cls._fake_situ(gu8), gu8),
+            (
+                8,
+                {
+                    "gemm1_alpha": 1.702,
+                    "gemm1_clamp_limit": 7.0,
+                    "gate_up_interleaved": False,
+                },
+                False,
+                g_alpha,
+                gu8,
+            ),
+        )
+
+    @staticmethod
+    def _enter_int8_quant_tracers(stack):
+        from sglang.kernels.ops.quantization import int8_kernel as int8_mod
+        from sglang.test.kernels.int8_quant_ref import swiglu_fp32_ref
+
+        stack.enter_context(patch.object(int8_mod, "_is_cpu", True))
+        real_quant = int8_mod.per_token_quant_int8
+        fused_calls, quant_calls = [], []
+
+        def wrapped_quant(x, *a, **kw):
+            quant_calls.append(tuple(x.shape))
+            return real_quant(x, *a, **kw)
+
+        def standin_fused(gu, swiglu_limit=None):
+            fused_calls.append((tuple(gu.shape), swiglu_limit))
+            return real_quant(swiglu_fp32_ref(gu, swiglu_limit))
+
+        return (
+            int8_mod,
+            real_quant,
+            fused_calls,
+            quant_calls,
+            wrapped_quant,
+            standin_fused,
+        )
+
+    @classmethod
+    def _patch_tp_int8_moe(cls, stack, *, gate_up, quant, counts, experts, inverse):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+
+        _, real_quant, fused_calls, quant_calls, wrapped_quant, standin_fused = (
+            cls._enter_int8_quant_tracers(stack)
+        )
+
+        def scatter(**kw):
+            kw["m_indices"].copy_(experts)
+            kw["output_index"].copy_(inverse)
+            kw["expert_start_loc"].copy_(torch.tensor([0, 2], dtype=torch.int32))
+
+        def gather(**kw):
+            restored = kw["input_tensor"][kw["input_index"].long()]
+            kw["output_tensor"].copy_(
+                (restored * kw["recv_topk_weight"].unsqueeze(-1)).sum(1)
+            )
+
+        def nopad(lhs, lhs_s, rhs, rhs_s, out, *_):
+            if rhs is quant.w13_weight:
+                out.copy_(gate_up)
+            else:
+                scaled = (lhs.float() * lhs_s) * (experts + 1).unsqueeze(-1)
+                out.copy_(scaled[:, : out.shape[-1]])
+
+        stack.enter_context(envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(False))
+        for name, fn in (
+            ("count_expert_num_tokens", lambda *a: (counts, counts)),
+            ("ep_scatter_sail", scatter),
+            ("ep_gather", gather),
+            ("grouped_gemm_nt_i8i8bf16_nopad", nopad),
+            ("per_token_quant_int8", wrapped_quant),
+            ("silu_and_mul_post_per_token_quant_int8", standin_fused),
+            ("situ_and_mul", cls._fake_situ),
+            (
+                "swiglu_no_interleaved_with_alpha_and_limit",
+                inspect.unwrap(tp.swiglu_no_interleaved_with_alpha_and_limit),
+            ),
+        ):
+            stack.enter_context(patch.object(tp, name, fn))
+        return fused_calls, quant_calls, real_quant
+
+    def test_int8_tp_dispatches_fused_silu_quant_and_fallbacks(self):
+        """Plain-SiLU INT8 TP MoE must use fused SiLU-mul-quant on supported
+        widths and fall back on unsupported widths, SiTU, and alpha variants."""
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        limit = 10.0
+        source = torch.ones((2, 4), dtype=torch.bfloat16)
+        ids = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+        weights = torch.tensor([[0.25, 0.75], [0.6, 0.4]])
+        counts = torch.tensor([2, 2], dtype=torch.int32)
+        inverse = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
+        experts = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+        cases = self._int8_activation_cases(
+            4, plain_kw={"swiglu_limit": limit}, swiglu_limit=limit
+        )
+        for h, cfg_kw, expect_fused, act_ref, gate_up in cases:
+            quant = tp.DeepGemmMoeQuantInfo(
+                w13_weight=torch.empty((2, 2 * h, 4), dtype=torch.int8),
+                w2_weight=torch.empty((2, 4, h), dtype=torch.int8),
+                w13_scale=torch.ones((2, 2 * h), dtype=torch.float32),
+                w2_scale=torch.ones((2, 4), dtype=torch.float32),
+                use_int8=True,
+                per_channel_quant=True,
+            )
+            with self.subTest(h=h, cfg_kw=cfg_kw), ExitStack() as stack:
+                fused_calls, quant_calls, real_quant = self._patch_tp_int8_moe(
+                    stack,
+                    gate_up=gate_up,
+                    quant=quant,
+                    counts=counts,
+                    experts=experts,
+                    inverse=inverse,
+                )
+                result = tp.fused_experts_none_to_deep_gemm(
+                    SimpleNamespace(
+                        hidden_states=source, topk_output=(weights, ids, None)
+                    ),
+                    quant,
+                    MoeRunnerConfig(inplace=False, **cfg_kw),
+                ).hidden_states
+                q_ref, s_ref = real_quant(act_ref)
+
+                down_ref = ((q_ref.float() * s_ref) * (experts + 1).unsqueeze(-1))[
+                    ..., :4
+                ].bfloat16()
+                expected = (
+                    (down_ref[inverse.long()] * weights.unsqueeze(-1)).sum(1).bfloat16()
+                )
+                torch.testing.assert_close(result, expected, rtol=1e-2, atol=2e-2)
+                self.assertEqual(
+                    (fused_calls, quant_calls),
+                    ([((4, 16), limit)], [(2, 4)])
+                    if expect_fused
+                    else ([], [(2, 4), (4, h)]),
+                )
+
+    def test_int8_contiguous_ep_dispatches_fused_silu_quant_and_fallbacks(self):
+        """Contiguous EP INT8 must use fused SiLU-mul-quant on supported plain
+        SiLU widths and fall back on unsupported widths, SiTU, and oai-swiglu."""
+        from sglang.kernels.ops import activation as act_ops
+        from sglang.kernels.ops.activation import silu_mul_quant
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_mod
+        from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_mod
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        limit = 10.0
+        cases = self._int8_activation_cases(
+            3, plain_kw={"activation": "silu"}, swiglu_limit=limit
+        )
+
+        for h, cfg_kw, expect_fused, ref, gate_up in cases:
+            quant_info = runner_mod.DeepGemmMoeQuantInfo(
+                w13_weight=torch.empty((2, 2 * h, 4), dtype=torch.int8),
+                w2_weight=torch.empty((2, 4, h), dtype=torch.int8),
+                w13_scale=torch.ones((2, 2 * h, 1), dtype=torch.float32),
+                w2_scale=torch.ones((2, 4, 1), dtype=torch.float32),
+                use_int8=True,
+            )
+            with self.subTest(h=h, cfg_kw=cfg_kw), ExitStack() as stack:
+                runner = object.__new__(ep_mod.SailDeepGemmEpRunnerCore)
+                runner.config = MoeRunnerConfig(**cfg_kw)
+                runner.swiglu_limit = limit
+                (
+                    int8_mod,
+                    real_quant,
+                    fused_calls,
+                    quant_calls,
+                    wrapped_quant,
+                    standin_fused,
+                ) = self._enter_int8_quant_tracers(stack)
+
+                def fake_ep_gemm(lhs, rhs, out, *_):
+                    if rhs[0] is quant_info.w13_weight:
+                        out.copy_(gate_up)
+                    else:
+                        out.copy_((lhs[0].float() * lhs[1])[:, : out.shape[-1]])
+
+                for target, name, fn in (
+                    (ep_mod, "dispose_tensor", lambda x: None),
+                    (ep_mod, "_legacy_silu_and_mul", act_ops.silu_and_mul),
+                    (
+                        sail_entrypoint,
+                        "grouped_gemm_nt_i8i8bf16_nopad",
+                        fake_ep_gemm,
+                    ),
+                    (
+                        silu_mul_quant,
+                        "silu_and_mul_post_per_token_quant_int8",
+                        standin_fused,
+                    ),
+                    (act_ops, "situ_and_mul", self._fake_situ),
+                    (int8_mod, "per_token_quant_int8", wrapped_quant),
+                ):
+                    stack.enter_context(patch.object(target, name, fn))
+
+                out = runner._run_int8_contiguous_gemm(
+                    runner_mod.DeepGemmRunnerInput(
+                        torch.zeros((3, 4), dtype=torch.int8),
+                        torch.ones((3, 1)),
+                        False,
+                        m_indices=torch.zeros(3, dtype=torch.int32),
+                    ),
+                    quant_info,
+                    {
+                        "all_tokens": 3,
+                        "hidden_states_device": torch.device("cpu"),
+                        "hidden_states_shape": (3, 4),
+                    },
+                )
+                q_ref, s_ref = real_quant(ref)
+
+                expected = (q_ref.float() * s_ref)[:, :4].bfloat16()
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=2e-2)
+                self.assertEqual(
+                    (fused_calls, quant_calls),
+                    ([((3, 2 * h), limit)], []) if expect_fused else ([], [(3, h)]),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
