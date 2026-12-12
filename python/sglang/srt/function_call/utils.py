@@ -571,6 +571,52 @@ def get_schema_properties(schema: Any) -> Dict[str, Any]:
     return merged
 
 
+def resolve_schema_properties(schema: Any, arguments: Dict[str, str]) -> Dict[str, Any]:
+    """Resolve a top-level oneOf using raw tool argument text before coercion.
+
+    Only const and enum constraints on supplied fields can exclude a branch.
+    Leave conflicting fields untyped when the branch is still ambiguous.
+    """
+    if not isinstance(schema, dict) or not isinstance(schema.get("oneOf"), list):
+        return get_schema_properties(schema)
+
+    def matches(field, raw):
+        def equals(value):
+            if isinstance(value, str):
+                return raw == value
+            return raw == json.dumps(value)
+
+        return ("const" not in field or equals(field["const"])) and (
+            "enum" not in field or any(equals(v) for v in field["enum"])
+        )
+
+    branches = [get_schema_properties(branch) for branch in schema["oneOf"]]
+    candidates = [
+        props
+        for props in branches
+        if all(
+            matches(props[key], raw)
+            for key, raw in arguments.items()
+            if isinstance(props.get(key), dict)
+        )
+    ]
+    resolved = {}
+    for props in candidates or branches:
+        for key, field in props.items():
+            previous = resolved.setdefault(key, field)
+            if previous != field:
+                # Different constraints may still agree on the conversion type.
+                typ = field.get("type") if isinstance(field, dict) else None
+                if typ and isinstance(previous, dict) and previous.get("type") == typ:
+                    resolved[key] = {"type": typ}
+                else:
+                    resolved[key] = {}
+    common = schema.get("properties")
+    if isinstance(common, dict):
+        resolved.update(common)
+    return resolved
+
+
 def _enum_value_types(values: list) -> Iterable[str]:
     for value in values:
         if value is None:
