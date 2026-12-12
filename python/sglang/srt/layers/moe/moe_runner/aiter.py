@@ -110,6 +110,8 @@ _AITER_ACTIVATIONS = {
     "silu": "Silu",
     "swiglu": "Swiglu",
     "situ": "Situv2",
+    # Gate-only (non-gated) ReLU2: CK-Tile stage 1, bf16 activations, gfx950.
+    "relu2": "Relu2",
 }
 
 
