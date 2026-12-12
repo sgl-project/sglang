@@ -8,6 +8,7 @@ from triton.language.extra import libdevice
 def softcap_inplace_logits_kernel(
     full_logits_ptr,
     softcapping_value,
+    n_col_blocks,
     ncols,
     row_stride,
     BLOCK_SIZE: tl.constexpr,
@@ -16,9 +17,12 @@ def softcap_inplace_logits_kernel(
     CAST_TO_FP32: tl.constexpr = False,
     APPLY_SOFTCAP: tl.constexpr = True,
 ):
-    row = tl.program_id(1).to(tl.int64)
-    pid = tl.program_id(0).to(tl.int64)
-    block_start = pid * BLOCK_SIZE
+    pid = tl.program_id(0)
+    if n_col_blocks is None:  # the contiguous input is flattened into one row
+        row, block = 0, pid
+    else:
+        row, block = (pid // n_col_blocks).to(tl.int64), pid % n_col_blocks
+    block_start = block.to(tl.int64) * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < ncols
 
@@ -59,11 +63,13 @@ def _softcap_logits(full_logits, final_logit_softcapping, output=None):
             ), "softcap output requires contiguous, non-overlapping rows"
 
     BLOCK_SIZE = 1024
-    grid = ((ncols + BLOCK_SIZE - 1) // BLOCK_SIZE, nrows)
+    n_col_blocks = triton.cdiv(ncols, BLOCK_SIZE)
+    grid = (n_col_blocks * nrows,)
 
     softcap_inplace_logits_kernel[grid](
         full_logits_ptr=full_logits,
         softcapping_value=final_logit_softcapping,
+        n_col_blocks=None if nrows == 1 else n_col_blocks,
         ncols=ncols,
         row_stride=row_stride,
         BLOCK_SIZE=BLOCK_SIZE,
@@ -98,13 +104,15 @@ def _gathered_softcap_logits_kernel(
     num_tokens,
     shard_width,
     vocab_size,
+    n_col_blocks,
     output_row_stride,
     softcapping_value,
     BLOCK_SIZE: tl.constexpr,
     APPLY_SOFTCAP: tl.constexpr = True,
 ):
-    row = tl.program_id(1).to(tl.int64)
-    cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(0)
+    row = (pid // n_col_blocks).to(tl.int64)
+    cols = (pid % n_col_blocks).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < vocab_size
     shard = cols // shard_width
     x = tl.load(
@@ -130,13 +138,15 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     assert gathered.is_contiguous() and output.stride(1) == 1
     assert num_rows <= num_tokens and vocab_size <= world * shard_width
     BLOCK_SIZE = 1024
-    grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_rows)
+    n_col_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    grid = (n_col_blocks * num_rows,)
     _gathered_softcap_logits_kernel[grid](
         gathered,
         output,
         num_tokens,
         shard_width,
         vocab_size,
+        n_col_blocks,
         output.stride(0),
         final_logit_softcapping,
         BLOCK_SIZE=BLOCK_SIZE,
