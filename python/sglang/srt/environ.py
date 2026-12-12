@@ -1446,6 +1446,8 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
+    # Use the fused Triton-Ascend pack/all-to-all/combine path for NPU DSA DCP.
+    SGLANG_ENABLE_NPU_DCP_TRITON_A2A = EnvBool(True)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa

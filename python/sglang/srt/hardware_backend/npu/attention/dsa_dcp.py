@@ -14,6 +14,16 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _normalize_sparse_stats_view(stat: torch.Tensor) -> torch.Tensor:
+    if stat.dtype != torch.float32:
+        stat = stat.float()
+    # Both sparse_flash_attention and kv_quant_sparse_flash_attention return
+    # [kv_heads, T, group] ([1, T, H] for MLA); legacy callers may pass [H, T, 1].
+    # Permuting (1, 0, 2) and reshaping to [T, H, 1] matches the non-raw path and
+    # stays zero-copy for both [1, T, H] and [H, T, 1].
+    return stat.permute(1, 0, 2).reshape(stat.shape[1], -1, 1)
+
+
 def forward_dcp_sparse_attention(
     *,
     q_nope: torch.Tensor,
@@ -27,8 +37,12 @@ def forward_dcp_sparse_attention(
     speculative_num_draft_tokens: int | None,
     scaling: float,
     fp8_attention: Callable | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute one rank's sparse partial attention and natural-log LSE."""
+    return_raw_lse_stats: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Compute one rank's sparse partial attention and LSE (or raw max/sum stats)."""
 
     is_target_verify = forward_batch.forward_mode.is_target_verify()
     if is_target_verify:
@@ -94,6 +108,12 @@ def forward_dcp_sparse_attention(
             query_rope=q_rope,
             packed_kv=k_nope.view(torch.uint8),
             **kwargs,
+        )
+    if return_raw_lse_stats:
+        return (
+            attn_out,
+            _normalize_sparse_stats_view(softmax_max),
+            _normalize_sparse_stats_view(softmax_sum),
         )
     lse = softmax_max.float() + torch.log(softmax_sum.float())
     return attn_out, lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
