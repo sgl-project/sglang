@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+import sglang.srt.managers.scheduler_components.dp_attn as dp_attn_module
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -765,6 +766,149 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 model_config=None,
             )
         )
+
+
+class TestFa4PrefillMhaCompanionOnCuda(CustomTestCase):
+    """On CUDA, fa4 prefill without absorbed MLA makes DeepSeek layers take the MHA
+    companion under BCG: prefixed batches must stay eager and a replay must restore
+    the companion's no-prefix state."""
+
+    def _runner(self, fa4_prefill_lacks_qv):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = True
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner.has_mha_companion_layers = True
+        runner._fa4_prefill_lacks_qv = fa4_prefill_lacks_qv
+        runner._capture_chunked_prefix = False
+        runner.dllm_attention = None
+        # Not DSA: the prefix decision is the FA4 one under test.
+        attn_backend = SimpleNamespace()
+        attn_backend.resolve = lambda _mode: attn_backend
+        runner.model_runner = SimpleNamespace(attn_backend=attn_backend)
+        return runner
+
+    def _batch(self, prefix_len):
+        return ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4 + prefix_len]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4 + prefix_len,
+            extend_prefix_lens_cpu=[prefix_len],
+        )
+
+    @patch.object(runner_module, "is_mlu", return_value=False)
+    @patch.object(runner_module, "is_cuda", return_value=True)
+    def test_prefix_batch_stays_eager_only_when_fa4_lacks_qv(self, *_):
+        for lacks_qv, prefix_replays in ((True, False), (False, True)):
+            with self.subTest(fa4_prefill_lacks_qv=lacks_qv):
+                runner = self._runner(lacks_qv)
+                self.assertTrue(runner.can_run_graph(self._batch(0)))
+                self.assertEqual(runner.can_run_graph(self._batch(1)), prefix_replays)
+
+    def test_restored_state_selects_the_no_prefix_mha_path(self):
+        batch = self._batch(0)
+        self.assertIsNone(batch.attn_attend_prefix_cache)
+        PrefillCudaGraphRunner._restore_mha_capture_state(batch)
+        self.assertIs(batch.attn_attend_prefix_cache, False)
+        self.assertTrue(batch.mha_one_shot)
+        self.assertFalse(batch.mha_return_lse)
+
+    @patch.object(runner_module, "is_mlu", return_value=False)
+    @patch.object(runner_module, "is_cuda", return_value=True)
+    def test_breakable_replay_batch_restores_the_mha_state(self, *_):
+        """The eager attention segment of a replay reads the static batch that
+        load_batch builds; without the restored state FlashAttentionBackend takes
+        the absorbed-MLA (qv) branch that SM90 fa4 lacks."""
+        for lacks_qv in (True, False):
+            with self.subTest(fa4_prefill_lacks_qv=lacks_qv):
+                runner = _load_batch_runner(
+                    BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
+                )
+                runner.has_mha_companion_layers = True
+                runner._fa4_prefill_lacks_qv = lacks_qv
+                forward_batch = _three_token_extend(runner)
+                forward_batch.extend_prefix_lens_cpu = [0]
+
+                static_batch, _ = runner.load_batch(forward_batch)
+
+                if lacks_qv:
+                    self.assertIs(static_batch.attn_attend_prefix_cache, False)
+                    self.assertTrue(static_batch.mha_one_shot)
+                    self.assertFalse(static_batch.mha_return_lse)
+                else:
+                    # CUDA with absorbed MLA: the companion is not live under BCG.
+                    self.assertIsNone(static_batch.attn_attend_prefix_cache)
+
+    @patch.object(runner_module, "is_mlu", return_value=False)
+    @patch.object(runner_module, "is_cuda", return_value=True)
+    def test_dp_vote_of_a_convertible_decode_matches_its_converted_replay(self, *_):
+        """Under DP attention a decode rank votes at schedule time, then
+        maybe_convert_decode_to_extend turns it into a 1-token extend behind a
+        seq_len - 1 prefix. Its vote must equal the forward-time decision on
+        the converted batch, or it runs eager while its peers replay."""
+        seq_lens = [9, 3]
+        decode_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: len(seq_lens),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            return_logprob=False,
+            has_grammar=False,
+            reqs=[SimpleNamespace(beam_group=None) for _ in seq_lens],
+            multimodal_inputs=None,
+        )
+        # The view convert_decode_to_extend gives the batch after the vote.
+        converted = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=len(seq_lens),
+            input_ids=torch.zeros(len(seq_lens), dtype=torch.int64),
+            req_pool_indices=torch.arange(len(seq_lens)),
+            seq_lens=torch.tensor(seq_lens),
+            out_cache_loc=torch.arange(len(seq_lens)),
+            seq_lens_sum=sum(seq_lens),
+            extend_prefix_lens_cpu=[seq_len - 1 for seq_len in seq_lens],
+        )
+        off = SimpleNamespace(is_none=lambda: True)
+        for lacks_qv in (True, False):
+            with (
+                self.subTest(fa4_prefill_lacks_qv=lacks_qv),
+                patch.multiple(
+                    dp_attn_module,
+                    get_moe_a2a_backend=lambda: off,
+                    uses_ssm_state=lambda _config: False,
+                    get_memory=lambda: SimpleNamespace(enable_hisparse=False),
+                    get_exec=lambda: SimpleNamespace(
+                        overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                    ),
+                    get_cp_strategy=lambda: None,
+                ),
+            ):
+                runner = self._runner(lacks_qv)
+                runner._backend_vote_prefill_cuda_graph = None
+                vote = _local_prefill_cuda_graph_vote(
+                    local_batch=decode_batch,
+                    num_tokens=len(seq_lens),
+                    prefill_graph_runner=runner,
+                    coordinated_prefill=True,
+                    breakable_prefill=True,
+                    spec_algorithm=off,
+                    model_config=None,
+                )
+                self.assertEqual(vote, runner.can_run_graph(converted))
+                self.assertEqual(vote, not lacks_qv)
 
 
 class TestExtendForwardKwargs(CustomTestCase):
