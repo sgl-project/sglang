@@ -119,6 +119,11 @@ The standard 0.7.6.post1 dependency uses the native reader.
 HiSparse uses its own reader to fetch the selected KV from the host tier;
 enabling PrimTS alongside HiSparse leaves that path active.
 
+For single-step EAGLE with a single planning/execution stream, the optional
+`SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION=1` defers the page check until graph
+execution. Set `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=0` for this mode. The final
+page check and eager fallback remain active.
+
 ### SM100 native NVFP4 recipes
 
 On SM100, prefill can either consume packed NVFP4 directly or dequantize it into an FP8 E4M3 workspace. Select the online dequantization dtype with `--prefill-kv-cache-dequant-dtype`; SGLang chooses the corresponding attention implementation.

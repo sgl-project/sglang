@@ -113,10 +113,11 @@ class _Execution:
 
 
 class PrimTSReader:
-    def __init__(self, phase="all"):
+    def __init__(self, phase="all", *, late_admission=False):
         if phase not in ("all", "prefill", "paged"):
             raise ValueError(f"Unknown QSA PrimTS phase: {phase!r}")
         self.phase = phase
+        self.late_admission = late_admission
         self.executions = {}
         self.graph_execution = None
         self.lock = threading.Lock()
@@ -178,7 +179,10 @@ class PrimTSReader:
             for p in zip(*buffers)
         ):
             return None
-        return cls(envs.SGLANG_QSA_FP4_PRIMTS_PHASE.get())
+        return cls(
+            envs.SGLANG_QSA_FP4_PRIMTS_PHASE.get(),
+            late_admission=envs.SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION.get(),
+        )
 
     @staticmethod
     def layout(

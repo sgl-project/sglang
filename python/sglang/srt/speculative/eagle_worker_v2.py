@@ -102,6 +102,8 @@ from sglang.srt.speculative.eagle_worker_common import (
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     check_draft_branch_tail_copy,
+    check_draft_extend_graph,
+    defer_primts_eagle_admission,
     prepare_for_draft,
     prepare_for_draft_extend,
     run_eagle_verify,
@@ -1433,6 +1435,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_tokens_per_req=self.speculative_num_draft_tokens,
             num_tokens_for_logprob_per_req=self.speculative_num_draft_tokens,
         )
+        defer_graph_admission = defer_primts_eagle_admission(
+            self.cuda_graph_runner_for_draft_extend,
+            batch,
+            self.plan_stream,
+            self.topk,
+            self.speculative_num_draft_tokens,
+            draft=True,
+        )
         # Prepare for draft extend in a separate stream
         if self.plan_stream:
             self.plan_stream.wait_stream(
@@ -1448,6 +1458,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self.cuda_graph_runner_for_draft_extend,
                 return_hidden_states_before_norm=False,
                 iteration_ids=iteration_ids,
+                defer_graph_admission=defer_graph_admission,
             )
 
         if self.plan_stream:
@@ -1456,9 +1467,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
 
         # Run draft extend batch in the main compute stream
-        can_run_decode_cuda_graph = (
-            self.cuda_graph_runner_for_draft_extend
-            and self.cuda_graph_runner_for_draft_extend.can_run_graph(forward_batch)
+        can_run_decode_cuda_graph = check_draft_extend_graph(
+            forward_batch,
+            self.cuda_graph_runner_for_draft_extend,
+            self.draft_runner,
+            prepare_eager=defer_graph_admission,
         )
 
         # Eager path publishes the indexer top-k into a worker buffer (the graph

@@ -365,6 +365,7 @@ class Envs:
     # Optional SM103 Qwen4 BF16 Q/O, directly reading split E2M1/E4M3 KV.
     SGLANG_QSA_FP4_PRIMTS = EnvBool(False)
     SGLANG_QSA_FP4_PRIMTS_PHASE = EnvStr("all")
+    SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
