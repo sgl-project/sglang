@@ -142,6 +142,41 @@ def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def handle_mxfp4_ds_mla_kv_cache_compatibility(server_args: Any) -> None:
+    """Validate opt-in mxfp4_ds_mla launch args and model geometry."""
+    cfg = resolving_view(server_args)
+    label = "mxfp4_ds_mla KV cache"
+    if cfg.speculative_draft_kv_cache_dtype == "mxfp4_ds_mla":
+        raise ValueError(f"{label} does not support speculative draft pools.")
+    if cfg.kv_cache_dtype != "mxfp4_ds_mla":
+        return
+    if (
+        not (get_platform().is_hip and not current_platform.is_out_of_tree())
+        or cfg.device != "cuda"
+    ):
+        raise ValueError(f"{label} requires ROCm on --device cuda.")
+    if cfg.dcp_size != 1 or (cfg.attn_cp_size or 1) != 1 or cfg.enable_prefill_cp:
+        raise ValueError(f"{label} requires DCP1 and no prefill context parallelism.")
+    if cfg.speculative_algorithm is not None:
+        raise ValueError(f"{label} does not support --speculative-algorithm.")
+    if cfg.dsa_paged_mqa_logits_backend not in ("auto", "aiter"):
+        raise ValueError(f"{label} requires --dsa-paged-mqa-logits-backend auto/aiter.")
+    if attention_backends_of(cfg) != ("dsa", "dsa"):
+        raise ValueError(f"{label} requires the DSA attention backend for both phases.")
+    if (cfg.dsa_prefill_backend, cfg.dsa_decode_backend) != ("triton", "triton"):
+        raise ValueError(
+            f"{label} requires --dsa-prefill-backend triton and --dsa-decode-backend triton."
+        )
+
+    from sglang.srt.configs.model_config import is_kimi_k31
+
+    model_config = model_config_of(server_args)
+    if not is_kimi_k31(model_config.hf_config):
+        raise ValueError(f"{label} only supports Kimi-K3.1 models with DSA.")
+    if (model_config.kv_lora_rank, model_config.qk_rope_head_dim) != (512, 64):
+        raise ValueError(f"{label} requires latent512 + RoPE64 (400-byte rows).")
+
+
 def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
     """A platform-registered KV cache dtype has no in-tree implementation."""
     cfg = resolving_view(server_args)

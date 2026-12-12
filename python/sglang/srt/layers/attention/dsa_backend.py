@@ -828,6 +828,7 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    dsa_kv_cache_store_mxfp4: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -893,6 +894,9 @@ class DeepseekSparseAttnBackend(
             self.draft_decode_len = speculative_step_id + 1
         self.dsa_kv_cache_store_fp8 = (
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
+        )
+        self.dsa_kv_cache_store_mxfp4 = (
+            model_runner.token_to_kv_pool.dsa_kv_cache_store_mxfp4
         )
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
@@ -3197,6 +3201,7 @@ class DeepseekSparseAttnBackend(
                     if self.dsa_index_kpool <= 1
                     else None
                 ),
+                kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",
@@ -4559,6 +4564,7 @@ class DeepseekSparseAttnBackend(
             sm_scale=sm_scale,
             d_v=v_head_dim,
             workspace=workspace,
+            kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
         ).squeeze(0)
 
     def _forward_triton_dcp(
@@ -5665,7 +5671,15 @@ class DeepseekSparseAttnBackend(
                 )
                 and batch_max_kv_len
                 <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
-                and self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
+                and (
+                    self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
+                    or (
+                        # Prefix hits route to sparse MLA to read 400-byte rows directly.
+                        self.dsa_kv_cache_store_mxfp4
+                        and forward_batch.extend_prefix_lens_cpu is not None
+                        and not any(forward_batch.extend_prefix_lens_cpu)
+                    )
+                )
                 and sum_seq_lens
                 <= forward_batch.get_max_chunk_capacity()  # Fits in chunk
                 and (not is_dsa_enable_prefill_cp())  # CP not enabled
