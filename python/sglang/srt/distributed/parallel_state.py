@@ -47,15 +47,15 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.distributed.device_communicators.xpu_communicator import (
+    xpu_all_reduce_in_place,
+)
 from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
-    record_arc_allreduce,
-)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -1186,9 +1186,10 @@ class GroupCoordinator:
         ):
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
-            torch.distributed.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
-                record_arc_allreduce(self.device_group, input_)
+                xpu_all_reduce_in_place(input_, self.device_group)
+            else:
+                torch.distributed.all_reduce(input_, group=self.device_group)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1

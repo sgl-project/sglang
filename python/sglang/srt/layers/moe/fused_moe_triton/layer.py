@@ -1462,6 +1462,7 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
                     "CompressedTensorsWNA16DeepGemmMoE",
+                    "XPUCompressedTensorsWNA16MoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1729,6 +1730,7 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
                     "CompressedTensorsWNA16DeepGemmMoE",
+                    "XPUCompressedTensorsWNA16MoE",
                 ]
             )
             and "zero" not in weight_name

@@ -15,7 +15,11 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUWNA16Int4MoEMethod,
 )
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
-from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_moe_runner_backend,
+    route_dropped_experts_to_local,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     WNA16_SUPPORTED_BITS,
     CompressedTensorsMoEScheme,
@@ -638,6 +642,112 @@ class CompressedTensorsWNA16DeepGemmMoE(CompressedTensorsWNA16MoE):
 
         quant_info = self.get_deep_gemm_quant_info(layer)
         return self.runner.run(dispatch_output, quant_info)
+
+
+class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
+    """W4A16 MoE method using sgl-kernel-xpu's native INT4 grouped GEMM.
+
+    Shares the Triton scheme's packed layout, [E, N, K//2] uint8 weights and
+    [E, N, K//group_size] scales, and only changes the nibble encoding: the
+    native kernel reads a nibble as signed INT4 when no zero-point is given,
+    whereas compressed-tensors stores symmetric codes with a +8 offset.
+    """
+
+    @staticmethod
+    def is_device_supported() -> bool:
+        from sgl_kernel.utils import is_xe2_arch
+
+        return is_xe2_arch()
+
+    @staticmethod
+    def supports_runner_config(moe_runner_config: MoeRunnerConfig) -> bool:
+        return (
+            moe_runner_config.is_gated
+            and moe_runner_config.activation in ("silu", "gelu")
+            and moe_runner_config.gemm1_alpha is None
+            and moe_runner_config.gemm1_beta is None
+            and moe_runner_config.gemm1_clamp_limit is None
+            and moe_runner_config.swiglu_limit is None
+            and not moe_runner_config.no_combine
+            and not (
+                moe_runner_config.apply_router_weight_on_input
+                and moe_runner_config.top_k > 1
+            )
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "is_xpu_int4_converted", False):
+            return
+
+        super().process_weights_after_loading(layer)
+        if not self.supports_runner_config(self.moe_runner_config):
+            logger.info_once(
+                "Using the Triton WNA16 MoE runner for a layer whose runner options "
+                "changed after scheme selection"
+            )
+            self.runner = MoeRunner(MoeRunnerBackend.TRITON, self.moe_runner_config)
+            return
+
+        # Flipping each nibble's top bit maps code + 8 to the same value in
+        # two's complement, so no zero-point tensor has to be kept.
+        layer.w13_weight_packed.data.bitwise_xor_(0x88)
+        layer.w2_weight_packed.data.bitwise_xor_(0x88)
+        layer.is_xpu_int4_converted = True
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+    ):
+        self.moe_runner_config = moe_runner_config
+        self.runner = None
+
+    def get_triton_quant_info(self, layer: torch.nn.Module):
+        if self.runner is not None:
+            return super().get_triton_quant_info(layer)
+        raise NotImplementedError(
+            "XPUCompressedTensorsWNA16MoE stores signed INT4 weights for "
+            "sgl-kernel-xpu, which the Triton MoE kernels cannot read. Use "
+            "--moe-runner-backend triton for Triton-based MoE paths such as MoE LoRA."
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sgl_kernel import fused_experts
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        if self.runner is not None:
+            return super().apply_weights(layer, dispatch_output)
+
+        moe_runner_config = self.moe_runner_config
+        x = dispatch_output.hidden_states
+        if x.shape[0] == 0:
+            return StandardCombineInput(hidden_states=torch.empty_like(x))
+        x = x.contiguous()
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        if moe_runner_config.apply_router_weight_on_input:
+            x = x * topk_weights.to(x.dtype)
+            topk_weights = torch.ones_like(topk_weights)
+        # after the reset to 1, so dropped slots still end at weight 0
+        topk_weights, topk_ids = route_dropped_experts_to_local(
+            topk_weights=topk_weights, topk_ids=topk_ids
+        )
+
+        output = fused_experts(
+            x,
+            layer.w13_weight_packed,
+            layer.w2_weight_packed,
+            topk_weights,
+            topk_ids,
+            use_int4_w4a16=True,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            activation=moe_runner_config.activation,
+            routed_scaling_factor=moe_runner_config.routed_scaling_factor,
+        )
+        return StandardCombineInput(hidden_states=output)
 
 
 class NPUCompressedTensorsW4A16Int4DynamicMoE(CompressedTensorsMoEScheme):
