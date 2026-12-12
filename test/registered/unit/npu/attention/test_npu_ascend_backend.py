@@ -575,6 +575,41 @@ class TestGenerateAlibiBias(CustomTestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
+class TestPrefillMetadata(CustomTestCase):
+    def test_prefill_metadata_uses_host_lengths(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_quant_flash_attn = False
+        backend.dense_mla_dcp_target = backend.dsa_dcp_target = False
+        backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
+        backend.use_mla = backend.use_flash_mla = backend.use_paged_mtp = False
+        backend.page_size = 64
+        mapping = torch.arange(384).reshape(2, 192)
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=mapping)
+
+        lengths = torch.tensor([128, 129], dtype=torch.int32)
+        device_lengths = MagicMock(wraps=lengths.clone())
+        device_lengths.max.side_effect = AssertionError("device scalar read")
+        device_extend_lengths = MagicMock()
+        device_extend_lengths.cpu.side_effect = AssertionError("device copy to host")
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=device_lengths,
+            seq_lens_cpu=lengths,
+            extend_seq_lens=device_extend_lengths,
+            extend_seq_lens_cpu=[128, 129],
+            req_pool_indices=torch.tensor([1, 0]),
+        )
+
+        backend.init_forward_metadata(batch)
+
+        metadata = backend.forward_metadata
+        torch.testing.assert_close(
+            metadata.block_tables, torch.tensor([[3, 4, 5], [0, 1, 2]])
+        )
+        torch.testing.assert_close(metadata.extend_seq_lens_cpu_int, lengths)
+        self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
+
+
 class TestMlaPrefixCacheDcp(CustomTestCase):
     def test_fp8_prefix_dequantized_before_projection_or_dcp_gather(self):
         from sglang.srt.hardware_backend.npu.attention.mla_cache import (

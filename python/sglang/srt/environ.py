@@ -426,6 +426,7 @@ class Envs:
     SGLANG_LOG_GC = EnvBool(False)
     SGLANG_LOG_FORWARD_ITERS = EnvBool(False)
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
+    SGLANG_LOG_MAMBA_PREFIX_MATCH = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
     SGLANG_LOG_REQUEST_EXCEEDED_MS = EnvInt(-1)
     SGLANG_LOG_REQUEST_HEADERS = EnvTuple(tuple())
@@ -1460,6 +1461,10 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Skip redundant per-layer MegaMoE input sanitizing and capacity padding when
+    # the vendored arch22 ascendc op and standard NPU TopK contract are active.
+    # Opt-in for A/B; unsupported configurations fall back to the full prep path.
+    SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
 
     # ===================================================================
     # MUSA
