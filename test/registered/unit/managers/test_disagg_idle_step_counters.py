@@ -18,6 +18,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -430,6 +431,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         )
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
+        scheduler.kv_release_gate = None
         scheduler._sched_idled = False
         scheduler._prev_step = None
         scheduler._prev_prefill_end_ts = None
@@ -453,6 +455,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.decode_moment_totals = [0.0] * 6
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
+        scheduler.inflight_steps = InflightSteps()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler._pending_chunked_abort_req = None
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
