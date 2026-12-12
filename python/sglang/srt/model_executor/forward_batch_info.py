@@ -646,7 +646,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
-    # Joint schema head decision layouts (one per request, None if absent)
+    # Model-owned decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 
     # === Borrowed from ScheduleBatch: compound (carry their own device tensors) ===

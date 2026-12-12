@@ -319,7 +319,6 @@ def _qwen3_vl_vision_stub():
         pos_embed=nn.Embedding(side * side, hidden).to("cuda", torch.bfloat16),
         patch_embed=lambda x: x,
         rotary_pos_emb=SimpleNamespace(get_cos_sin=lambda n: (cos[:n], sin[:n])),
-        rot_pos_ids=Vision.rot_pos_ids,
         graph_runners=SimpleNamespace(run=lambda **kwargs: kwargs),
     )
     for name in (
