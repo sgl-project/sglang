@@ -436,6 +436,7 @@ _MAMBA_RADIX_CACHE_ARCHS = frozenset(
         "Lfm3ForCausalLM",
         "Lfm3VlForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration",
+        "NemotronH_Nano_VL_V2",
         "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
         "FalconH1ForCausalLM",
@@ -475,6 +476,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         "Lfm3ForCausalLM",
         "Lfm3VlForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration",
+        "NemotronH_Nano_VL_V2",
         "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
         # KDA-based: same MambaPool ping-pong machinery as GDN; requires the

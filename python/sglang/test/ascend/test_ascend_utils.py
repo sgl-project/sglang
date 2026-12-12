@@ -277,6 +277,9 @@ MINICPM_V_2_6_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "openbmb/MiniCPM-V-
 MISTRAL_SMALL_3_1_24B_INSTRUCT_2503_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
 )
+NEMOTRON_NANO_12B_V2_VL_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
+)
 QWEN2_5_VL_3B_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Qwen/Qwen2.5-VL-3B-Instruct"
 )
