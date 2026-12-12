@@ -486,6 +486,13 @@ class SpecInput(ABC):
     future_dsa_topk_indices_available: bool = False
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
 
+    # A multi-step draft's pre-built KV CSR layout; only multi-step draft
+    # inputs populate these. Other SpecInput subclasses (verify, draft-extend,
+    # idle) inherit None so attention backends rebuild plain metadata from
+    # seq_lens. Class-level defaults, same rationale as custom_mask.
+    kv_indptr: Optional[torch.Tensor] = None
+    kv_indices: Optional[torch.Tensor] = None
+
     # A multi-step draft's per-step sliding-window read rail; only the
     # multi-step draft backend of a sliding-window KV pool builds it.
     window_kv_indptr: Optional[torch.Tensor] = None

@@ -3191,7 +3191,11 @@ class AiterAttnBackend(AttentionBackend):
         cprr_kv_indices = cprr_kv_indptr = cprr_empty_rows = None
         triton_mla_tables = triton_mla_seqused_k = None
         if forward_batch.forward_mode.is_decode_or_idle():
-            if spec_info is None or forward_batch.forward_mode.is_idle():
+            if (
+                spec_info is None
+                or forward_batch.forward_mode.is_idle()
+                or spec_info.kv_indptr is None
+            ):
                 kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
                 kv_indptr = kv_indptr[: bs + 1]
 
@@ -4177,7 +4181,11 @@ class AiterAttnBackend(AttentionBackend):
             kv_last_page_len = None
             max_q_len = None
 
-            if spec_info is None or (self.decode_uses_page_table and not self.use_mla):
+            if (
+                spec_info is None
+                or spec_info.kv_indptr is None
+                or (self.decode_uses_page_table and not self.use_mla)
+            ):
                 if not self.decode_uses_page_table:
                     kv_indptr = self.kv_indptr
                     kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
@@ -4213,7 +4221,7 @@ class AiterAttnBackend(AttentionBackend):
                     if self.use_sliding_window_kv_pool:
                         swa_page_table = self.cuda_graph_swa_page_table
 
-                    if spec_info is not None:
+                    if spec_info is not None and spec_info.kv_indptr is not None:
                         self._build_unified_page_table_from_spec(
                             spec_info,
                             bs,
