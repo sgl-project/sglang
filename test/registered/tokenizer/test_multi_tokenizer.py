@@ -2,7 +2,7 @@ import unittest
 
 import requests
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import MMLUMixin
@@ -60,7 +60,7 @@ class TestMultiTokenizer(CustomTestCase, MMLUMixin):
         kill_process_tree(cls.process.pid)
 
     def test_multi_tokenizer_ttft(self):
-        # from test_bench_serving.py run_bench_serving
+        # same args as run_bench_server_traffic
         args = get_benchmark_args(
             base_url=self.base_url,
             dataset_name="random",

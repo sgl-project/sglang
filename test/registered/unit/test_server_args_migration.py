@@ -161,6 +161,10 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                     " ".join(stderr.getvalue().split()),
                 )
 
+    def test_kda_dwdp_size_alias_sets_dense_dwdp_size(self):
+        args = self.parser.parse_args(["--model", "dummy", "--kda-dwdp-size", "8"])
+        self.assertEqual(ServerArgs.from_cli_args(args).dense_dwdp_size, 8)
+
     def test_each_deprecation_shape_does_its_job(self):
         """Four `Deprecated*Action` shapes, on a throwaway parser.
 

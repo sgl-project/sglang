@@ -270,6 +270,24 @@ class TestCudaIpcTransportRollback(CustomTestCase):
         self.assertIs(items[1].feature, features[1])
 
 
+class TestDeviceFeatureBudget(CustomTestCase):
+    def _budget(self, *, mm_feature_transport):
+        from sglang.srt.multimodal.transport import feature_transport
+
+        transport = feature_transport.MultimodalFeatureTransport(
+            mm_feature_transport, base_gpu_id=0, skip_mm_pool=True
+        )
+        serving = SimpleNamespace(tokenizer_worker_num=1)
+        with patch.object(feature_transport, "get_serving", return_value=serving):
+            return transport.device_feature_budget_bytes()
+
+    def test_cuda_ipc_without_a_pool_has_no_device_budget(self):
+        """Without a CUDA IPC pool a processor keeps no multi-chunk features on GPU:
+        it has no pool to wrap them into."""
+        self.assertEqual(self._budget(mm_feature_transport="cuda_ipc"), 0)
+        self.assertGreater(self._budget(mm_feature_transport="cuda_vmm"), 0)
+
+
 class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
     async def test_dedicated_executor_runs_processor_off_event_loop(self):
         from sglang.srt.multimodal.processors.base_processor import (

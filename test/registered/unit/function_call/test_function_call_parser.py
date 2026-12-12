@@ -6197,6 +6197,35 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(result.calls[1].name, "get_time")
         self.assertEqual(result.normal_text, "Some text More text Done.")
 
+    def test_detect_and_parse_drops_call_cut_off_by_max_tokens(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        cut_off = '<|tool_call>call:get_weather{location:<|"|>Par'
+        for text, expected_calls in [
+            ("Sure. " + cut_off, 0),
+            ("Sure. <|tool_call>call:get_we", 0),
+            ("Sure. " + complete + cut_off, 1),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "Sure. ")
+                self.assertEqual(len(result.calls), expected_calls)
+
+    def test_detect_and_parse_keeps_unclosed_call_with_complete_arguments(self):
+        for text, expected_name, expected_args in [
+            (
+                '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}',
+                "get_weather",
+                {"location": "Tokyo"},
+            ),
+            ("<|tool_call>\ncall:get_time{}", "get_time", {}),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, expected_name)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected_args)
+
     def test_parse_gemma4_args_empty(self):
         self.assertEqual(_parse_gemma4_args(""), {})
         self.assertEqual(_parse_gemma4_args("   "), {})
@@ -6285,6 +6314,25 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(
             json.loads("".join(call.parameters for call in streamed.calls)), expected
         )
+
+    def test_stream_end_flushes_partial_opening_marker(self):
+        """A literal suffix held as a possible marker must reach the client."""
+        parser = FunctionCallParser(self.tools, "gemma4")
+        self.assertEqual(parser.parse_stream_chunk("Hello <|tool_"), ("Hello ", []))
+
+        segments = parser.parse_stream_segments("", finished=True)
+        self.assertEqual("".join(text for text, _ in segments), "<|tool_")
+        self.assertFalse(any(calls for _, calls in segments))
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_stream_end_does_not_emit_truncated_tool_markup_as_text(self):
+        parser = FunctionCallParser(self.tools, "gemma4")
+        text, calls = parser.parse_stream_chunk(
+            "Hello <|tool_call>call:get_weather{location:"
+        )
+        self.assertEqual(text, "Hello ")
+        self.assertEqual([call.name for call in calls], ["get_weather"])
+        self.assertEqual(parser.parse_stream_end(), ("", []))
 
     def test_non_numeric_bare_values_stay_strings(self):
         """Words containing "e" and spellings float() accepts must not become

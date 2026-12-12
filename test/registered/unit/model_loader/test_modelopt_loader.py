@@ -649,6 +649,37 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                 )
                 self.assertIsInstance(method, Fp8MoEMethod)
 
+    def test_inline_mixed_config_without_kv_quantization_or_sidecar(self):
+        """Load mixed weights when the export leaves the KV cache unquantized."""
+        layer_map = {
+            "encoder.layers.0.self_attn.q_proj": {"quant_algo": "FP8"},
+            "encoder.layers.0.mlp.gate_proj": {"quant_algo": "NVFP4", "group_size": 16},
+        }
+        packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        with tempfile.TemporaryDirectory() as model_path:
+            model_config = SimpleNamespace(
+                quantization="modelopt_mixed",
+                hf_config=PretrainedConfig(
+                    quantization_config={
+                        "quant_method": "modelopt",
+                        "quant_algo": "MIXED_PRECISION",
+                        "quantized_layers": layer_map,
+                    },
+                ),
+                model_path=model_path,
+                revision=None,
+                is_draft_model=False,
+                is_draft_quantization_explicit=False,
+            )
+
+            config = get_quant_config(
+                model_config, LoadConfig(), packed_modules_mapping
+            )
+
+        self.assertEqual(config.quantized_layers, layer_map)
+        self.assertIsNone(config.kv_cache_quant_algo)
+        self.assertEqual(config.packed_modules_mapping, packed_modules_mapping)
+
     def test_incomplete_inline_config_falls_back_to_hf_quant_config_file(self):
         packed_modules_mapping = {
             "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -680,33 +711,34 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
             },
         )
 
-        with tempfile.TemporaryDirectory() as model_path:
-            Path(model_path, "hf_quant_config.json").write_text(
-                json.dumps(file_config), encoding="utf-8"
-            )
-            for inline_config in inline_configs:
-                with self.subTest(inline_config=inline_config):
-                    model_config = SimpleNamespace(
-                        quantization="modelopt_mixed",
-                        hf_config=PretrainedConfig(
-                            quantization_config=inline_config,
-                        ),
-                        model_path=model_path,
-                        revision=None,
-                        is_draft_model=False,
-                        is_draft_quantization_explicit=False,
-                    )
+        for prefix in ("model-", "model-[4bit]-"):
+            with tempfile.TemporaryDirectory(prefix=prefix) as model_path:
+                Path(model_path, "hf_quant_config.json").write_text(
+                    json.dumps(file_config), encoding="utf-8"
+                )
+                for inline_config in inline_configs:
+                    with self.subTest(prefix=prefix, inline_config=inline_config):
+                        model_config = SimpleNamespace(
+                            quantization="modelopt_mixed",
+                            hf_config=PretrainedConfig(
+                                quantization_config=inline_config,
+                            ),
+                            model_path=model_path,
+                            revision=None,
+                            is_draft_model=False,
+                            is_draft_quantization_explicit=False,
+                        )
 
-                    config = get_quant_config(
-                        model_config, LoadConfig(), packed_modules_mapping
-                    )
+                        config = get_quant_config(
+                            model_config, LoadConfig(), packed_modules_mapping
+                        )
 
-                    self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
-                    self.assertEqual(config.quantized_layers, file_quantized_layers)
-                    self.assertEqual(config.kv_cache_quant_algo, "FP8")
-                    self.assertEqual(
-                        config.packed_modules_mapping, packed_modules_mapping
-                    )
+                        self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
+                        self.assertEqual(config.quantized_layers, file_quantized_layers)
+                        self.assertEqual(config.kv_cache_quant_algo, "FP8")
+                        self.assertEqual(
+                            config.packed_modules_mapping, packed_modules_mapping
+                        )
 
     @patch("sglang.srt.model_loader.weight_utils.snapshot_download")
     def test_complete_inline_config_does_not_download_metadata(self, mock_download):

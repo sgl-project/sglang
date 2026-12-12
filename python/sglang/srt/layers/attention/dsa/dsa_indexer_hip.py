@@ -261,6 +261,12 @@ def init_indexer_hip(indexer, config) -> None:
         indexer._hist_topk = hist_topk_workspace(indexer, config)
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
+    indexer._filter_topk = _filter_topk_supported(indexer)
+    if indexer._filter_topk:
+        from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip
+
+        # build the JIT modules at load, not in the first long prefill
+        prefill_filter_topk_hip.build()
 
 
 def hist_topk_paged(
@@ -703,6 +709,107 @@ def ragged_mqa_logits(
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+
+
+# Prefill extends whose rows see this many keys on average take the filter top-k,
+_FILTER_TOPK_MIN_KEYS = 16384
+# when a rank's rows also score this many (row, key) pairs: the filter's fixed launches
+# lose to FlyDSL logits + v2 top-k below it, later at fewer rows (gfx950: 512 rows win
+# from ~64K keys, not 49K; 1088 rows from ~20K)
+_FILTER_TOPK_MIN_SCORES = 26 << 20
+_FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS = 20 << 20
+
+
+def _filter_topk_supported(indexer) -> bool:
+    """The indexer's fixed half of filter_topk_usable: SGLANG_DSA_FUSE_TOPK, gfx950,
+    fp8 index K of the kernel's shape, and FlyDSL prefill logits, whose scores the
+    filter reproduces."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_DSA_FUSE_TOPK.get()
+        and _is_gfx95
+        and not indexer.fp4_index_k
+        and indexer.n_heads == filter_hip.NUM_HEADS
+        and indexer.head_dim == filter_hip.HEAD_DIM
+        and indexer.index_topk == filter_hip.TOPK
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+        and filter_hip.matches_prefill_logits(_prefill_mqa_logits_fn())
+    )
+
+
+def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -> bool:
+    """Whether the ragged top-k of this rank's ``rows`` extend rows over ``n_kv``
+    gathered index K rows can come from prefill_filter_topk_hip: the top-k of the
+    FlyDSL fp8_mqa_logits scores the dense path ranks, without the logits matrix."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        indexer._filter_topk
+        and n_kv <= filter_hip.MAX_KEYS
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.force_unfused_topk
+        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    # an extend of e tokens onto s total scores about e * (s - e / 2) keys; gate on the
+    # batch's average, not its shortest row, which costs the filter little
+    batch_rows = batch_keys = 0
+    for seq_len, extend_len in zip(
+        forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
+    ):
+        batch_rows += extend_len
+        batch_keys += extend_len * (seq_len - extend_len // 2)
+    if rows >= 1024:
+        min_scores = _FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS
+    else:
+        min_scores = _FILTER_TOPK_MIN_SCORES
+    return (
+        batch_rows > 0
+        and batch_keys >= batch_rows * _FILTER_TOPK_MIN_KEYS
+        and rows * batch_keys >= batch_rows * min_scores
+    )
+
+
+def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:
+    """Rows per filter_topk call within the dense logits' memory budget. The filter
+    holds no [rows, keys] logits, so its chunks are far larger than the dense path's
+    and each chunk streams the index K once."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    per_row = filter_hip.workspace_bytes_per_row(n_kv)
+    return max(1, min(rows, budget_bytes // per_row))
+
+
+def filter_topk(
+    indexer,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    kv_fp8,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable)."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    kv, scale = kv_fp8
+    filter_hip.prefill_filter_topk(
+        q.contiguous(),
+        weights.contiguous(),
+        kv,
+        scale,
+        ks,
+        ke,
+        indexer.index_topk,
+        out,
+        offsets,
+    )
 
 
 def tp_split_topk_rows(

@@ -573,6 +573,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
             sampling_params_pool=SimpleNamespace(table=None)
         ),
         _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
+        _megakernel_dflash_runtime=None,
         _target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(
                 model=SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
@@ -582,6 +583,16 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
     sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
     assert sampler == ("corrector sampler", 4)
     assert worker._corrector_sampler is sampler
+
+    # A bound runtime picks its round's phases on the same call; with no corrector
+    # head of its own it returns None and the rollout stays the corrector's.
+    asked = []
+    worker._megakernel_dflash_runtime = SimpleNamespace(
+        draft_sampler=lambda lm_head: asked.append(lm_head)
+    )
+    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
+    assert sampler == ("corrector sampler", 4)
+    assert asked == [worker._target_worker.model_runner.model.lm_head]
 
 
 def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
