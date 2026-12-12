@@ -1,5 +1,6 @@
 """SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH: the static verify epilogue records the
-engram history commit, gated per row, and reports it only when it was captured."""
+engram history commit, gated per row, and reports it only when it was captured.
+SGLANG_OPT_DSV41_DSPARK_POST_FOLD: it also scatters the accept into the relay."""
 
 import sys
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -59,46 +61,9 @@ def _commit_reference(history, tokens, slots, commit, live_rows, gate):
         history[s] = window[c : c + n]
 
 
-def _epilogue_for_accept(*, fused, bs, stride, history):
-    epi = dspark_verify.DsparkVerifyEpilogue.__new__(dspark_verify.DsparkVerifyEpilogue)
-    epi._draft_folds_static_commit_cache = False
-    epi._folds_static_commit_cache = None
-    z = lambda *shape, dtype: torch.zeros(*shape, dtype=dtype)
-    epi.stride, epi.gamma, epi.max_bs = stride, stride - 1, bs
-    epi.verify_lens_buf = torch.full((bs,), stride, dtype=torch.int64)
-    epi.verify_lens_buf[-1] = 0  # a padded capture row
-    epi.inject_gate_buf = torch.ones(1, dtype=torch.int32)
-    epi.num_correct_drafts_buf = z(bs, dtype=torch.int64)
-    epi.bonus_buf = z(bs, dtype=torch.int64)
-    epi.cap_trim_lens_buf = z(bs, dtype=torch.int32)
-    epi.accept_lens_buf = z(bs, dtype=torch.int32)
-    epi.new_seq_lens_buf = z(bs, dtype=torch.int64)
-    epi.out_tokens_buf = z(bs, stride, dtype=torch.int64)
-    epi.gated_commit_lens_buf = z(bs, dtype=torch.int32)
-    epi.block_accept_lens_buf = torch.full((bs,), -1, dtype=torch.int32)
-    epi.simulated_num_correct_drafts = None
-    epi.simulate_fold = False
-    epi._fused_accept_tail = fused
-    epi._accept_tail_bs = (1, 0)
-    epi._accept_tail_logged = set()
-    epi._tp_sync = SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False)
-    epi.folds_engram_commit = False
-    epi.static_io = {}
-    epi._post_fold = False
-    # No fused-norm pool: the epilogue returns right after the engram commit.
-    epi.commit_ctx = SimpleNamespace(
-        resolve_engram_hasher=lambda: SimpleNamespace(history=history),
-        resolve_pool=lambda: object(),
-    )
-    return epi
-
-
-def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
-    """SGLANG_DSPARK_FUSED_ACCEPT_TAIL returns only gated lengths; the in-graph engram
-    commit must still see the ungated ones, so both accepts leave the same history."""
+def test_static_epilogue_commits_engram_history_and_relays_accept(monkeypatch):
     monkeypatch.setattr(dspark_verify, "engram_commit_history", _commit_reference)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(dspark_verify, "offer_future_relay_buffers", lambda r: None)
     bs, stride, vocab = 5, 6, 64
     g = torch.Generator().manual_seed(7)
     target = torch.randint(0, vocab, (bs, stride), generator=g)
@@ -120,16 +85,47 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     )
     out = SimpleNamespace(next_token_logits=logits, hidden_states=None)
     base = torch.randint(0, vocab, (8, 3), generator=g, dtype=torch.int64)
-    results = {}
-    for fused in (False, True):
+    verify_lens = torch.full((bs,), stride, dtype=torch.int64)
+    verify_lens[-1] = 0  # a padded capture row
+    for armed in (False, True):
         history = base.clone()
-        epi = _epilogue_for_accept(fused=fused, bs=bs, stride=stride, history=history)
+        with envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.override(True):
+            epi = dspark_verify.DsparkVerifyEpilogue(
+                max_bs=bs,
+                verify_num_draft_tokens=stride,
+                device="cpu",
+                tp_sync=SimpleNamespace(sync=lambda site, t: None),
+                post_fold=True,
+                # No fused-norm pool: the epilogue returns right after the relay.
+                commit_ctx=dspark_verify.CommitInjectCtx(
+                    draft_model=None,
+                    block_pos_offsets=torch.arange(stride),
+                    resolve_pool=lambda: object(),
+                    resolve_req_to_token=lambda: torch.zeros(8, 1),
+                    resolve_engram_hasher=lambda: SimpleNamespace(history=history),
+                ),
+            )
+        epi.begin_step(verify_lens, armed=armed)
         epi._static_epilogue(out, fb)
-        results[fused] = (history, epi.block_accept_lens_buf.clone())
-    assert torch.equal(results[True][0], results[False][0])
-    assert not torch.equal(results[False][0], base)
-    assert torch.equal(results[True][1], results[False][1])
-    assert bool((results[True][1] > 0).all())
+        accept = epi.read_accept(bs)
+        expected = base.clone()
+        _commit_reference(
+            expected,
+            candidates,
+            fb.req_pool_indices,
+            accept.accept_lens,
+            verify_lens,
+            torch.tensor([int(armed)]),
+        )
+        assert torch.equal(history, expected)
+        assert torch.equal(history, base) == (not armed)
+        assert not epi.folds_engram_commit  # set only while capturing
+        assert torch.equal(
+            epi.read_block_accept_lens(bs), accept.accept_lens + accept.cap_trim_lens
+        )
+        rows = fb.req_pool_indices
+        assert torch.equal(epi.future_relay.new_seq_lens[rows], accept.new_seq_lens)
+        assert torch.equal(epi.future_relay.output_tokens[rows], accept.bonus_tokens)
 
 
 if __name__ == "__main__":

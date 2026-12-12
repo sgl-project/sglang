@@ -239,7 +239,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 runner.__dict__.update(
                     _verify_checkpoint_ids=torch.full((3,), 9, dtype=torch.int64),
                     _metadata_glue=None,
-                    _early_verify_metadata=None,
                     enable_two_batch_overlap=False,
                     require_mlp_tp_gather=False,
                     require_attn_tp_gather=False,
@@ -264,7 +263,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     bs=bs,
                     num_tokens=bs * _DRAFT_TOKENS,
                     glue_key=None,
-                    early_staged=False,
                     attention_variant=None,
                 )
                 f.reuse_rows()

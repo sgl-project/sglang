@@ -707,7 +707,6 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         worker = object.__new__(DSparkWorkerV2)
         worker._hosts_draft = True
         worker._runtime = runtime
-        worker._deferred_draft_kv = None
         worker._verify_epilogue = SimpleNamespace(capture_hook=print)
         worker.model_runner = SimpleNamespace(
             model=Lm(), decode_graph_runner_cls=None, capture_tail_hooks=[]

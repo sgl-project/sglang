@@ -275,7 +275,6 @@ export const agentx = {
          "NCCL_MNNVL_ENABLE": null,
          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": null,
          "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": null,
-         "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": null,
          "SGLANG_SPEC_TP_SYNC": null
         }
        }
@@ -304,7 +303,6 @@ export const agentx = {
          "NCCL_MNNVL_ENABLE": null,
          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": null,
          "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": null,
-         "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": null,
          "SGLANG_SPEC_TP_SYNC": null
         }
        }
@@ -342,7 +340,6 @@ export const agentx = {
          "NCCL_MNNVL_ENABLE": null,
          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": null,
          "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": null,
-         "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": null,
          "SGLANG_SPEC_TP_SYNC": null
         }
        }
@@ -373,7 +370,6 @@ export const agentx = {
          "NCCL_MNNVL_ENABLE": null,
          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": null,
          "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": null,
-         "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": null,
          "SGLANG_SPEC_TP_SYNC": null
         }
        }
@@ -403,7 +399,6 @@ export const agentx = {
         "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
         "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": "1",
         "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": "hop_a,moe,gate,attn,embed,two_shot,markov,draft_lm_head,aux_mean_stats,gate_wide,shared_ll,hop_a_batch2,engram,attn_qkv_a,attn_qkv_a_bf16,index_q_mxfp8_in,attn_indexer,hc_prenorm,hop_b,hop_b_wide,early_trigger,hop_b_start_trigger,draft,draft_moe,draft_gate,draft_tail,draft_post,draft_seam,draft_attn,draft_qfront,draft_wo_a,draft_swapab,draft_qkv_a,draft_prenorm,draft_qkv_a_ll,draft_wo_b_ll,sched_ahead,req_pos_once,kv_before_wait,target_lm_head,hop_b_quad_trigger,lm_head_pinned_tactic",
-        "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": "1",
         "SGLANG_SPEC_TP_SYNC": "rng,-dspark-accept-sample",
         "SGLANG_TIMEOUT_KEEP_ALIVE": "900"
        },
@@ -973,7 +968,6 @@ export const agentx = {
          "NCCL_MNNVL_ENABLE": null,
          "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": null,
          "SGLANG_NVIDIA_MEGAKERNEL_SLOTS": null,
-         "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": null,
          "SGLANG_SPEC_TP_SYNC": null
         }
        },

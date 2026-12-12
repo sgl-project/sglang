@@ -101,7 +101,8 @@ def _assert_nonneg_and_invalidate(
 
 class FutureRelayBuffers:
     """Seq-lens / bonus buffers a static verify graph scatters into; captured before
-    the FutureMap exists, which adopts them (SGLANG_OPT_DSV41_DSPARK_POST_FOLD)."""
+    the FutureMap exists, which adopts them (SGLANG_OPT_DSV41_DSPARK_POST_FOLD, or a
+    megakernel's DSpark runtime)."""
 
     def __init__(self, *, req_pool_size: int, device) -> None:
         self.new_seq_lens = torch.empty(

@@ -186,11 +186,6 @@ class AttentionBackend(ABC):
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
-
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""
