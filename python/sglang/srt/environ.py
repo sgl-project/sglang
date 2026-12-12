@@ -1320,6 +1320,11 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # User policy: off keeps the TileLang QSA decode scorer and fast_topk. Set 1 when serving
+    # a QSA model (Qwen3.8-Flash-Next) on gfx950, for the gfx950 Gluon block scorer (one key
+    # tile per request's MTP verify rows) and radix top-k; the selected blocks can differ from
+    # the in-tree path only on ties at the top-k threshold. The default stays off.
+    SGLANG_ROCM_GFX950_QSA_INDEXER = EnvBool(False)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
