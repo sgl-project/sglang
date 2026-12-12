@@ -415,6 +415,7 @@ def fill_draft_window_rail(
     num_steps: int,
     page_size: int,
     window: int,
+    draft_stride: int = 0,
 ) -> None:
     """Emit every draft step's window-clipped read ids into the per-step rows
     of ``window_kv_indices`` and their indptr into ``window_kv_indptr``: step
@@ -451,6 +452,7 @@ def fill_draft_window_rail(
         ENTRY_PAGE_SIZE=src.entry_page_size,
         v2p=src.v2p,
         TRANSLATE=src.v2p is not None,
+        DRAFT_STRIDE=draft_stride,
     )
     if not src.is_translated and runner_ids.window_storage != IdSpaceKind.FULL:
         # Static pool: the legacy full->swa translate, as the target's window
