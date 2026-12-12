@@ -357,6 +357,8 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Opt-in Qwen4-35B HC mix on Hopper for 1/2/4/8 rows.
+    SGLANG_QWEN4_HC_SMALL = EnvBool(False)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.

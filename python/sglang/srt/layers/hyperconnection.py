@@ -13,6 +13,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -398,6 +399,23 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif (
+            envs.SGLANG_QWEN4_HC_SMALL.get()
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.params_dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+            and self._hc_small_supported(hyper_input_normed)
+        ):
+            from sglang.kernels.ops.gemm.hopper_hc_small import hc_small_mix
+
+            mixed_input = hc_small_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -453,6 +471,13 @@ class GatedResidual(nn.Module):
                 )
             hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
+
+    def _hc_small_supported(self, x: torch.Tensor) -> bool:
+        from sglang.kernels.ops.gemm.hopper_hc_small import hc_small_supported
+
+        return hc_small_supported(
+            x, self.input_mix_weight_down.weight, self.input_mix_weight_up.weight
+        )
 
     def combine_and_normalize(
         self,
