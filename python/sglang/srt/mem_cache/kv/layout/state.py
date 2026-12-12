@@ -616,6 +616,9 @@ class StateHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             allocator_type=options.allocator_type,
             layout=layout,
             mtp_draft_buffer_infos=draft_buffer_infos,
+            temporal_quant=(
+                None if options.mamba_host_dtype == "auto" else options.mamba_host_dtype
+            ),
         )
 
 

@@ -210,4 +210,15 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
             capabilities=CUDA_ONLY,
         )
     )
+for _fn in ("triton_quant_pack_int8", "triton_dequant_unpack_int8"):
+    register_kernel(
+        KernelSpec(
+            op=f"mamba.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.mamba.mamba_int8_hicache:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+            ),
+        )
+    )
 del _fn
