@@ -22,10 +22,14 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
+    Flux3ImagePipelineConfig,
     Flux3ImageSamplingParams,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.flux_finetuned import (
     Flux2FinetunedPipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
+    LingBotVideoMoEPipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import (
     LongLive2T2VConfig,
@@ -33,6 +37,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import (
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2_5 import LTX25PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import SanaWMPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_S2V_14B_Config
+from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
+    LingBotVideoMoESamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.longlive2 import LongLive2SamplingParams
 from sglang.multimodal_gen.configs.sample.ltx_2 import (
     LTX2SamplingParams,
@@ -758,6 +765,91 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         self.assertEqual(len(reqs), 1)
         self.assertEqual((reqs[0].width, reqs[0].height), (384, 640))
         self.assertEqual(reqs[0].num_frames, case.sampling_params.num_frames)
+
+    def test_lingbot_video_moe_ci_warmup_matches_formal_shape(self):
+        for case_id in ("lingbot_video_moe_t2v", "lingbot_video_moe_ti2v"):
+            with self.subTest(case_id=case_id):
+                case = next(case for case in ONE_GPU_CASES if case.id == case_id)
+                resolution = _get_extra_arg_value(
+                    case.server_args.extras, "--warmup-resolutions"
+                )
+                warmup_num_frames = int(
+                    _get_extra_arg_value(case.server_args.extras, "--warmup-num-frames")
+                )
+                server_args = SimpleNamespace(
+                    pipeline_config=LingBotVideoMoEPipelineConfig(),
+                    pipeline_class_name=None,
+                    model_path=case.server_args.model_path,
+                    model_id=None,
+                    backend="sglang",
+                    num_gpus=1,
+                    warmup_steps=1,
+                    warmup_num_frames=warmup_num_frames,
+                    warmup_sampling_params=None,
+                    enable_breakable_cuda_graph=False,
+                    enable_torch_compile=False,
+                    enable_cfg_parallel=False,
+                )
+                with patch.object(
+                    SamplingParams,
+                    "from_pretrained",
+                    return_value=LingBotVideoMoESamplingParams(),
+                ):
+                    reqs = build_warmup_reqs(
+                        server_args,
+                        warmup_resolutions=[resolution],
+                        warmup_input_path="synthetic-warmup.png",
+                        server_based_warmup=True,
+                    )
+                expected_w, expected_h = map(
+                    int, case.sampling_params.output_size.split("x")
+                )
+                self.assertEqual(resolution, case.sampling_params.output_size)
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual(
+                    (reqs[0].width, reqs[0].height), (expected_w, expected_h)
+                )
+                self.assertEqual(reqs[0].num_frames, case.sampling_params.num_frames)
+
+    def test_flux3_image_ci_warmup_matches_formal_shape(self):
+        case = next(
+            case for case in TWO_GPU_CASES if case.id == "flux3_image_t2i_2_gpus"
+        )
+        resolution = _get_extra_arg_value(
+            case.server_args.extras, "--warmup-resolutions"
+        )
+        pipeline_config = Flux3ImagePipelineConfig()
+        pipeline_config.flux3_package = SimpleNamespace(
+            config=SimpleNamespace(sampler=SimpleNamespace(steps=4))
+        )
+        server_args = SimpleNamespace(
+            pipeline_config=pipeline_config,
+            pipeline_class_name=None,
+            model_path=case.server_args.model_path,
+            model_id=None,
+            backend="sglang",
+            num_gpus=2,
+            warmup_steps=1,
+            warmup_num_frames=None,
+            warmup_sampling_params=None,
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+            enable_cfg_parallel=False,
+        )
+        with patch.object(
+            SamplingParams,
+            "from_pretrained",
+            return_value=Flux3ImageSamplingParams(),
+        ):
+            reqs = build_warmup_reqs(
+                server_args,
+                warmup_resolutions=[resolution],
+                warmup_input_path="synthetic-warmup.png",
+                server_based_warmup=True,
+            )
+        self.assertEqual(resolution, case.sampling_params.output_size)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual((reqs[0].width, reqs[0].height), (512, 512))
 
     def test_bcg_extra_warmups_use_independent_model_defaults(self):
         server_args = _make_bare_scheduler(enable_cfg_parallel=False).server_args
