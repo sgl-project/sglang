@@ -211,7 +211,7 @@ def simulator_run_benchmark(args: argparse.Namespace):
     global _USE_TRACE_TIMESTAMPS
     if args.backend != "sglang":
         raise ValueError(
-            "benchmark/simulator/bench_serving.py requires --backend sglang"
+            "benchmark/simulator/server_traffic.py requires --backend sglang"
         )
     if args.dataset_name == "mooncake":
         raise ValueError(
