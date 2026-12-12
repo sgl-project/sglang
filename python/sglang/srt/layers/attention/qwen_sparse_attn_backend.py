@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -583,6 +584,49 @@ class QwenSparseAttnBackend(AttentionBackend):
         if isinstance(values, torch.Tensor):
             return values[:size].detach().cpu().to(torch.int32)
         return torch.tensor(values[:size], dtype=torch.int32)
+
+    @classmethod
+    def _resolve_host_replay_seq_lens(
+        cls,
+        bs: int,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu,
+        forward_mode,
+        spec_info,
+        num_padding: int = 0,
+    ):
+        """Return host lengths for host-fallback graph replay.
+
+        DFlash-family target verification (`SpecInputType.DFLASH_VERIFY`) sets
+        `batch.seq_lens_cpu` differently across producers and overlap modes:
+        exact `L + W` (mirror mode), unextended `L` (DSpark when
+        `needs_cpu_seq_lens` is False), or allocator upper bound
+        `nxt_kv_lens_cpu` (mirrorless overlap mode).  Prefer the explicit
+        pre-verify `spec_info.live_seq_lens_cpu` when present so mirror-mode
+        replays stay sync-free, and otherwise read back device `seq_lens`
+        which always holds the exact committed prefix `L`.
+        """
+        if (
+            forward_mode.is_target_verify()
+            and getattr(spec_info, "spec_input_type", None)
+            == SpecInputType.DFLASH_VERIFY
+        ):
+            num_pad = max(0, min(int(num_padding or 0), bs))
+            active_bs = bs - num_pad
+            if active_bs == 0:
+                return torch.ones(bs, dtype=torch.int32)
+            live = getattr(spec_info, "live_seq_lens_cpu", None)
+            if live is not None and len(live) >= active_bs:
+                if active_bs == bs:
+                    return live
+                active = cls._as_cpu_int_tensor(live, active_bs)
+                return torch.cat([active, torch.ones(num_pad, dtype=torch.int32)])
+            return seq_lens[:bs].cpu()
+        if seq_lens_cpu is None:
+            # Host-fallback staging only (non-CUDA pools): an explicit
+            # slow-path readback, never the serving path.
+            return seq_lens[:bs].cpu()
+        return seq_lens_cpu
 
     @classmethod
     def _graph_speculative_layout(
@@ -1265,10 +1309,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             self.forward_metadata = metadata
             return
-        if seq_lens_cpu is None:
-            # Host-fallback staging only (non-CUDA pools): an explicit
-            # slow-path readback, never the serving path.
-            seq_lens_cpu = seq_lens[:bs].cpu()
+        seq_lens_cpu = self._resolve_host_replay_seq_lens(
+            bs=bs,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens_cpu,
+            forward_mode=forward_mode,
+            spec_info=spec_info,
+            num_padding=num_padding,
+        )
         if self._is_speculative_paged_mode(forward_mode):
             row_lengths, row_req_pool_indices, row_prefix_lengths = (
                 self._graph_speculative_layout(
