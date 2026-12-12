@@ -1,0 +1,205 @@
+"""Elastic-EP joiners skip only the solo FlashInfer autotune warmup forward.
+
+A solo joiner can load existing per-rank tactics without entering the NIXL
+rendezvous. A target whose warmup is deferred to cohort recapture must still
+run the autotune forward together with the primary.
+"""
+
+import logging
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+# Runner imports below require sgl_kernel even on CPU CI.
+maybe_stub_sgl_kernel()
+
+from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
+from sglang.srt.model_executor.runner import base_runner  # noqa: E402
+from sglang.srt.model_executor.runner import (  # noqa: E402
+    flashinfer_autotune as autotune,
+)
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel  # noqa: E402
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.enterContext(
+            get_parallel().override(
+                tp_size=2,
+                attn_dp_size=2,
+                moe_ep_size=2,
+                max_ep_size=4,
+                pp_size=1,
+                tp_rank=0,
+                pp_rank=0,
+                dp_rank=0,
+            )
+        )
+        self.enterContext(
+            get_exec().moe.override(
+                elastic_ep_backend="mooncake",
+                ep_join_mode="scale",
+                is_ep_offset_joiner=True,
+            )
+        )
+        self.mr = ModelRunner.__new__(ModelRunner)
+        self.mr.device = "cuda"
+        self.mr.dtype = torch.bfloat16
+        self.mr.is_draft_worker = False
+        self.mr.model = SimpleNamespace()
+        self.mr.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(), quantization=None
+        )
+        self.mr.spec_algorithm = Mock()
+        self.mr.spec_algorithm.is_speculative.return_value = False
+
+        self.kernels = self.enterContext(
+            patch.object(
+                autotune, "_kernels_take_flashinfer_tactics", return_value=True
+            )
+        )
+        self.enterContext(
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))
+        )
+        self.cache_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(autotune.envs.SGLANG_CACHE_DIR.override(str(self.cache_root)))
+        self.enterContext(autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True))
+        tuner_module = ModuleType("flashinfer.autotuner")
+        tuner_module.AutoTuner = Mock()
+        self.load = tuner_module.AutoTuner.get.return_value.load_configs
+        self.load.return_value = True
+        self.enterContext(
+            patch.dict(
+                sys.modules,
+                {
+                    "flashinfer": ModuleType("flashinfer"),
+                    "flashinfer.autotuner": tuner_module,
+                },
+            )
+        )
+
+    def warmup(self, decode):
+        config = CudaGraphConfig(
+            decode=PhaseConfig(backend=decode, bs=[1, 2, 4]),
+            prefill=PhaseConfig(backend=Backend.DISABLED, bs=[]),
+        )
+        runner = Mock(spec=base_runner.BaseRunner)
+        runner.model_runner = self.mr
+        runner._autotune_buffers.return_value = (object(), 1)
+        with (
+            get_exec().graph.override(cuda_graph_config=config),
+            patch.object(base_runner, "attach_flashinfer_managed_autotune_cache"),
+            patch.object(base_runner, "prepare_megakernel"),
+            patch.object(base_runner, "hybrid_gdn_config", return_value=None),
+            patch.object(base_runner, "maybe_flashinfer_autotune_extend") as extend,
+        ):
+            if self.mr.is_draft_worker:
+                self.assertFalse(
+                    autotune.should_run_flashinfer_autotune(
+                        self.mr, for_speculative_draft=True
+                    )
+                )
+            base_runner.BaseRunner._warmup(runner)
+        self.assertEqual(extend.call_count, runner._flashinfer_autotune.call_count)
+        return runner._flashinfer_autotune
+
+    def test_solo_joiner_loads_cache(self):
+        path = autotune.flashinfer_autotune_cache_path(self.mr)
+        path.touch()
+        with self.assertLogs(autotune.logger, level="INFO") as logs:
+            self.warmup(Backend.DISABLED).assert_not_called()
+        self.load.assert_called_once_with(str(path))
+        self.assertIn("loaded cached tactics", logs.output[0])
+
+    def test_primary_and_deferred_joiner_both_tune(self):
+        for joiner, decode in (
+            (False, Backend.DISABLED),
+            (False, Backend.FULL),
+            (True, Backend.FULL),
+        ):
+            with (
+                self.subTest(joiner=joiner, decode=decode),
+                get_exec().moe.override(is_ep_offset_joiner=joiner),
+            ):
+                self.mr._kernel_warmed_up = False
+                self.warmup(decode).assert_called_once()
+                self.load.assert_not_called()
+
+    def test_speculative_draft_joiner_loads_draft_cache(self):
+        self.mr.is_draft_worker = True
+        self.mr.spec_algorithm.is_speculative.return_value = True
+        path = autotune.flashinfer_autotune_cache_path(self.mr)
+        path.touch()
+        self.warmup(Backend.FULL).assert_not_called()
+        self.kernels.assert_called_once_with(self.mr, for_speculative_draft=True)
+        self.load.assert_called_once_with(str(path))
+
+    def test_missing_cache_in_readonly_directory(self):
+        self.cache_root.chmod(0o555)
+        self.addCleanup(self.cache_root.chmod, 0o755)
+        with (
+            patch.object(Path, "mkdir", side_effect=PermissionError) as mkdir,
+            self.assertLogs(autotune.logger, level="INFO") as logs,
+        ):
+            self.assertFalse(autotune.maybe_load_flashinfer_autotune_cache(self.mr))
+        mkdir.assert_not_called()
+        self.load.assert_not_called()
+        self.assertEqual(logs.records[0].levelno, logging.INFO)
+        self.assertIn("serving with defaults", logs.output[0])
+
+    def test_cache_load_outcomes(self):
+        path = autotune.flashinfer_autotune_cache_path(self.mr)
+        path.touch()
+        for outcome, loaded, level, reason in (
+            (None, True, logging.INFO, "loaded cached tactics"),
+            (False, False, logging.INFO, "did not match"),
+            (OSError("unreadable"), False, logging.WARNING, "unreadable"),
+            (ValueError("corrupt"), False, logging.WARNING, "corrupt"),
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                self.assertLogs(autotune.logger) as logs,
+            ):
+                self.load.reset_mock()
+                self.load.side_effect = [outcome]
+                self.assertIs(
+                    autotune.maybe_load_flashinfer_autotune_cache(self.mr), loaded
+                )
+                self.load.assert_called_once_with(str(path))
+                self.assertEqual([record.levelno for record in logs.records], [level])
+                self.assertIn(reason, logs.output[0])
+
+    def test_disabled_cache_or_autotune_skips_load(self):
+        autotune.flashinfer_autotune_cache_path(self.mr).touch()
+        for setting in (
+            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+            get_exec().kernel.override(disable_flashinfer_autotune=True),
+            get_exec().deterministic.override(enable_deterministic_inference=True),
+            get_parallel().override(enable_kv_cache_sharding=True),
+        ):
+            with self.subTest(setting=setting), setting:
+                self.assertFalse(autotune.maybe_load_flashinfer_autotune_cache(self.mr))
+                self.load.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
