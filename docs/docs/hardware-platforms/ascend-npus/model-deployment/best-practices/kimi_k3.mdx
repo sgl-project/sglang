@@ -132,10 +132,10 @@ done
 
 #### Benchmark
 
-The measured run used AISBench with the `GSM8K` fixed-length dataset; the command below is the equivalent `bench_serving` `RANDOM` reproduction.
+The measured run used AISBench with the `GSM8K` fixed-length dataset; the command below is the equivalent `server_traffic` `RANDOM` reproduction.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -274,13 +274,13 @@ done
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.99`, `--dp 4` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 99% shared prefix:
+The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.99`, `--dp 4` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 99% shared prefix:
 `--gsp-system-prompt-len 129761` = `int(131072 * 0.99)` is the shared prefix portion.
 `--gsp-question-len 1310` = `int(131072 * (1 - 0.99))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
