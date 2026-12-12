@@ -117,4 +117,5 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
         supports_triton=True,
         graph_capture=True,
         piecewise_graph=True,
+        supports_sgl_kernel=True,
     )

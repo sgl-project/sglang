@@ -71,6 +71,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     devices decide in ``parallel_state``.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
+    ``supports_sgl_kernel``: the installed ``sgl_kernel`` build is compatible
+    with this platform, so core may import it in the generic activation and
+    layernorm layers. When False, those layers skip the import and use their
+    native fallbacks.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
@@ -83,6 +87,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
+    supports_sgl_kernel: bool = False
     prefill_only_noop_kv_pool: bool = False
 
 
