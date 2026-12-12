@@ -13,6 +13,7 @@ use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
+const THINKING_TYPES: [&str; 3] = ["enabled", "disabled", "adaptive"];
 const TOKENIZER_ARGS: [&str; 8] = [
     "conversation",
     "messages",
@@ -31,6 +32,10 @@ pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, String), RenderError> {
+    let thinking = &request["thinking"];
+    if !thinking.is_null() && !valid_thinking(thinking) {
+        return Err(format!("invalid thinking: {thinking}").into());
+    }
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -173,6 +178,18 @@ pub(crate) fn render(
         .render_prompt(&encoder_input)
         .map_err(|error| error.to_string())?;
     Ok((prompt, prefix))
+}
+
+/// `validate_request`: an object whose type, if set, is one K3 knows.
+fn valid_thinking(thinking: &Value) -> bool {
+    thinking
+        .as_object()
+        .is_some_and(|config| match config.get("type") {
+            None | Some(Value::Null) => true,
+            Some(kind) => kind
+                .as_str()
+                .is_some_and(|kind| THINKING_TYPES.contains(&kind)),
+        })
 }
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
