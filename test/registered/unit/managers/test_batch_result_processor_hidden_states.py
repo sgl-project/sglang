@@ -16,6 +16,9 @@ from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -490,6 +493,7 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             batch_size=lambda: 1,
             forward_iter=1,
+            dp_cooperation_info=None,
         )
         result = GenerationBatchResult(
             logits_output=LogitsProcessorOutput(next_token_logits=None),
@@ -504,6 +508,14 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
             ),
         ):
             processor = _make_processor(self)
+            reporter = processor.metrics_reporter
+            reporter.report_decode_stats = MethodType(
+                SchedulerMetricsReporter.report_decode_stats, reporter
+            )
+            reporter.current_scheduler_metrics_enabled = True
+            reporter.enable_mfu_metrics = False
+            reporter.scheduler_status_logger = None
+            reporter.decode_log_interval = 40
             processor.tree_cache.finish = Mock()
             processor.process_batch_result_decode(batch, result)
         return req, processor
@@ -518,6 +530,10 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
         self.assertEqual(req.finished_reason.matched, 8)
         self.assertTrue(req.grammar.finished)
         self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
+        collector = processor.metrics_reporter.metrics_collector
+        collector.increment_realtime_tokens.assert_called_once_with(
+            decode_tokens=1, dp_cooperation_info=None
+        )
 
     def test_rejected_token_aborts_its_own_step_released_without_checkpoint(self):
         req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=True))
@@ -529,6 +545,10 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
         self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
+        collector = processor.metrics_reporter.metrics_collector
+        collector.increment_realtime_tokens.assert_called_once_with(
+            decode_tokens=0, dp_cooperation_info=None
+        )
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):
