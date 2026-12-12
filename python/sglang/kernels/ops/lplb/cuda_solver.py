@@ -46,12 +46,24 @@ def _ipm_module(
     # block-level Cholesky for the POSV. No -rdc=true / static-lib linkage
     # required, so sglang's tvm-ffi load_jit handles the build with the
     # default flags.
+    extra_cuda_cflags = None
+    if sm_ver == 1030:
+        # mathdx 25.6.0's cuBLASDx forwards SM1030 fp32 GEMMs to the SM100
+        # FFMA2 atom, but its bundled CUTLASS 3.9.2 only enables that atom
+        # for __CUDA_ARCH__ == 1000 — nothing defines it for sm_103a, so the
+        # atom compiles to CUTE_INVALID_CONTROL_PATH and the kernel traps at
+        # launch. Pre-defining the SM103 macro lights the atom via
+        # commondx's own shim (commondx/detail/cute/tensor.hpp), same fix
+        # TEMPO upstreamed (arXiv 2608.13057, App. G). Forward-compatible:
+        # CUTLASS >= 4.2 defines the macro itself under a !defined guard.
+        extra_cuda_cflags = ["-DCUTLASS_ARCH_MMA_SM103_ENABLED=1"]
     return load_jit(
         "lplb_ipm",
         *args,
         cuda_files=["lplb/ipm.cuh"],
         cuda_wrappers=[("ipm_solve", f"ipm_solve<{args}>")],
         extra_dependencies=["mathdx"],
+        extra_cuda_cflags=extra_cuda_cflags,
     )
 
 
