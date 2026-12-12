@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     LOCAL_RANK: int = 0
     SGLANG_DIFFUSION_ATTENTION_CONFIG: str | None = None
     SGLANG_DIFFUSION_COSMOS3_MULTIVIEW_ATTENTION_BACKEND: str | None = None
+    SGLANG_DIFFUSION_FLUX2_QKV_EPILOGUE_BACKEND: str = "kda"
     SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK: bool = False
     SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN: bool = False
     SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV: bool = False
@@ -246,6 +247,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Both kernels compute the same attention.
     "SGLANG_DIFFUSION_COSMOS3_MULTIVIEW_ATTENTION_BACKEND": _lazy_str(
         "SGLANG_DIFFUSION_COSMOS3_MULTIVIEW_ATTENTION_BACKEND"
+    ),
+    # FLUX.2 double-stream QKV epilogue: "kda" (default) or "vibecuda".
+    "SGLANG_DIFFUSION_FLUX2_QKV_EPILOGUE_BACKEND": _lazy_str(
+        "SGLANG_DIFFUSION_FLUX2_QKV_EPILOGUE_BACKEND", "kda"
     ),
     # Debug: under Ulysses, recompute each layer's attention on the gathered
     # full sequence and log the difference to the sharded result (exactness
