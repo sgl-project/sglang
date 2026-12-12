@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAObservationPreprocessStage,
-    vla_timings,
+    vla_action_output,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.precision import precision_to_dtype
@@ -43,7 +43,7 @@ class LingBotActionStage(PipelineStage):
             seed=batch.seed,
             enable_cuda_graph=options.get("enable_cuda_graph", True),
         )
-        return self._output(batch, self.processor.decode(canonical).numpy(), start)
+        return vla_action_output(batch, self.processor.decode(canonical).numpy(), start)
 
     def run_grouped_requests(self, batches, server_args):
         results = [None] * len(batches)
@@ -67,25 +67,8 @@ class LingBotActionStage(PipelineStage):
             )
             actions = self.processor.decode(canonical).numpy()
             for (index, req), row in zip(group, actions, strict=True):
-                results[index] = self._output(req, row, start)
+                results[index] = vla_action_output(req, row, start)
         return results
-
-    @staticmethod
-    def _output(batch, actions, start):
-        options = batch.extra["vla"]["options"]
-        payload = {
-            "request_id": batch.request_id,
-            "actions": actions
-            if options["output_format"] == "numpy"
-            else actions.tolist(),
-            "parameters": {"num_inference_steps": batch.num_inference_steps},
-        }
-        if options["return_timing"]:
-            payload["timings"] = {
-                "policy_ms": vla_timings(batch)["preprocess_ms"]
-                + (perf_counter() - start) * 1000
-            }
-        return OutputBatch(output=[payload], metrics=batch.metrics)
 
 
 class LingBotVLA2Pipeline(ComposedPipelineBase):

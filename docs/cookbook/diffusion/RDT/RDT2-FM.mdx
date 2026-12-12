@@ -1,0 +1,100 @@
+---
+title: RDT2-FM
+description: Serve the RDT2-FM flow-matching action expert on its RDT2-VQ backbone on a single GPU.
+tag: dVLA
+modalities: [action]
+use_cases: [robotics]
+---
+
+## 1. Model Introduction
+
+[RDT2](https://github.com/thu-ml/RDT2) predicts bimanual robot actions from two wrist-camera images and a language instruction. RDT2-FM pairs the RDT2-VQ vision-language backbone (adapted from Qwen2.5-VL-7B-Instruct) with a 0.49B flow-matching action expert. The expert cross-attends to the keys and values of the backbone's first 14 decoder layers and integrates 5 Euler steps into a `24 × 20` action chunk. SGLang runs the vision tower and those 14 layers only; the rest of the backbone serves token generation and is not loaded.
+
+| Component | Checkpoint | License |
+| --- | --- | --- |
+| Action expert (`--model-path`) | [robotics-diffusion-transformer/RDT2-FM](https://huggingface.co/robotics-diffusion-transformer/RDT2-FM) | Apache-2.0 |
+| Backbone, fetched automatically at a pinned revision | [robotics-diffusion-transformer/RDT2-VQ](https://huggingface.co/robotics-diffusion-transformer/RDT2-VQ) | Apache-2.0 |
+| Action normalizer, fetched automatically at a pinned revision | `umi_normalizer_wo_downsample_indentity_rot.pt` from [RVQActionTokenizer](https://huggingface.co/robotics-diffusion-transformer/RVQActionTokenizer) | Apache-2.0 |
+
+### Observation and action space
+
+The official checkpoints were trained on UMI data. They expect two `384 × 384` RGB frames, `left_stereo` and `right_stereo`, which the server concatenates left to right as the official inferencer does. Frames of another size are rejected rather than resized. The state has 20 coordinates and is passed to the expert unnormalized; the official deployment sends zeros.
+
+Each returned action is a UMI **relative end-effector** pose for both arms, right arm first, after the built-in normalizer has been undone. The chunk covers 0.8 s at 30 Hz.
+
+| Indices | 0–2 | 3–8 | 9 | 10–12 | 13–18 | 19 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Meaning | Right position (m) | Right rotation (6D) | Right gripper width (m, 0–0.088) | Left position (m) | Left rotation (6D) | Left gripper width (m, 0–0.088) |
+
+Converting these relative poses to robot commands, and the official rescaling of the gripper width to `[0, 0.1]`, stay on the client.
+
+## 2. Start the policy server
+
+Install the [SGLang Diffusion runtime](/docs/sglang-diffusion/installation), then start the server. BF16 is the default and matches the official inferencer's default precision.
+
+```bash
+sglang serve robotics-diffusion-transformer/RDT2-FM --host 127.0.0.1 --port 30000
+```
+
+Add `--dit-precision fp32` for FP32 weights and activations. Pass `--revision <tag-or-commit>` to select an expert snapshot. The official inferencer loads its processor from `Qwen/Qwen2.5-VL-7B-Instruct`; SGLang pins a revision of that repository so that tokenization cannot change underneath a deployment.
+
+Instructions are limited to 128 tokens and requests to 50 denoising steps; longer inputs are rejected rather than truncated. The default 5 denoising steps run as one CUDA graph per batch size and prompt length, and other step counts run eagerly. To run in eager mode, pass `--pipeline-config-path eager.json` with `{"enable_action_cuda_graph": false}`, or set `runtime.cuda_graph` to `false` in one request.
+
+For independent clients, `--batching-max-size 4` lets requests whose prompts tokenize to the same length share one backbone pass and one denoising loop. Batch shape changes BF16 rounding; on the tests below, grouped results stayed as close to the reference as single requests.
+
+### Fine-tuned checkpoints
+
+A fine-tune with another camera set, state, or action dimension is served by configuration. Dimensions and horizon are read from the expert's `config.json`, and so is the default step count of HTTP and WebSocket requests; offline `generate_action` calls default to 5 steps unless `num_inference_steps` is given. A repository that keeps its Qwen2.5-VL backbone at the root and the expert under `fm/` loads both from the same path. Describe the cameras and the normalizer in a pipeline config file:
+
+```json
+{
+  "image_keys": ["cam_high", "cam_left_wrist", "cam_right_wrist"],
+  "normalizer_path": "robotwin_joint_14d_normalizer.pt"
+}
+```
+
+```bash
+sglang serve /path/to/fine-tune --pipeline-config-path robotwin.json
+# A fine-tune on the Hub is not in the registry; name the pipeline.
+sglang serve <org>/<fine-tune> --pipeline-class-name RDT2Pipeline --pipeline-config-path robotwin.json
+```
+
+SGLang recognizes a local checkpoint by the expert `config.json` at its root or under `fm/`.
+
+`normalizer_path` accepts the original `LinearNormalizer` `.pt` file, read with `torch.load(weights_only=True)`, or a JSON file `{"action": {"scale": [...], "offset": [...]}}`. A relative path names a file of the checkpoint, local or on the Hub at `--revision`. Without `normalizer_path`, any 20-d expert uses the UMI statistics, and other experts fail to start. Set `"return_normalized_actions": true` to skip unnormalization. `vlm_path` or `--component-paths.vlm` replaces the backbone.
+
+## 3. Request actions
+
+Read the running checkpoint's contract before building a request.
+
+```bash
+curl --fail http://127.0.0.1:30000/v1/actions/metadata
+```
+
+Send the instruction, both frames as `uint8` arrays, and the state to `POST /v1/actions/generations`. The official authors suggest instructions of the form "Pick up the apple.". OpenPI clients can connect to `/openpi/policy`, and `WS /v1/actions/realtime` accepts the same request as the HTTP endpoint. See the [runnable HTTP request](https://github.com/sgl-project/sglang/blob/main/examples/runtime/multimodal/RDT2-FM.md) for a complete example.
+
+## 4. Performance
+
+SGLang builds only the parts of the backbone the expert reads. Measured on one RTX PRO 6000 Blackwell GPU, single requests with new frames each time. The official inferencer ran with its defaults: FlashAttention 2.8.3 for the backbone in BF16 (it has no FP32 kernel, so FP32 used SDPA) and `torch.compile`, which wraps the policy's `forward` and so leaves `predict_action` eager.
+
+| | Official inferencer | SGLang |
+| --- | --- | --- |
+| BF16 latency per chunk (median) | 92.5 ms (`step`) | 75.6 ms (server `policy_ms`) |
+| FP32 latency per chunk (median) | 348.6 ms (`step`) | 156.2 ms (server `policy_ms`) |
+| BF16 resident memory | 16.4 GiB | 9.0 GiB |
+| FP32 resident memory | 32.7 GiB | 17.9 GiB |
+
+Both times include image preprocessing and action unnormalization. To measure on your hardware, run `python -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000` against a running server.
+
+## 5. Validate actions
+
+`test/manual/multimodal_gen/check_rdt2_reference.py` records fixed-noise reference tensors with the [official code](https://github.com/thu-ml/RDT2) and compares SGLang against them: processor inputs, backbone keys and values, per-step velocity, and the action chunk.
+
+```bash
+# In the official environment, from the RDT2 checkout; CHECK is the script's absolute path.
+PYTHONPATH=. python "$CHECK" record umi_normalizer_wo_downsample_indentity_rot.pt /tmp/rdt2-bf16.pt --dtype bf16
+# With the SGLang server running.
+python "$CHECK" check /tmp/rdt2-bf16.pt --max-abs 0.02
+```
+
+On three synthetic observations, the largest difference from the official BF16 action chunk was 0.0078; the official BF16 run is itself deterministic. The official FP32 path stops with a dtype error as released, because the timestep embedder keeps its BF16 setting; the recorder runs it with that embedder in FP32. PyTorch also picks a nondeterministic attention kernel for the reference's FP32 vision windows, so the recorder forces the math kernel. Against that reference, the SGLang FP32 server matched within 3.5e-7. These checks cover open-loop actions, not task success on a robot.
