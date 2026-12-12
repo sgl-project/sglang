@@ -67,7 +67,14 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    add_generation_prompt: Option<bool>,
 ) -> Result<(String, String), RenderError> {
+    let continuing = continues_final_message(&request)?;
+    if continuing && add_generation_prompt == Some(false) {
+        return Err(
+            "continue_final_message cannot be combined with add_generation_prompt=False".into(),
+        );
+    }
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -91,7 +98,11 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -106,7 +117,11 @@ pub(crate) fn render(
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&PreservedRequest { tools, args })
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: add_generation_prompt.unwrap_or(true),
+        })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
 }

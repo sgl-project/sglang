@@ -62,7 +62,14 @@ pub(crate) fn render(
     content_parts: bool,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    add_generation_prompt: Option<bool>,
 ) -> Result<(String, String), RenderError> {
+    let continuing = continues_final_message(&request)?;
+    if continuing && add_generation_prompt == Some(false) {
+        return Err(
+            "continue_final_message cannot be combined with add_generation_prompt=False".into(),
+        );
+    }
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
@@ -72,7 +79,11 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());
@@ -101,6 +112,7 @@ pub(crate) fn render(
             messages,
             tools,
             args,
+            add_generation_prompt: add_generation_prompt.unwrap_or(true),
         })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
@@ -306,6 +318,7 @@ struct TemplateRequest {
     messages: Vec<Value>,
     tools: Option<Vec<Value>>,
     args: HashMap<String, Value>,
+    add_generation_prompt: bool,
 }
 
 impl OAIChatLikeRequest for TemplateRequest {
@@ -322,7 +335,7 @@ impl OAIChatLikeRequest for TemplateRequest {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        true
+        self.add_generation_prompt
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
