@@ -53,7 +53,27 @@
               "oneOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/Location"}}]
             },
             "destination": {"oneOf": [{"type": "string"}, {"$ref": "#/$defs/Location"}, {"type": "object"}]},
-            "unresolved_location": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Missing"}]}
+            "unresolved_location": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Missing"}]},
+            "record": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "object",
+                  "properties": {"id": {"type": "integer", "minimum": -9223372036854775808}},
+                  "required": ["id"]
+                }
+              ]
+            },
+            "bounded_record": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "object",
+                  "properties": {"id": {"type": "integer", "maximum": 18446744073709551615}},
+                  "required": ["id"]
+                }
+              ]
+            }
           },
           "$defs": {
             "Location": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
@@ -402,6 +422,30 @@
     [
       "<tool_call><function=search>", "<parameter=location>{\"city\":123}</parameter>",
       "<parameter=unresolved_location>{\"city\":\"Paris\"}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+      "8}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+      "9}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-9223372036854775809",
+      ".0}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":1844674407370955161",
+      "6}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+      "5}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+      "6}</parameter>", "</function></tool_call>"
     ]
   ],
   "cases": [
@@ -1937,6 +1981,87 @@
           ]
         ]
       ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+        "8}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": -9223372036854775808}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": {\"id\": -9223372036854775808}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+        "9}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": \"{\\\"id\\\":-9223372036854775809}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": \"{\\\"id\\\":-9223372036854775809}\"}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-9223372036854775809",
+        ".0}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": -9.223372036854776e+18}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": {\"id\": -9.223372036854776e+18}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":1844674407370955161",
+        "6}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": 18446744073709551616}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": {\"id\": 18446744073709551616}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+        "5}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"bounded_record\": {\"id\": 18446744073709551615}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"bounded_record\": {\"id\": 18446744073709551615}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+        "6}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        [
+          "",
+          [[0, null, "{"], [0, null, "\"bounded_record\": \"{\\\"id\\\":18446744073709551616}\""]]
+        ],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"bounded_record\": \"{\\\"id\\\":18446744073709551616}\"}"]]]
     }
   ]
 }

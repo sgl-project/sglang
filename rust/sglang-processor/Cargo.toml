@@ -55,7 +55,7 @@ dynamo-renderer = { version = "10.4.3", optional = true }
 # The result type of Dynamo's formatter trait.
 anyhow = { version = "1", optional = true }
 hf-hub = { version = "0.4", default-features = false }
-jsonschema = { version = "0.58.6", default-features = false, optional = true }
+jsonschema = { version = "0.58.6", features = ["arbitrary-precision"], default-features = false, optional = true }
 percent-encoding = { version = "2", optional = true }
 regex = { version = "1", optional = true }
 uuid = { workspace = true, optional = true }

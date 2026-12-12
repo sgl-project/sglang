@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::py::{
     MAX_INT_DIGITS, py_strip, py_truthy, python_dict, python_float, python_json,
-    python_json_reencode,
+    python_json_for_validation, python_json_reencode,
 };
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
 
@@ -438,7 +438,7 @@ fn convert_param_value(value: &str, name: &str, config: &ArgumentsConfig<'_>) ->
 fn structured_union_value(value: &str, root: &Value, path: &Location) -> Option<String> {
     const ROOT_URI: &str = "urn:sglang:tool-parameters";
     const POINTER_FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'~');
-    let decoded: Value = serde_json::from_str(value).ok()?;
+    let decoded = python_json_for_validation(value)?;
     let registry = jsonschema::Registry::new()
         .add(ROOT_URI, root)
         .ok()?
