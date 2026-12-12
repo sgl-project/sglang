@@ -67,6 +67,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
@@ -521,6 +522,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     _defer_publish: bool = False
 
+    # Attempts at a prefill that gives no parallel info, before a request fails.
+    _max_ensure_retries: int = 15  # attempts per request
+    _ensure_retry_interval: float = 1.0  # seconds
+
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
     # them (decode_prefix_reuse), so a test can tell decode prefix reuse happened.
@@ -610,9 +615,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
         ] = {}
-        self._max_ensure_retries: int = 15  # attempts per request
         self._ensure_last_attempt_time: Dict[str, float] = {}
-        self._ensure_retry_interval: float = 1.0  # seconds
         # Retracted requests staged for rebootstrap while generation is paused.
         # Enqueued into ``self.queue`` only on ``continue_generation`` so the
         # prefix KV is recomputed under the post-retract (updated) weights.
@@ -1571,10 +1574,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
     ) -> Dict[str, List[DecodeRequest]]:
-        """Non-blocking ensure parallel info for each addr; return the ready ones."""
+        """Non-blocking ensure parallel info for each addr; return the ready ones.
+
+        A prefill that gives no answer is retried, and each request routed to
+        it fails after its own attempts. The requests of one this decode cannot
+        pair with fail at its first answer, with the reason. The refusal is not
+        kept: a later request to its address asks again, so a compatible
+        replacement there pairs. Each address is asked at most once per retry
+        interval, unless a lookup there has landed."""
         ready: Dict[str, List[DecodeRequest]] = {}
 
         now = time.monotonic()
+        # A last attempt holds its address back for one retry interval only:
+        # drop the expired ones, so an address that never returns leaves none.
+        self._ensure_last_attempt_time = {
+            addr: last_attempt
+            for addr, last_attempt in self._ensure_last_attempt_time.items()
+            if now - last_attempt < self._ensure_retry_interval
+        }
         for bootstrap_addr, reqs in addr_to_reqs.items():
             last_attempt = self._ensure_last_attempt_time.get(bootstrap_addr)
             if (
@@ -1586,7 +1603,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                info_ready = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except IncompatiblePrefillError as refusal:
+                reason = (
+                    f"Prefill server {bootstrap_addr} cannot pair with this "
+                    f"decode server: {refusal}"
+                )
+                logger.error(reason)
+                for decode_req in reqs:
+                    # Its receiver fails with the reason, which the request's
+                    # abort reports, and the request leaves the queue.
+                    decode_req.awaiting_prefill_dp_rank = False
+                    decode_req.kv_receiver.abort(reason)
+                # Not an attempt: the last one stays, so the next request here
+                # asks again once the retry interval has passed.
+                continue
+            if info_ready:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
