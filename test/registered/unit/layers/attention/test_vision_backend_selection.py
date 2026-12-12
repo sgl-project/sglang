@@ -33,6 +33,8 @@ def test_musa_fa3_backend_has_flash_attn_func():
     # so every VL model died at vision warmup with NameError on MUSA.
     sentinel = object()
     original_fai = sys.modules.get("flash_attn_interface", sentinel)
+    # restored after the reload, so later tests keep the classes they were built on
+    original_vision = dict(vars(vision))
     real_is_musa, real_is_cuda = srt_utils.is_musa, srt_utils.is_cuda
     calls = []
 
@@ -61,7 +63,8 @@ def test_musa_fa3_backend_has_flash_attn_func():
             sys.modules.pop("flash_attn_interface", None)
         else:
             sys.modules["flash_attn_interface"] = original_fai
-        importlib.reload(vision)
+        vars(vision).clear()
+        vars(vision).update(original_vision)
 
     ((args, kwargs),) = calls
     assert all(a is q for a in args)
@@ -212,3 +215,31 @@ def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
     cu_seqlens = torch.tensor(cu, dtype=torch.int32)
 
     assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None
+
+
+def test_host_offsets_only_split_their_own_cu_seqlens():
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+    )
+    cu_seqlens = torch.tensor([0, 5, 12, 20], dtype=torch.int32)
+    other_cu_seqlens = torch.tensor([0, 10, 20], dtype=torch.int32)
+    q, k, v = _sdpa_qkv(20)
+    expected = _masked_forward(backend, q, k, v, cu_seqlens)
+
+    for metadata in (
+        vision.prepare_vision_attention_metadata(
+            cu_seqlens, device=torch.device("cpu"), actual_seq_lengths_cpu=[5, 12, 20]
+        ),
+        vision.prepare_vision_attention_metadata(
+            other_cu_seqlens,
+            device=torch.device("cpu"),
+            actual_seq_lengths_cpu=[10, 20],
+        ),
+    ):
+        output = backend(
+            q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens, forward_metadata=metadata
+        )
+        torch.testing.assert_close(output, expected)

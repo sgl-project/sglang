@@ -237,6 +237,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                     rid="one",
                     lora_id=None,
                     token_type_ids=None,
+                    bidir_prefix_len=-1,
                     kv=SimpleNamespace(kv_committed_len=64),
                     extend_is_final=True,
                 )
@@ -305,6 +306,104 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             self.assertEqual(getattr(forward, host), expected)
             self.assertEqual(getattr(forward, device).tolist(), expected)
 
+    def test_bidir_normalize_skips_none_and_forward_batch_collects_bidir_blocks(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        inp = GenerateReqInput(text=["a"] * 4)
+        inp._normalize_bidir_prefix_len(4)
+        self.assertIsNone(inp.bidir_prefix_len)
+        inp_val = GenerateReqInput(text=["a"] * 2, bidir_prefix_len=3)
+        inp_val._normalize_bidir_prefix_len(2)
+        self.assertEqual(inp_val.bidir_prefix_len, [3, 3])
+
+        override = get_context().override_server_args(device="cpu")
+        override.install()
+        self.addCleanup(override.restore)
+        reqs = [
+            SimpleNamespace(
+                rid="c",
+                lora_id=None,
+                token_type_ids=None,
+                bidir_prefix_len=-1,
+                origin_input_ids=[1, 2, 3],
+                kv=SimpleNamespace(kv_committed_len=3),
+                extend_is_final=True,
+            ),
+            SimpleNamespace(
+                rid="b",
+                lora_id="l1",
+                token_type_ids=None,
+                bidir_prefix_len=2,
+                origin_input_ids=[4, 5, 6, 7],
+                kv=SimpleNamespace(kv_committed_len=4),
+                extend_is_final=True,
+            ),
+        ]
+        runner = SimpleNamespace(
+            device="cpu",
+            is_draft_worker=False,
+            model_config=SimpleNamespace(
+                requires_mm_token_modalities=False, model_is_mrope=False
+            ),
+            runner_ids=SimpleNamespace(
+                own_plan=lambda _b: SimpleNamespace(bind=lambda _b, _r, cols=None: None)
+            ),
+            prefill_attention_backend_str="torch_native",
+            ngram_embedding_manager=SimpleNamespace(enabled=False),
+            lora_manager=None,
+            attn_backend=SimpleNamespace(
+                get_cpu_graph_seq_len_fill_value=lambda: 1,
+                get_cuda_graph_seq_len_fill_value=lambda: 1,
+            ),
+        )
+        ext_batch = ScheduleBatch(
+            reqs=reqs,
+            has_bidir_reqs=True,
+            device="cpu",
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.tensor([1, 2, 3, 4, 5, 6, 7]),
+            req_pool_indices=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([3, 4]),
+            seq_lens_cpu=torch.tensor([3, 4]),
+            seq_lens_sum=7,
+            out_cache_loc=torch.arange(7),
+            extend_lens=[3, 4],
+            prefix_lens=[0, 0],
+            extend_num_tokens=7,
+        )
+        fwd_ext = ForwardBatch.init_new(
+            batch=ext_batch,
+            model_runner=runner,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+        )
+        self.assertEqual(fwd_ext.lora_ids, [None, "l1"])
+        self.assertEqual(fwd_ext.rids, ["c", "b"])
+        self.assertEqual(fwd_ext.bidir_blocks, [(-1, -1), (2, 4)])
+
+        ver_batch = ScheduleBatch(
+            reqs=reqs,
+            has_bidir_reqs=True,
+            device="cpu",
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            input_ids=torch.tensor([1, 2]),
+            req_pool_indices=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([4, 5]),
+            seq_lens_cpu=torch.tensor([4, 5]),
+            seq_lens_sum=9,
+            out_cache_loc=torch.arange(2),
+            spec_info=SimpleNamespace(
+                draft_token_num=1, positions=torch.tensor([3, 4])
+            ),
+        )
+        fwd_ver = ForwardBatch.init_new(
+            batch=ver_batch,
+            model_runner=runner,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+        )
+        self.assertIsNone(fwd_ver.bidir_blocks)
+
 
 class TestDpDecodeRelabel(unittest.TestCase):
     """Decode rows relabeled as 1-token extends for DP MAX_LEN padding must keep
@@ -349,6 +448,7 @@ def make_verify_batch():
             SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
             for p in (0, None, 1)
         ],
+        has_bidir_reqs=False,
         req_pool_indices=torch.tensor([2, 0, 1]),
         req_to_token_pool=SimpleNamespace(
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping

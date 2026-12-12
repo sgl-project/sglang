@@ -10,7 +10,7 @@ modalities: [text]
 
 <Accordion title="Install SGLang">
 
-For all methods and hardware platforms, see the [official SGLang installation guide](../../../docs/get-started/install). The two paths below match the **Python / Docker** toggle in the command panel.
+For all methods and hardware platforms, see the [official SGLang installation guide](../../../docs/get-started/install). The two paths below match the **Python / Docker** toggle in the command panel; Ascend NPU uses its own tab.
 
 <Tabs>
 
@@ -43,6 +43,17 @@ Unlike the retired M3 dev images, the release image does **not** bundle MiniMax'
 
 </Tab>
 
+<Tab title="Ascend A3">
+
+```bash Command
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.0.0-a3-20260901.post1
+```
+
+The **Ascend A3** recipe runs inside this container on a Linux Atlas 800I A3 server with an installed Ascend driver and firmware — the two tabs above do not apply to it.
+[Ascend NPU (A3 Series)](#2-5-ascend-npu-a3-series) has the two ModelScope checkpoints and what the generated command contains.
+
+</Tab>
+
 </Tabs>
 
 </Accordion>
@@ -54,6 +65,11 @@ import { config }     from "/src/snippets/configs/MiniMaxAI/minimax-m3.jsx";
 import { benchmarks } from "/src/snippets/configs/MiniMaxAI/minimax-m3-benchmarks.jsx";
 
 <Deployment config={config} benchmarks={benchmarks} />
+
+<Tip>
+Add `--language-model-only` to serve text requests without constructing the vision tower.
+Text weights load normally; image and video inputs are rejected.
+</Tip>
 
 ## Playground
 
@@ -128,6 +144,66 @@ The MXFP8 kernels are Blackwell-only, so Hopper (H200) serves the full-precision
 **High-concurrency throughput (optional).** On Hopper the sparse prefill runs on the Triton path as a separate eager forward, which briefly stalls the in-flight decode batch under heavy concurrent load. Adding `--enable-mixed-chunk --chunked-prefill-size 2048` merges the running decodes into the prefill step instead of preempting them, which recovers roughly **+10% output throughput** and **~10% lower median TPOT** at high concurrency on 8×H200, with no change in accuracy. Leave it off for latency-sensitive low-concurrency serving.
 
 Validated on 8×H200 — reasoning and tool-call auto-detection plus long-context generation. For prefill/decode disaggregation on Hopper, see §3.4.
+
+### 2.5 Ascend NPU (A3 Series)
+
+This section is the whole Ascend story; the two install tabs above cover NVIDIA and AMD, and the **Ascend A3** tab there points here.
+
+Select **A3 Series + W8A8** in the Deploy panel above.
+The recipe runs on **one Ascend A3 node: 8 cards / 16 dies**, with `--tp-size 16` and DP attention over 4 groups (`--dp-size 4 --enable-dp-attention --enable-dp-lm-head`).
+Prefill and decode are served by the same process; there is no PD role on this path.
+
+**Checkpoints.** Both are published on ModelScope and are served from local directories.
+The panel's **Main model directory** and **EAGLE3 draft model directory** default to the paths the download commands below write and the container mounts,
+so the generated command runs as-is inside it; change them only if you mount the weights somewhere else.
+
+- Main model (ModelSlim W8A8): [Eco-Tech/MiniMax-M3-w8a8](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8)
+- EAGLE3 draft model (unquantized): [Inferact/MiniMax-M3-EAGLE3](https://www.modelscope.cn/models/Inferact/MiniMax-M3-EAGLE3)
+
+```bash Command
+python3 -m pip install modelscope
+modelscope download --model Eco-Tech/MiniMax-M3-w8a8 \
+  --local_dir /models/MiniMax-M3-w8a8
+modelscope download --model Inferact/MiniMax-M3-EAGLE3 \
+  --local_dir /models/MiniMax-M3-EAGLE3
+```
+
+**Container.** The verified image is `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.0.0-a3-20260901.post1`.
+The panel's **Docker** output wraps the command in that image — set **Host models directory** to the directory holding both checkpoints, which is mounted at `/models`.
+To inspect the devices or run the **Python** output by hand, start the container with a shell instead:
+
+```bash Command
+docker run -it --privileged --shm-size=16g \
+  --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
+  --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
+  --device=/dev/davinci8 --device=/dev/davinci9 --device=/dev/davinci10 --device=/dev/davinci11 \
+  --device=/dev/davinci12 --device=/dev/davinci13 --device=/dev/davinci14 --device=/dev/davinci15 \
+  --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+  -v /usr/local/sbin:/usr/local/sbin \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v /var/queue_schedule:/var/queue_schedule \
+  -v /path/to/models:/models \
+  --ipc=host --network host \
+  swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.0.0-a3-20260901.post1 \
+  /bin/bash
+```
+
+Inside the container, initialize the runtime and confirm all 16 dies are visible before launching:
+
+```bash Command
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+npu-smi info
+```
+
+**What the generated command contains.** The environment block and the server flags are the verified launch script.
+It pins `--reasoning-parser minimax-m3` — what `auto` resolves to for M3 — and sets no `--tool-call-parser`, so tool calling (§3.2) stays unparsed on this path.
+
+**Playground on Ascend.** With an A3 base selected, the Playground keeps only the **Parsers** card — the other axes' operating points were never run on NPU for M3.
+
+Image input was not part of the verified run, and no NPU benchmark numbers are published for M3 yet.
 
 ## 3. Advanced Usage
 
@@ -442,7 +518,6 @@ sgl-router \
   --model-id <model-path> \
   --no-tokenizer \
   --worker-urls http://<prefill-host>:30000 http://<decode-host>:30001 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 

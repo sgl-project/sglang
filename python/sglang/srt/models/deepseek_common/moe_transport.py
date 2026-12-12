@@ -55,7 +55,7 @@ def shared_expert_runs_locally(moe):
 
 
 @contextmanager
-def _every_row_routed(forward_batch, num_rows: int):
+def every_row_routed(forward_batch, num_rows: int):
     # Under CP the real rows are not a prefix, so every row must be routed.
     saved = (
         forward_batch.num_token_non_padded,
@@ -223,7 +223,7 @@ class MoeRowTransport(ComputeTransport):
             if input_ids_global is not None:
                 input_ids_global = input_ids_global.tensor_split(s)[r].contiguous()
         gathered_rows = (
-            _every_row_routed(forward_batch, hidden_states.shape[0])
+            every_row_routed(forward_batch, hidden_states.shape[0])
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )

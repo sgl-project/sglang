@@ -477,7 +477,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_io_backend="kernel",
+                    hicache_mem_layout="page_first",
                 ),
             ),
             patch.object(
@@ -968,6 +971,7 @@ def _unified_memory(backend):
         hicache_storage_backend=backend,
         hicache_size=0,
         hicache_ratio=1.0,
+        hicache_io_backend="kernel",
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
     )
@@ -1022,6 +1026,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                             return_value=SimpleNamespace(
                                 hicache_ratio=1.0,
                                 hicache_size=0,
+                                hicache_io_backend="kernel",
                                 hicache_mem_layout=layout,
                             ),
                         ),
