@@ -11,6 +11,7 @@ from sglang.kernels.ops.diffusion.common.platform import (
     is_hip,
     is_xpu,
     lazy_fallback,
+    platform_key,
     select_impl,
 )
 from sglang.srt.utils import is_gfx1250_supported
@@ -731,6 +732,17 @@ def expand_scale_shift_cpu_param(
     return tensor.expand(B, L, C)
 
 
+def _has_fused_scale_shift_cpu_op() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.sgl_kernel, "fused_scale_shift_cpu")
+
+
+_HAS_FUSED_SCALE_SHIFT_CPU = platform_key() == "cpu" and _has_fused_scale_shift_cpu_op()
+
+
 def _fuse_scale_shift_kernel_cpu(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -739,7 +751,10 @@ def _fuse_scale_shift_kernel_cpu(
     block_l: int = 128,
     block_c: int = 128,
 ) -> torch.Tensor:
-    import sgl_kernel  # noqa: F401
+    if not _HAS_FUSED_SCALE_SHIFT_CPU:
+        return fuse_scale_shift_kernel_native(x, scale, shift, scale_constant).to(
+            x.dtype
+        )
 
     del block_l, block_c
 
