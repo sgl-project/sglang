@@ -624,6 +624,45 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
         cache.sanity_check()
 
+    def test_checkpoint_prompt_only(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+
+        prompt_ids = self._make_seq(1, 3)
+        output_ids = self._make_seq(2000, 7)
+        req, _ = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, prompt_ids, output_ids, allocated=True
+        )
+        kv_len = req.extend_end
+        if self.cfg.has_mamba:
+            req.kv.mamba_last_track_seqlen = kv_len
+            if self.cfg.enable_mamba_extra_buffer:
+                # The prompt-only key needs the prompt's own checkpoint.
+                req.kv.mamba_prev_track_seqlen = len(prompt_ids)
+
+        # owned_kv_len reads get_serving().radix_cache_prompt_only; no reasoning
+        # tokens are needed, unlike strip_thinking_cache.
+        with get_serving().override(radix_cache_prompt_only=True):
+            avail_before = allocator.available_size()
+            finish_req(cache, req, req.owned_kv_len())
+            start_p, end_p = req.owned_kv_len(), req.kv.kv_allocated_len
+        if ps > 1:
+            start_p = ((start_p + ps - 1) // ps) * ps
+        if start_p < end_p:
+            allocator.free(
+                req_to_token_pool.req_to_token[req.kv.req_pool_idx][start_p:end_p]
+            )
+
+        prompt_aligned = (len(prompt_ids) // ps) * ps
+        # The output must not be reachable past the prompt.
+        m = match_prefix(cache, prompt_ids + output_ids)
+        self.assertEqual(m.device_prefix_len, prompt_aligned)
+        # Only prompt-aligned pages remain owned by the tree.
+        self.assertEqual(
+            allocator.available_size(), avail_before + kv_len - prompt_aligned
+        )
+        cache.sanity_check()
+
     def test_release_without_insert(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         tokens = self._make_seq(1, 2)

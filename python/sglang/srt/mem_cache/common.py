@@ -288,10 +288,13 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     up_to = req.extend_end
-    if get_disagg().disaggregation_decode_radix_cache_prompt_only:
-        # As Req.owned_kv_len: the tree keeps only the prompt KV prefill sent. A
-        # retracted or rebootstrapped request resumes with its decode-computed
-        # output KV committed; inserting it would protect slots the finish frees.
+    if (
+        get_disagg().disaggregation_decode_radix_cache_prompt_only
+        or get_serving().radix_cache_prompt_only
+    ):
+        # As Req.owned_kv_len: the tree keeps only the prompt. A retracted or
+        # rebootstrapped request resumes with its output KV committed; inserting
+        # it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=up_to)
@@ -516,10 +519,11 @@ def _release_overallocated_kv_indices(
 
     # strip_thinking_cache intentionally reports output tokens as overallocated
     # so they fall into the free path below (#22373), and so does a prompt-only
-    # PD decode radix cache (Req.owned_kv_len).
+    # radix cache (Req.owned_kv_len).
     if (
         spec_algo is None
         and not get_serving().strip_thinking_cache
+        and not get_serving().radix_cache_prompt_only
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
     ):
         # A stop landing before the last committed token does the same, via

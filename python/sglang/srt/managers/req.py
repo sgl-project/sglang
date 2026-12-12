@@ -920,6 +920,10 @@ class Req(ReqDllmMixin):
         # overallocated range and are reclaimed by release_kv_cache. #22373.
         if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
             return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+        # A prompt-only radix cache keeps just the prompt; the output's KV is
+        # reclaimed as overallocated.
+        if get_serving().radix_cache_prompt_only:
+            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
         # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
         # KV decode computed for output tokens (e.g. written by a verify step with
         # its own quantization scales) is freed as overallocated, so a later turn
