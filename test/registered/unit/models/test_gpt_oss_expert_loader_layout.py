@@ -564,7 +564,7 @@ class TestGptOssCpuAmxShardFallback(CustomTestCase):
         )
 
     def test_tp8_aligned_shard_still_reaches_the_amx_packer(self):
-        # 2880 / 8 = 360 -> 384 per rank, so w2 is 2880 x 192 and 192 % 32 == 0.
+        # At TP8, w2 is (4, 128, 192), so its packed K is a multiple of 32.
         blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
         for rank in (0, 7):
             with (
