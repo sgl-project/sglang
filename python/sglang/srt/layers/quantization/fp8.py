@@ -82,10 +82,12 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     pack_mxfp8_weight_scale_for_deepgemm,
     prepare_xpu_block_scale_for_scaled_mm,
+    repack_deepgemm_ue8m0_scale,
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
     restore_block_scale_ue8m0_for_deepgemm,
+    stage_deepgemm_ue8m0_scale,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
 )
@@ -2532,6 +2534,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                 layer.w13_weight.is_shuffled = is_shuffled
                 layer.w2_weight.is_shuffled = is_shuffled
+                if is_shuffled:
+                    layer._aiter_gate_up_interleaved = bool(gu_intv)
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
@@ -2850,6 +2854,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w13_input_scale = None
         layer.w2_input_scale = None
 
+    def _stages_deepgemm_scales(self) -> bool:
+        a2a = get_moe_a2a_backend()
+        mega = a2a.is_megamoe() or a2a.is_flashinfer_megamoe()
+        dg = get_moe_runner_backend().is_deep_gemm()
+        return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if not self._stages_deepgemm_scales():
+            return
+        for p in ("w13", "w2"):
+            w = getattr(layer, f"{p}_weight")
+            sh = (*w.shape[:2], w.shape[2] // 32)
+            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale_inv", sh)
+
     def _process_mxfp8_moe_weights(self, layer: Module, quantize: bool = True) -> None:
 
         if not (
@@ -3063,11 +3081,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q = layer.w13_weight.data
                 w2_q = layer.w2_weight.data
-                w13_s = _convert_ue8m0_scales_for_deepgemm(
-                    layer.w13_weight_scale_inv.data, layer.w13_weight.data.shape
+                cv = _convert_ue8m0_scales_for_deepgemm
+                w13_s = repack_deepgemm_ue8m0_scale(
+                    layer, "w13_weight_scale_inv", lambda s: cv(s, w13_q.shape)
                 )
-                w2_s = _convert_ue8m0_scales_for_deepgemm(
-                    layer.w2_weight_scale_inv.data, layer.w2_weight.data.shape
+                w2_s = repack_deepgemm_ue8m0_scale(
+                    layer, "w2_weight_scale_inv", lambda s: cv(s, w2_q.shape)
                 )
             else:
                 raise _unsupported_runner_backend()
@@ -3075,6 +3094,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # Keep parameter objects to preserve weight_loader attrs for hot reload.
         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
+            if param.data is new_value:
+                return
             if (
                 param.data.shape == new_value.shape
                 and param.data.dtype == new_value.dtype
@@ -4074,10 +4095,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fused_moe_kwargs = None
         gate_up_interleaved = getattr(layer, "_aiter_gate_up_interleaved", None)
-        if (
-            gate_up_interleaved is not None
-            and (self.moe_runner_config.swiglu_limit or 0.0) > 0
-        ):
+        swiglu_limit = self.moe_runner_config.swiglu_limit or 0.0
+        if gate_up_interleaved is not None and (self.is_fp4_expert or swiglu_limit > 0):
             from aiter.ops.flydsl.moe_common import GateMode
 
             fused_moe_kwargs = {
@@ -4088,6 +4107,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             }
 
+        fp8_activations = getattr(layer, "fp8_activations", None)
+        if fp8_activations is None:
+            fp8_activations = (
+                _is_shuffle_moe_mxfp4
+                and gate_up_interleaved is True
+                and swiglu_limit == 0.0
+            )
+
         return AiterMoeQuantInfo(
             w13_weight=w13_weight,
             w2_weight=w2_weight,
@@ -4095,12 +4122,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w13_scale=w13_scale,
             w2_scale=w2_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu if _use_aiter else None,
-            swiglu_limit=self.moe_runner_config.swiglu_limit or 0.0,
+            swiglu_limit=swiglu_limit,
             hidden_pad=getattr(layer, "hidden_pad", 0),
             intermediate_pad=getattr(layer, "intermediate_pad", 0),
-            fp8_activations=(
-                self.is_fp4_expert and getattr(layer, "fp8_activations", False)
-            ),
+            fp8_activations=self.is_fp4_expert and fp8_activations,
             fused_moe_kwargs=fused_moe_kwargs,
         )
 

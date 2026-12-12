@@ -2102,6 +2102,9 @@ class ModelRunner:
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -2285,6 +2288,9 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:

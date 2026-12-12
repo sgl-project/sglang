@@ -162,7 +162,7 @@ Before using the 235B selector command, confirm the active environment:
 python -c "from importlib.metadata import version; v = version('sglang'); assert v == '0.5.18', f'Expected SGLang 0.5.18, got {v}'; print(v)"
 ```
 
-The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
+The launch flags, `sglang serve`, `sglang.benchmark.server_traffic`, and
 `sglang.test.run_eval` were checked against this tag's source. The 235B recipe's
 verification rests on the `b44e248` run; the historical results below were measured
 at `b44e248` and are not v0.5.18 numbers.
@@ -472,11 +472,11 @@ hardware, checkpoint pair, runtime, and workload match.
 For example, run the 8B low-latency workload on current main as follows. Set
 `MODEL_PATH` to the checkpoint used by the running service. For another row,
 replace the four workload arguments with that row's values. For 235B, use the
-pinned v0.5.18 environment; that release also provides `sglang.benchmark.serving`.
+pinned v0.5.18 environment; that release also provides `sglang.benchmark.server_traffic`.
 
 ```bash
 MODEL_PATH=/models/main-checkpoint
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 6688 \
   --model "$MODEL_PATH" \
@@ -496,7 +496,7 @@ The `random` dataset uses ShareGPT prompts that are repeated or truncated to the
 requested length. It can download the corpus on the first run; pass
 `--dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json` to use a local
 copy. A different corpus can change EAGLE3 acceptance and latency. Current main
-uses `sglang.benchmark.serving` and does not accept the older reference's
+uses `sglang.benchmark.server_traffic` and does not accept the older reference's
 `--max-attempts` option. Keep every run's output when repeating a measurement.
 
 ## 4. Model Invocation
@@ -799,7 +799,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -855,7 +855,7 @@ Max ITL (ms):                            13.45
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -911,7 +911,7 @@ Max ITL (ms):                            457.52
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -977,7 +977,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1033,7 +1033,7 @@ Max ITL (ms):                            15.79
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1089,7 +1089,7 @@ Max ITL (ms):                            104.94
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1147,7 +1147,7 @@ Max ITL (ms):                            408.30
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1203,7 +1203,7 @@ Max ITL (ms):                            14.48
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1259,7 +1259,7 @@ Max ITL (ms):                            574.64
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \

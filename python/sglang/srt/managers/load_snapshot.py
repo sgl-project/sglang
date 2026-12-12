@@ -44,6 +44,7 @@ PULL socket (only one can bind); the other reads plain SHM.
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import hashlib
 import logging
@@ -258,6 +259,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # sglang:hicache_backup_dropped_tokens_total). None without storage metrics.
     total_backuped_tokens: Optional[int] = None
     total_backup_dropped_tokens: Optional[int] = None
+    # Seconds since the most recently evicted GPU KV page was last accessed;
+    # None before any GPU KV eviction has occurred.
+    gpu_cache_eviction_age_s: Optional[float] = None
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
 
@@ -330,6 +334,17 @@ class IntakeCounter:
 _PUSHED_COUNTS = struct.Struct("<qq")
 
 
+def _counted_rank(dp_rank: Optional[int], num_dp_ranks: int) -> Optional[int]:
+    """The rank a request naming ``dp_rank`` counts toward: the only one if it
+    names none, or None if it names none of several or a rank past the
+    launch-time ones, which has no snapshot slot either."""
+    if dp_rank is None and num_dp_ranks == 1:
+        return 0
+    if dp_rank is None or not 0 <= dp_rank < num_dp_ranks:
+        return None
+    return dp_rank
+
+
 class PushedToRanks:
     """The generation requests, and their input tokens, sent toward each DP
     rank's scheduler, from which /v1/loads reports each snapshot's
@@ -375,47 +390,218 @@ class PushedToRanks:
     def add(self, reqs, sign: int = 1) -> None:
         """Count the tokenized requests ``reqs`` (``sign`` -1: take them back)."""
         for req in reqs:
-            dp_rank = req.routed_dp_rank
-            if dp_rank is None and self.num_dp_ranks == 1:
-                dp_rank = 0
-            # A rank past the launch-time ones has no snapshot slot either.
-            if dp_rank is None or not 0 <= dp_rank < self.num_dp_ranks:
+            dp_rank = _counted_rank(req.routed_dp_rank, self.num_dp_ranks)
+            if dp_rank is None:
                 continue
             self._counts[2 * dp_rank] += sign
             self._counts[2 * dp_rank + 1] += sign * num_input_tokens(req)
 
     @contextmanager
-    def sending(self, obj) -> Iterator[None]:
+    def sending(self, obj) -> Iterator[tuple]:
         """Count the requests ``obj`` carries around its send: before it, so a
         scheduler never takes in one not counted yet, and taken back if the
-        send raises or is cancelled. An asyncio socket's send that fails
-        after it returned (socket close or context termination, at shutdown)
-        is not taken back."""
+        send raises or is cancelled. Yields them for
+        ``take_back_unless_sent``."""
         reqs = tokenized_requests(obj)
         self.add(reqs)
         try:
-            yield
+            yield reqs
         except BaseException:
             self.add(reqs, -1)
             raise
+
+    def take_back_unless_sent(self, reqs: tuple, future) -> None:
+        """Take back ``reqs``, counted by ``sending``, if ``future``, the
+        asyncio send ``sock_send`` returned for them, is cancelled or fails:
+        a send still pending while the socket is not writable never reaches
+        the scheduler then, as when a client disconnect cancels it."""
+        if not reqs or not asyncio.isfuture(future):
+            return
+
+        def take_back(future) -> None:
+            if future.cancelled() or future.exception() is not None:
+                self.add(reqs, -1)
+
+        future.add_done_callback(take_back)
 
     def get(self, dp_rank: int) -> tuple[int, int]:
         """``(requests, tokens)`` sent toward ``dp_rank`` so far."""
         return self._counts[2 * dp_rank], self._counts[2 * dp_rank + 1]
 
-    def fill(self, snapshot: LoadSnapshot) -> LoadSnapshot:
-        """``snapshot``, read before this call, with ``num_unreceived_*``: what
-        was sent toward its rank beyond what it received, at least 0, its
-        tokens scaled by the snapshot's windowed miss rate."""
+    def fill(
+        self,
+        snapshot: LoadSnapshot,
+        unsent: Optional[list[tuple[int, int]]] = None,
+    ) -> LoadSnapshot:
+        """``snapshot``, read before this call, with ``num_unreceived_*``: the
+        requests and tokens accepted toward its rank beyond what it received,
+        those not sent yet included, each at least 0, the tokens scaled by
+        the snapshot's windowed miss rate. ``unsent`` is
+        ``UnsentToRanks.totals()``, also read before this call: a request is
+        counted as sent before it leaves those counts."""
+        unsent_reqs, unsent_tokens = (
+            (0, 0) if unsent is None else unsent[snapshot.dp_rank]
+        )
         pushed_reqs, pushed_tokens = self.get(snapshot.dp_rank)
-        unreceived_tokens = max(0, pushed_tokens - snapshot.total_received_tokens)
+        accepted_reqs = unsent_reqs + pushed_reqs
+        accepted_tokens = unsent_tokens + pushed_tokens
+        unreceived_tokens = max(0, accepted_tokens - snapshot.total_received_tokens)
         return msgspec.structs.replace(
             snapshot,
-            num_unreceived_reqs=max(0, pushed_reqs - snapshot.total_received_reqs),
+            num_unreceived_reqs=max(0, accepted_reqs - snapshot.total_received_reqs),
             num_unreceived_uncached_tokens=int(
                 unreceived_tokens * (1.0 - snapshot.recent_cache_hit_rate)
             ),
         )
+
+
+class UnsentToRanks:
+    """The generation requests a TokenizerManager accepted toward each DP rank
+    (``generate_request``) and has not sent to the scheduler yet, and their
+    input ids at acceptance: being tokenized, their media fetched and
+    preprocessed, or held by a pause. /v1/loads adds them to each snapshot's
+    ``num_unreceived_*``. A request counts toward the rank it names, or the
+    only one, as in ``PushedToRanks``.
+
+    A token-in request counts its ``input_ids`` from acceptance, media
+    placeholders included; a text request counts no tokens until it is
+    tokenized. Once sent, ``PushedToRanks`` counts its final ids and it
+    leaves these counts, so the total moves by the difference (negative after
+    a truncation) and what was sent is exactly what the scheduler receives.
+
+    Each TokenizerManager counts its own requests in a row of its own. With
+    several tokenizer workers the rows live in one file every worker reads
+    (``shared``), and a worker claims its row with a lock that ends with the
+    worker, so the one that replaces it takes the row over, and readers skip
+    a row whose worker is gone until then. uvicorn starts a replacement only
+    once the old worker is gone, so the file's rows beyond
+    ``tokenizer_worker_num`` are for the workers SIGTTIN adds, and for a
+    starting worker whose claim fails on a row another worker is briefly
+    probing (``_is_live``); such a worker claims a row once one is free, as
+    it counts its next request. Between a worker's send and the
+    MultiTokenizerRouter's relay to the scheduler, a request is in neither
+    count.
+    """
+
+    def __init__(self, num_dp_ranks: int, buffer=None, row: Optional[int] = 0):
+        self.num_dp_ranks = num_dp_ranks
+        if buffer is None:
+            buffer = bytearray(_UNSENT_COUNT.size * num_dp_ranks)
+        # As in ``PushedToRanks``: one writer per row, each count one aligned
+        # 8-byte store.
+        self._counts = memoryview(buffer).cast("q")
+        self.num_rows = len(self._counts) // (2 * num_dp_ranks)
+        # None: no row of its own, so it counts nothing (until ``add`` claims
+        # one, for counts kept in a shared file).
+        self.row = row
+        self._lock_fd: Optional[int] = None
+
+    @staticmethod
+    def create_shared(path: str, num_dp_ranks: int, num_rows: int) -> None:
+        """Create the zeroed file at ``path`` that ``num_rows`` tokenizer
+        workers count in (``shared``)."""
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            os.ftruncate(fd, _UNSENT_COUNT.size * num_dp_ranks * num_rows)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def shared(cls, path: str, num_dp_ranks: int) -> UnsentToRanks:
+        """Counts kept in the file ``create_shared`` made at ``path``, in the
+        first row no live worker holds (``_claim_row``)."""
+        fd = os.open(path, os.O_RDWR)
+        try:
+            buffer = mmap.mmap(fd, os.fstat(fd).st_size, access=mmap.ACCESS_WRITE)
+        except BaseException:
+            os.close(fd)
+            raise
+        counts = cls(num_dp_ranks, buffer, row=None)
+        counts._lock_fd = fd
+        if not counts._claim_row():
+            logger.warning(
+                "Every row of %s is held: this tokenizer worker counts no "
+                "unsent requests until a claim, retried as it counts them, "
+                "succeeds",
+                path,
+            )
+        return counts
+
+    def _claim_row(self) -> bool:
+        """Claim the first row no live worker holds, zeroed of what a dead
+        worker left in it, as this process's row; whether one was free."""
+        row_size = _UNSENT_COUNT.size * self.num_dp_ranks
+        for candidate in range(self.num_rows):
+            try:
+                # A POSIX record lock: it ends with the process, or once the
+                # process closes any descriptor of this file, so ``_lock_fd``
+                # stays open for the counts' lifetime.
+                fcntl.lockf(
+                    self._lock_fd,
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                    row_size,
+                    candidate * row_size,
+                )
+            except OSError:
+                continue
+            start = 2 * candidate * self.num_dp_ranks
+            for i in range(start, start + 2 * self.num_dp_ranks):
+                self._counts[i] = 0
+            self.row = candidate
+            return True
+        return False
+
+    def add(
+        self, dp_rank: Optional[int], num_tokens: int, sign: int = 1
+    ) -> Optional[int]:
+        """Count one request of ``num_tokens`` toward ``dp_rank`` (``sign``
+        -1: take it back); the rank it counted toward, or None when it counts
+        toward none. A worker without a row tries to claim one first: a
+        reader probing the last free row (``_is_live``) can fail its claim
+        at start."""
+        dp_rank = _counted_rank(dp_rank, self.num_dp_ranks)
+        if dp_rank is None:
+            return None
+        if self.row is None and (self._lock_fd is None or not self._claim_row()):
+            return None
+        i = 2 * (self.row * self.num_dp_ranks + dp_rank)
+        self._counts[i] += sign
+        self._counts[i + 1] += sign * num_tokens
+        return dp_rank
+
+    def totals(self) -> list[tuple[int, int]]:
+        """Every rank's ``(requests, tokens)``, summed over the live rows
+        (probed once for all ranks)."""
+        live_rows = [row for row in range(self.num_rows) if self._is_live(row)]
+        totals = []
+        for dp_rank in range(self.num_dp_ranks):
+            reqs = tokens = 0
+            for row in live_rows:
+                i = 2 * (row * self.num_dp_ranks + dp_rank)
+                reqs += self._counts[i]
+                tokens += self._counts[i + 1]
+            totals.append((reqs, tokens))
+        return totals
+
+    def _is_live(self, row: int) -> bool:
+        """Whether ``row`` is this process's or a live worker's: a row no
+        worker holds the lock of keeps what a dead worker left in it until a
+        new worker claims and zeroes it."""
+        if self._lock_fd is None or row == self.row:
+            return True
+        row_size = _UNSENT_COUNT.size * self.num_dp_ranks
+        try:
+            fcntl.lockf(
+                self._lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB, row_size, row * row_size
+            )
+        except OSError:
+            return True
+        fcntl.lockf(self._lock_fd, fcntl.LOCK_UN, row_size, row * row_size)
+        return False
+
+
+# A rank's unsent (requests, tokens) in a row of ``UnsentToRanks``: two int64s.
+_UNSENT_COUNT = struct.Struct("<qq")
 
 
 def pushed_counts_path(instance_id: str) -> str:
@@ -423,14 +609,20 @@ def pushed_counts_path(instance_id: str) -> str:
     return shm_path_for(f"{instance_id}-pushed")
 
 
+def unsent_counts_path(instance_id: str) -> str:
+    """The file the tokenizer workers keep their ``UnsentToRanks`` in."""
+    return shm_path_for(f"{instance_id}-unsent")
+
+
 def unlink_pushed_counts(instance_id: str) -> None:
-    """Remove the MultiTokenizerRouter's count file once its workers are gone
-    (a killed server leaves it, like the snapshot file, to the sweep of
-    ``sglang_loads_*`` files)."""
-    try:
-        os.unlink(pushed_counts_path(instance_id))
-    except FileNotFoundError:
-        pass
+    """Remove the MultiTokenizerRouter's and its workers' count files once the
+    workers are gone (a killed server leaves them, like the snapshot file, to
+    the sweep of ``sglang_loads_*`` files)."""
+    for path in (pushed_counts_path(instance_id), unsent_counts_path(instance_id)):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
 
 def _enc_hook(obj):
