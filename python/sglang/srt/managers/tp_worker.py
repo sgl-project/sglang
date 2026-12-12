@@ -150,6 +150,11 @@ class BaseTpWorker(ABC):
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
 
+    def mm_encoder_is_data_parallel(self) -> bool:
+        # Every multimodal model whose vision encoder can spread a request's images
+        # over the attention-TP ranks keeps that switch in use_data_parallel.
+        return getattr(self.model_runner.model, "use_data_parallel", False)
+
     def get_memory_pool(
         self,
     ) -> Tuple[ReqToTokenPool, BaseTokenToKVPoolAllocator, SamplingParamsPool]:

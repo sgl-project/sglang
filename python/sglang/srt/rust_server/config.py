@@ -531,6 +531,7 @@ def _launch_server_info(scheduler: Scheduler) -> str:
         "max_total_num_tokens": scheduler.max_total_num_tokens,
         "max_req_len": scheduler.max_req_len,
         "max_req_input_len": scheduler.max_req_input_len,
+        "mm_encoder_data_parallel": scheduler.tp_worker.mm_encoder_is_data_parallel(),
     }
     info = msgspec_to_builtins(
         redact_watermark_secrets(

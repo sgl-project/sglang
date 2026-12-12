@@ -18,10 +18,13 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import base64
 import copy
 import dataclasses
 import errno
+import fcntl
 import inspect
+import io
 import ipaddress
 import logging
 import os
@@ -34,9 +37,11 @@ import time
 import traceback
 import uuid
 import weakref
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 from typing import (
     Annotated,
     Any,
@@ -75,6 +80,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
+from PIL import Image
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
@@ -263,6 +269,7 @@ class _GlobalState:
     tokenizer_manager: Union[TokenizerManager, MultiTokenizerRouter]
     template_manager: TemplateManager
     scheduler_info: Dict
+    vlm_warmup_dir: Optional[str] = None
 
 
 _global_state: Optional[_GlobalState] = None
@@ -326,6 +333,7 @@ async def init_multi_tokenizer() -> ServerArgs:
         _GlobalState(
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
+            vlm_warmup_dir=scheduler_info.pop("vlm_warmup_dir", None),
             scheduler_info=scheduler_info,
         )
     )
@@ -553,6 +561,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_lora,
+    get_mm,
     get_model,
     get_observability,
     get_parallel,
@@ -2531,12 +2540,11 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
 
 
 def _vlm_warmup_generate_request(
-    model_info: dict, max_new_tokens: int
+    model_info: dict, max_new_tokens: int, image_urls: List[str]
 ) -> Dict[str, Any]:
-    """The VLM startup warmup as a ``/generate`` request: its image, and the
-    prompt the chat path renders for a user message with that image and
-    "Describe the image.". A P/D prefill server adds its fake bootstrap."""
-    image_url = f"data:image/png;base64,{_get_vlm_warmup_image_base64(model_info)}"
+    """A VLM warmup as a ``/generate`` request: its images, and the prompt the
+    chat path renders for a user message with those images and "Describe the
+    image.". A P/D prefill server adds its fake bootstrap."""
     tokenizer_manager = _global_state.tokenizer_manager
     serving_chat = tokenizer_manager.serving_chat_class(
         tokenizer_manager, _global_state.template_manager
@@ -2547,7 +2555,10 @@ def _vlm_warmup_generate_request(
             {
                 "role": "user",
                 "content": [
-                    {"type": "image_url", "image_url": {"url": image_url}},
+                    *(
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for url in image_urls
+                    ),
                     {"type": "text", "text": "Describe the image."},
                 ],
             }
@@ -2561,9 +2572,47 @@ def _vlm_warmup_generate_request(
     )
     return {
         **prompt,
-        "image_data": [image_url],
+        "image_data": image_urls,
         "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens},
     }
+
+
+def _vlm_warmup_image_count() -> int:
+    """One warmup image, or one per rank of a data-parallel vision encoder.
+
+    That encoder spreads a request's images over its attention-TP ranks, so a
+    single image would leave every rank but one to set up its vision tower on
+    a live request. Ranks past the images one prefill chunk holds still do.
+    """
+    if not _global_state.scheduler_info["mm_encoder_data_parallel"]:
+        return 1
+    count = get_parallel().attn_tp_size
+    image_limit = (get_mm().limit_mm_data_per_request or {}).get("image")
+    if image_limit is not None:
+        count = max(1, min(count, image_limit))
+    return count
+
+
+def _vlm_startup_warmup_image_urls(model_info: dict) -> List[str]:
+    return [f"data:image/png;base64,{_get_vlm_warmup_image_base64(model_info)}"]
+
+
+def _vlm_coverage_warmup_image_urls(model_info: dict, image_count: int) -> List[str]:
+    """Images of the startup warmup's size that it did not send: the prefix
+    cache serves an image it sent, and identical images are encoded once."""
+    image_base64 = _get_vlm_warmup_image_base64(model_info)
+    with Image.open(io.BytesIO(base64.b64decode(image_base64))) as image:
+        size = image.size
+    urls = []
+    for index in range(1, image_count + 1):
+        buffer = io.BytesIO()
+        Image.new("RGB", size, color=(index * 61 % 256, 128, 255 - index)).save(
+            buffer, format="PNG"
+        )
+        urls.append(
+            f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
+        )
+    return urls
 
 
 def _is_vlm_warmup_model(model_info: dict) -> bool:
@@ -2628,6 +2677,169 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _vlm_warmup_dp_ranks() -> List[Optional[int]]:
+    """DP ranks to pin one VLM warmup each to; ``None`` leaves routing to the server.
+
+    Each DP replica encodes its own requests' images, and a request reaches one.
+    Attention-DP ranks step in lockstep: their warmups would run one after another,
+    each adding a cold forward to the startup.
+    """
+    parallel = get_parallel()
+    if parallel.num_dp_ranks > 1 and not parallel.attn_dp_enabled:
+        return list(range(parallel.num_dp_ranks))
+    return [None]
+
+
+@contextmanager
+def _vlm_coverage_turn(timeout: float):
+    """Run optional coverage once, between mandatory warmup and readiness."""
+    workers = get_serving().tokenizer_worker_num
+    if workers == 1:
+        yield True
+        return
+
+    directory = Path(_global_state.vlm_warmup_dir)
+    done = directory / "done"
+    deadline = time.monotonic() + timeout
+    # Arriving here means this worker's mandatory request has succeeded.
+    (directory / f"ready-{uuid.uuid4().hex}").touch()
+    # The lock disappears with the sender, even when it cannot run finally.
+    # A claim left behind without its lock means coverage was interrupted.
+    with (directory / "coverage.lock").open("a") as lock:
+        while not done.exists():
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline + timeout:
+                    raise TimeoutError("Waiting for VLM coverage warmup to finish")
+                time.sleep(0.05)
+
+        if done.exists():
+            yield False
+            return
+        try:
+            claimed = directory / "claimed"
+            if claimed.exists():
+                yield False
+                return
+            claimed.touch()
+            # A coverage request could otherwise fill a worker's last queue slot.
+            while not done.exists() and len(list(directory.glob("ready-*"))) < workers:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Waiting for mandatory VLM warmups")
+                time.sleep(0.05)
+            yield not done.exists()
+        finally:
+            done.touch()
+
+
+def _skip_vlm_coverage_warmup() -> None:
+    """Release healthy peers when a mandatory request fails on another worker."""
+    if get_serving().tokenizer_worker_num > 1:
+        try:
+            (Path(_global_state.vlm_warmup_dir) / "done").touch()
+        except OSError:
+            logger.warning("Could not signal VLM warmup peers", exc_info=True)
+
+
+def _post_vlm_coverage_warmup(
+    *,
+    url: str,
+    json_data: Dict[str, Any],
+    dp_ranks: List[Optional[int]],
+    headers: Dict[str, str],
+    timeout: int,
+    verify: Union[bool, str],
+) -> List[str]:
+    """Post the warmup concurrently, pinned to each of ``dp_ranks`` (``None`` leaves
+    the routing to the server); one message per replica it failed on."""
+
+    def post(dp_rank: Optional[int]) -> Optional[str]:
+        target = "the server" if dp_rank is None else f"DP replica {dp_rank}"
+        body = (
+            json_data if dp_rank is None else {**json_data, "routed_dp_rank": dp_rank}
+        )
+        try:
+            res = requests.post(
+                url, json=body, headers=headers, timeout=timeout, verify=verify
+            )
+        except requests.exceptions.RequestException as e:
+            return f"{target}: {e!r}"
+        if res.status_code != 200:
+            return f"{target}: HTTP {res.status_code} {res.text[:200]}"
+        return None
+
+    with ThreadPoolExecutor(max_workers=len(dp_ranks)) as pool:
+        return [failure for failure in pool.map(post, dp_ranks) if failure]
+
+
+def _send_vlm_coverage_warmup(
+    *,
+    model_info: dict,
+    url: str,
+    headers: Dict[str, str],
+    ssl_verify: Union[bool, str],
+    timeout: int,
+) -> None:
+    """Best effort, after the one-image warmup: warm the vision encoder on the DP
+    replicas and data-parallel encoder ranks that warmup missed.
+
+    Any failure is logged, and the ranks it missed warm up on their first request,
+    as without this step. It never fails the startup.
+    """
+    image_count = 1
+    try:
+        image_count = _vlm_warmup_image_count()
+        pd_prefill = get_disagg().disaggregation_mode != "null"
+        # The P/D prefill warmup already reaches every DP rank.
+        dp_ranks = [None] if pd_prefill else _vlm_warmup_dp_ranks()
+        if image_count == 1 and dp_ranks == [None]:
+            return
+        with _vlm_coverage_turn(timeout) as send:
+            if not send:
+                return
+            vlm_warmup = _vlm_warmup_generate_request(
+                model_info,
+                max_new_tokens=1,
+                image_urls=_vlm_coverage_warmup_image_urls(model_info, image_count),
+            )
+            if pd_prefill:
+                status_codes = asyncio.run(
+                    _send_disaggregation_warmup_requests(
+                        url=url,
+                        headers=headers,
+                        ssl_verify=ssl_verify,
+                        timeout=timeout,
+                        vlm_warmup=vlm_warmup,
+                    )
+                )
+                failures = [
+                    f"DP rank {dp_rank}: HTTP {code}"
+                    for dp_rank, code in enumerate(status_codes)
+                    if code != 200
+                ]
+            else:
+                failures = _post_vlm_coverage_warmup(
+                    url=url + "/generate",
+                    json_data=vlm_warmup,
+                    dp_ranks=dp_ranks,
+                    headers=headers,
+                    timeout=timeout,
+                    verify=ssl_verify,
+                )
+    except Exception as e:
+        failures = [repr(e)]
+    if failures:
+        logger.warning(
+            "The VLM warmup of every encoder rank (%d image(s) per DP replica) "
+            "failed. A rank it missed sets up its vision tower on its first "
+            "request, about 0.2-1.6 s on H200. %s",
+            image_count,
+            "; ".join(failures),
+        )
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2673,7 +2885,11 @@ def _execute_server_warmup(server_args: ServerArgs):
         and get_disagg().disaggregation_mode != "decode"
     ):
         try:
-            vlm_warmup = _vlm_warmup_generate_request(model_info, max_new_tokens)
+            vlm_warmup = _vlm_warmup_generate_request(
+                model_info,
+                max_new_tokens,
+                image_urls=_vlm_startup_warmup_image_urls(model_info),
+            )
         except Exception:
             # A warmup prompt the chat template cannot render fails the
             # startup, P/D included: the server is misconfigured.
@@ -2712,6 +2928,9 @@ def _execute_server_warmup(server_args: ServerArgs):
             get_observability().debug_tensor_dump_input_file
         ).tolist()
         json_data["sampling_params"]["max_new_tokens"] = 0
+    warm_encoder_ranks = (
+        vlm_warmup is not None and not get_observability().debug_tensor_dump_input_file
+    )
 
     model = get_model()
     if not model_info["is_generation"] and (
@@ -2746,6 +2965,14 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if warm_encoder_ranks:
+                _send_vlm_coverage_warmup(
+                    model_info=model_info,
+                    url=url,
+                    headers=headers,
+                    ssl_verify=ssl_verify,
+                    timeout=warmup_timeout if warmup_timeout > 0 else 600,
+                )
             _mark_server_up(server_args)
 
         else:
@@ -2774,7 +3001,17 @@ def _execute_server_warmup(server_args: ServerArgs):
                 )
             if failed_status_codes:
                 _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+                if warm_encoder_ranks:
+                    _skip_vlm_coverage_warmup()
             else:
+                if warm_encoder_ranks:
+                    _send_vlm_coverage_warmup(
+                        model_info=model_info,
+                        url=url,
+                        headers=headers,
+                        ssl_verify=ssl_verify,
+                        timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                    )
                 _mark_server_up(server_args)
 
     except Exception:
@@ -3316,12 +3553,16 @@ def _setup_and_run_http_server(
         # If it is multi-tokenizer mode, we need to write the arguments to shared memory
         # for other worker processes to read.
         app.is_single_tokenizer_mode = False
+        # These workers are spawned independently. Give only this server's
+        # workers a shared place to coordinate startup, including on port reuse.
+        warmup_dir = tempfile.TemporaryDirectory(prefix="sglang-vlm-warmup-")
         multi_tokenizer_args_shm = write_data_for_multi_tokenizer(
             port_args,
             server_args,
             {
                 **scheduler_infos[0],
                 "startup_time": tokenizer_manager.startup_time,
+                "vlm_warmup_dir": warmup_dir.name,
             },
         )
 
@@ -3507,6 +3748,7 @@ def _setup_and_run_http_server(
             )
     finally:
         if get_serving().tokenizer_worker_num > 1:
+            warmup_dir.cleanup()
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
             unlink_pushed_counts(port_args.instance_id)

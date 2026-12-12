@@ -249,6 +249,7 @@ class TestLocalKvHintSources(CustomTestCase):
         scheduler.max_total_num_tokens = 64
         scheduler.max_req_len = 38
         scheduler.max_req_input_len = 32
+        scheduler.tp_worker = SimpleNamespace(mm_encoder_is_data_parallel=lambda: False)
         scheduler.startup_time = {}
         scheduler.page_size = 64
         scheduler.enable_hierarchical_cache = True
@@ -304,6 +305,7 @@ class TestLocalKvHintSources(CustomTestCase):
                         "max_total_num_tokens": 64,
                         "max_req_len": 38,
                         "max_req_input_len": 32,
+                        "mm_encoder_data_parallel": False,
                         "kv_hint_sources": [
                             {
                                 "dp_rank": source["dp_rank"],
