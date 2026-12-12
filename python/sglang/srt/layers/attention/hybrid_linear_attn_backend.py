@@ -1613,6 +1613,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             self.prefill_cuda_graph_max_batch_size = (
                 linear_attn_backend.prefill_graph_max_seqs
             )
+            self.prefill_graph_replay_matches_eager = getattr(
+                linear_attn_backend, "prefill_graph_replay_matches_eager", None
+            )
             logger.info(
                 "Breakable prefill CUDA graphs capture the %s extend.",
                 type(linear_attn_backend).__name__,
