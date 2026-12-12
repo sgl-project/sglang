@@ -429,7 +429,31 @@ class SchedulePlanner:
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        # A waiting request's key only grows at its end, so the prefix the last
+        # ranking match walked is unchanged: start from where it ended. A new
+        # prompt object (re-tokenized, padded) or a retraction drops the point.
+        resume = r.ranking_match_resume
+        resume_from = (
+            resume[1:]
+            if resume is not None and resume[0] is r.origin_input_ids
+            else None
+        )
+        result = match_kv_cache(
+            r,
+            self.tree_cache,
+            token_ids,
+            probe_external=probe,
+            resume_from=resume_from,
+        )
+        # The tree's own length: an external store's hit can extend
+        # full_kv_hit_length past the node, where resuming would fail.
+        node_id = result.last_visited_node_id
+        tree_len = result.tree_full_kv_hit_length
+        r.ranking_match_resume = (
+            (r.origin_input_ids, node_id, tree_len)
+            if node_id is not None and tree_len > 0
+            else None
+        )
         if not self.tree_cache.probes_external_store():
             return
         if probe:

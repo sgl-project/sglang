@@ -1,6 +1,7 @@
 import itertools
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
 
 from sglang.srt.managers.req import Req
@@ -313,6 +314,34 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         self.assertEqual(queue, [new_short, old_long])
         planner.ranker.sort(queue, set(), processed_tokens=3000)
         self.assertEqual(queue, [old_long, new_short])
+
+    def test_ranking_resumes_each_match_where_the_last_one_ended(self):
+        req = self.make_req("a", 64)
+        resumed_from = []
+
+        def match(r, tree_cache, token_ids=None, *, resume_from=None, **kwargs):
+            resumed_from.append(resume_from)
+            n = len(resumed_from)
+            # An external store's hit (LMCache) extends the hit length past the
+            # tree's; resuming at that length would never reach the node.
+            return SimpleNamespace(
+                last_visited_node_id=n,
+                full_kv_hit_length=1024,
+                tree_full_kv_hit_length=16 * n,
+            )
+
+        with patch(
+            "sglang.srt.managers.schedule_policies.planner.match_kv_cache",
+            side_effect=match,
+        ):
+            self.planner._match_for_ranking(req)
+            self.planner._match_for_ranking(req)
+            # A new prompt object may hold other tokens: match in full.
+            req.origin_input_ids = req.origin_input_ids[:]
+            self.planner._match_for_ranking(req)
+            req.reset_for_retract()
+            self.planner._match_for_ranking(req)
+        self.assertEqual(resumed_from, [None, (1, 16), None, None])
 
     def test_chunk_limit_reserves_whole_pages_only_for_requests_ranked_ahead(self):
         page = 256

@@ -1434,6 +1434,60 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.match_prefix_with_validators_(params, &mut validators, &mut device_validators)
     }
 
+    /// Match a key that extends the key of an earlier match, starting from the
+    /// node that match ended on (`last_visited_node_id` at `full_kv_hit_length`).
+    ///
+    /// The caller guarantees that the earlier key is a prefix of this one, so
+    /// the atoms before `resume_len` were compared by the earlier match: the one
+    /// walk only follows their edges (one page per node) and compares the rest. A
+    /// node's root path does not change while it lives, and ids are never
+    /// reused, so reaching `resume_node` at exactly `resume_len` along the key's
+    /// edges shows the earlier match still holds; the result then equals that of
+    /// `match_prefix`. Returns `None` when it does not: the node is gone, or the
+    /// key does not lead to it at that length.
+    pub fn match_prefix_resume(
+        &mut self,
+        params: &MatchPrefixParams<'_, K>,
+        resume_node: NodeId,
+        resume_len: usize,
+    ) -> Option<MatchResult> {
+        let aligned_key_len = params.key.query_len() / self.page_size * self.page_size;
+        if resume_len == 0 || resume_len > aligned_key_len {
+            return None;
+        }
+        let resume_idx = self.arena.resolve(resume_node).ok()?;
+        let (mut validators, mut device_validators) = self.create_match_validators_();
+        let root_id = self.arena.root();
+        let (
+            value,
+            best_match_node_id,
+            best_match_device_node_id,
+            best_match_device_value_len,
+            full_kv_hit_length,
+            last_visited_node_id,
+            action,
+        ) = self.match_prefix_helper_(
+            root_id,
+            params.namespace,
+            params.key,
+            aligned_key_len,
+            &mut validators,
+            &mut device_validators,
+            Some((resume_idx, resume_len)),
+        )?;
+        Some(self.match_post_processor_(
+            params,
+            root_id,
+            value,
+            best_match_node_id,
+            best_match_device_node_id,
+            best_match_device_value_len,
+            full_kv_hit_length,
+            last_visited_node_id,
+            action,
+        ))
+    }
+
     /// Run a scan with tree-local validators that may borrow per-match state.
     pub(crate) fn match_prefix_with_validators_(
         &mut self,
@@ -1457,14 +1511,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             full_kv_hit_length,
             last_visited_node_id,
             action,
-        ) = self.match_prefix_helper_(
-            root_id,
-            params.namespace,
-            key,
-            aligned_key_len,
-            validators,
-            device_validators,
-        );
+        ) = self
+            .match_prefix_helper_(
+                root_id,
+                params.namespace,
+                key,
+                aligned_key_len,
+                validators,
+                device_validators,
+                None,
+            )
+            .expect("a walk with no resume point is never refused");
         self.match_post_processor_(
             params,
             root_id,
@@ -1546,6 +1603,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Walk the tree for `key`; returns matched value chunks, the best match,
     /// the best device-resident match, its device value length, and any split action.
+    ///
+    /// With `resume` (a node and the length of its root path, see
+    /// `match_prefix_resume`), the walk follows `key`'s edges up to that length
+    /// without comparing atoms, and returns `None`, before changing the tree,
+    /// unless they reach that node at exactly that length.
     pub(crate) fn match_prefix_helper_(
         &mut self,
         root_id: NodeIdx_,
@@ -1554,7 +1616,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         aligned_key_len: usize,
         validators: &mut [MatchValidator<'_, K>],
         device_validators: &mut [MatchValidator<'_, K>],
-    ) -> (
+        resume: Option<(NodeIdx_, usize)>,
+    ) -> Option<(
         Vec<Tensor>,
         NodeIdx_,
         NodeIdx_,
@@ -1562,7 +1625,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         usize,
         Option<NodeId>,
         Option<UpdatePendingBackupOnNodeSplit>,
-    ) {
+    )> {
         // Non-HiCache mode has only device-resident matches, so the scheduler
         // device anchor follows the best match. In HiCache mode, host-backed
         // nodes can also match, so we separately track the best device-resident
@@ -1612,6 +1675,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
         }
 
+        let (resume_idx, resume_len) = match resume {
+            Some((idx, len)) => (Some(idx), len),
+            None => (None, 0),
+        };
+
         while offset < aligned_key_len {
             let Some(child_id) = self.arena.child_on_page_in_namespace(
                 node_id,
@@ -1625,7 +1693,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if child.evicted() && !child.backuped() {
                 break;
             }
-            let prefix_len = key.common_prefix_len(offset, &child.key, self.page_size);
+            // Before the resume point the earlier match compared these atoms.
+            let known = offset < resume_len;
+            let prefix_len = if known {
+                child.key.atom_len()
+            } else {
+                key.common_prefix_len(offset, &child.key, self.page_size)
+            };
+            if known && offset + prefix_len > resume_len {
+                return None;
+            }
             full_kv_hit_length += prefix_len;
             if prefix_len < child.key.atom_len() {
                 let (split_node_id, split_action) = self.split_node_(child_id, prefix_len);
@@ -1665,10 +1742,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 &mut best_match_device_value_len,
             );
             offset += prefix_len;
+            if offset == resume_len && Some(node_id) != resume_idx {
+                return None;
+            }
+        }
+        // The key's edges ended, or reached a dead node, before the resume point.
+        if offset < resume_len {
+            return None;
         }
 
         let last_visited_node_id = (node_id != root_id).then(|| self.arena.node(node_id).id);
-        (
+        Some((
             value,
             best_match_node_id,
             best_match_device_node_id,
@@ -1676,7 +1760,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             full_kv_hit_length,
             last_visited_node_id,
             action,
-        )
+        ))
     }
 
     fn device_prefix_covered_by_match_(

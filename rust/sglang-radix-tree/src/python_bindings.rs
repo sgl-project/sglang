@@ -1146,6 +1146,31 @@ macro_rules! tree_core_methods {
                 MatchResultBinding::from_match_result(py, result)
             }
 
+            /// Match a key from the node an earlier match of a prefix of it ended on,
+            /// or in full when that node no longer proves the prefix.
+            fn match_prefix_resume(
+                &self,
+                py: Python<'_>,
+                params: &MatchParamsBinding,
+                resume_node_id: NodeId,
+                resume_len: usize,
+            ) -> PyResult<MatchResultBinding> {
+                let result = py.detach(|| {
+                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let params = MatchPrefixParams {
+                        key: &key,
+                        namespace: KeyNamespaceRef::new(
+                            params.extra_key.as_deref(),
+                            params.cache_salt.as_deref(),
+                        ),
+                    };
+                    let mut core = self.core();
+                    core.match_prefix_resume(&params, resume_node_id, resume_len)
+                        .unwrap_or_else(|| core.match_prefix(&params))
+                });
+                MatchResultBinding::from_match_result(py, result)
+            }
+
             /// Read-only FULL-device match, independent of auxiliary components.
             fn match_full_device_prefix(
                 &self,
@@ -2894,6 +2919,22 @@ macro_rules! tree_core_binding {
                 // setters can change the constructor-validated snapshot before lookup
                 validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.match_prefix(py, params))
+            }
+
+            /// Match a key from the node an earlier match of a prefix of it ended on,
+            /// or in full when that node no longer proves the prefix.
+            fn match_prefix_resume(
+                &self,
+                py: Python<'_>,
+                params: &MatchParamsBinding,
+                resume_node_id: NodeId,
+                resume_len: usize,
+            ) -> PyResult<MatchResultBinding> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                catch_native_panic(|| {
+                    self.inner
+                        .match_prefix_resume(py, params, resume_node_id, resume_len)
+                })
             }
 
             /// Read-only FULL-device match, independent of auxiliary components.
