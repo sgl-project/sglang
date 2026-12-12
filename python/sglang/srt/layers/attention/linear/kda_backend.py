@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
     LinearAttnKernelBackend,
     bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
@@ -50,6 +51,7 @@ elif is_cpu():
 
     causal_conv1d_update = causal_conv1d_update_cpu
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -556,6 +558,45 @@ def ragged_verify_dense_scatter_indices(
     ).clamp_(max=batch_size * draft_token_num)
 
 
+def check_deterministic_kda(
+    *,
+    state_dtype: torch.dtype,
+    backends: LinearAttnBackends,
+    int8_checkpoint: bool,
+) -> None:
+    """Deterministic inference refuses the resolved KDA settings under which a
+    request's result depends on where chunked prefill cuts it or on its batchmates."""
+    if state_dtype != torch.float32:
+        # A chunked prefill stores the recurrent state at each cut in the pool's
+        # dtype, while one extend carries fp32 through the same boundary.
+        raise ValueError(
+            "Deterministic inference with Kimi Delta Attention needs an fp32 "
+            f"recurrent state, but the mamba cache holds {state_dtype}. Use "
+            "--mamba-ssm-dtype float32."
+        )
+    if int8_checkpoint:
+        # A prefix-cache hit would resume from the int8 checkpoint, a cold prefill
+        # from the fp32 state.
+        raise ValueError(
+            "Deterministic inference with Kimi Delta Attention does not support "
+            "--enable-int8-mamba-checkpoint: a warm prefix would resume from a "
+            "quantized state."
+        )
+    # Only the Triton kernels are verified batch-invariant. FlashInfer and FlashKDA
+    # prefill run a short extend on Triton when it is alone or beside a shorter one.
+    for phase, backend in (
+        ("prefill", backends.prefill),
+        ("decode", backends.decode),
+        ("verify", backends.verify),
+    ):
+        if not backend.is_triton():
+            raise ValueError(
+                f"Deterministic inference with Kimi Delta Attention runs {phase} "
+                f"only on the triton backend, but --linear-attn-{phase}-backend "
+                f"resolved to {backend.value}."
+            )
+
+
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 
@@ -591,6 +632,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         verify_backend = backends.verify
+        # Deterministic inference turns batch-invariant mode on before the backends
+        # are built (ModelRunner.maybe_enable_batch_invariant_mode).
+        if is_batch_invariant_mode_enabled():
+            check_deterministic_kda(
+                state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+                backends=backends,
+                int8_checkpoint=get_exec().mamba.enable_int8_mamba_checkpoint,
+            )
         # KDA FlashInfer target_verify (recurrent_kda) is chain-only (no tree-ancestor
         # traversal). Reject EAGLE tree verify (topk > 1) early at setup, keyed on the
         # verify backend (not decode). The kernel keeps a per-call
