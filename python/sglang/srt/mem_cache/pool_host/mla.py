@@ -35,6 +35,10 @@ from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
 )
+from sglang.srt.mem_cache.pool_host.triton_uva_swap import (
+    triton_uva_swap_all_layer_lf_pf,
+    triton_uva_swap_per_layer_pf_lf,
+)
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     alloc_padded_pages,
@@ -790,14 +794,29 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 )
             elif self.layout == "page_first_direct":
                 self._require_packed_device_rows("transfer_kv_per_layer_direct_pf_lf")
-                transfer_kv_per_layer_direct_pf_lf(
-                    src_ptrs=[self.kv_buffer],
-                    dst_ptrs=[device_buffer],
-                    src_indices=host_indices,
-                    dst_indices=device_indices,
-                    layer_id=host_layer_id,
+                buf_idx = self._buffer_index_by_layer[layer_id]
+                if not triton_uva_swap_per_layer_pf_lf(
+                    host_buf=self.kv_buffer,
+                    dev_buf=device_buffer,
+                    host_indices=host_indices,
+                    dev_indices=device_indices,
+                    host_layer_id=host_layer_id,
                     page_size=self.page_size,
-                )
+                    pin_memory=self.pin_memory,
+                    dev_ptr_tensor=(
+                        self.device_data_ptrs[buf_idx : buf_idx + 1]
+                        if self.device_data_ptrs is not None
+                        else None
+                    ),
+                ):
+                    transfer_kv_per_layer_direct_pf_lf(
+                        src_ptrs=[self.kv_buffer],
+                        dst_ptrs=[device_buffer],
+                        src_indices=host_indices,
+                        dst_indices=device_indices,
+                        layer_id=host_layer_id,
+                        page_size=self.page_size,
+                    )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
@@ -1243,13 +1262,22 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 )
             elif self.layout == "page_first_direct":
                 self._require_packed_device_rows("transfer_kv_all_layer_direct_lf_pf")
-                transfer_kv_all_layer_direct_lf_pf(
-                    src_ptrs=device_kv_buffers,
-                    dst_ptrs=[self.kv_buffer],
-                    src_indices=device_indices,
-                    dst_indices=host_indices,
+                if not triton_uva_swap_all_layer_lf_pf(
+                    dev_bufs=device_kv_buffers,
+                    host_buf=self.kv_buffer,
+                    dev_indices=device_indices,
+                    host_indices=host_indices,
                     page_size=self.page_size,
-                )
+                    pin_memory=self.pin_memory,
+                    dev_layer_ptrs=device_data_ptrs,
+                ):
+                    transfer_kv_all_layer_direct_lf_pf(
+                        src_ptrs=device_kv_buffers,
+                        dst_ptrs=[self.kv_buffer],
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        page_size=self.page_size,
+                    )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":

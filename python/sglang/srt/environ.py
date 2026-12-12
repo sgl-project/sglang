@@ -2964,6 +2964,31 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # ===================================================================
+    # HiCache PP host budget & Triton UVA KV swap
+    # ===================================================================
+    # Weight per-rank HiCache host memory budget by local_size_per_token across
+    # pipeline-parallel stages sharing a host.
+    SGLANG_HICACHE_PP_WEIGHTED_HOST_BUDGET = EnvBool(False)
+    # Use persistent Triton UVA kernel for HiCache page_first_direct D2H/H2D KV swaps.
+    SGLANG_HICACHE_TRITON_UVA_SWAP = EnvBool(False)
+    # Persistent grid CTA count for HiCache Triton UVA KV swap kernel.
+    SGLANG_HICACHE_TRITON_UVA_SWAP_SMS = EnvInt(64)
+    # Minimum page-layer copy items before dispatching to Triton UVA KV swap kernel.
+    SGLANG_HICACHE_TRITON_UVA_SWAP_MIN_ITEMS = EnvInt(16)
+    # Periodic throughput logging interval (seconds; <= 0 disables) for Triton UVA KV swap.
+    SGLANG_HICACHE_TRITON_UVA_SWAP_LOG_INTERVAL_S = EnvFloat(30.0)
+
+    # ===================================================================
+    # SM100/SM103 2-CTA union sparse MLA prefill
+    # ===================================================================
+    # Enable 2-token 128-row 2-CTA union sparse MLA prefill kernel (FP8 KV -> BF16 out).
+    SGLANG_DSA_PREFILL_UNION_2CTA = EnvBool(False)
+    # Minimum prefill token count before dispatching to the 2-CTA union kernel.
+    SGLANG_DSA_PREFILL_UNION_2CTA_MIN_TOKENS = EnvInt(256)
+    # Maximum adjacent token pairs per planned union bucket.
+    SGLANG_DSA_PREFILL_UNION_2CTA_MAX_PAIRS = EnvInt(4096)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

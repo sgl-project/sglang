@@ -25,6 +25,10 @@ from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
 )
+from sglang.srt.mem_cache.pool_host.triton_uva_swap import (
+    triton_uva_swap_all_layer_lf_pf,
+    triton_uva_swap_per_layer_pf_lf,
+)
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
@@ -174,7 +178,10 @@ class DSAIndexerPoolHost(HostKVCache):
             return
 
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, self._buffer_device
+            self.get_mapping_lengths(),
+            self.allocator,
+            self._buffer_device,
+            local_size_per_token=self.size_per_token,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
@@ -431,14 +438,28 @@ class DSAIndexerPoolHost(HostKVCache):
                     page_size=1,
                 )
             elif self.layout == "page_first_direct":
-                transfer_kv_per_layer_direct_pf_lf(
-                    src_ptrs=[self.index_k_with_scale_buffer],
-                    dst_ptrs=[self.packed_device_index_buffers[host_layer_id]],
-                    src_indices=host_page_indices,
-                    dst_indices=device_page_indices,
-                    layer_id=host_layer_id,
+                if not triton_uva_swap_per_layer_pf_lf(
+                    host_buf=self.index_k_with_scale_buffer,
+                    dev_buf=self.packed_device_index_buffers[host_layer_id],
+                    host_indices=host_page_indices,
+                    dev_indices=device_page_indices,
+                    host_layer_id=host_layer_id,
                     page_size=1,
-                )
+                    pin_memory=self.pin_memory,
+                    dev_ptr_tensor=(
+                        self.index_k_device_ptrs[host_layer_id : host_layer_id + 1]
+                        if self.index_k_device_ptrs is not None
+                        else None
+                    ),
+                ):
+                    transfer_kv_per_layer_direct_pf_lf(
+                        src_ptrs=[self.index_k_with_scale_buffer],
+                        dst_ptrs=[self.packed_device_index_buffers[host_layer_id]],
+                        src_indices=host_page_indices,
+                        dst_indices=device_page_indices,
+                        layer_id=host_layer_id,
+                        page_size=1,
+                    )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         else:
@@ -570,13 +591,22 @@ class DSAIndexerPoolHost(HostKVCache):
                     page_size=1,
                 )
             elif self.layout == "page_first_direct":
-                transfer_kv_all_layer_direct_lf_pf(
-                    src_ptrs=self.packed_device_index_buffers,
-                    dst_ptrs=[self.index_k_with_scale_buffer],
-                    src_indices=device_page_indices,
-                    dst_indices=host_page_indices,
+                if not triton_uva_swap_all_layer_lf_pf(
+                    dev_bufs=self.packed_device_index_buffers,
+                    host_buf=self.index_k_with_scale_buffer,
+                    dev_indices=device_page_indices,
+                    host_indices=host_page_indices,
                     page_size=1,
-                )
+                    pin_memory=self.pin_memory,
+                    dev_layer_ptrs=self.index_k_device_ptrs,
+                ):
+                    transfer_kv_all_layer_direct_lf_pf(
+                        src_ptrs=self.packed_device_index_buffers,
+                        dst_ptrs=[self.index_k_with_scale_buffer],
+                        src_indices=device_page_indices,
+                        dst_indices=host_page_indices,
+                        page_size=1,
+                    )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         else:
