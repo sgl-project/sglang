@@ -958,6 +958,16 @@ class CompressedTensorsConfig(QuantizationConfig):
                 )
 
             if self._is_static_tensor_w8a8(weight_quant, input_quant):
+                if _is_sail:
+                    from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
+                        SAILCompressedTensorsW8A8Int8,
+                    )
+
+                    return SAILCompressedTensorsW8A8Int8(
+                        strategy=weight_quant.strategy,
+                        is_static_input_scheme=True,
+                        input_symmetric=input_quant.symmetric,
+                    )
                 if not _is_npu:
                     return CompressedTensorsW8A8Int8(
                         strategy=weight_quant.strategy,
@@ -972,6 +982,16 @@ class CompressedTensorsConfig(QuantizationConfig):
                     )
 
             if self._is_dynamic_token_w8a8(weight_quant, input_quant):
+                if _is_sail:
+                    from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
+                        SAILCompressedTensorsW8A8Int8,
+                    )
+
+                    return SAILCompressedTensorsW8A8Int8(
+                        strategy=weight_quant.strategy,
+                        is_static_input_scheme=False,
+                        input_symmetric=input_quant.symmetric,
+                    )
                 if _is_xpu:
                     return XPUCompressedTensorsW8A8Int8(
                         strategy=weight_quant.strategy,

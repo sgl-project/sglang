@@ -7,8 +7,6 @@ import torch
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
-from sglang.srt.environ import envs
-from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -128,6 +126,7 @@ class W8A8Int8Config(QuantizationConfig):
 class W8A8Int8LinearMethod(LinearMethodBase):
     def __init__(self, quantization_config: W8A8Int8Config):
         self.quantization_config = quantization_config
+        self.use_sail_deepgemm = False
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu:
@@ -140,6 +139,13 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         else:
             layer.weight = Parameter(layer.weight.t(), requires_grad=False)
         layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
+                can_use_sail_deepgemm_int8_linear,
+            )
+
+            k, n = layer.weight.shape
+            self.use_sail_deepgemm = can_use_sail_deepgemm_int8_linear(k=k, n=n)
 
     def create_weights(
         self,
@@ -186,31 +192,23 @@ class W8A8Int8LinearMethod(LinearMethodBase):
                 x.dtype,
                 True,  # is_vnni
             )
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
+                sail_apply_w8a8_int8_linear,
+            )
+
+            return sail_apply_w8a8_int8_linear(
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                x=x,
+                use_deepgemm=self.use_sail_deepgemm,
+                bias=bias,
+            )
         x_q, x_scale = per_token_quant_int8(x)
 
         x_q_2d = x_q.view(-1, x_q.shape[-1])
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
         output_shape = [*x_q.shape[:-1], layer.weight.shape[1]]
-
-        if (
-            _is_sail
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-            and bias is None
-        ):
-            from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
-                gemm_nt_i8i8bf16,
-            )
-
-            out = torch.empty(
-                (x_q_2d.shape[0], layer.weight.shape[1]),
-                dtype=torch.bfloat16,
-                device=x_q.device,
-            )
-            gemm_nt_i8i8bf16(
-                x_q_2d, x_scale_2d, layer.weight.t(), layer.weight_scale, out
-            )
-            return out.to(x.dtype).view(output_shape)
 
         output = int8_scaled_mm(
             x_q_2d,

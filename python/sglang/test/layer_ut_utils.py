@@ -36,20 +36,65 @@ def init_single_process_dist(master_port: int = 29632, backend: str = "gloo"):
 
 
 def make_tp1_column_parallel_linear(
-    quant_config, n: int, k: int, prefix: str = "model.layers.0.mlp.up_proj", **kwargs
+    quant_config,
+    n: int,
+    k: int,
+    prefix: str = "model.layers.0.mlp.up_proj",
+    bias: bool = False,
+    params_dtype: torch.dtype = torch.bfloat16,
+    **kwargs,
 ):
     from sglang.srt.layers.linear import ColumnParallelLinear
 
     return ColumnParallelLinear(
         input_size=k,
         output_size=n,
-        bias=False,
-        params_dtype=torch.bfloat16,
+        bias=bias,
+        params_dtype=params_dtype,
         quant_config=quant_config,
         prefix=prefix,
         parallel_group="replicated",
         **kwargs,
     ).cuda()
+
+
+def make_compressed_tensors_w8a8_int8_config(
+    weight_strategy: str = "channel",
+    *,
+    act_strategy: str = "token",
+    dynamic: bool = True,
+    symmetric: bool = True,
+):
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    return CompressedTensorsConfig.from_config(
+        {
+            "quant_method": "compressed-tensors",
+            "format": "int-quantized",
+            "ignore": [],
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "int",
+                        "strategy": weight_strategy,
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "int",
+                        "strategy": act_strategy,
+                        "symmetric": symmetric,
+                        "dynamic": dynamic,
+                    },
+                }
+            },
+        }
+    )
 
 
 def load_linear_weights(layer, shard_id=None, **named_weights):
