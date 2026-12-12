@@ -177,7 +177,7 @@ def _trailing_chain_groups(
     return [
         (
             HiCacheStorageExtraInfo(
-                prefix_keys=prefix_keys + span_hashes[:covered],
+                prefix_keys=list(prefix_keys) + list(span_hashes[:covered]),
                 extra_info=extra_info,
             ),
             group,
@@ -1901,23 +1901,38 @@ class HybridCacheController(BaseHiCacheController):
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[list[PoolTransfer]]]:
         if self.is_kv_sharded:
             return self._move_kv_shard_indices(operation, write_back_jit=write_back_jit)
-        host_indices, device_indices = self._move_pool_indices(
+        moved_cache = {}
+
+        def move_cached(host_pool, host, device):
+            mode = (
+                uses_shared_host_layout(host_pool),
+                bool(write_back_jit and host_pool.can_use_write_back_jit),
+            )
+            key = (id(host), id(device), mode)
+            result = moved_cache.get(key)
+            if result is None:
+                result = self._move_pool_indices(
+                    host_pool,
+                    host,
+                    device,
+                    write_back_jit=write_back_jit,
+                )
+                moved_cache[key] = result
+            return result
+
+        host_indices, device_indices = move_cached(
             self.mem_pool_host.anchor_entry.host_pool,
             operation.host_indices,
             operation.device_indices,
-            write_back_jit=write_back_jit,
         )
         resolved_pool_transfers = None
         if operation.pool_transfers:
             resolved_pool_transfers = []
             for transfer in operation.pool_transfers:
-                transfer_host_indices, transfer_device_indices = (
-                    self._move_pool_indices(
-                        self.mem_pool_host.entry_map[transfer.name].host_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        write_back_jit=write_back_jit,
-                    )
+                transfer_host_indices, transfer_device_indices = move_cached(
+                    self.mem_pool_host.entry_map[transfer.name].host_pool,
+                    transfer.host_indices,
+                    transfer.device_indices,
                 )
                 # Tree-owned transfers keep their original radix-tree indices.
                 resolved_pool_transfers.append(
@@ -2124,7 +2139,7 @@ class HybridCacheController(BaseHiCacheController):
                 )
                 break
             if prefix_keys is not None:
-                prefix_keys = prefix_keys + batch_hashes
+                prefix_keys = list(prefix_keys) + list(batch_hashes)
             operation.completed_tokens += self.page_size * len(batch_hashes)
 
     def _page_backup_with_stable_layout(self, operation):
@@ -2166,14 +2181,89 @@ class HybridCacheController(BaseHiCacheController):
                 if self.storage_stop_event.is_set():
                     # Stopping: no new backend writes.
                     break
-                results.update(
-                    self.storage_backend.batch_set_v2(transfers, extra_info=extra_info)
-                )
+                large_all_pages = [
+                    t
+                    for t in transfers
+                    if t.hit_policy == PoolHitPolicy.ALL_PAGES
+                    and t.keys
+                    and len(t.keys) > STORAGE_BATCH_SIZE
+                    and t.host_indices is not None
+                    and t.host_indices.numel() % len(t.keys) == 0
+                ]
+                if not large_all_pages:
+                    results.update(
+                        self.storage_backend.batch_set_v2(
+                            transfers, extra_info=extra_info
+                        )
+                    )
+                    continue
+                large_ids = {id(t) for t in large_all_pages}
+                other_transfers = [t for t in transfers if id(t) not in large_ids]
+                if other_transfers:
+                    results.update(
+                        self.storage_backend.batch_set_v2(
+                            other_transfers, extra_info=extra_info
+                        )
+                    )
+                for transfer in large_all_pages:
+                    total_keys = len(transfer.keys)
+                    indices_per_key = transfer.host_indices.numel() // total_keys
+                    merged_res: list[bool] = []
+                    for start in range(0, total_keys, STORAGE_BATCH_SIZE):
+                        if self.storage_stop_event.is_set():
+                            break
+                        batch_keys = transfer.keys[start : start + STORAGE_BATCH_SIZE]
+                        end = start + len(batch_keys)
+                        batch_host = transfer.host_indices[
+                            start * indices_per_key : end * indices_per_key
+                        ]
+                        chunk_extra = HiCacheStorageExtraInfo(
+                            prefix_keys=(
+                                list(extra_info.prefix_keys)
+                                + list(transfer.keys[:start])
+                                if extra_info.prefix_keys is not None
+                                else None
+                            ),
+                            extra_info=extra_info.extra_info,
+                        )
+                        chunk_out = self.storage_backend.batch_set_v2(
+                            [
+                                replace(
+                                    transfer, host_indices=batch_host, keys=batch_keys
+                                )
+                            ],
+                            extra_info=chunk_extra,
+                        )
+                        chunk_res = list(chunk_out.get(transfer.name) or ())
+                        merged_res.extend(chunk_res)
+                        if len(chunk_res) != len(batch_keys) or not all(
+                            bool(ok) for ok in chunk_res
+                        ):
+                            break
+                    results[transfer.name] = merged_res
             pool_hits = count_pool_hits(results)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
 
         if not self.backup_skip:
             self._page_backup_kv_with_trace(operation)
+            if backup_transfers:
+                for transfer in backup_transfers:
+                    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                        expected_pages = len(transfer.keys or ())
+                        sidecar_pages = pool_hits.get(transfer.name, 0)
+                        if sidecar_pages < expected_pages:
+                            logger.warning(
+                                "Write sidecar pages to storage incomplete "
+                                "(operation %d, pool=%s, %d/%d pages).",
+                                operation.id,
+                                transfer.name,
+                                sidecar_pages,
+                                expected_pages,
+                            )
+                            operation.completed_tokens = min(
+                                operation.completed_tokens,
+                                sidecar_pages * self.page_size,
+                            )
         else:
             sidecar_ok = bool(backup_transfers)
             if sidecar_ok:
