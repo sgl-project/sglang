@@ -15,6 +15,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_parallel,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -61,6 +62,19 @@ def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_
         )
 
 
+def _ngram_table_width(
+    *,
+    row_width: int,
+    prefill_tokens: int,
+    draft_tokens: int,
+    n: int,
+    is_npu_device: bool,
+) -> int:
+    if is_npu_device:
+        return row_width
+    return min(row_width, max(prefill_tokens, draft_tokens, 1) + max(int(n) - 1, 0))
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NgramEmbeddingManager:
     enabled: bool
@@ -91,19 +105,35 @@ class NgramEmbeddingManager:
                 )
 
         if use_ngram_embedding:
-            # Sized to mirror req_to_token (indexed by req_pool_idx).
-            token_table = torch.empty(
-                req_to_token_pool.req_to_token.shape[0],
-                req_to_token_pool.row_width,
-                dtype=torch.int32,
-                device=device,
-            )
-            chunked_prefill_size = get_schedule().chunked_prefill_size
+            schedule = get_schedule()
+            chunked_prefill_size = schedule.chunked_prefill_size
             assert chunked_prefill_size is not None and chunked_prefill_size > 0, (
                 "Ngram embedding requires chunked prefill to be enabled (chunked_prefill_size > 0)"
             )
+            prefill_tokens = chunked_prefill_size
+            if schedule.enable_dynamic_chunking and get_parallel().pp_size > 1:
+                prefill_tokens = max(prefill_tokens, schedule.max_prefill_tokens or 0)
+            draft_tokens = (
+                (max_speculative_num_draft_tokens() or 0)
+                if get_spec().speculative_algorithm is not None
+                else 0
+            )
+            table_width = _ngram_table_width(
+                row_width=req_to_token_pool.row_width,
+                prefill_tokens=prefill_tokens,
+                draft_tokens=draft_tokens,
+                n=model_config.ngram_embedding_n,
+                is_npu_device=_is_npu,
+            )
+            # CUDA addresses each row as a ring (logical_pos % width); NPU keeps full width.
+            token_table = torch.empty(
+                req_to_token_pool.req_to_token.shape[0],
+                table_width,
+                dtype=torch.int32,
+                device=device,
+            )
             buffer_requests = max_running_requests
-            buffer_tokens = chunked_prefill_size
+            buffer_tokens = prefill_tokens
             if _is_npu and get_spec().speculative_algorithm is not None:
                 buffer_requests = max(
                     get_cuda_graph_max_batch_size(max_running_requests),
@@ -111,8 +141,10 @@ class NgramEmbeddingManager:
                 )
                 buffer_tokens = max(
                     buffer_tokens,
-                    buffer_requests * max_speculative_num_draft_tokens(),
+                    buffer_requests * draft_tokens,
                 )
+            else:
+                buffer_tokens = max(buffer_tokens, draft_tokens * max_running_requests)
             for module in model.modules():
                 if isinstance(module, NgramEmbedding):
                     module.init_buffers(buffer_requests, buffer_tokens, device)

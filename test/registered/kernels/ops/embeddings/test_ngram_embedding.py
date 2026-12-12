@@ -137,5 +137,109 @@ def test_update_table_and_compute_n_gram_ids_match_reference(batch_size: int) ->
     torch.testing.assert_close(n_gram_ids.cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_ring_wrap_matches_full_width() -> None:
+    ne_n, ne_k, eos_token_id, ignore_token_id = 5, 3, 7, 11
+    width, full_width = 16, 128
+    gen = torch.Generator().manual_seed(17)
+    weights, mods, sums = (
+        t.cuda() for t in _make_ngram_params(ne_n, ne_k, vocab_size=1000)
+    )
+    full = torch.randint(
+        1, 21, (1, full_width), generator=gen, dtype=torch.int32
+    ).cuda()
+    ring = torch.randint(1, 21, (1, width), generator=gen, dtype=torch.int32).cuda()
+    row_idx = torch.zeros(1, dtype=torch.int64, device="cuda")
+    ignore_t = torch.tensor([ignore_token_id], dtype=torch.int32, device="cuda")
+
+    # Chunked prefill -> wrapped decodes -> far prefix hit (>3*W) -> retraction to 0.
+    ops = [
+        (0, 8, 0, 8),
+        (8 - ne_n + 1, 8 + ne_n - 1, 8, 8),
+        (16, 1, 16, 1),
+        (17, 1, 17, 1),
+        (3 * width + 7 - ne_n + 1, 6 + ne_n - 1, 3 * width + 7, 6),
+        (0, 5, 0, 5),
+        (5, 1, 5, 1),
+    ]
+    for w_start, w_len, c_start, c_len in ops:
+        tokens = torch.randint(1, 21, (w_len,), generator=gen, dtype=torch.int32).cuda()
+        tokens[0] = ignore_token_id
+        if w_len > 1:
+            tokens[1] = eos_token_id
+        w_start_t = torch.tensor([w_start], dtype=torch.int32, device="cuda")
+        w_len_t = torch.tensor([w_len], dtype=torch.int32, device="cuda")
+        c_start_t = torch.tensor([c_start], dtype=torch.int32, device="cuda")
+        ex_sums = torch.tensor([0, c_len], dtype=torch.int32, device="cuda")
+        c_tokens = torch.zeros(c_len, dtype=torch.int32, device="cuda")
+
+        outs = []
+        for table in (full, ring):
+            update_token_table(
+                tokens=tokens,
+                ne_token_table=table,
+                row_indices=row_idx,
+                column_starts=w_start_t,
+                req_lens=w_len_t,
+                ignore_tokens=ignore_t,
+            )
+            out = torch.empty(
+                (c_len, (ne_n - 1) * ne_k), dtype=torch.int32, device="cuda"
+            )
+            compute_n_gram_ids(
+                ne_n=ne_n,
+                ne_k=ne_k,
+                ne_weights=weights,
+                ne_mods=mods,
+                exclusive_ne_embedder_size_sums=sums,
+                tokens=c_tokens,
+                exclusive_req_len_sums=ex_sums,
+                ne_token_table=table,
+                row_indices=row_idx,
+                column_starts=c_start_t,
+                n_gram_ids=out,
+                eos_token_id=eos_token_id,
+            )
+            outs.append(out)
+        assert torch.equal(outs[0], outs[1])
+
+
+def test_ngram_table_width_sizing() -> None:
+    from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (
+        _ngram_table_width,
+    )
+
+    assert (
+        _ngram_table_width(
+            row_width=131072,
+            prefill_tokens=4096,
+            draft_tokens=4,
+            n=4,
+            is_npu_device=False,
+        )
+        == 4099
+    )
+    assert (
+        _ngram_table_width(
+            row_width=131072,
+            prefill_tokens=4096,
+            draft_tokens=4,
+            n=4,
+            is_npu_device=True,
+        )
+        == 131072
+    )
+    assert (
+        _ngram_table_width(
+            row_width=2048,
+            prefill_tokens=4096,
+            draft_tokens=4,
+            n=4,
+            is_npu_device=False,
+        )
+        == 2048
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
