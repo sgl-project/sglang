@@ -122,6 +122,10 @@ class AttentionBackend(ABC):
         window capacity binds in its place; none for a leaf."""
         return []
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        """The full-attention backend that serves a forward in this mode."""
+        return self
+
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
@@ -179,6 +183,9 @@ class AttentionBackend(ABC):
         """Whether metadata preparation has host work required on every replay."""
         return False
 
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
+
     def glue_target_verify_metadata(self) -> str:
         """Empty if the target verify prep may be captured into the metadata glue graph
         (reads only runner slots and backend buffers), else the reason it may not."""
@@ -231,6 +238,14 @@ class AttentionBackend(ABC):
         """Allocate backend-owned stable buffers before prefill capture."""
 
     supports_draft_extend_metadata_staging: bool = False
+
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        """Fill the DRAFT_EXTEND_V2 metadata a draft chain's captured steps read,
+        once before the chain's first replay. Called only when
+        ``supports_draft_extend_metadata_staging`` holds."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not stage draft-extend metadata"
+        )
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         """True when :py:meth:`init_forward_metadata_in_graph` fully rebuilds

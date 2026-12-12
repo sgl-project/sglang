@@ -542,10 +542,15 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
     if weight_global_scale is not None:
         from flashinfer import mxfp8_quantize
 
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            use_flashinfer_bi_quantizers,
+        )
+
         x, input_sf = mxfp8_quantize(
             x,
             is_sf_swizzled_layout=True,
             alignment=32,
+            batch_invariant=use_flashinfer_bi_quantizers(x.device),
         )
         fc1_expert_weights = fc1_expert_weights.view(torch.int64)
         fc2_expert_weights = fc2_expert_weights.view(torch.int64)

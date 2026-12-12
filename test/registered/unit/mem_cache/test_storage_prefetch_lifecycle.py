@@ -152,6 +152,7 @@ def _staged_fixture(full_match=2):
         cache_request_handle=_REQ,
         prefix_len=2,
         last_node=1,
+        bidir_prefix_len=-1,
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,

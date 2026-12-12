@@ -26,6 +26,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
+from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -33,9 +34,7 @@ from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-    from sglang.srt.multimodal.processors.base_processor import (
-        MultimodalSpecialTokens,
-    )
+    from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +53,7 @@ _PARSER_TOGGLE_MODES = (
 )
 # Answer text of a finished reply, rendered only to see what precedes an answer.
 _REPLY_SENTINEL = "DECISION_ANSWER"
+_UNSET = object()
 
 
 class QuestionView(msgspec.Struct, frozen=True):
@@ -75,7 +75,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
     # Named in setup refusals, so each decision route reports itself.
     route = "/v1/decisions"
 
-    def __init__(self, chat_serving: OpenAIServingChat):
+    def __init__(self, chat_serving: OpenAIServingChat, question_encoder: Any = _UNSET):
         super().__init__(chat_serving.tokenizer_manager)
         # Render the way the chat route does, and refuse where it renders differently.
         self.template_manager = chat_serving.template_manager
@@ -86,6 +86,20 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
+        self.question_encoder = (
+            create_decision_encoder(
+                self.tokenizer_manager.model_config,
+                tokenizer,
+                self.tokenizer_manager.max_req_input_len,
+            )
+            if question_encoder is _UNSET
+            else question_encoder
+        )
+        self.prompt_format_version = (
+            PROMPT_FORMAT_VERSION
+            if self.question_encoder is None
+            else self.question_encoder.prompt_format_version
+        )
         # Other tokenizers skip the shortcut in _encode_labels and check the full prompt.
         self.added_tokens = (
             {i: token for token, i in tokenizer.get_added_vocab().items()}
@@ -131,6 +145,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         error = self._validate_server(request.model) or self._validate_images(
             request.images
         )
@@ -145,13 +162,30 @@ class OpenAIServingDecisions(OpenAIServingBase):
             return (
                 "return_prompt_token_ids cannot replay image inputs through /v1/score"
             )
+        # Token IDs alone cannot replay the packed attention mask.
+        if (
+            self.question_encoder is not None
+            and request.return_prompt_token_ids
+            and self.question_encoder.resolve_attention_layout(request.read_kwargs)
+            == "state_sees_no_questions"
+        ):
+            return "return_prompt_token_ids cannot replay shared attention through /v1/score"
         version = request.prompt_format_version
-        if version is not None and version != PROMPT_FORMAT_VERSION:
+        if version is not None and version != self.prompt_format_version:
             return (
                 f"prompt_format_version {version} is not served, this server "
-                f"uses version {PROMPT_FORMAT_VERSION}"
+                f"uses version {self.prompt_format_version}"
             )
         return self._validate_reasoning(request.chat_template_kwargs)
+
+    def _validate_read_kwargs(self, read_kwargs) -> Optional[str]:
+        if self.question_encoder is None:
+            return "This model does not support read_kwargs" if read_kwargs else None
+        try:
+            self.question_encoder.resolve_attention_layout(read_kwargs)
+        except ValueError as e:
+            return str(e)
+        return None
 
     def _validate_server(self, model: str) -> Optional[str]:
         """Refuse servers this route cannot render faithfully."""
@@ -184,7 +218,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 "served with --dllm-algorithm"
             )
         _, adapter = self._parse_model_parameter(model)
-        if adapter is not None:
+        if adapter is not None and self.question_encoder is None:
             return (
                 f"model names the LoRA adapter {adapter!r}, which {route} "
                 "does not support"
@@ -214,6 +248,8 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self, chat_template_kwargs: Dict[str, Any]
     ) -> Optional[str]:
         """The answer position must follow the reasoning block, not sit inside it."""
+        if self.question_encoder is not None:
+            return None
         config = self.template_manager.reasoning_config
         if config is not None and config.always_on:
             return (
@@ -229,7 +265,8 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return None
 
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """Reasoning off, then the server defaults, then the request kwargs."""
+        if self.question_encoder is not None:
+            return {**self.default_chat_template_kwargs, **request_kwargs}
         kwargs = {}
         if self.reasoning_toggle is not None:
             kwargs[self.reasoning_toggle] = False
@@ -248,6 +285,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
 
     def _encoded_questions(self, request: DecisionRequest) -> Iterator[EncodedQuestion]:
         """Prompt and label ids for each question, in request order."""
+        if self.question_encoder is not None:
+            yield from self.question_encoder.encode_decisions(
+                request, self._chat_template_kwargs(request.chat_template_kwargs)
+            )
+            return
         text = render_text(request.input)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         for question in request.questions:
@@ -400,18 +442,30 @@ class OpenAIServingDecisions(OpenAIServingBase):
         adapted_request: Iterator[EncodedQuestion],
         raw_request: Request,
         temperature: float = 1.0,
+        lora_path: Optional[str] = None,
+        read_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        """Encode every question, then score them all in one call."""
         prompts, label_token_ids, image_data = await _encode_all(adapted_request)
-        result = await self.tokenizer_manager.score_prompts(
-            prompts=prompts,
-            label_token_ids=label_token_ids,
-            apply_softmax=True,
-            request=raw_request,
-            temperature=temperature,
-            return_token_logprobs=True,
-            image_data=image_data if any(image_data) else None,
-        )
+        if self.question_encoder is None:
+            result = await self.tokenizer_manager.score_prompts(
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                apply_softmax=True,
+                request=raw_request,
+                temperature=temperature,
+                return_token_logprobs=True,
+                image_data=image_data if any(image_data) else None,
+            )
+        else:
+            result = await self.question_encoder.score(
+                manager=self.tokenizer_manager,
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                request=raw_request,
+                read_kwargs=read_kwargs,
+                temperature=temperature,
+                lora_path=lora_path,
+            )
         return prompts, label_token_ids, result
 
     async def _handle_non_streaming_request(
@@ -420,17 +474,33 @@ class OpenAIServingDecisions(OpenAIServingBase):
         request: DecisionRequest,
         raw_request: Request,
     ) -> ORJSONResponse:
+        adapter = (
+            self._resolve_lora_path(request.model, None)
+            if self.question_encoder is not None
+            else None
+        )
+        # Checkpoint temperatures vary by question type, so calibrate after scoring.
         prompts, label_token_ids, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
-            temperature=request.temperature,
+            read_kwargs=request.read_kwargs,
+            temperature=request.temperature if self.question_encoder is None else 1.0,
+            lora_path=adapter,
         )
         answers = {}
         for i, question in enumerate(request.questions):
+            probabilities = result.scores[i]
+            if self.question_encoder is not None:
+                probabilities = self.question_encoder.calibrate(
+                    "noul" if question.type == "yes_no" else question.type,
+                    probabilities,
+                    result.token_logprobs[i],
+                    temperature=request.temperature,
+                )
             answer = _build_answer(
                 question=question,
                 view=_decision_view(question),
-                probabilities=result.scores[i],
+                probabilities=probabilities,
                 token_logprobs=result.token_logprobs[i],
             )
             if request.return_prompt_token_ids:
@@ -439,7 +509,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             answers[question.id] = answer
         response = DecisionResponse(
             model=request.model,
-            prompt_format_version=PROMPT_FORMAT_VERSION,
+            prompt_format_version=self.prompt_format_version,
             answers=answers,
             usage=UsageInfo(
                 prompt_tokens=result.prompt_tokens,
@@ -466,7 +536,7 @@ async def _encode_all(
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
         image_data.append(images)
-        # Each question renders and tokenizes the whole input on the event loop.
+        # Yield between questions to keep other requests moving.
         await asyncio.sleep(0)
     return prompts, label_token_ids, image_data
 

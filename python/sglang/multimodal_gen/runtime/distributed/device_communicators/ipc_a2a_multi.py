@@ -46,8 +46,10 @@ _AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
 # Wan 1.3B at Ulysses 4 in three one-head groups, 1.7 waves, 44% slower than
 # sequentially). The groups attend on their own streams, so one call's tail
 # overlaps the next: MiniMax-H3 at Ulysses 4 runs 7 two-head groups (3.5 waves
-# at 1280x704, 3.9 at 1344x768) faster than 2, under FA4 and cuDNN alike.
-_MIN_GROUP_WAVES = 3
+# at 1280x704, 3.9 at 1344x768) faster than 2, under FA4 and cuDNN alike, and
+# at Ulysses 8 on H200 7 one-head groups (2.2 waves) beat the sequential
+# exchange.
+_MIN_GROUP_WAVES = 2
 # plain exchange, bytes per rank from which the copy engine is no slower than
 # NCCL on B300 (0.77x of its time at 3 ranks; even at 4, 0.85x by twice that):
 # below, 30 us per peer loses to NCCL's one kernel. Pairs have ipc_a2a; larger

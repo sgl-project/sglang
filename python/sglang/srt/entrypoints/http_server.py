@@ -18,6 +18,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import copy
 import dataclasses
 import errno
 import inspect
@@ -32,6 +33,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
@@ -43,6 +45,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Optional,
     Union,
 )
@@ -72,10 +75,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -141,7 +145,11 @@ from sglang.srt.entrypoints.server_utils import (
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
-from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
+    NemotronDecisionsRequest,
+    SystemOneRequest,
+)
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
     skip_main_reimport_in_spawned_workers,
@@ -154,6 +162,8 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
+    CheckpointReqOutput,
+    CheckpointState,
     CheckWeightsReqInput,
     CloseSessionReqInput,
     ConfigureLoggingReq,
@@ -226,7 +236,7 @@ from sglang.srt.utils import (
     is_mps,
     kill_process_tree,
 )
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
     SGLangORJSONResponse,
     dumps_json,
@@ -235,6 +245,7 @@ from sglang.srt.utils.json_response import (
 )
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -325,6 +336,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -339,7 +351,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -403,7 +415,12 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize System One compatible decision handler
     fast_api_app.state.systemone_serving = SystemOneServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        question_encoder=fast_api_app.state.openai_serving_decisions.question_encoder,
+    )
+    configure_decision_openapi_schemas(
+        fast_api_app,
+        fast_api_app.state.systemone_serving.question_encoder is not None,
     )
 
     # Launch tool server
@@ -472,6 +489,8 @@ async def lifespan(fast_api_app: FastAPI):
             await tool_server.aclose()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
@@ -1881,10 +1900,57 @@ async def continue_generation(
     obj: Annotated[ContinueGenerationReqInput, Body()], request: Request
 ):
     """Continue generation."""
-    await _global_state.tokenizer_manager.continue_generation(obj)
+    try:
+        await _global_state.tokenizer_manager.continue_generation(obj)
+    except ValueError as e:
+        return _create_error_response(e)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
         status_code=200,
+    )
+
+
+@app.post("/checkpoint/prepare")
+async def checkpoint_prepare(mode: Literal["abort", "retract"] = "abort"):
+    """Pause generation with `mode` and release the KV cache for an external
+    process checkpoint. Returns once started. Poll /checkpoint/status."""
+    out = await _global_state.tokenizer_manager.checkpoint_prepare(mode)
+    return _checkpoint_response(out)
+
+
+@app.post("/checkpoint/restore")
+async def checkpoint_restore():
+    """Bring the KV cache back and continue generation, in a process started
+    from the capture or in place. Orchestrators redeliver it, so a restore
+    already done returns 200."""
+    out = await _global_state.tokenizer_manager.checkpoint_restore()
+    return _checkpoint_response(out)
+
+
+@app.get("/checkpoint/status")
+async def checkpoint_status():
+    """200 once safe to capture, 503 until then and 500 if that cannot happen."""
+    out = await _global_state.tokenizer_manager.checkpoint_state()
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    if out.state == CheckpointState.PREPARED:
+        status_code = HTTPStatus.OK
+    elif out.state == CheckpointState.FAILED:
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return _checkpoint_response(out, status_code)
+
+
+def _checkpoint_response(
+    out: CheckpointReqOutput, status_code: Optional[HTTPStatus] = None
+) -> ORJSONResponse:
+    if status_code is None:
+        status_code = HTTPStatus.OK
+        if not out.success:
+            status_code = HTTPStatus.BAD_REQUEST
+        elif out.state == CheckpointState.FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return ORJSONResponse(
+        content={"state": out.state.value, "message": out.message},
+        status_code=status_code,
     )
 
 
@@ -2123,10 +2189,18 @@ async def v1_score_request(request: ScoringRequest, raw_request: Request):
 
 
 @app.post("/v1/decisions", dependencies=[Depends(validate_json_request)])
-async def v1_decisions_request(request: DecisionRequest, raw_request: Request):
+async def v1_decisions_request(
+    request: SkipValidation[DecisionRequest], raw_request: Request
+):
     """Answer typed choice, score, and yes or no questions about an input by scoring single-token answer labels through the scoring API, without generation."""
-    return await raw_request.app.state.openai_serving_decisions.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.openai_serving_decisions
+    request_type = (
+        DecisionRequest
+        if serving.question_encoder is None
+        else NemotronDecisionsRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2244,12 +2318,72 @@ async def anthropic_v1_count_tokens(
     )
 
 
+_BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+    base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
+    fast_api_app.openapi_schema = None
+    if not native:
+        fast_api_app.openapi = base_openapi
+        return
+
+    def _nemotron_decision_openapi():
+        if fast_api_app.openapi_schema is not None:
+            return fast_api_app.openapi_schema
+        schema = copy.deepcopy(base_openapi())
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        paths = schema.get("paths", {})
+        for route_path, model_cls in (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        ):
+            post = paths.get(route_path, {}).get("post")
+            if not post or "requestBody" not in post:
+                continue
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            components.update(model_schema.pop("$defs", {}))
+            components[model_cls.__name__] = model_schema
+            post["requestBody"]["content"]["application/json"]["schema"] = {
+                "$ref": f"#/components/schemas/{model_cls.__name__}"
+            }
+        fast_api_app.openapi_schema = schema
+        return schema
+
+    fast_api_app.openapi = _nemotron_decision_openapi
+
+
+def _validate_decision_body(body, request_type):
+    # Choose the checkpoint schema before validation, without an OpenAPI union.
+    try:
+        return request_type.model_validate(body)
+    except ValidationError as error:
+        raise RequestValidationError(
+            errors=[
+                {**item, "loc": ("body", *item["loc"])}
+                for item in error.errors(include_url=False)
+            ]
+        ) from error
+
+
 ## System One compatible decision API
 @app.post("/v1/systemone", dependencies=[Depends(validate_json_request)])
-async def systemone_decisions(request: SystemOneRequest, raw_request: Request):
+async def systemone_decisions(
+    request: SkipValidation[SystemOneRequest], raw_request: Request
+):
     """System One compatible decisions, answered by candidate scoring without generation."""
-    return await raw_request.app.state.systemone_serving.handle_request(
-        request, raw_request
+    serving = raw_request.app.state.systemone_serving
+    request_type = (
+        SystemOneRequest
+        if serving.question_encoder is None
+        else NemotronDecisionRequest
+    )
+    return await serving.handle_request(
+        _validate_decision_body(request, request_type), raw_request
     )
 
 
@@ -2528,6 +2662,8 @@ def _execute_server_warmup(server_args: ServerArgs):
     is_vlm = _is_vlm_warmup_model(model_info)
     request_name = "/generate" if model_info["is_generation"] else "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if is_nemotron_decision(_global_state.tokenizer_manager.model_config.hf_config):
+        max_new_tokens = 1
     # A P/D decode server never runs the vision encoder.
     vlm_warmup = None
     if (
@@ -2610,7 +2746,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            _mark_server_up(server_args)
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
@@ -2636,9 +2772,10 @@ def _execute_server_warmup(server_args: ServerArgs):
                     get_disagg().disaggregation_mode,
                     failed_status_codes,
                 )
-            _global_state.tokenizer_manager.server_status = (
-                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
-            )
+            if failed_status_codes:
+                _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+            else:
+                _mark_server_up(server_args)
 
     except Exception:
         last_traceback = traceback.format_exc()
@@ -2681,6 +2818,39 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
         logger.warning("post-warmup freeze_gc failed", exc_info=True)
 
 
+def _mark_server_up(server_args: ServerArgs):
+    # Prepare before marking the server Up, so no request starts in between.
+    if get_serving().checkpoint_prepare_on_startup and not _prepare_on_startup(
+        server_args
+    ):
+        kill_process_tree(os.getpid())
+        return
+    _global_state.tokenizer_manager.server_status = ServerStatus.Up
+
+
+def _prepare_on_startup(server_args: ServerArgs) -> bool:
+    # Without warmup this runs before the server listens, so retry like warmup.
+    for _ in range(120):
+        try:
+            res = requests.post(
+                server_args.url() + "/checkpoint/prepare",
+                headers=admin_auth_headers(get_serving().admin_api_key),
+                timeout=60,
+                verify=ssl_verify_of(server_args),
+            )
+        except requests.exceptions.ConnectionError:
+            time.sleep(1)
+            continue
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Checkpoint prepare on startup failed: {e}")
+            return False
+        if res.status_code != 200:
+            logger.error(f"Checkpoint prepare on startup failed: {res.text}")
+        return res.status_code == 200
+    logger.error("Checkpoint prepare on startup could not reach the server")
+    return False
+
+
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
@@ -2702,7 +2872,7 @@ def _wait_and_warmup(
         if not execute_warmup_func(server_args):
             return
     else:
-        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        _mark_server_up(server_args)
 
     if post_warmup_callback is not None:
         post_warmup_callback()
@@ -3016,6 +3186,38 @@ def _run_granian_server(
         uvloop.run(serve())
     else:
         server.serve()
+
+
+# Measured on Qwen3-VL preprocessing of one 1080p to 8K image with 64-128 CPUs:
+# 48 threads are at least as fast as torch's default; 24 are up to 7% slower on 4K.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 48
+
+
+def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
+    return min(default, cpus, _MAX_TOKENIZER_INTRA_OP_THREADS)
+
+
+def _limit_tokenizer_intra_op_threads() -> None:
+    """Cap torch's intra-op thread pool in the process that runs the tokenizer.
+
+    torch defaults to one OpenMP thread per CPU, and after every parallel op
+    each of them spins before it sleeps, so on a large host the tokenizer's
+    feature copies and preprocessing burn many cores. Every thread that runs a
+    parallel op gets its own pool of this size, including processor and I/O
+    worker threads. The cap is 48 threads and the CPU quota on the process's own
+    cgroup; below both, torch's default stays. Both HTTP launchers call this
+    before starting the engine; Engine leaves the caller's setting.
+    Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
+    MKL_NUM_THREADS, when set, still decide.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    default = torch.get_num_threads()
+    threads = _tokenizer_intra_op_threads(default=default, cpus=available_cpu_count())
+    if threads == default:
+        return
+    torch.set_num_threads(threads)
+    logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
 
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
@@ -3336,6 +3538,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
         (

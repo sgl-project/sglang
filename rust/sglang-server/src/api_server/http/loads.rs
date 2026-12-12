@@ -7,10 +7,11 @@
 //! only its own scheduler's rank, so it reports itself as a single-rank engine:
 //! its own slot, as rank 0.
 //!
-//! Like Python's TokenizerManager, it adds the generation requests it pushed
-//! to the scheduler that the snapshot has not received yet
-//! (`num_unreceived_*`): the frontend answers while the scheduler is busy in a
-//! forward and publishes nothing.
+//! Like Python's TokenizerManager, it adds the generation requests it
+//! accepted that the snapshot has not received yet (`num_unreceived_*`): the
+//! frontend answers while the scheduler is busy in a forward and publishes
+//! nothing, and while requests still wait in the frontend (media fetch,
+//! preprocessing, tokenization).
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -87,6 +88,7 @@ const CORE: &[(&str, Zero)] = &[
     ("total_storage_prefetch_unfulfilled_tokens", Zero::Null),
     ("total_backuped_tokens", Zero::Null),
     ("total_backup_dropped_tokens", Zero::Null),
+    ("gpu_cache_eviction_age_s", Zero::Null),
     ("decode_moments", Zero::Null),
 ];
 
@@ -358,11 +360,14 @@ fn to_dict(
     Some(load)
 }
 
-/// Fill `num_unreceived_*` in a rendered snapshot: what intake `pushed`
-/// (requests, input tokens) beyond the snapshot's `total_received_*`, clamped
-/// at 0, as a count can only run behind across a restart. The tokens are
-/// scaled by the snapshot's windowed miss rate (`recent_cache_hit_rate`), as
-/// Python's `PushedToRanks.fill` does.
+/// Fill `num_unreceived_*` in a rendered snapshot from `pushed`
+/// ([`CoreHandle::pushed`](crate::api_server::handlers::CoreHandle::pushed)):
+/// the requests and input tokens accepted beyond the snapshot's
+/// `total_received_*`, each clamped at 0, as a count can only run behind
+/// across a restart (a request still in the frontend counts with the input
+/// ids it was accepted with). The tokens are scaled by the snapshot's
+/// windowed miss rate (`recent_cache_hit_rate`), as Python's
+/// `PushedToRanks.fill` does.
 fn set_unreceived(load: &mut Map<String, Value>, pushed: (u64, u64)) {
     let unreceived = |received: &str, pushed: u64| {
         pushed.saturating_sub(load.get(received).and_then(Value::as_u64).unwrap_or(0))
@@ -591,6 +596,7 @@ mod tests {
             server_args: Arc::new(server_args),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         if let Some(pushed) = pushed {
@@ -693,7 +699,9 @@ mod tests {
     /// snapshot received, their tokens scaled by the snapshot's windowed miss
     /// rate (not its `cache_hit_rate`),
     /// however long that snapshot stays unchanged, and none while it has
-    /// pushed fewer than that (a restart).
+    /// pushed fewer than that (a restart). The requests it accepted and has
+    /// not pushed yet add with the input ids they were accepted with (none
+    /// for text), scaled the same way.
     #[tokio::test]
     async fn adds_pushed_beyond_snapshot_received() {
         use crate::message::request::SchedulerRequest;
@@ -724,12 +732,20 @@ mod tests {
                 header: bytes::Bytes::from_static(b"generate"),
                 buffers: Vec::new(),
             };
-            assert!(tx.try_push_generation(request, 1200));
+            assert!(tx.try_push_generation(request, 1200, None));
         }
         let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;
         assert_eq!(unreceived(body), (json!(3), json!((22 * 1200 - 24576) / 8)));
+        // Two more accepted and still in the frontend: 300 input ids and a
+        // text request's none.
+        let _accepted = [tx.pushed().accept(300), tx.pushed().accept(0)];
+        let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;
+        assert_eq!(
+            unreceived(body),
+            (json!(5), json!((22 * 1200 + 300 - 24576) / 8))
+        );
         let (_, body) = get_pushed(args(1), "", Some(tx.pushed())).await;
-        assert_eq!(unreceived(body), (json!(22), json!(22 * 1200)));
+        assert_eq!(unreceived(body), (json!(24), json!(22 * 1200 + 300)));
     }
 
     /// A writer holding the snapshot lock delays the polls waiting on it, not
