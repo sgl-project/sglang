@@ -34,10 +34,15 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(feature = "openai")]
+pub use beam_format::beam_json_param_keys;
 #[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
 pub use beam_format::preserved_stop_token_ids;
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use beam_format::{apply_continuation_opener, validate_beam_response_template};
+pub use beam_format::{
+    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, apply_continuation_opener,
+    settle_beam_stop, validate_beam_response_template,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -50,12 +55,17 @@ pub use mm::{
     VideoSampling, frame_indices,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
+#[cfg(feature = "openai")]
+pub use openai::beam_tag::{
+    BeamGrammarInput, BeamGrammarPlan, BeamToolChoice, REASONING_IN_GRAMMAR_KEY, plan_beam_grammar,
+};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
     GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    parse_tool_calls_with_beam_context, split_reasoning, split_reasoning_with_answer_opened,
+    tool_call_stream, tool_call_stream_with_beam_context, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{
@@ -66,7 +76,7 @@ pub use render::{
 #[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
 pub use schema_types::{is_valid_tool_schema, prepare_tool_schema};
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{BeamReasoningOptions, ReasoningOptions};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]

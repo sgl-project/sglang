@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::ToolDetector;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
+#[cfg(any(feature = "openai", test))]
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
     tool_detector_with_prefix(tool_parser, tools, false, "")
 }

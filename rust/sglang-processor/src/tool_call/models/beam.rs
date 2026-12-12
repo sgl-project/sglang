@@ -391,7 +391,6 @@ impl ToolDetector for BeamToolDetector {
         (normal, calls)
     }
 
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         !self.incomplete_calls.is_empty()
     }
@@ -739,7 +738,6 @@ impl ToolDetector for JsonArrayToolDetector {
         (String::new(), calls)
     }
 
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         self.name_sent && self.depth >= 1
     }

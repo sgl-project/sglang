@@ -726,6 +726,7 @@ pub fn lower_chat_with_prompt(
                     constrained: beam_lowered.constrained,
                     json_keys: beam_lowered.json_keys,
                     grammar_start: beam_lowered.grammar_start,
+                    settlement: None,
                 },
             },
         });

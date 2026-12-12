@@ -172,6 +172,10 @@ impl OpenAiChat {
             Some(full_prompt),
         ))
     }
+
+    pub(super) fn token_id(&self, token: &str) -> Option<i64> {
+        self.pieces.token_id(token).map(i64::from)
+    }
 }
 
 /// Serve a chat body through the processor, or `None` to leave it to the

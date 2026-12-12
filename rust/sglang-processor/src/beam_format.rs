@@ -10,8 +10,7 @@ use crate::py::{python_float, python_json, python_json_reencode};
 
 pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 
-#[cfg(any(feature = "openai", feature = "tokenizer"))]
-pub(crate) const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
+pub const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
@@ -304,7 +303,7 @@ pub(crate) fn find_beam_tool_closer(
     None
 }
 
-pub(crate) fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
+pub fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
     let mut out = HashMap::new();
     for tool in tools {
         let func = tool.get("function").unwrap_or(tool);
@@ -1538,7 +1537,7 @@ pub fn validate_beam_response_template(
 /// Prepend Beam's answer opener when continuing at an assistant message start
 /// (`entrypoints/openai/serving_chat.py:_append_assistant_prefix_to_prompt_ids`,
 /// `parser/response_template.py:ResponseTemplateReasoningDetector.answer_opener`).
-fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
+pub(crate) fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
     if !continuation.is_empty() && prompt.ends_with(START_ANCHOR) {
         continuation.insert_str(0, CONTENT_OPEN);
     }
@@ -1560,9 +1559,7 @@ enum RawRegionState {
 struct RawRegionScan {
     state: RawRegionState,
     tail: String,
-    #[cfg(feature = "openai")]
     content_opened: bool,
-    #[cfg(feature = "openai")]
     reasoning_closed: bool,
 }
 
@@ -1633,9 +1630,7 @@ fn scan_beam_regions(
     text.push_str(output);
     let mut pos = 0usize;
     let mut state = RawRegionState::Outside;
-    #[cfg(feature = "openai")]
     let mut content_opened = false;
-    #[cfg(feature = "openai")]
     let mut reasoning_closed = false;
     while pos < text.len() {
         let Some((advance, next_state)) =
@@ -1643,14 +1638,11 @@ fn scan_beam_regions(
         else {
             break;
         };
-        #[cfg(feature = "openai")]
-        {
-            if matches!(next_state, RawRegionState::InContent) {
-                content_opened = true;
-            }
-            if matches!(state, RawRegionState::InThinking) {
-                reasoning_closed = true;
-            }
+        if matches!(next_state, RawRegionState::InContent) {
+            content_opened = true;
+        }
+        if matches!(state, RawRegionState::InThinking) {
+            reasoning_closed = true;
         }
         pos += advance;
         state = next_state;
@@ -1658,9 +1650,7 @@ fn scan_beam_regions(
     RawRegionScan {
         state,
         tail: text[pos..].to_owned(),
-        #[cfg(feature = "openai")]
         content_opened,
-        #[cfg(feature = "openai")]
         reasoning_closed,
     }
 }
@@ -1697,19 +1687,16 @@ pub(crate) fn beam_prefix_region_state_with_keys(
     }
 }
 
-#[cfg(feature = "openai")]
 fn beam_json_output_started(prefix: &str, output: &str) -> bool {
     let empty = HashMap::new();
     scan_beam_regions(prefix, output, &empty, false).content_opened
 }
 
-#[cfg(feature = "openai")]
 fn beam_reasoning_closed(prefix: &str, output: &str) -> bool {
     let empty = HashMap::new();
     scan_beam_regions(prefix, output, &empty, false).reasoning_closed
 }
 
-#[cfg(feature = "openai")]
 fn beam_raw_open_tool_call_closer(
     prefix: &str,
     output: &str,
@@ -1727,9 +1714,8 @@ fn beam_raw_open_tool_call_closer(
     }
 }
 
-#[cfg(feature = "openai")]
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BeamStopSettlementConfig {
+pub struct BeamStopSettlementConfig {
     pub tool_grammar: bool,
     pub grammar_start: Option<BeamGrammarStart>,
     pub no_stop_trim: bool,
@@ -1738,7 +1724,6 @@ pub(crate) struct BeamStopSettlementConfig {
     pub prompt_prefix: String,
 }
 
-#[cfg(feature = "openai")]
 impl BeamStopSettlementConfig {
     pub fn active(&self) -> bool {
         self.tool_grammar || self.grammar_start.is_some()
@@ -1749,11 +1734,14 @@ impl BeamStopSettlementConfig {
     }
 
     pub fn needs_full_output(&self) -> bool {
-        self.tool_grammar || (!self.no_stop_trim && self.grammar_start.is_some())
+        self.tool_grammar
+            || matches!(
+                self.grammar_start,
+                Some(BeamGrammarStart::AtAnswer | BeamGrammarStart::AfterReasoning)
+            )
     }
 }
 
-#[cfg(feature = "openai")]
 fn settle_tool_grammar_stop(
     config: &BeamStopSettlementConfig,
     text: &mut String,
@@ -1784,7 +1772,6 @@ fn settle_tool_grammar_stop(
     )
 }
 
-#[cfg(feature = "openai")]
 fn should_trim_non_tool_stop(
     grammar_start: BeamGrammarStart,
     prompt_prefix: &str,
@@ -1797,8 +1784,7 @@ fn should_trim_non_tool_stop(
     }
 }
 
-#[cfg(feature = "openai")]
-pub(crate) fn settle_beam_stop(
+pub fn settle_beam_stop(
     config: &BeamStopSettlementConfig,
     text: &mut String,
     full_raw_output: &str,

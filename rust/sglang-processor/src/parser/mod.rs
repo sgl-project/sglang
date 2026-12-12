@@ -27,10 +27,12 @@ mod tools;
 
 pub use self::reasoning::{
     GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
+    split_reasoning_with_answer_opened,
 };
 pub use self::tools::{
     ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
-    parse_tool_calls, tool_call_stream, tool_constraint,
+    parse_tool_calls, parse_tool_calls_with_beam_context, tool_call_stream,
+    tool_call_stream_with_beam_context, tool_constraint,
 };
 use self::tools::{post_tool_terminal_markers, tool_call_delta};
 
