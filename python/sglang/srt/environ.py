@@ -2894,6 +2894,9 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # With the FlashInfer GDN prefill, the conv writes separate q, k and v planes.
+    # A tracked prefill on the native kernel stores only the checkpoints it reads.
+    SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION = EnvBool(False)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)

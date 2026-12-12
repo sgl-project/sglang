@@ -448,6 +448,7 @@ class TestEagleBinding(CustomTestCase):
         meta = ForwardMetadata(
             query_start_loc=torch.tensor([0, 3, 5], dtype=torch.int32),
             mamba_cache_indices=torch.tensor([1, 2], dtype=torch.int32),
+            state_checkpoint_indices=torch.tensor([-1, 0], dtype=torch.int32),
         )
         linear.forward_metadata = meta
         linear.kernel_dispatcher = SimpleNamespace(extend_kernel=TritonGDNKernel())
@@ -457,6 +458,8 @@ class TestEagleBinding(CustomTestCase):
             view = binding.prefill_view()
         self.assertIs(view.state.temporal, state.temporal)
         self.assertIs(view.state_indices, meta.mamba_cache_indices)
+        # A sparse plan's track_ssm_h_src indexes these rows, not packed positions.
+        self.assertIs(view.state_checkpoint_indices, meta.state_checkpoint_indices)
         self.assertEqual((view.is_graph, view.prefill_graph_metadata), (False, None))
         linear.prefill_graph_metadata = SimpleNamespace()  # a graph bucket's tables
         with patch.object(eb, "get_attn_backend", return_value=backend):
