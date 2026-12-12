@@ -325,10 +325,21 @@ These techniques can change the denoising path, numerical representation, or gen
 1. Establish a baseline with the target model, resolution, frame count, step count, and GPU type.
 2. Select `--performance-mode` and explicit residency or parallelism flags.
 3. Compare `quality=exact` with `quality=lossless` to isolate the request-gated fusion set.
-4. Compare breakable CUDA graph against eager execution for supported fixed-shape pipelines. Pass every served resolution to `--warmup-resolutions` and confirm capture in the server log. Warmup captures graphs only at the warmup request's quality level (`lossless` unless `--warmup-sampling-params` sets `quality`); requests at another level run eager.
+4. Compare breakable CUDA graph against eager execution for supported fixed-shape pipelines. Pass every served resolution to `--warmup-resolutions` and confirm capture in the server log. For mixed-quality traffic, use `--warmup-mode server` and [`--bcg-extra-warmup-sampling-params`](/docs/sglang-diffusion/api/cli#model-and-runtime) to warm additional quality levels at those resolutions. Each extra capture costs startup time and GPU memory; requests without a matching graph run eagerly.
 5. Tune attention backend and batching for the deployment pattern.
 6. Profile if the bottleneck is unclear.
 7. Add `quality=high`, caching, progressive resolution, or quantization only after comparing output quality against your acceptance target.
+
+### Warming up media-conditioned attention
+
+Wan-Animate-2 fits the reference image and driving video independently to the requested pixel area. On Hopper, equal and unequal token grids can select different attention kernels. To move first-request tuning into startup, pass local fixtures matching the **two input aspect ratios**, serving resolution, clip length, and quality. The fixtures can be synthetic; use a short video spanning one representative clip.
+
+```shell
+--warmup-resolutions 576x1024 \
+--warmup-sampling-params '{"image_path":"/data/portrait.png","video_path":"/data/driving.mp4","clip_len":37,"quality":"exact","enable_audio":false}'
+```
+
+Other input geometries can still trigger tuning. Measure startup-to-ready, first request, and steady-state latency separately.
 
 ## Python garbage collection
 

@@ -1,6 +1,9 @@
 """Unit tests for /v1/loads load snapshot response behavior."""
 
 import asyncio
+import fcntl
+import mmap
+import multiprocessing
 import os
 import tempfile
 import unittest
@@ -25,8 +28,10 @@ from sglang.srt.managers.load_snapshot import (
     QueueMetrics,
     ShmLoadSnapshotReader,
     ShmLoadSnapshotWriter,
+    UnsentToRanks,
     pushed_counts_path,
     slot_offset,
+    unsent_counts_path,
 )
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
@@ -53,6 +58,7 @@ class _FakeTokenizerManager(TokenizerControlMixin):
         self.elastic_worker_count = dp_size
         self.pushed_to_ranks = None
         self.all_pushed_to_ranks = None
+        self.unsent_to_ranks = None
         self.server_args = SimpleNamespace(
             dp_size=dp_size,
             nnodes=1,
@@ -188,7 +194,10 @@ class TestGetLoads(CustomTestCase):
         windowed miss rate, from the first read; a frozen scheduler keeps publishing
         the same snapshot. Ranks count apart, and a send that raises is not
         counted. A snapshot that received more than was sent reads 0, not a
-        negative count."""
+        negative count. Requests accepted and not sent yet add with the input
+        ids they were accepted with; once sent they count their final ids,
+        expanded or truncated, so the totals match what the scheduler
+        receives."""
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
         path = _temp_path()
@@ -200,6 +209,7 @@ class TestGetLoads(CustomTestCase):
             manager.send_to_scheduler = None
             manager.pushed_to_ranks = PushedToRanks(num_dp_ranks=2)
             manager.all_pushed_to_ranks = manager.pushed_to_ranks
+            manager.unsent_to_ranks = UnsentToRanks(num_dp_ranks=2)
 
             def unreceived():
                 loads = asyncio.run(manager.get_loads(include=["core"]))
@@ -246,10 +256,32 @@ class TestGetLoads(CustomTestCase):
                 # Rank 1's 34 tokens at its 0.75 windowed hit rate, not the
                 # per-report 0.5: int(8.5).
                 self.assertEqual(unreceived(), [(2, 150), (2, 8)])
-
+                # Two more accepted toward rank 1, their media still being
+                # fetched: (34 + 40 + 20) tokens at 0.75, int(23.5).
+                held = [
+                    SimpleNamespace(
+                        obj=SimpleNamespace(input_ids=[0] * n, routed_dp_rank=1),
+                        unsent_dp_rank=None,
+                        unsent_tokens=0,
+                    )
+                    for n in (40, 20)
+                ]
+                TokenizerManager._count_unsent(manager, held)
+                self.assertEqual(unreceived(), [(2, 150), (4, 23)])
+                # Sent expanded to 52 and truncated to 12: (34 + 64) at 0.75.
+                for state, final in zip(held, (52, 12)):
+                    send(_generation(final, 1))
+                    TokenizerManager._release_unsent(manager, state)
+                self.assertEqual(unreceived(), [(2, 150), (4, 24)])
                 writers[1].write(
                     LoadSnapshot(
-                        dp_rank=1, total_received_reqs=3, total_received_tokens=40
+                        dp_rank=1, total_received_reqs=4, total_received_tokens=98
+                    )
+                )
+                self.assertEqual(unreceived(), [(2, 150), (0, 0)])
+                writers[1].write(
+                    LoadSnapshot(
+                        dp_rank=1, total_received_reqs=5, total_received_tokens=120
                     )
                 )
                 self.assertEqual(unreceived(), [(2, 150), (0, 0)])
@@ -262,11 +294,12 @@ class TestGetLoads(CustomTestCase):
 
     def test_tokenizer_workers_report_every_worker_s_requests(self):
         """With several tokenizer workers, the MultiTokenizerRouter counts the
-        generations it relays for all of them, so each worker's /v1/loads
-        shows what any worker sent that the scheduler has not taken in."""
+        generations it relays for all of them, and each worker the ones it
+        has not sent yet in a row of its own, so each worker's /v1/loads
+        shows what any worker accepted that the scheduler has not taken in."""
         from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
 
-        path, counts_path = _temp_path(), _temp_path()
+        path, counts_path, unsent_path = _temp_path(), _temp_path(), _temp_path()
         writers = [ShmLoadSnapshotWriter(path, dp_size=2, dp_rank=r) for r in (0, 1)]
         reader = ShmLoadSnapshotReader(path, dp_size=2)
 
@@ -284,6 +317,7 @@ class TestGetLoads(CustomTestCase):
             scheduler = context.socket(zmq.PULL)
             scheduler.connect("inproc://scheduler")
             relay = asyncio.create_task(router.router_worker_obj())
+            UnsentToRanks.create_shared(unsent_path, num_dp_ranks=2, num_rows=2)
             workers = []
             for i in range(2):
                 worker = _FakeTokenizerManager(reader, dp_size=2)
@@ -293,6 +327,11 @@ class TestGetLoads(CustomTestCase):
                 worker.all_pushed_to_ranks = PushedToRanks.shared(
                     counts_path, num_dp_ranks=2, create=False
                 )
+                # One process here: give each worker its row, which separate
+                # worker processes claim in ``UnsentToRanks.shared``.
+                with open(unsent_path, "r+b") as f:
+                    buffer = mmap.mmap(f.fileno(), 0)
+                worker.unsent_to_ranks = UnsentToRanks(2, buffer, row=i)
                 workers.append(worker)
 
             async def send(worker, count):
@@ -316,6 +355,12 @@ class TestGetLoads(CustomTestCase):
                 await send(workers[0], 1)
                 await send(workers[1], 2)
                 self.assertEqual(await unreceived(), [[(0, 0), (3, 30)]] * 2)
+                # Each worker holds one more of 7 ids for rank 1, not sent yet.
+                for worker in workers:
+                    worker.unsent_to_ranks.add(1, 7)
+                self.assertEqual(await unreceived(), [[(0, 0), (5, 44)]] * 2)
+                for worker in workers:
+                    worker.unsent_to_ranks.add(1, 7, -1)
                 # Then it takes them in.
                 writers[1].write(
                     LoadSnapshot(
@@ -333,16 +378,20 @@ class TestGetLoads(CustomTestCase):
             reader.close()
             for writer in writers:
                 writer.close()
-            for p in (path, counts_path):
+            for p in (path, counts_path, unsent_path):
                 if os.path.exists(p):
                     os.unlink(p)
 
     def test_counts_sends_only_without_elastic_ep(self):
         """The TokenizerManager counts its sends per rank and reads them for
         /v1/loads; a tokenizer worker reads the counts its
-        MultiTokenizerRouter keeps for every worker. Under elastic EP, where a
-        rank's scheduler can rejoin and count from 0 again, neither counts
-        nor reads, and it logs that /v1/loads reports nothing unreceived."""
+        MultiTokenizerRouter keeps for every worker. Each counts the requests
+        it has not sent yet, a worker in a row it claims of the file every
+        worker reads, zeroing what a dead worker left there; a dead worker's
+        row nobody has claimed reads as nothing. Under elastic EP,
+        where a rank's scheduler can rejoin and count from 0 again, none of
+        them counts or reads, and it logs that /v1/loads reports nothing
+        unreceived."""
         from sglang.srt.managers import tokenizer_manager
 
         module = tokenizer_manager.__name__
@@ -356,13 +405,23 @@ class TestGetLoads(CustomTestCase):
         router_counts = PushedToRanks.shared(counts_path, num_dp_ranks=2, create=True)
         self.addCleanup(os.unlink, counts_path)
         router_counts.add([_generation(5, 1)])
+        unsent_path = unsent_counts_path(port_args.instance_id)
+        UnsentToRanks.create_shared(unsent_path, num_dp_ranks=2, num_rows=2)
+        self.addCleanup(os.unlink, unsent_path)
+        # Dead workers' requests left in rows 0 and 1.
+        with open(unsent_path, "r+b") as f:
+            buffer = mmap.mmap(f.fileno(), 0)
+            for row in (0, 1):
+                UnsentToRanks(2, buffer, row=row).add(1, 9)
         for workers, backend, counts in [
             (1, None, True),
             (1, "mooncake", False),
             (2, None, False),
             (2, "mooncake", False),
         ]:
-            manager = SimpleNamespace(pushed_to_ranks=None, all_pushed_to_ranks=None)
+            manager = SimpleNamespace(
+                pushed_to_ranks=None, all_pushed_to_ranks=None, unsent_to_ranks=None
+            )
             exec_args = SimpleNamespace(moe=SimpleNamespace(elastic_ep_backend=backend))
             with (
                 mock.patch(f"{module}.zmq.asyncio.Context"),
@@ -384,12 +443,70 @@ class TestGetLoads(CustomTestCase):
             self.assertEqual(manager.pushed_to_ranks is not None, counts)
             if backend is not None:
                 self.assertIsNone(manager.all_pushed_to_ranks)
+                self.assertIsNone(manager.unsent_to_ranks)
             elif workers == 1:
                 self.assertIs(manager.all_pushed_to_ranks, manager.pushed_to_ranks)
+                self.assertEqual(manager.unsent_to_ranks.num_rows, 1)
             else:
                 self.assertEqual(manager.all_pushed_to_ranks.get(1), (1, 5))
+                self.assertEqual(
+                    (manager.unsent_to_ranks.row, manager.unsent_to_ranks.totals()[1]),
+                    (0, (0, 0)),
+                )
+                # Another worker process takes the next row.
+                with multiprocessing.get_context("fork").Pool(1) as pool:
+                    self.assertEqual(pool.apply(_claim_unsent_row, (unsent_path,)), 1)
             elastic_logs = [line for line in logs.output if "Elastic EP" in line]
             self.assertEqual(len(elastic_logs), int(backend is not None))
+
+    def test_a_worker_claims_a_row_once_a_reader_releases_it(self):
+        """A worker that starts while a reader probes the only free row
+        claims it as it counts its next request, so /v1/loads shows that
+        request before it is sent."""
+        path = _temp_path()
+        self.addCleanup(os.unlink, path)
+        UnsentToRanks.create_shared(path, num_dp_ranks=2, num_rows=1)
+        probe = os.open(path, os.O_RDWR)
+        # A reader's ``_is_live`` probe, held on the row as the worker starts.
+        fcntl.lockf(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        conn, worker_conn = multiprocessing.get_context("fork").Pipe()
+        worker = multiprocessing.get_context("fork").Process(
+            target=_count_once_a_row_is_free, args=(worker_conn, path)
+        )
+        worker.start()
+
+        def recv():
+            self.assertTrue(conn.poll(10), "the worker answers")
+            return conn.recv()
+
+        try:
+            self.assertEqual(recv(), (None, None), "no row, nothing counted")
+            fcntl.lockf(probe, fcntl.LOCK_UN)
+            os.close(probe)
+            conn.send(None)
+            self.assertEqual(recv(), 1)
+            with self.assertLogs("sglang.srt.managers.load_snapshot", "WARNING"):
+                reader = UnsentToRanks.shared(path, num_dp_ranks=2)
+            self.assertEqual(reader.totals(), [(0, 0), (1, 7)])
+        finally:
+            conn.send(None)
+            worker.join(5)
+
+
+def _count_once_a_row_is_free(conn, path):
+    """A tokenizer worker in this process: counts a request of 7 ids for rank
+    1 at start and again once told the row is free, reporting each time, then
+    holds its row until told to exit."""
+    counts = UnsentToRanks.shared(path, num_dp_ranks=2)
+    conn.send((counts.row, counts.add(1, 7)))
+    conn.recv()
+    conn.send(counts.add(1, 7))
+    conn.recv()
+
+
+def _claim_unsent_row(path):
+    """The row a tokenizer worker in this process claims in ``path``."""
+    return UnsentToRanks.shared(path, num_dp_ranks=2).row
 
 
 def _generation(num_tokens, routed_dp_rank, embeds=False):

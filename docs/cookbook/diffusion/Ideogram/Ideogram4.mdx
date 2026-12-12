@@ -15,10 +15,10 @@ import { config } from '/src/snippets/configs/Ideogram/ideogram4.jsx';
 
 ## 1. Quick start
 
-Set up your GPU environment using the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation), then install the diffusion package from the branch for [PR #56757](https://github.com/sgl-project/sglang/pull/56757).
+Set up your GPU environment using the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation), then install SGLang with diffusion support from the upstream `main` branch.
 
 ```bash
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/mickqian/sglang.git@codex/diffusion-generation-editing#subdirectory=python'
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@main#subdirectory=python'
 ```
 
 Set `HF_TOKEN` with access to the gated Ideogram repositories. Install `bitsandbytes>=0.46.1` and `accelerate>=1.1.0` for NF4 and the shared NF4 text encoder.
@@ -156,9 +156,34 @@ Each latency is the median of three sequential HTTP requests after one warmup pe
 - **Placement tradeoffs**: BF16 with `dit=component-offload text_encoder=component-offload` ran slower on T2I (7.10 s) and hit CUDA OOM during 2-image edits (30.14 GiB reserved). With `dit=resident text_encoder=layerwise-offload vae=resident`, BF16 also cleared 1536×1024 (8.26 s) and 1024×1536 (8.46 s) across 10 consecutive requests at 25.70 GiB peak reserved. Omitting `--component-residency` under `--performance-mode auto` runs all three checkpoints end to end (NF4: 5.39 s T2I / 7.42 s edit at 15.32 GiB; FP8 with `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`: 6.07 s T2I / 8.05 s edit at 13.84 GiB reserved, a lower-VRAM option; BF16: 6.06 s T2I / 7.94 s edit at 22.75 GiB).
 - **FP8 cache and approximate W8A8**: disabling `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE` matched cached FP8 pixel for pixel while cutting peak reserved VRAM from 30.02 GiB to 20.69 GiB. Adding `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` is an opt-in approximate path that quantizes activations to FP8 (T2I SSIM 0.9395, RGB MAE 9.35/255 against weight-only FP8 at seed 42) to cut latency to 3.12 s T2I / 4.59 s edit.
 
+#### Two-GPU RTX 5090 and 2048×2048 scaling
+
+With two 32 GB RTX 5090 GPUs, `TP=2` keeps all BF16 and FP8 components GPU-resident with zero host offloading. Select **RTX 5090**, **4.6 dev BF16** or **4.6 dev FP8**, and **2 GPUs / node** in the deployment picker above, or launch BF16 directly with:
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 2 \
+  --tp-size 2 \
+  --performance-mode auto \
+  --component-residency all=resident \
+  --port 30010
+```
+
+For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and prepend `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`. Measured warm HTTP latencies on two PCIe-connected RTX 5090 GPUs under the same 12-step `V4_6_TURBO_12` protocol (median of three timed 1024×1024 requests and mean of two timed 2048×2048 requests after one warmup each) were:
+
+| 2× RTX 5090 layout | 1024×1024 T2I | 1024×1024 2-image edit | 2048×2048 T2I | Peak reserved per GPU (1024 / 2048) | Placement and parallelism |
+| --- | ---: | ---: | ---: | ---: | --- |
+| BF16 TP=2 | 3.74 s | 5.19 s | 19.57 s | 21.54 / 28.05 GiB | `--tp-size 2`, `all=resident` |
+| FP8 TP=2 | 4.00 s | 5.48 s | 18.61 s | 13.55 / 27.07 GiB | `--tp-size 2`, `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` |
+| BF16 Ulysses SP=2 (PCIe) | 9.38 s | 13.94 s | 77.58 s | 23.36 / 29.22 GiB | `--ulysses-degree 2`, `dit=resident text_encoder=layerwise-offload vae=resident` |
+
+- **2048×2048 single-GPU headroom**: all three single-RTX 5090 recipes above also clear 2048×2048 generation (BF16: 28.76 s at 29.70 GiB peak reserved across 2048×2048 requests, FP8: 28.15 s at 29.84 GiB, NF4: 28.57 s at 28.84 GiB). Moving to 2× RTX 5090 `TP=2` cuts 2048×2048 latency to 19.57 s (BF16) and 18.61 s (FP8) while dropping BF16 host offloading.
+- **PCIe topology tradeoff**: on non-NVLink PCIe RTX 5090 pairs, `--tp-size 2` speeds up both 1024×1024 (~1.4×) and 2048×2048 (~1.5×) generation. `--ulysses-degree 2` keeps the 18.56 GB DiT replicated on each GPU, retains text-encoder offloading, and pays heavy PCIe all-to-all overhead, making it slower than a single card.
+
 #### Optional Magic Prompt
 
-The image server accepts plain text and prewritten structured captions. To have it rewrite natural-language requests, serve Qwen3-VL-8B-Instruct with the trained Magic Prompt adapter on an OpenAI-compatible endpoint. The adapter covers the vision tower as well as the language model. The generator repositories contain the adapter and LM head. The standalone prompt-enhancer repository packages the captioning stage for modular workflows. See the [official server setup](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/main/docs/prompting.md#faster-magic-prompt-on-a-separate-server).
+The image server accepts plain text and prewritten structured captions. To have it rewrite natural-language requests, serve Qwen3-VL-8B-Instruct with the trained Magic Prompt adapter on an OpenAI-compatible endpoint. The adapter covers the vision tower as well as the language model. The generator repositories contain the adapter and LM head. The standalone prompt-enhancer repository packages the captioning stage for modular workflows. See the [official server setup](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md#faster-magic-prompt-on-a-separate-server).
 
 You can also serve both models with SGLang. Download the BF16 generator once, then export the language and vision LoRA weights into a BF16 Qwen3-VL checkpoint. Allow about 17 GB of disk space for the export. This step requires `peft` and `accelerate`.
 
@@ -172,6 +197,8 @@ sglang serve --model-path ./ideogram46-magic-prompt \
 ```
 
 The memory fraction above was tested with both servers on one H200. On a 32 GB RTX 5090, run the BF16 Magic Prompt server (~17 GB weights) on a separate GPU or host instead of co-locating it with the image server. The exported enhancer can caption for any of the three image checkpoints.
+
+On a two-GPU RTX 5090 machine, omit `--mem-fraction-static 0.23` so the dedicated Magic Prompt GPU uses its default static memory fraction (`CUDA_VISIBLE_DEVICES=1` for `./ideogram46-magic-prompt` on port 8000, and `CUDA_VISIBLE_DEVICES=0` for the BF16 image server with `--prompt-enhancer-config enhancer.json`). Under that split, warm 1024×1024 end-to-end medians with `enhance_prompt=true` were 20.15 s for text-to-image (two captioning turns plus generation) and 11.05 s for two-image editing (one vision-language turn plus editing), with valid structured JSON returned in `revised_prompt`, 23.52 GiB peak reserved on the image GPU, and 24.53 GiB peak device memory on the Magic Prompt GPU.
 
 Save the following as `enhancer.json`, adapt the endpoint address, and add `--prompt-enhancer-config enhancer.json` to the image server command.
 
