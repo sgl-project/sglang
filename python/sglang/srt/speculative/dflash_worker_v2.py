@@ -697,6 +697,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             for layer in self.draft_model.layers
             if isinstance(layer.self_attn, DFlashKDAAttention)
         ]
+        if kda_layers and self.use_compact_draft_cache:
+            raise ValueError(
+                "DFLASH drafts with KDA layers do not support "
+                "--speculative-draft-window-size yet."
+            )
         self._draft_full_attention_layers = [
             layer for layer in self.draft_model.layers if layer not in kda_layers
         ]
