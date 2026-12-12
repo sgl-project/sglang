@@ -296,6 +296,21 @@ impl CoreHandle {
         self.inner.metrics.as_ref()
     }
 
+    /// The DP rank the local scheduler answers for.
+    pub(crate) fn dp_rank(&self) -> RankId {
+        self.inner.dp_rank
+    }
+
+    /// The control peers that answer only for ranks in `ranks`.
+    pub(crate) fn peers_among(&self, ranks: &[RankId]) -> Vec<Arc<dyn ControlTarget>> {
+        self.inner
+            .peer_endpoints
+            .iter()
+            .filter(|peer| peer.ranks().iter().all(|rank| ranks.contains(rank)))
+            .cloned()
+            .collect()
+    }
+
     /// Record successful completion of the startup warmup. The state is
     /// shared by every transport.
     pub(crate) fn mark_ready(&self) {
@@ -348,6 +363,11 @@ impl CoreHandle {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.inner.drain.is_draining()
+    }
+
+    /// Resolve once a drain has begun (see [`CoreHandle::begin_drain`]).
+    pub(crate) async fn drain_began(&self) {
+        self.inner.drain.began().await;
     }
 
     /// Whether the drain was begun forced (see [`DrainState::is_forced`]).

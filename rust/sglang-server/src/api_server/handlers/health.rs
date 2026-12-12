@@ -6,7 +6,9 @@ use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, RenderedChat};
 use crate::message::sampling::SamplingParams;
+use crate::utils::environ;
 
+use super::frontend_state::InferenceBlocker;
 use super::handle::CoreHandle;
 use crate::api_server::core::{CoreError, CoreEvent, HealthStatus, ReceivedAs};
 
@@ -29,7 +31,60 @@ pub(crate) enum VlmWarmupPrompt {
     Rendered(Box<RenderedChat>),
 }
 
+/// The deep probe's heartbeat window, `SGLANG_HEALTH_CHECK_TIMEOUT` (default 20 s).
+pub(crate) fn health_check_timeout() -> Duration {
+    Duration::from_secs(environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64)
+}
+
+/// One rank's health as the node's `grpc.health.v1` services read it; peers
+/// send it to each other msgpack-encoded (`HealthCheckReq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RankHealth {
+    Probed(HealthStatus),
+    /// Not probed: inference is blocked on purpose.
+    Blocked(InferenceBlocker),
+}
+
+impl RankHealth {
+    /// Whether the rank can serve new inference requests.
+    pub(crate) fn is_ready(self) -> bool {
+        self == Self::Probed(HealthStatus::Healthy)
+    }
+
+    /// Whether the rank can go on without a restart: only a dead thread or
+    /// a scheduler that stopped while nothing blocks it needs one.
+    pub(crate) fn is_live(self) -> bool {
+        !matches!(
+            self,
+            Self::Probed(HealthStatus::ThreadPanicked | HealthStatus::Stalled)
+        )
+    }
+}
+
 impl CoreHandle {
+    /// This rank's [`RankHealth`]. Draining, a dead thread and warmup are
+    /// reported first, so a fatal failure stays visible while paused; then a
+    /// blocker, without the probe its scheduler would leave unanswered or that
+    /// would run on released memory; otherwise [`CoreHandle::probe_health`].
+    pub(crate) async fn probe_rank(&self, timeout: Duration) -> Result<RankHealth, CoreError> {
+        if self.is_draining() || self.thread_panicked() || !self.is_serving() {
+            return self.probe_health(timeout).await.map(RankHealth::Probed);
+        }
+        let probe = match self.inner.frontend.begin_probe() {
+            Ok(probe) => probe,
+            Err(blocker) => return Ok(RankHealth::Blocked(blocker)),
+        };
+        let status = self.probe_health(timeout).await?;
+        drop(probe);
+        // A pause or operation that began mid-probe explains a stall.
+        if status == HealthStatus::Stalled
+            && let Some(blocker) = self.inner.frontend.inference_blocker()
+        {
+            return Ok(RankHealth::Blocked(blocker));
+        }
+        Ok(RankHealth::Probed(status))
+    }
+
     /// Confirm that scheduler output is moving. The response heartbeat is the
     /// signal rather than this probe's own result, matching Python's
     /// `last_receive_tstamp` behavior on a busy server.
