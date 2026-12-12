@@ -44,6 +44,7 @@ pub struct OpenAiChat {
 
 struct LogprobPieces {
     tokenizer: Tokenizer,
+    dynamo: Arc<DynamoTokenizer>,
     /// `None` for a tokenizer without `tokenizer.json` (tiktoken).
     pieces: Option<TokenPieces>,
 }
@@ -57,6 +58,12 @@ impl OpenAiTokenizer for LogprobPieces {
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.pieces.as_ref()?.byte_level_bytes(id)
+    }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        let ids =
+            sglang_processor::TextTokenizer::encode(self.dynamo.as_ref(), token, false).ok()?;
+        (ids.len() == 1).then(|| ids[0] as u32)
     }
 }
 
@@ -91,6 +98,7 @@ impl OpenAiChat {
         .map(|json| TokenPieces::from_tokenizer_json(&json));
         let pieces = Arc::new(LogprobPieces {
             tokenizer: tokenizer.tokenizer().clone(),
+            dynamo: tokenizer.clone(),
             pieces,
         });
         Self {
