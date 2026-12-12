@@ -1,0 +1,316 @@
+"""Run with ``python test/manual/live_update/test_cuda_graph_region.py``.
+
+Optional real SANA-Video case: set SGLANG_REGION_ROPE_DIR to a directory containing
+{before,after}/interleaved_rope_fp64.cuh from 952a33f671^ and 952a33f671 respectively.
+"""
+
+import os
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+
+import torch  # noqa: E402
+
+from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
+from sglang.srt.live_update.cuda_graph.probe import verify_region_swap  # noqa: E402
+from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
+from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
+    get_registry,
+    recorded_region,
+)
+from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
+    GraphAction,
+    GraphUpdateRefused,
+    RegionSwap,
+)
+from sglang.srt.live_update.plan import FunctionPlan, Level, Plan  # noqa: E402
+from sglang.srt.live_update.recorder import Stage  # noqa: E402
+
+PLAN = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,))
+ROPE_DIR = os.getenv("SGLANG_REGION_ROPE_DIR")
+
+
+@recorded_region("abs")
+def _reference(x):
+    return x.neg().neg().abs()
+
+
+def _fused(x, *, out):
+    torch.abs(x, out=out[0])
+
+
+def _split(x, *, out):
+    torch.neg(x, out=out[0])
+    out[0].neg_().abs_()
+
+
+def _graph(x):
+    g = torch.cuda.CUDAGraph()
+    with get_registry().scope("decode"), torch.cuda.graph(g):
+        y = _reference(x + 1)
+        z = y + 2
+    return g, y, z
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestRegionSwap(unittest.TestCase):
+    def setUp(self):
+        self.reg = get_registry()
+        self.step = GraphStep()
+        self.x = torch.randn(64, device="cuda")
+        _reference(self.x)
+        _fused(self.x, out=(torch.empty_like(self.x),))
+
+    def _canary(self, impl, samples=None):
+        swap = verify_region_swap(
+            RegionSwap(region="abs"), _reference, impl, samples or [(self.x,)]
+        )
+        self.assertFalse(swap.mismatches)
+        return swap
+
+    def test_fuse_split_and_undo(self):
+        g, y, z = _graph(self.x)
+        e = next(e for e in self.reg.entries() if e.graph() is g)
+        original = e.sites[0]
+        self.assertEqual(len(original.nodes), 3)
+
+        def check(count):
+            self.assertEqual(len(e.sites[0].nodes), count)
+            self.assertEqual(e.sites[0].kwargs["out"][0].ptr, y.data_ptr())
+            self.x.normal_()
+            y.fill_(float("nan"))
+            g.replay()
+            self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+        for fn, count in ((_fused, 1), (_split, 3)):
+            gp = self.step.decide(plan=PLAN, region_swaps=[self._canary(fn)])
+            self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+            receipt = self.step.rebuild(op_impls={"abs": fn})
+            self.assertEqual(receipt.installed, 1)
+            check(count)
+        self.step.undo()
+        check(1)
+        self.step.undo()
+        check(3)
+        self.assertIs(e.sites[0], original)
+
+    def test_failed_second_install_restores_first_graph(self):
+        graphs = [_graph(self.x) for _ in range(2)]
+        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        real = driver.instantiate
+        calls = []
+
+        def fail_second(template):
+            calls.append(template)
+            if len(calls) == 2:
+                raise RuntimeError("injected")
+            return real(template)
+
+        with patch.object(driver, "instantiate", fail_second):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                self.step.rebuild(op_impls={"abs": _fused})
+        for g, _, z in graphs:
+            e = next(e for e in self.reg.entries() if e.graph() is g)
+            self.assertEqual(e.installed, 0)
+            self.assertEqual(len(e.sites[0].nodes), 3)
+            g.replay()
+            self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+    def test_bad_canaries(self):
+        def pair(x):
+            return x.abs(), x.neg()
+
+        def missing_output(x, *, out):
+            torch.abs(x, out=out[0])
+
+        def allocates(x, *, out):
+            torch.abs(x.clone(), out=out[0])
+            torch.neg(x, out=out[1])
+
+        def mutates(x, *, out):
+            torch.abs(x, out=out[0])
+            torch.neg(x, out=out[1])
+            x.neg_()
+
+        for fn, reason in (
+            (missing_output, "output mismatch"),
+            (allocates, "allocated"),
+            (mutates, "modified inputs"),
+        ):
+            swap = verify_region_swap(RegionSwap(region="pair"), pair, fn, [(self.x,)])
+            self.assertIn(reason, str(swap.mismatches))
+
+    def test_same_kernels_wrong_output_order_refused(self):
+        def pair(x):
+            return x.abs(), x.neg()
+
+        def launch(x, *, out):
+            torch.abs(x, out=out[0])
+            torch.neg(x, out=out[1])
+
+        def flipped(x, *, out):
+            launch(x, out=out[::-1])
+
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            outputs = self.reg.record_region("pair", pair, self.x)
+        swap = verify_region_swap(RegionSwap(region="pair"), pair, launch, [(self.x,)])
+        gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
+            self.step.rebuild(op_impls={"pair": flipped})
+        g.replay()
+        for y, ref in zip(outputs, pair(self.x)):
+            self.assertTrue(torch.equal(y, ref))
+
+    def test_external_dependency_on_interior_node_blocks_splice(self):
+        g, _, z = _graph(self.x)
+        e = next(e for e in self.reg.entries() if e.graph() is g)
+        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        middle, last = e.sites[0].nodes[-2:]
+        succ = next(t for f, t, _ in driver.edges(e.template) if int(f) == int(last))
+        driver.add_edge(e.template, middle, succ)
+        with self.assertRaisesRegex(GraphUpdateRefused, "interior"):
+            self.step.rebuild(op_impls={"abs": _fused})
+        self.assertEqual(e.installed, 0)
+        g.replay()
+        self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+    def test_stale_plan_and_changed_launcher_refused(self):
+        g, _, _ = _graph(self.x)
+        swap = self._canary(_fused)
+        self.step.decide(plan=PLAN, region_swaps=[swap])
+        with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
+            self.step.rebuild(op_impls={"abs": _split})
+        other, _, _ = _graph(self.x[:32])
+        with self.assertRaisesRegex(GraphUpdateRefused, "signatures"):
+            self.step.rebuild(op_impls={"abs": _fused})
+        self.assertIs(
+            self.step.decide(plan=PLAN, region_swaps=[swap]).action,
+            GraphAction.RECAPTURE,
+        )
+        self.assertNotIn("replay", g.__dict__)
+        self.assertNotIn("replay", other.__dict__)
+
+    def test_one_invalid_call_disqualifies_the_whole_region(self):
+        for fn in (lambda x: (x, x.abs()), lambda x: _reference(x)):
+            g = torch.cuda.CUDAGraph()
+            with self.reg.scope("decode"), torch.cuda.graph(g):
+                _reference(self.x)
+                self.reg.record_region("abs", fn, self.x)
+            gp = self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+            self.assertIs(gp.action, GraphAction.RECAPTURE, gp.reasons)
+            g.reset()
+
+    @unittest.skipUnless(ROPE_DIR, "supply before/after SANA JIT sources")
+    def test_sana_relu_rope(self):
+        from sglang.kernels.jit.utils import load_jit, make_cpp_args
+
+        args = make_cpp_args(torch.bfloat16)
+        kernel = f"interleaved_rope_fp64::InterleavedRopeFP64Kernel<{args}>"
+
+        def build(side, method):
+            path = Path(ROPE_DIR) / side / "interleaved_rope_fp64.cuh"
+            return load_jit(
+                f"region_rope_{side}",
+                cuda_files=[str(path)],
+                cuda_wrappers=[("run", f"{kernel}::{method}")],
+            )
+
+        before, after = build("before", "run"), build("after", "run_relu")
+
+        @recorded_region("rope")
+        def original(q, k, cos, sin):
+            pq, pk = q.relu(), k.relu()
+            rq, rk = torch.empty_like(q), torch.empty_like(k)
+            before.run(rq, rk, pq, pk, cos, sin)
+            return pq, pk, rq, rk
+
+        def fused(q, k, cos, sin, *, out):
+            pq, pk, rq, rk = out
+            after.run(rq, rk, pq, pk, q, k, cos, sin)
+
+        samples = []
+        for n in (16, 64, 256):
+            sample = tuple(
+                torch.randn(1, n, heads, 64, device="cuda", dtype=dtype)
+                for heads, dtype in [(8, torch.bfloat16)] * 2 + [(1, torch.float64)] * 2
+            )
+            fused(*sample, out=original(*sample))
+            samples.append(sample)
+        # Model the changed statement group in the attention forward, not a full model run.
+        path = "kernels/jit/csrc/diffusion/interleaved_rope_fp64.cuh"
+        fn = "multimodal_gen/runtime/models/dits/sana_video.py::SanaVideoLinearAttention.forward"
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=(path,),
+            functions=(
+                FunctionPlan(
+                    function=fn, level=Level.MODEL_FORWARD, stages={Stage.GRAPHS: ()}
+                ),
+            ),
+        )
+        swap = verify_region_swap(
+            RegionSwap(
+                region="rope", covered_functions=(fn,), covered_kernel_paths=(path,)
+            ),
+            original,
+            fused,
+            samples,
+        )
+        self.assertFalse(swap.mismatches)
+        graphs = []
+        count = int(os.getenv("REGION_GRAPHS", "3"))
+        layers = int(os.getenv("REGION_LAYERS", "2"))
+        for i in range(count):
+            sample = samples[i % len(samples)]
+            g = torch.cuda.CUDAGraph()
+            with self.reg.scope("sana"), torch.cuda.graph(g):
+                outputs = [original(*sample) for _ in range(layers)]
+            graphs.append((g, sample, outputs))
+
+        def check(nodes):
+            entries = [e for e in self.reg.entries() if e.tag == "sana"]
+            self.assertEqual(len(entries), count)
+            self.assertTrue(
+                all(len(driver.nodes(e.template)) == nodes * layers for e in entries)
+            )
+            for g, sample, outputs in graphs:
+                sample[0].normal_()
+                sample[1].normal_()
+                want = original(*sample)
+                for group in outputs:
+                    for t in group:
+                        t.fill_(float("nan"))
+                g.replay()
+                for group in outputs:
+                    for got, ref in zip(group, want):
+                        self.assertTrue(
+                            torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
+                        )
+
+        check(3)
+        start = time.perf_counter()
+        gp = self.step.decide(plan=plan, region_swaps=[swap])
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        receipt = self.step.rebuild(op_impls={"rope": fused})
+        print(
+            "SANA-Video 3 -> 1:",
+            receipt.summary(),
+            "plan + rebuild ms:",
+            round((time.perf_counter() - start) * 1e3, 1),
+        )
+        self.assertEqual((receipt.installed, receipt.nodes), (count, count * layers))
+        try:
+            check(1)
+        finally:
+            self.step.undo()
+        check(3)
+
+
+if __name__ == "__main__":
+    unittest.main()

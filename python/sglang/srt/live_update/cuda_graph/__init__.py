@@ -15,7 +15,7 @@ the lighter work in place:
 
 Modules:
 
-    spec.py      the types exchanged: GraphAction, KernelRef, Launch, KernelSwap, TopologyEdit, GraphPlan
+    spec.py      the types exchanged: GraphAction, KernelRef, Launch, KernelSwap, OpSwap, RegionSwap, GraphPlan
     planner.py   plan_graph_update(): the rule from a live-update Plan and the rank's inventory to a GraphPlan
     registry.py  GraphRegistry: template copies made at capture end, executable installs, the capture decorator
     driver.py    the CUDA driver calls on templates and executables
@@ -36,4 +36,19 @@ Where it meets SGLang:
 - A ``KernelAdapter`` that also implements ``graph_swaps`` (rank.GraphAwareKernelAdapter) lets kernel builds be
   patched into graphs; without it a kernel edit recaptures.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
+
+Replacing a static region (e.g. two ReLUs followed by RoPE):
+
+- Before capture, put ``@recorded_region("relu_rope")`` on the pure function enclosing the launches.
+  It must return *all* externally visible outputs. Use positional, disjoint contiguous CUDA tensors
+  on one device. No RNG, aliasing, hidden side effects, communication, or nested recorded sites.
+- Supply a preloaded launcher ``fused(*inputs, out=outputs)`` writing the original buffers, with no
+  allocations or return value. Keep the build alive through replay and rollback. Run
+  ``verify_region_swap(RegionSwap(region="relu_rope"), original, fused, samples)`` on scratch inputs
+  covering each layout. Only declare covered functions and source paths entirely owned by the region.
+- Pass the verified swap to ``GraphStep.decide(region_swaps=[swap], plan=plan)``. If REINSTANTIATE,
+  ``step.rebuild(op_impls={"relu_rope": fused})`` replaces the chains on cloned templates, with full
+  dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.
+  Missing or unsafe sites force RECAPTURE; a stale plan at apply time raises GraphUpdateRefused.
+  See ``test/manual/live_update/test_cuda_graph_region.py`` for a complete example.
 """

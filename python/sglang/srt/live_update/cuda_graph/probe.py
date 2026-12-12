@@ -20,14 +20,18 @@ from sglang.srt.live_update.cuda_graph.registry import (
     _freeze_value,
     get_registry,
     materialize_value,
+    region_nodes,
+    region_site,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
+    RANDOM_KERNEL_MARKERS,
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
     Launch,
     LaunchOverride,
     OpSwap,
+    RegionSwap,
     infer_launch_override,
     is_collective,
     is_unpatchable_collective,
@@ -108,9 +112,7 @@ def verify_swap(
 ) -> KernelSwap:
     """Run ``canary`` for ``swap`` (applying ``swap.launch``) and record the result as ``canary_verified``."""
     mismatches = canary(old, new, launch=swap.launch, labels=labels)
-    return msgspec.structs.replace(
-        swap, mismatches=mismatches, canary_verified=True
-    )
+    return msgspec.structs.replace(swap, mismatches=mismatches, canary_verified=True)
 
 
 def _single(fn_or_launches) -> tuple[KernelRef, Launch]:
@@ -293,7 +295,12 @@ def capture_op_params(
     chains: list[list[CapturedNode]] = []
     for start in range(0, len(sites), chunk_size):
         chunk = sites[start : start + chunk_size]
-        alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated")
+        if sites[0].region_signature and (
+            alloc_before is None
+            or torch.cuda.memory.get_allocator_backend() != "native"
+        ):
+            raise GraphUpdateRefused("region requires native CUDA allocator statistics")
         g = torch.cuda.CUDAGraph(keep_graph=True)
         chunk_added: list[list] = []
         with get_registry().suspended(), torch.cuda.graph(g):
@@ -302,11 +309,15 @@ def capture_op_params(
             for site in chunk:
                 args = tuple(materialize_value(a) for a in site.args)
                 kwargs = {k: materialize_value(v) for k, v in site.kwargs.items()}
-                new_fn(*args, **kwargs)
+                result = new_fn(*args, **kwargs)
+                if site.region_signature and result is not None:
+                    raise GraphUpdateRefused(
+                        "region launcher must write out= and return None"
+                    )
                 added = [n for n in driver.nodes(cap_graph) if int(n) not in seen]
                 seen.update(int(n) for n in added)
                 chunk_added.append(added)
-        alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated")
         if alloc_after != alloc_before:
             raise GraphUpdateRefused(
                 f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"
@@ -314,21 +325,113 @@ def capture_op_params(
         raw = driver.as_graph(g.raw_cuda_graph())
         for added in chunk_added:
             chains.append(
-                _build_captured_chain(
-                    op, raw, added, allow_collective=allow_collective
-                )
+                _build_captured_chain(op, raw, added, allow_collective=allow_collective)
             )
         keep_graphs.append(g)
     return keep_graphs, chains
+
+
+def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
+    """Bind the canary to local functions, dimensions and tensor argument positions, not addresses."""
+    slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    launch = []
+    for node in chain:
+        p = node.params
+        if node.kind == "kernel":
+            if any(tag in node.name for tag in RANDOM_KERNEL_MARKERS):
+                raise GraphUpdateRefused("region launcher contains an RNG kernel")
+            launch.append(
+                (
+                    node.func,
+                    p.gridDimX,
+                    p.gridDimY,
+                    p.gridDimZ,
+                    p.blockDimX,
+                    p.blockDimY,
+                    p.blockDimZ,
+                    p.sharedMemBytes,
+                    node.args_buf.bindings(slots),
+                )
+            )
+        else:
+            dst = slots.get(int(p.dst))
+            if dst is None or dst < len(site.args):
+                raise GraphUpdateRefused("region memset must target an output")
+            launch.append(
+                ("memset", dst, p.elementSize, p.width, p.height, p.pitch, p.value)
+            )
+    return repr(launch)
+
+
+def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
+
+
+def verify_region_swap(
+    swap: RegionSwap,
+    reference: Callable,
+    new_fn: Callable,
+    samples: Sequence[tuple],
+) -> RegionSwap:
+    """Compare a spliced scratch graph with an independent, pure reference for every I/O signature.
+
+    Pre-load the local launchers before calling. ``reference(*inputs)`` allocates and returns the
+    original output tuple; ``new_fn(*inputs, out=outputs)`` writes all its buffers, returning None.
+    Use representative, valid samples, never live graph storage. No eager warmup on dummy pointers.
+    """
+    verified, bad = {}, []
+    for i, sample in enumerate(samples):
+        try:
+            args = tuple(t.clone() for t in sample)
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with get_registry().suspended(), torch.cuda.graph(g):
+                result = reference(*args)
+            raw = driver.as_graph(g.raw_cuda_graph())
+            nodes = region_nodes(raw, tuple(driver.nodes(raw)))
+            site = region_site(swap.region, nodes, args, result)
+            outputs = result if isinstance(result, tuple) else (result,)
+            expected = reference(*args)
+            want = expected if isinstance(expected, tuple) else (expected,)
+            if (
+                region_site(swap.region, (), args, expected).region_signature
+                != site.region_signature
+            ):
+                raise ValueError("reference changed I/O layout during capture")
+            if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
+                raise ValueError("reference modified inputs")
+            # An unwritten output (even a single byte) must not pass by reusing the reference.
+            for dst, src in zip(outputs, want):
+                dst.reshape(-1).view(torch.uint8).copy_(
+                    src.reshape(-1).view(torch.uint8).bitwise_not()
+                )
+            tmp, (chain,) = capture_op_params(new_fn, [site], warmup=False)
+            fingerprint = region_launch(site, chain)
+            driver.splice_chain(
+                raw, nodes, chain, pdl_safe=False, serialize_outputs=True
+            )
+            del tmp
+            executable = driver.instantiate(raw)
+            try:
+                driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+                torch.cuda.synchronize()
+                if not all(_same_bytes(a, b) for a, b in zip(outputs, want)):
+                    raise ValueError("region output mismatch")
+                if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
+                    raise ValueError("region modified inputs")
+            finally:
+                driver.destroy_exec(executable)
+            if verified.setdefault(site.region_signature, fingerprint) != fingerprint:
+                raise ValueError("inconsistent launch for one I/O signature")
+        except (GraphUpdateRefused, ValueError, RuntimeError, TypeError) as exc:
+            bad.append(f"sample {i}: {exc}")
+    return msgspec.structs.replace(swap, verified=verified, mismatches=tuple(bad))
 
 
 def verify_op_swap(
     swap: OpSwap,
     old_fn: Callable,
     new_fn: Callable,
-    samples: Sequence[
-        tuple[tuple, dict, Callable[[tuple, dict, Any], torch.Tensor]]
-    ],
+    samples: Sequence[tuple[tuple, dict, Callable[[tuple, dict, Any], torch.Tensor]]],
     *,
     labels: Sequence[str] = (),
 ) -> OpSwap:
@@ -339,16 +442,25 @@ def verify_op_swap(
     for i, (args, kwargs, pick_out) in enumerate(samples):
         label = labels[i] if i < len(labels) else str(i)
         # 1. Reference eager output of new_fn on fresh clones.
-        w_args, w_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        w_args, w_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         w_ret = new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
         want = pick_out(w_args, w_kwargs, w_ret).clone()
 
         # 2. Capture old_fn on its own clones (warm up on another clone so in-place inputs stay clean).
-        t_args, t_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        t_args, t_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         old_fn(*t_args, **t_kwargs)
         torch.cuda.synchronize()
-        o_args, o_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        o_args, o_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         g = torch.cuda.CUDAGraph(keep_graph=True)
         with get_registry().suspended(), torch.cuda.graph(g):
             o_ret = old_fn(*o_args, **o_kwargs)
@@ -362,13 +474,9 @@ def verify_op_swap(
                 args=tuple(_freeze_value(a) for a in o_args),
                 kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
             )
-            tmp_gs, (new_chain,) = capture_op_params(
-                new_fn, [site], warmup=False
-            )
+            tmp_gs, (new_chain,) = capture_op_params(new_fn, [site], warmup=False)
             args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
-            driver.splice_chain(
-                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
-            )
+            driver.splice_chain(template, old_nodes, new_chain, pdl_safe=swap.pdl_safe)
             del tmp_gs
             graph_exec = driver.instantiate(template)
         except (GraphUpdateRefused, ValueError, RuntimeError):
@@ -386,9 +494,7 @@ def verify_op_swap(
         finally:
             driver.destroy_exec(graph_exec)
             del args_bufs
-    return msgspec.structs.replace(
-        swap, mismatches=tuple(bad), canary_verified=True
-    )
+    return msgspec.structs.replace(swap, mismatches=tuple(bad), canary_verified=True)
 
 
 def _dist_barrier(group=None) -> None:
@@ -506,9 +612,7 @@ def verify_collective_op_swap(
     swap: OpSwap,
     old_fn: Callable,
     new_fn: Callable,
-    samples: Sequence[
-        tuple[tuple, dict, Callable[[tuple, dict, Any], torch.Tensor]]
-    ],
+    samples: Sequence[tuple[tuple, dict, Callable[[tuple, dict, Any], torch.Tensor]]],
     *,
     group=None,
     labels: Sequence[str] = (),
@@ -525,24 +629,27 @@ def verify_collective_op_swap(
     for i, (args, kwargs, pick_out) in enumerate(samples):
         label = labels[i] if i < len(labels) else str(i)
         # 1. All ranks run new_fn eagerly in lockstep to warm up and compute reference output.
-        w_args, w_kwargs = _clone_value(args), {
-            k: _clone_value(v) for k, v in kwargs.items()
-        }
+        w_args, w_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         _dist_barrier(group)
         w_ret = new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
         want = pick_out(w_args, w_kwargs, w_ret).clone()
 
         # 2. All ranks warm up old_fn in lockstep on fresh clones, then capture without executing.
-        t_args, t_kwargs = _clone_value(args), {
-            k: _clone_value(v) for k, v in kwargs.items()
-        }
+        t_args, t_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         _dist_barrier(group)
         old_fn(*t_args, **t_kwargs)
         torch.cuda.synchronize()
-        o_args, o_kwargs = _clone_value(args), {
-            k: _clone_value(v) for k, v in kwargs.items()
-        }
+        o_args, o_kwargs = (
+            _clone_value(args),
+            {k: _clone_value(v) for k, v in kwargs.items()},
+        )
         g = torch.cuda.CUDAGraph(keep_graph=True)
         with get_registry().suspended(), torch.cuda.graph(g):
             o_ret = old_fn(*o_args, **o_kwargs)
@@ -551,9 +658,7 @@ def verify_collective_op_swap(
         graph_exec = 0
         ready = False
         try:
-            old_nodes = driver.ordered_subgraph_nodes(
-                template, driver.nodes(template)
-            )
+            old_nodes = driver.ordered_subgraph_nodes(template, driver.nodes(template))
             site = OpSite(
                 op=swap.op,
                 nodes=tuple(old_nodes),
@@ -564,9 +669,7 @@ def verify_collective_op_swap(
                 new_fn, [site], warmup=False, allow_collective=True
             )
             args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
-            driver.splice_chain(
-                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
-            )
+            driver.splice_chain(template, old_nodes, new_chain, pdl_safe=swap.pdl_safe)
             del tmp_gs
             graph_exec = driver.instantiate(template)
             ready = True

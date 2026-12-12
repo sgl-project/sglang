@@ -161,6 +161,20 @@ class OwnedArgs:
     def address(self) -> int:
         return ctypes.addressof(self._ptrs)
 
+    def bindings(self, slots: dict[int, int]) -> tuple:
+        """Positions of directly embedded tensor pointers, including pointers inside by-value structs.
+
+        This is a consistency check for trusted out launchers, not inference of a kernel's read/write set.
+        """
+        matches = []
+        for i, buf in enumerate(self._bufs):
+            raw = buf.raw
+            for j in range(0, len(raw) - 7, 8):
+                value = int.from_bytes(raw[j : j + 8], "little")
+                if value in slots:
+                    matches.append((i, j, slots[value]))
+        return tuple(matches)
+
 
 def swap_incompatibilities(
     old_func: int,
@@ -308,7 +322,9 @@ def clone(graph):
 
 def find_in_clone(orig_node, cloned_graph):
     """The node in ``cloned_graph`` cloned from ``orig_node``."""
-    return ok(cu.cuGraphNodeFindInClone(orig_node, cloned_graph), "cuGraphNodeFindInClone")
+    return ok(
+        cu.cuGraphNodeFindInClone(orig_node, cloned_graph), "cuGraphNodeFindInClone"
+    )
 
 
 def capturing_graph(stream: int):
@@ -421,6 +437,7 @@ def splice_chain(
     new_specs: Sequence,
     *,
     pdl_safe: bool = True,
+    serialize_outputs: bool = False,
 ) -> list:
     """Replace a single-entry, single-exit linear chain ``old_nodes`` in ``graph`` with ``new_specs`` (N -> M).
 
@@ -440,11 +457,15 @@ def splice_chain(
             continue
         if t_in:
             if ti != entry_id:
-                raise ValueError("cannot splice chain with external edge into interior node")
+                raise ValueError(
+                    "cannot splice chain with external edge into interior node"
+                )
             in_edges.append((f, d))
         elif f_in:
             if fi != exit_id:
-                raise ValueError("cannot splice chain with external edge out of interior node")
+                raise ValueError(
+                    "cannot splice chain with external edge out of interior node"
+                )
             out_edges.append((t, d))
     for n in old_nodes:
         destroy_node(n)
@@ -465,14 +486,22 @@ def splice_chain(
     for pred, d in in_edges:
         use_d = (
             None
-            if (d is not None and is_programmatic(d) and (not pdl_safe or not first_is_kernel))
+            if (
+                d is not None
+                and is_programmatic(d)
+                and (not pdl_safe or not first_is_kernel)
+            )
             else d
         )
         add_edge(graph, pred, created[0], use_d)
     for succ, d in out_edges:
         use_d = (
             None
-            if (d is not None and is_programmatic(d) and not last_is_kernel)
+            if (
+                d is not None
+                and is_programmatic(d)
+                and (serialize_outputs or not last_is_kernel)
+            )
             else d
         )
         add_edge(graph, created[-1], succ, use_d)

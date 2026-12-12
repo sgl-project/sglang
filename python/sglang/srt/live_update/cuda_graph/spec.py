@@ -27,6 +27,14 @@ class GraphAction(str, enum.Enum):
 
 ORDER = tuple(GraphAction)
 
+# A shadow executable skips torch's per-replay RNG offset update.
+RANDOM_KERNEL_MARKERS = (
+    "philox",
+    "curand",
+    "distribution_elementwise",
+    "fused_dropout",
+)
+
 # External prebuilt or host-proxy / symmetric-heap collectives that can never be patched in place,
 # even with all-rank coordination (e.g. libnccl.so internal proxy/channel state, NVSHMEM/DeepEP).
 UNPATCHABLE_COLLECTIVE_MARKERS = (
@@ -112,9 +120,7 @@ class LaunchOverride(msgspec.Struct, frozen=True, kw_only=True):
             mul = self.grid_mul or (1, 1, 1)
             div = self.grid_div or (1, 1, 1)
             if any(m <= 0 for m in mul) or any(d <= 0 for d in div):
-                raise ValueError(
-                    f"grid_mul {mul} and grid_div {div} must be positive"
-                )
+                raise ValueError(f"grid_mul {mul} and grid_div {div} must be positive")
             grid = tuple(-(-g * m // d) for g, m, d in zip(grid, mul, div))
         elif self.block is not None:
             grid = tuple(-(-g * b // nb) for g, b, nb in zip(grid, block, self.block))
@@ -170,9 +176,7 @@ def infer_launch_override(
                 (m, d)
                 for m, d in _GRID_FACTORS
                 if math.gcd(m, d) == 1
-                and all(
-                    -(-lo.grid[axis] * m // d) == ln.grid[axis] for lo, ln in pairs
-                )
+                and all(-(-lo.grid[axis] * m // d) == ln.grid[axis] for lo, ln in pairs)
             ),
             None,
         )
@@ -242,6 +246,29 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     covered_functions: tuple[str, ...] = ()
 
 
+class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
+    """Replace a recorded pure tensor function by an allocation-free out launcher.
+
+    ``verify_region_swap`` fills in the rank-local launch fingerprint for each tested I/O signature.
+    The callable is supplied separately at apply time, never serialized with the plan.
+    """
+
+    region: str
+    verified: dict[str, str] = {}
+    mismatches: tuple[str, ...] = ()
+    covered_functions: tuple[str, ...] = ()
+    covered_kernel_paths: tuple[str, ...] = ()
+
+    def refusal(self, signatures: Sequence[str]) -> Optional[str]:
+        if self.mismatches:
+            return "canary failed: " + ", ".join(self.mismatches)
+        if not signatures:
+            return "no recorded region"
+        if any(sig not in self.verified for sig in signatures):
+            return "not all recorded I/O signatures passed the canary"
+        return None
+
+
 class EditKind(str, enum.Enum):
     # Turn the programmatic (PDL) in-edges of the kernel's nodes into full dependencies.
     SERIALIZE_INPUTS = "serialize_inputs"
@@ -268,6 +295,9 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     op_sites: dict[str, int] = {}
     # Recorded op id -> programmatic (PDL) in-edges of those sites.
     op_pdl_in_edges: dict[str, int] = {}
+    # One per recorded call. A single invalid call disqualifies the whole region.
+    region_signatures: dict[str, tuple[str, ...]] = {}
+    region_errors: dict[str, str] = {}
     # Why the template copies cannot stand for the executables; any reason forces RECAPTURE.
     unpatchable: tuple[str, ...] = ()
 
@@ -277,6 +307,7 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
     reasons: tuple[str, ...] = ()
     swaps: tuple[KernelSwap, ...] = ()
     op_swaps: tuple[OpSwap, ...] = ()
+    region_swaps: tuple[RegionSwap, ...] = ()
     edits: tuple[TopologyEdit, ...] = ()
     # Instantiate patched graphs again, which removes the per-node cost of in-place updates.
     compact: bool = False

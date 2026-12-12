@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphPlan,
     KernelSwap,
     OpSwap,
+    RegionSwap,
     TopologyEdit,
     is_collective,
     is_unpatchable_collective,
@@ -37,6 +38,7 @@ def plan_graph_update(
     inventory: GraphInventory,
     swaps: Optional[Sequence[KernelSwap]] = None,
     op_swaps: Sequence[OpSwap] = (),
+    region_swaps: Sequence[RegionSwap] = (),
     edits: Sequence[TopologyEdit] = (),
     compact: bool = False,
 ) -> GraphPlan:
@@ -77,7 +79,7 @@ def plan_graph_update(
             votes.append(
                 (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
             )
-    if plan.kernel_paths and swaps is None and not op_swaps:
+    if plan.kernel_paths and swaps is None and not op_swaps and not region_swaps:
         votes.append(
             (
                 GraphAction.RECAPTURE,
@@ -177,12 +179,39 @@ def plan_graph_update(
             )
         else:
             votes.append((GraphAction.PATCH, f"{n} recorded sites of op {op_swap.op}"))
+    if region_swaps:
+        # A second edit could refer to a node that the splice deletes. Keep v1 transactions disjoint.
+        if (
+            swaps
+            or edits
+            or op_swaps
+            or len({s.region for s in region_swaps}) != len(region_swaps)
+        ):
+            votes.append((GraphAction.RECAPTURE, "mixed or duplicate region edits"))
+        covered_paths = {p for s in region_swaps for p in s.covered_kernel_paths}
+        if set(plan.kernel_paths) - covered_paths:
+            votes.append(
+                (GraphAction.RECAPTURE, "kernel edit outside verified regions")
+            )
+        for swap in region_swaps:
+            name = swap.region
+            signatures = inventory.region_signatures.get(name, ())
+            reason = inventory.region_errors.get(name) or swap.refusal(signatures)
+            if reason:
+                votes.append((GraphAction.RECAPTURE, f"region {name}: {reason}"))
+                continue
+            verified_covered.update(swap.covered_functions)
+            votes.append(
+                (GraphAction.REINSTANTIATE, f"{len(signatures)} sites of region {name}")
+            )
     for fn in plan.functions:
         if Stage.GRAPHS in fn.stages and fn.function not in verified_covered:
             votes.append(
                 (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
             )
-    if (kept_swaps or kept_op_swaps or kept_edits) and inventory.unpatchable:
+    if (
+        kept_swaps or kept_op_swaps or region_swaps or kept_edits
+    ) and inventory.unpatchable:
         votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
     if not votes:
         votes.append((GraphAction.KEEP, "no changed code ran in a captured graph"))
@@ -196,6 +225,7 @@ def plan_graph_update(
         reasons=reasons,
         swaps=tuple(kept_swaps),
         op_swaps=tuple(kept_op_swaps),
+        region_swaps=tuple(region_swaps),
         edits=tuple(kept_edits),
         compact=compact and action is GraphAction.PATCH,
     )
