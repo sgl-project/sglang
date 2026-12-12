@@ -2,7 +2,7 @@ import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -192,6 +192,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FusedKVMaterializeHelper = None
+_NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES = 256
 
 
 def _get_fused_kv_materialize_helper():
@@ -875,6 +876,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        self._num_token_non_padded_cache: Dict[
+            Tuple[torch.device, int], torch.Tensor
+        ] = {}
         self._sharded_greedy_logits = (
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
@@ -1016,6 +1020,33 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def clear_info_records(self) -> None:
         self._info_dumper.clear()
+
+    def _get_num_token_non_padded(
+        self, device: torch.device | str, count: int
+    ) -> torch.Tensor:
+        dev = torch.device(device)
+        if dev.type == "cuda" and torch.cuda.is_available():
+            dev_idx = (
+                dev.index if dev.index is not None else torch.cuda.current_device()
+            )
+            dev = torch.device("cuda", dev_idx)
+            if torch.cuda.current_device() == dev_idx:
+                capturing = torch.cuda.is_current_stream_capturing()
+            else:
+                with torch.cuda.device(dev_idx):
+                    capturing = torch.cuda.is_current_stream_capturing()
+            compiler = getattr(torch, "compiler", None)
+            if capturing or (compiler is not None and compiler.is_compiling()):
+                return torch.full((), int(count), dtype=torch.int32, device=dev)
+        key = (dev, int(count))
+        cache = self._num_token_non_padded_cache
+        buf = cache.get(key)
+        if buf is None:
+            if len(cache) >= _NUM_TOKEN_NON_PADDED_CACHE_MAX_ENTRIES:
+                del cache[next(iter(cache))]
+            buf = torch.full((), int(count), dtype=torch.int32, device=dev)
+            cache[key] = buf
+        return buf
 
     @property
     def sparse_verify_ct(self) -> Optional[int]:
@@ -3715,7 +3746,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                self._get_num_token_non_padded(device, bs * block_size)
                 if enable_num_token_non_padded()
                 else None
             ),

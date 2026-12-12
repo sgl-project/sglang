@@ -21,8 +21,10 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
+_is_cuda = is_cuda()
+UNPACKED_MERGE_MAX_COLS = 512
 _is_gfx95 = is_hip() and is_gfx95_supported()
 
 
@@ -156,6 +158,7 @@ def candidate_topk(
     *,
     with_partition: bool = False,
     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
+    unpacked_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids, vals [N, K],
     plus the full-vocabulary lse [N] fp32 under with_partition.
@@ -163,6 +166,10 @@ def candidate_topk(
     merged_unary_transform ``(multiplier, softcap)`` applies only under TP > 1 without the
     partition (power-of-two TP, gfx950 kernels): vals become
     ``tanh(v * multiplier / softcap) * softcap``.
+    unpacked_unary_transform (TP > 1 without the partition): ``(multiplier, softcap)``;
+    on NVIDIA CUDA with ``tp * k <= 512`` and ``k <= 32``, merges the all-gathered
+    unpacked FP32 values and int64/int32 ids in one Triton kernel and applies the
+    unary-logit transform.
     """
     # The worker screens the head before capture, but the eager fallbacks attach
     # whatever the target has.
@@ -220,7 +227,36 @@ def candidate_topk(
     else:
         gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
         gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+    if (
+        _is_cuda
+        and not with_partition
+        and k <= 32
+        and gathered_vals.is_cuda
+        and gathered_vals.dtype == torch.float32
+        and gathered_vals.shape[0] > 0
+        and gathered_vals.shape[1] <= UNPACKED_MERGE_MAX_COLS
+    ):
+        from sglang.kernels.ops.speculative.dflash_candidates import (
+            merge_unpacked_candidates,
+        )
+
+        mult, softcap = (
+            unpacked_unary_transform
+            if unpacked_unary_transform is not None
+            else (1.0, None)
+        )
+        ids_out, vals_out = merge_unpacked_candidates(
+            gathered_vals, gathered_ids, k, multiplier=mult, softcap=softcap
+        )
+        return ids_out, vals_out, None
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    if unpacked_unary_transform is not None and not with_partition:
+        mult, softcap = unpacked_unary_transform
+        top_vals = top_vals.float()
+        if mult != 1.0:
+            top_vals = top_vals * mult
+        if softcap is not None:
+            top_vals = torch.tanh(top_vals / softcap) * softcap
     if lse is not None:
         lse = torch.logsumexp(
             lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1

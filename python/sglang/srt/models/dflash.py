@@ -13,6 +13,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.speculative.dflash import (
+    DFLASH2_SELECTOR_STATE_RANK,
+    DFLASH2_SELECTOR_TOP_K,
+    dflash2_score_edges_cuda,
     dflash_grouped_conv,
     selector_walk_triton,
 )
@@ -53,6 +56,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
+    UNPACKED_MERGE_MAX_COLS,
     candidate_topk,
     muse_gfx95_like,
 )
@@ -1690,6 +1694,32 @@ class CandidateSelector(nn.Module):
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
         hidden = self.hidden_projection(hidden_states)
+        if (
+            _is_cuda
+            and hidden.is_cuda
+            and self.predecessor_codebook.is_cuda
+            and self.successor_codebook.is_cuda
+            and self.top_k == DFLASH2_SELECTOR_TOP_K
+            and candidate_ids.shape[-1] == DFLASH2_SELECTOR_TOP_K
+            and unary_logits.shape[-1] == DFLASH2_SELECTOR_TOP_K
+            and hidden.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
+            and self.predecessor_codebook.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
+            and self.successor_codebook.shape[-1] == DFLASH2_SELECTOR_STATE_RANK
+            and hidden.dtype == torch.bfloat16
+            and self.predecessor_codebook.dtype == torch.bfloat16
+            and self.successor_codebook.dtype == torch.bfloat16
+            and unary_logits.dtype == torch.float32
+            and candidate_ids.dtype == torch.int64
+            and anchor_token_ids.dtype == torch.int64
+        ):
+            return dflash2_score_edges_cuda(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+            )
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -1815,15 +1845,36 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
-        fused = self.merge_candidates_fused and _is_pow2_above_one(
-            getattr(self.lm_head, "tp_size", 1)
+        tp_size = (
+            1
+            if isinstance(self.lm_head, nn.Embedding)
+            else getattr(self.lm_head, "tp_size", 1)
         )
+        fused = self.merge_candidates_fused and _is_pow2_above_one(tp_size)
         if fused:
             ids, vals, _ = candidate_topk(
                 hidden,
                 self.lm_head,
                 self.candidate_selector.top_k,
                 merged_unary_transform=(
+                    self.draft_config.output_multiplier,
+                    self.draft_config.final_logit_softcapping,
+                ),
+            )
+            return ids, vals
+        if (
+            _is_cuda
+            and hidden.is_cuda
+            and hidden.shape[0] > 0
+            and tp_size > 1
+            and tp_size * self.candidate_selector.top_k <= UNPACKED_MERGE_MAX_COLS
+            and getattr(self, "draft_config", None) is not None
+        ):
+            ids, vals, _ = candidate_topk(
+                hidden,
+                self.lm_head,
+                self.candidate_selector.top_k,
+                unpacked_unary_transform=(
                     self.draft_config.output_multiplier,
                     self.draft_config.final_logit_softcapping,
                 ),
