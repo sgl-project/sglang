@@ -388,6 +388,14 @@ def post_load_weights(model: nn.Module) -> None:
         model.post_load_weights()
 
 
+def _validated_checkpoint_weights(model, weights):
+    # Only full startup loads opt in. A subclass can use a different checkpoint layout.
+    validate = vars(type(model)).get("validate_checkpoint_weights")
+    if validate is not None and model.quant_config is None:
+        return validate(model, weights)
+    return weights
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -1039,7 +1047,7 @@ class DefaultModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             self.load_weights_and_postprocess(
                 model,
-                weights_iterator(),
+                _validated_checkpoint_weights(model, weights_iterator()),
                 target_device,
             )
 
@@ -1151,8 +1159,9 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_config,
                 )
 
+            weights = self._get_all_weights(model_config, model)
             self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+                model, _validated_checkpoint_weights(model, weights), target_device
             )
 
         return model.eval()
@@ -2354,10 +2363,9 @@ class PreshardedModelLoader(DefaultModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
+            weights = self._get_all_weights(model_config, model)
             self.load_weights_and_postprocess(
-                model,
-                self._get_all_weights(model_config, model),
-                target_device,
+                model, _validated_checkpoint_weights(model, weights), target_device
             )
 
             state_dict = dict(model.state_dict())
@@ -4455,8 +4463,9 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                     quant_config,
                 )
 
+            weights = self._get_all_weights(model_config, model)
             DefaultModelLoader.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+                model, _validated_checkpoint_weights(model, weights), target_device
             )
 
         return model.eval()
