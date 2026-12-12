@@ -12,6 +12,7 @@
 #include <tvm/ffi/optional.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <type_traits>
 
@@ -77,6 +78,19 @@ struct RMSNormParams {
   float eps;
 };
 
+// Sum of p[kLo, kLo + kSpan) in a fixed pairwise tree; slots at or past kCount are zero, so any
+// power-of-two span that covers kCount gives the same bits.
+template <uint32_t kCount, uint32_t kLo, uint32_t kSpan, typename P>
+SGL_DEVICE float pairwise_sum(const P& p) {
+  if constexpr (kLo >= kCount) {
+    return 0.0f;
+  } else if constexpr (kSpan == 1) {
+    return p[kLo];
+  } else {
+    return pairwise_sum<kCount, kLo, kSpan / 2>(p) + pairwise_sum<kCount, kLo + kSpan / 2, kSpan / 2>(p);
+  }
+}
+
 // One row tile per CTA. The row stays in registers between its two uses, the weight slice is loaded
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
@@ -106,7 +120,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   // with one row per CTA the grid is exactly num_tokens; only packed CTAs have surplus rows
   const bool valid = Tile::kRowsPerCTA == 1 || row < params.num_tokens;
 
-  __shared__ float s_partial[Tile::kRowsPerCTA][kWarpsPerRow];
+  __shared__ float s_partial[Tile::kRowsPerCTA][kVecsPerThread * kWarpsPerRow];
 
   vec_t weight[kVecsPerThread];
 #pragma unroll
@@ -160,10 +174,15 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
     }
   }
 
-  // two accumulation chains; on Blackwell the mixed fma squares the 16-bit value without a convert
-  float acc0 = 0.0f, acc1 = 0.0f;
+  // The fp32 sum must not depend on kThreadsPerRow, which Python picks by token count: step i reduces
+  // one warp's vectors to group i * kWarpsPerRow + warp, and the groups add in a fixed pairwise tree.
+  constexpr uint32_t kReduceLanes = std::min(kThreadsPerRow, kWarpThreads);
+  constexpr uint32_t kGroups = kVecsPerThread * kWarpsPerRow;
+  [[maybe_unused]] float group[kVecsPerThread];
 #pragma unroll
   for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+    // two accumulation chains; on Blackwell the mixed fma squares the 16-bit value without a convert
+    float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kPacks; ++j) {
       if constexpr (kMixedFMA) {
@@ -176,18 +195,20 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
         acc1 = fmaf(v.y, v.y, acc1);
       }
     }
-  }
-  // rows shorter than a warp reduce over their own lane slice
-  constexpr uint32_t kReduceLanes = std::min(kThreadsPerRow, kWarpThreads);
-  float sum = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
-  if constexpr (kWarpsPerRow > 1) {
-    if (lane_id == 0) s_partial[row_in_cta][warp_in_row] = sum;
-    __syncthreads();
-    sum = 0.0f;
-#pragma unroll
-    for (uint32_t w = 0; w < kWarpsPerRow; ++w) {
-      sum += s_partial[row_in_cta][w];
+    // rows shorter than a warp reduce over their own lane slice
+    const float partial = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
+    if constexpr (kWarpsPerRow > 1) {
+      if (lane_id == 0) s_partial[row_in_cta][i * kWarpsPerRow + warp_in_row] = partial;
+    } else {
+      group[i] = partial;
     }
+  }
+  float sum;
+  if constexpr (kWarpsPerRow > 1) {
+    __syncthreads();
+    sum = pairwise_sum<kGroups, 0, std::bit_ceil(kGroups)>(s_partial[row_in_cta]);
+  } else {
+    sum = pairwise_sum<kGroups, 0, std::bit_ceil(kGroups)>(group);
   }
   const float r = math::rsqrt(sum * kInvDim + params.eps);
 
