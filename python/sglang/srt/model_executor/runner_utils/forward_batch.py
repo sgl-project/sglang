@@ -37,6 +37,11 @@ def get_forward_batch() -> "ForwardBatch":
     return batch
 
 
+def peek_forward_batch() -> "ForwardBatch | None":
+    """The published batch, or None when no prefill-runner scope is active."""
+    return _current_batch.get()
+
+
 @contextmanager
 def set_forward_batch(forward_batch: "ForwardBatch") -> Iterator[None]:
     """Publish the current batch and restore the previous one on scope exit."""
