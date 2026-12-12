@@ -2,13 +2,23 @@
 """Numerical contracts for MiniMax-H3 packed-sequence layouts."""
 
 import unittest
+from unittest.mock import patch
+
+import torch
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     trailing_padding_used_len,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    packed_sequence,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
     minimax_h3_packed_sequence,
     minimax_h3_packed_sequence_ref2va_blocks,
+    minimax_h3_padded_seq_len,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
+    comfyui_step,
 )
 
 
@@ -225,3 +235,61 @@ class TestMiniMaxH3PackedSequence(unittest.TestCase):
         )
         target_t0 = built["img_position_ids"][built["img_pos"][frozen_rows], 0]
         self.assertEqual(float(target_t0), target_origin)
+
+    def test_padding_rounds_used_up_to_the_alignment(self):
+        for used, alignment, rows in (
+            (1, 64, 64),
+            (64, 64, 64),
+            (65, 64, 128),
+            (600, 512, 1024),
+            (1024, 512, 1024),
+            (37_749, 512, 37_888),
+        ):
+            with self.subTest(used=used, alignment=alignment):
+                self.assertEqual(minimax_h3_padded_seq_len(used, alignment), rows)
+        # The default is the core alignment, 64 rows.
+        self.assertEqual(minimax_h3_padded_seq_len(600), 640)
+
+    def test_every_builder_pads_through_the_one_function(self):
+        # A platform replaces the module's function; the t2va and ref2va
+        # builders and the ComfyUI layout pad to the row count it returns.
+        calls = []
+
+        def padded(used, alignment=1024):
+            calls.append(used)
+            return minimax_h3_padded_seq_len(used, alignment)
+
+        empty = torch.zeros(0, dtype=torch.long)
+        comfyui_layout = {
+            "seq_len": 600,
+            "position_ids": torch.ones(600, 3),
+            "segments": [(0, 600, "text")],
+            "signature": (600, 3, 8, 8, 10),
+            "img_pos": empty,
+            "img_update": empty.bool(),
+            "audio_pos": empty,
+            "audio_update": empty.bool(),
+        }
+        with patch.object(packed_sequence, "minimax_h3_padded_seq_len", padded):
+            built = (
+                minimax_h3_packed_sequence(
+                    text_len=60,
+                    latent_t=3,
+                    latent_h=8,
+                    latent_w=8,
+                    audio_t=10,
+                    include_keyframe_cond=False,
+                ),
+                minimax_h3_packed_sequence_ref2va_blocks(
+                    text_len=600,
+                    latent_t=3,
+                    latent_h=8,
+                    latent_w=8,
+                    audio_t=10,
+                    ref_blocks=[{"kind": "image", "latent_h": 8, "latent_w": 8}],
+                ),
+                comfyui_step.comfyui_layout_to_packed(comfyui_layout),
+            )
+        self.assertEqual(len(calls), len(built))
+        for packed, used in zip(built, calls):
+            self.assertEqual(packed["seq_len"], minimax_h3_padded_seq_len(used, 1024))
