@@ -1,6 +1,6 @@
 import unittest
 
-from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -18,7 +18,7 @@ class TestTorchTP(CustomTestCase):
             model,
             DEFAULT_URL_FOR_TEST,
             server_args=ServerArgs(model_path=model),
-            bench_args=ServerBatchBenchArgs(
+            bench_args=ServerBatchArgs(
                 batch_size=(1,),
                 input_len=(256,),
                 output_len=(256,),

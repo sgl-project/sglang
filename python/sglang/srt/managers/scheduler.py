@@ -362,6 +362,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -2840,6 +2841,20 @@ class Scheduler(
             # all_gather_object still pickles and runs two collectives on a
             # one-rank group, on the scheduler thread for every multimodal request.
             return [local_error]
+        # One fixed-size flag on every request; the object gather (two
+        # collectives plus pickling) runs only when some rank failed.
+        failed = int(local_error is not None)
+        exchange = get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+        if exchange is not None:
+            any_failed = any(row[0] for row in exchange.allgather([failed]))
+        else:
+            flag = torch.tensor([failed], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=self.dp_tp_cpu_group
+            )
+            any_failed = bool(flag.item())
+        if not any_failed:
+            return [None] * world_size
         errors = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
@@ -2975,6 +2990,10 @@ class Scheduler(
                 # Reserved per rank out of the KV budget by mm_runtime_reservation_gb.
                 gpu_budget_bytes=envs.SGLANG_MM_FEATURE_CACHE_MB.get() << 20,
             )
+            # The error-consensus exchange is collective on first use: create it
+            # here, where every rank is in step, so a failure shows at startup
+            # instead of hanging the first multimodal request.
+            get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
         if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():
