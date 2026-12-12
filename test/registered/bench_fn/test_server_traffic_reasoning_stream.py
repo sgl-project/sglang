@@ -1,11 +1,9 @@
-"""Unit tests for bench_serving streaming with reasoning chunks.
+"""Unit tests for server_traffic streaming with reasoning chunks.
 
-Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream their
-chain-of-thought via fields such as OpenAI's `delta.reasoning_content` and
-vLLM Kimi's `delta.reasoning`. Without explicit support, bench_serving only
-inspects `delta.content` and silently reports zero TTFT / ITL and an empty
-`generated_text`, which then retokenizes to 0 tokens even though the backend
-completed real work.
+Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream
+chain-of-thought in fields such as OpenAI's `delta.reasoning_content` and vLLM
+Kimi's `delta.reasoning`. Reading only `delta.content` would report zero
+TTFT / ITL and an empty `generated_text` (0 output tokens).
 """
 
 import asyncio
@@ -14,14 +12,13 @@ import socket
 import threading
 import time
 import unittest
-from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.serving import (
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
     async_request_openai_chat_completions,
-    calculate_metrics,
-    set_global_args,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -111,19 +108,7 @@ class _StrictStringTokenizer:
         return text.split()
 
 
-class TestBenchServingReasoningStream(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        set_global_args(
-            Namespace(
-                disable_stream=False,
-                disable_ignore_eos=True,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-            )
-        )
-
+class TestServerTrafficReasoningStream(CustomTestCase):
     def _run(self, chunks):
         port = _free_port()
 
@@ -144,6 +129,7 @@ class TestBenchServingReasoningStream(CustomTestCase):
                 lora_name="",
                 image_data=None,
                 extra_request_body={},
+                args=TrafficArgs(disable_stream=False, disable_ignore_eos=True),
             )
             return asyncio.run(async_request_openai_chat_completions(req))
         finally:
@@ -210,17 +196,8 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertEqual(out.output_len, 1)
 
 
-class TestBenchServingReasoningNonStream(CustomTestCase):
+class TestServerTrafficReasoningNonStream(CustomTestCase):
     def _run(self, response_body):
-        set_global_args(
-            Namespace(
-                disable_stream=True,
-                disable_ignore_eos=False,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-            )
-        )
         port = _free_port()
 
         class Handler(_JSONHandler):
@@ -241,6 +218,7 @@ class TestBenchServingReasoningNonStream(CustomTestCase):
                 lora_name="",
                 image_data=None,
                 extra_request_body={},
+                args=TrafficArgs(disable_stream=True),
             )
             return (
                 asyncio.run(async_request_openai_chat_completions(req)),
