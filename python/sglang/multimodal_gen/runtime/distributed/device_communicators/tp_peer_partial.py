@@ -252,8 +252,9 @@ class TpPeerPartials:
 
     def next_slot(
         self, numel: int, dtype: torch.dtype
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """This call's flat (mine, theirs) staging views of `numel` elements.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """This call's flat (mine, theirs, peer_recv) staging views of numel
+        elements; peer_recv is set only for PCIe push calls.
 
         Growing the buffers is a group collective, so both ranks must reach a
         new size at the same call.
@@ -298,8 +299,8 @@ class TpPeerPartials:
         self.calls += 1
         slot = self.calls & 1
         if mine is not None and mine.shape[1] >= numel:
-            return mine[slot, :numel], shared[slot, :numel]
-        return shared[slot, :numel], peer[slot, :numel]
+            return mine[slot, :numel], shared[slot, :numel], peer[slot, :numel]
+        return shared[slot, :numel], peer[slot, :numel], None
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
@@ -330,27 +331,24 @@ def staged_partials(
         or not TP_PEER_PARTIALS.ready(layer.tp_group)
     ):
         return None
-    numel, dim = like.numel(), like.shape[-1]
-    mine, theirs = TP_PEER_PARTIALS.next_slot(numel, like.dtype)
+    dim = like.shape[-1]
+    mine, theirs, peer_recv = TP_PEER_PARTIALS.next_slot(like.numel(), like.dtype)
     mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
-    copy_stream = TP_PEER_PARTIALS.copy_stream
-    _, peer, push_mine = TP_PEER_PARTIALS.buffers[like.dtype]
-    if copy_stream is None:
+    if peer_recv is None:
         layer.partial_into(hidden, mine)
-    elif push_mine is None or push_mine.shape[1] < numel:
-        layer.partial_into(hidden, mine)
-        # publish_and_wait signals on copy_stream; order it after this GEMM.
-        copy_stream.wait_event(torch.cuda.current_stream().record_event())
+        if (copy_stream := TP_PEER_PARTIALS.copy_stream) is not None:
+            # publish_and_wait signals on copy_stream; order it after this GEMM.
+            copy_stream.wait_event(torch.cuda.current_stream().record_event())
     else:
         # Posted copy-engine writes outrun non-posted SM peer reads over PCIe
         # and overlap with the next GEMM chunk, leaving epilogue reads local.
-        slot = TP_PEER_PARTIALS.calls & 1
-        peer_recv = peer[slot, :numel].view(-1, dim)
+        peer_recv = peer_recv.view(-1, dim)
         rows = hidden.reshape(-1, hidden.shape[-1])
         total_rows = rows.shape[0]
         chunks = max(1, like.nbytes // _PUSH_CHUNK_BYTES)
         step = (total_rows + chunks - 1) // chunks
         main = torch.cuda.current_stream()
+        copy_stream = TP_PEER_PARTIALS.copy_stream
         for start in range(0, total_rows, step):
             end = min(start + step, total_rows)
             layer.partial_into(rows[start:end], mine[start:end])
