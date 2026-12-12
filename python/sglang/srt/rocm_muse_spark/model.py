@@ -34,6 +34,8 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
     rowmajor_gemm,
     rowmajor_gemm_applies,
+    rowmajor_gemm_partials,
+    rowmajor_gemm_split_k,
     tiled_gemm,
     tiled_gemm_applies,
 )
@@ -560,6 +562,24 @@ def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
     )
 
 
+def fold_unpool_applies(ffn_boundary, sp, prefill_fp8: bool) -> bool:
+    """Whether a MoE layer's FFN boundary takes the unpooler's split-K partials and sums them itself. Not with the
+    TLX boundary: it takes only the BF16 branch, so the folded call would run the Triton kernel instead."""
+    return (
+        ffn_boundary is not None
+        and sp is None
+        and not prefill_fp8
+        and not _TLX_BOUNDARY_NORM
+    )
+
+
+def _dense_rowmajor(x: torch.Tensor, linear: nn.Linear) -> bool:
+    """Whether ``_dense_linear`` runs ``linear(x)`` on ``rowmajor_gemm`` (outside the prefill FP8 GEMMs)."""
+    return (
+        _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
+    )
+
+
 def _dense_linear(
     x: torch.Tensor,
     linear: nn.Linear,
@@ -573,7 +593,7 @@ def _dense_linear(
     if prefill_fp8 and fp8_prefill_gemm_applies(x, linear.small_m_fp8_weight):
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
         return fp8_prefill_gemm(xq, xs, linear.small_m_fp8_weight)
-    if _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight):
+    if _dense_rowmajor(x, linear):
         return rowmajor_gemm(x, linear.weight)
     tiled = getattr(linear, "small_m_tiled_weight", None)
     if tiled is not None and linear.bias is None and tiled_gemm_applies(x, tiled):
@@ -1559,6 +1579,18 @@ class MuseSpark1xMoE(nn.Module):
             )
         return output
 
+    def unpool_partials(self, output: torch.Tensor) -> torch.Tensor:
+        """``unpool(output)``, or the FP32 ``[2, M, H]`` split-K partials of its GEMM when ``_dense_linear`` would run
+        it on the row-major kernel split two ways: the FFN boundary kernel then sums them as that GEMM would."""
+        proj = self.post_expert_proj
+        if (
+            proj is not None
+            and _dense_rowmajor(output, proj)
+            and rowmajor_gemm_split_k(output, proj.weight) == 2
+        ):
+            return rowmajor_gemm_partials(output, proj.weight)
+        return self.unpool(output)
+
 
 class MuseSpark1xDecoderLayer(nn.Module):
     def __init__(
@@ -1745,21 +1777,28 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 num_warps=16,
             )
             return stream, next_attn_input, None
-        ffn_output = (
-            self.mlp(
+        fold_unpool = self.is_moe_layer and fold_unpool_applies(
+            ffn_boundary, sp, prefill_fp8
+        )
+        if self.is_moe_layer:
+            ffn_output = self.mlp(
                 ffn_input,
                 target_verify=target_verify,
                 sp=sp,
                 x_fp8=ffn_input_fp8,
                 prefill_fp8=prefill_fp8,
+                skip_post_expert_proj=fold_unpool,
             )
-            if self.is_moe_layer
-            else self.mlp(ffn_input)
-        )
+            if fold_unpool:
+                ffn_output = self.mlp.unpool_partials(ffn_output)
+        else:
+            ffn_output = self.mlp(ffn_input)
         if ffn_boundary is None:
             return self.post_feedforward_residual_gate(
                 stream, self.post_feedforward_layernorm(ffn_output)
             )
+        # With fold_unpool, ffn_output is the unpooler's [2, M, H] split-K partials: take rows from ffn_input.
+        ffn_rows = ffn_input.shape[0]
         # Cross-layer fusion: post_feedforward_layernorm + gated residual + the NEXT layer's pre_attn_norm
         # (or the final norm) in one kernel; returns the new stream and the next attention input, with its
         # per-row FP8 copy when the next layer's QKV GEMM runs on the FP8 weight (decode / verify widths, and
@@ -1770,7 +1809,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_output.shape[0] <= _FP8_MAX_ROWS
+                    and 0 < ffn_rows <= _FP8_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()
