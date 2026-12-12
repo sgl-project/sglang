@@ -29,6 +29,7 @@ from sglang.srt.observability.roctx_profiler import (
     roctx_profiler_resume,
     start_native_profiler,
     stop_native_profiler,
+    uses_roctx_profiler,
     validate_native_profiler_activities,
 )
 from sglang.srt.platforms import current_platform
@@ -107,6 +108,12 @@ class SchedulerProfilerManager:
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
     ) -> ProfileReqOutput:
+        if uses_roctx_profiler(activities) and get_parallel().pp_size > 1:
+            return ProfileReqOutput(
+                success=False,
+                message="ROCTx profiling requires pipeline parallel size 1.",
+            )
+
         if envs.SGLANG_PROFILE_V2.get():
             res = self._profile_manager.configure(
                 output_dir=output_dir,
@@ -300,34 +307,61 @@ class SchedulerProfilerManager:
             self.rpd_profiler.rangePush("", "rpd profile range", "")
             self.profile_in_progress = True
         elif torchprof_activities:
-            self.torch_profiler = torch.profiler.profile(
-                activities=torchprof_activities,
-                with_stack=with_stack if with_stack is not None else True,
-                record_shapes=record_shapes if record_shapes is not None else False,
-                on_trace_ready=(
-                    NPUTraceHandler.get_on_trace_ready(
-                        str(self.torch_profiler_output_dir)
-                    )
-                    if _is_npu
-                    else None
-                ),
-                experimental_config=(
-                    None
-                    if not _is_npu
-                    else torch_npu.profiler._ExperimentalConfig(
-                        export_type=torch_npu.profiler.ExportType.Text,
-                        profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-                        msprof_tx=False,
-                        aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-                        l2_cache=False,
-                        op_attr=False,
-                        data_simplification=False,
-                        record_op_args=False,
-                        gc_detect_threshold=None,
-                    )
-                ),
-            )
-            self.torch_profiler.start()
+            try:
+                profiler = torch.profiler.profile(
+                    activities=torchprof_activities,
+                    with_stack=with_stack if with_stack is not None else True,
+                    record_shapes=record_shapes if record_shapes is not None else False,
+                    on_trace_ready=(
+                        NPUTraceHandler.get_on_trace_ready(
+                            str(self.torch_profiler_output_dir)
+                        )
+                        if _is_npu
+                        else None
+                    ),
+                    experimental_config=(
+                        None
+                        if not _is_npu
+                        else torch_npu.profiler._ExperimentalConfig(
+                            export_type=torch_npu.profiler.ExportType.Text,
+                            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                            msprof_tx=False,
+                            aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                            l2_cache=False,
+                            op_attr=False,
+                            data_simplification=False,
+                            record_op_args=False,
+                            gc_detect_threshold=None,
+                        )
+                    ),
+                )
+                profiler.start()
+            except Exception as e:
+                torch_error = str(e) or type(e).__name__
+            else:
+                self.torch_profiler = profiler
+                torch_error = None
+
+            if self._native_profiler_active is not None:
+                torch_error = gather_group_error(torch_error, self.dp_tp_cpu_group)
+            if torch_error is not None:
+                # Roll back locally because a failed rank has no trace to export.
+                if self.torch_profiler is not None:
+                    try:
+                        self.torch_profiler.stop()
+                    except Exception:
+                        logger.warning(
+                            "Failed to unwind Torch profiler after startup error",
+                            exc_info=True,
+                        )
+                    self.torch_profiler = None
+                if err := self._unwind_native_profiler(first_rank=first_rank):
+                    logger.warning("Failed to unwind native profiler: %s", err)
+                self.profile_in_progress = False
+                self.profiler_start_forward_ct = None
+                self.profiler_target_forward_ct = None
+                logger.error("Failed to start Torch profiler: %s", torch_error)
+                return ProfileReqOutput(success=False, message=torch_error)
             self.profile_in_progress = True
 
         if "MEM" in activities:

@@ -335,6 +335,7 @@ class TestRoctxProfiler(CustomTestCase):
             ),
             patch.object(profiler_manager, "get_dp_tp_group", return_value=fake_group),
             patch.object(profiler_manager, "get_device", return_value=fake_device),
+            profiler_manager.get_parallel().override(pp_size=1),
         ):
             mgr = profiler_manager.SchedulerProfilerManager(get_forward_ct=lambda: 0)
 
@@ -436,6 +437,60 @@ class TestRoctxProfiler(CustomTestCase):
             self.assertIn("status 3", stop_res.message)
             self.assertFalse(mgr.profile_in_progress)
             self.assertIsNone(mgr._native_profiler_active)
+
+            # A peer can fail Torch startup after both ranks have resumed ROCTx.
+            ok_lib.calls.clear()
+            with (
+                patch.object(roctx_profiler, "_load_roctx_lib", return_value=ok_lib),
+                patch.object(
+                    profiler_manager,
+                    "gather_group_error",
+                    side_effect=[None, "peer Torch startup failed"],
+                ),
+                patch.object(
+                    profiler_manager.torch.profiler, "profile"
+                ) as mock_torch_prof,
+                patch.object(profiler_manager.torch.distributed, "barrier") as barrier,
+            ):
+                res = mgr._profile(
+                    ProfileReq(
+                        req_type=ProfileReqType.START_PROFILE,
+                        output_dir="/tmp",
+                        activities=["CPU", "ROCPROF"],
+                        profile_id="p5",
+                    )
+                )
+            self.assertFalse(res.success)
+            self.assertEqual(res.message, "peer Torch startup failed")
+            self.assertEqual(ok_lib.calls, [("resume", 0), ("pause", 0)])
+            mock_torch_prof.return_value.stop.assert_called_once()
+            mock_torch_prof.return_value.export_chrome_trace.assert_not_called()
+            barrier.assert_not_called()
+            self.assertFalse(mgr.profile_in_progress)
+            self.assertIsNone(mgr.torch_profiler)
+
+            # Stage 0 must reject ROCTx even when its local library is available.
+            with (
+                profiler_manager.get_parallel().override(pp_size=2),
+                patch.object(roctx_profiler, "is_hip", return_value=True),
+                patch.object(roctx_profiler, "_load_roctx_lib", return_value=ok_lib),
+            ):
+                for activity in ("ROCPROF", "CUDA_PROFILER"):
+                    with self.subTest(activity=activity):
+                        res = mgr._profile(
+                            ProfileReq(
+                                req_type=ProfileReqType.START_PROFILE,
+                                output_dir="/tmp",
+                                start_step=3,
+                                num_steps=2,
+                                activities=[activity],
+                                profile_id="p6",
+                            )
+                        )
+                        self.assertFalse(res.success)
+                        self.assertIn("pipeline parallel size 1", res.message)
+                        self.assertIsNone(mgr.profiler_start_forward_ct)
+            self.assertFalse(mgr.profile_in_progress)
 
 
 if __name__ == "__main__":
