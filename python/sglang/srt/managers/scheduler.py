@@ -540,6 +540,50 @@ def _accumulate_decode_moment(
     totals[5] += g
 
 
+def _decoding_bs(batch: Optional[ScheduleBatch]) -> int:
+    if batch is None or batch.is_empty() or batch.is_prefill_only:
+        return 0
+    return batch.batch_size()
+
+
+def _post_step_decoding_bs(
+    *,
+    running_batch: ScheduleBatch,
+    local_batch: Optional[ScheduleBatch],
+    chunked_req: Optional[Req],
+    count_new_prefills: bool,
+) -> int:
+    if local_batch is None:
+        return _decoding_bs(running_batch)
+    if local_batch is running_batch or not local_batch.forward_mode.is_extend():
+        if local_batch.forward_mode.is_idle() or local_batch.forward_mode.is_prebuilt():
+            return _decoding_bs(running_batch)
+        return _decoding_bs(local_batch)
+
+    decoding_bs = _decoding_bs(running_batch)
+    if not count_new_prefills or local_batch.is_prefill_only:
+        return decoding_bs
+    batch_chunked_req = local_batch.chunked_req
+    existing_decode_ids = (
+        {id(req) for req in local_batch.decoding_reqs}
+        if local_batch.decoding_reqs
+        else ()
+    )
+    added = 0
+    for req in local_batch.reqs:
+        if req is chunked_req or req is batch_chunked_req:
+            continue
+        if id(req) in existing_decode_ids:
+            if not req.is_prefill_only:
+                added += 1
+            continue
+        max_new_tokens = req.sampling_params.max_new_tokens
+        if req.is_prefill_only or (max_new_tokens is not None and max_new_tokens <= 1):
+            continue
+        added += 1
+    return decoding_bs + added
+
+
 _is_npu = is_npu()
 _is_hip = is_hip()
 
@@ -564,6 +608,9 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    # Per-microbatch synced DP max decoding batch size (indexed by mb_id).
+    _dp_max_decoding_bs_by_mb: Tuple[Optional[int], ...] = (None,)
+    _dp_max_decoding_bs_mb_id: int = 0
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
@@ -1591,6 +1638,8 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._dp_max_decoding_bs_by_mb: Tuple[Optional[int], ...] = (None,)
+        self._dp_max_decoding_bs_mb_id: int = 0
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1633,37 +1682,30 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    def _set_dp_max_decoding_bs(self, max_decoding_bs: Optional[int]) -> None:
+        mb_id = self._dp_max_decoding_bs_mb_id
+        values = list(self._dp_max_decoding_bs_by_mb)
+        values[mb_id] = max_decoding_bs
+        self._dp_max_decoding_bs_by_mb = tuple(values)
+
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
 
-        # A small running batch admits prefill every round so it can grow;
-        # the interval only protects decode once the batch is large enough.
-        # With nothing decoding there is no decode to protect, and waiting only
-        # idles the GPU between chunks. DP attention keeps the synchronized
-        # cadence because peer ranks may still be decoding.
-        nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
-        ):
+        # Skip deferral below min_bs (or with nothing decoding); under multi-DP
+        # attention compare this microbatch's synced DP max, or skip when unsynced.
+        threshold = max(self.prefill_decode_interval_min_bs, 1)
+        if self.require_mlp_sync and get_parallel().num_dp_ranks > 1:
+            decoding_bs = self._dp_max_decoding_bs_by_mb[self._dp_max_decoding_bs_mb_id]
+            if decoding_bs is None or decoding_bs < threshold:
+                self._prefill_decode_interval_remaining = 0
+                return False
+        elif _decoding_bs(running_batch) < threshold:
             self._prefill_decode_interval_remaining = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
         return True
-
-    def _negotiate_prefill_delayer_while_deferring(self) -> None:
-        # A DP peer below prefill_decode_interval_min_bs does not defer and runs
-        # the delayer's all-gather; join it with nothing to prefill.
-        if (
-            not self.require_mlp_sync
-            or self.prefill_decode_interval_min_bs == 0
-            or self.prefill_delayer is None
-        ):
-            return
-        PrefillDelayerSinglePassExecutor(
-            self.prefill_delayer, token_usage=0.0
-        ).finalize(actual_prefill_bs=0)
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if batch is None:
@@ -3160,6 +3202,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            on_dp_max_decoding_bs=self._set_dp_max_decoding_bs,
             **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )
@@ -4966,8 +5009,7 @@ class Scheduler(
         self, should_retry_storage_prefetch: bool = True
     ) -> None:
         # The HiCache drain is consensus over one DP rank's attention TP and CP
-        # ranks, not TP-wide; run it before rank-local decisions
-        # (_should_defer_prefill) or ranks enter different collectives.
+        # ranks, not TP-wide; run it unconditionally before prefill deferral.
         if (
             self.enable_hierarchical_cache
             or get_memory().enable_flexkv
@@ -5075,7 +5117,6 @@ class Scheduler(
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
-            self._negotiate_prefill_delayer_while_deferring()
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
@@ -5091,7 +5132,17 @@ class Scheduler(
             # Before merging the new batch into running batch:
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
-            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
+            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                new_batch,
+                decoding_bs=_post_step_decoding_bs(
+                    running_batch=running_batch,
+                    local_batch=new_batch,
+                    chunked_req=self.chunked_req,
+                    count_new_prefills=(
+                        not self.enable_hisparse and self.dllm_config is None
+                    ),
+                ),
+            )
             need_mlp_sync = new_batch is None
 
         if new_batch is not None:
@@ -5111,7 +5162,20 @@ class Scheduler(
 
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync
+            ret,
+            need_sync=need_mlp_sync,
+            decoding_bs=(
+                _post_step_decoding_bs(
+                    running_batch=running_batch,
+                    local_batch=ret,
+                    chunked_req=self.chunked_req,
+                    count_new_prefills=(
+                        not self.enable_hisparse and self.dllm_config is None
+                    ),
+                )
+                if need_mlp_sync
+                else 0
+            ),
         )
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
@@ -7562,6 +7626,11 @@ class Scheduler(
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
             running_batch.filter_batch(keep_indices=[])
             running_batch.batch_is_full = False
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            self._dp_max_decoding_bs_by_mb = (None,) * len(
+                self._dp_max_decoding_bs_by_mb
+            )
+            self._prefill_decode_interval_remaining = 0
         # Each request leaves the list it is in as it is aborted or re-queued.
         for req in retract_reqs:
             if req in reqs_to_abort:
