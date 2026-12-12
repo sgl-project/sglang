@@ -51,6 +51,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
+    MoeRunnerBackend,
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
     has_per_rank_fused_shared_slots,
@@ -712,7 +713,10 @@ class FusedMoE(torch.nn.Module):
         self.swiglu_alpha = gemm1_alpha
         self.swiglu_clamp_limit = gemm1_clamp_limit
 
-        if self.use_flashinfer_trtllm_moe:
+        if self.use_flashinfer_trtllm_moe or self.runner_backend in (
+            MoeRunnerBackend.TRITON,
+            MoeRunnerBackend.MARLIN,
+        ):
             self.moe_runner_config.inplace = False
 
         # SAIL's DeepEP needs its wire format before the weights are loaded;

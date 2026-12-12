@@ -26,6 +26,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    is_symmetric_memory_enabled,
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
@@ -637,6 +638,16 @@ def _fused_moe_kernel_sequence(
     )
     total_tokens = num_tokens * topk + padded_tokens
 
+    def _alloc_out() -> torch.Tensor:
+        # Allocate the MoE output in the NCCL symmetric memory pool when symmetric
+        # allocation is required, so the downstream all-reduce takes the low-latency
+        # symmetric path. Only this output enters the pool; the intermediate caches
+        # stay on the default allocator to bound pool occupancy.
+        if not is_symmetric_memory_enabled() or not is_allocation_symmetric():
+            return torch.empty_like(hidden_states)
+        with use_symmetric_memory(get_parallel().tp_group):
+            return torch.empty_like(hidden_states)
+
     if no_combine:
         assert not inplace
         out_hidden_states = torch.empty(
@@ -646,18 +657,8 @@ def _fused_moe_kernel_sequence(
         )
     elif inplace:
         out_hidden_states = hidden_states
-    elif defer_sum:
-        # GEMM2 writes the per-expert outputs to intermediate_cache3 instead.
-        out_hidden_states = None
     else:
-        # Allocate the MoE output in the NCCL symmetric memory pool when symmetric
-        # allocation is required, so the downstream all-reduce takes the low-latency
-        # symmetric path. Only this output enters the pool; the intermediate caches
-        # below stay on the default allocator to bound pool occupancy.
-        with use_symmetric_memory(
-            get_parallel().tp_group, disabled=not is_allocation_symmetric()
-        ):
-            out_hidden_states = torch.empty_like(hidden_states)
+        out_hidden_states = None
 
     use_fused_moe_sum_all_reduce = (
         get_exec().moe.enable_fused_moe_sum_all_reduce
@@ -959,6 +960,13 @@ def _fused_moe_kernel_sequence(
         and (topk != 1 or hooks or routed_scaling_factor not in (None, 1.0))
     )
 
+    if (
+        out_hidden_states is None
+        and not defer_sum
+        and (use_fused_moe_sum_all_reduce or not _use_intermediate)
+    ):
+        out_hidden_states = _alloc_out()
+
     out_slice = None
     if use_fused_moe_sum_all_reduce:
         out_slice = out_hidden_states
@@ -1033,6 +1041,9 @@ def _fused_moe_kernel_sequence(
         # Keep routing multiplication inside GEMM2, including its BF16 output
         # rounding. The consumer owns the FP32 sum and routed scaling.
         return intermediate_cache3
+
+    if out_hidden_states is None:
+        out_hidden_states = _alloc_out()
 
     return moe_combine_topk(
         intermediate_cache3=intermediate_cache3,
