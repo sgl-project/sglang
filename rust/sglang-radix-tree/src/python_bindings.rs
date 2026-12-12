@@ -457,6 +457,7 @@ pub struct TreeCoreInitParamsBinding {
     pub mamba_max_states_per_path: Option<usize>,
     pub mamba_host_only_checkpoint: bool,
     pub joint_lru: bool,
+    pub swa_lock_window_only: bool,
 }
 
 impl TreeCoreInitParamsBinding {
@@ -489,6 +490,7 @@ impl TreeCoreInitParamsBinding {
             mamba_max_states_per_path: self.mamba_max_states_per_path,
             mamba_host_only_checkpoint: self.mamba_host_only_checkpoint,
             joint_lru: self.joint_lru,
+            swa_lock_window_only: self.swa_lock_window_only,
         })
     }
 }
@@ -496,7 +498,7 @@ impl TreeCoreInitParamsBinding {
 #[pymethods]
 impl TreeCoreInitParamsBinding {
     #[new]
-    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None))]
+    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None, swa_lock_window_only = true))]
     fn new(
         empty_device_indices: Py<PyAny>,
         eviction_policy: String,
@@ -516,6 +518,7 @@ impl TreeCoreInitParamsBinding {
         mamba_host_only_checkpoint: bool,
         joint_lru: bool,
         state_cost: Option<(f64, f64)>,
+        swa_lock_window_only: bool,
     ) -> Self {
         TreeCoreInitParamsBinding {
             eviction_policy,
@@ -536,6 +539,7 @@ impl TreeCoreInitParamsBinding {
             mamba_max_states_per_path,
             mamba_host_only_checkpoint,
             joint_lru,
+            swa_lock_window_only,
         }
     }
 }
@@ -840,6 +844,9 @@ pub struct IncLockRefResultBinding {
     component_lock_uuids: HashMap<u8, Option<i64>>,
     #[pyo3(get)]
     component_host_lock_uuids: HashMap<u8, Option<i64>>,
+    /// Lock-walk split actions the cache applies before using the receipt.
+    #[pyo3(get)]
+    cache_actions: Py<PyList>,
 }
 
 #[pymethods]
@@ -852,8 +859,11 @@ impl IncLockRefResultBinding {
 }
 
 impl IncLockRefResultBinding {
-    fn from_result(result: crate::unified_tree_core::IncLockRefResult) -> Self {
-        Self {
+    fn from_result(
+        py: Python<'_>,
+        result: crate::unified_tree_core::IncLockRefResult,
+    ) -> PyResult<Self> {
+        Ok(Self {
             delta: result.delta,
             node_id: result.node_id,
             component_lock_uuids: result.component_lock_uuids,
@@ -863,7 +873,8 @@ impl IncLockRefResultBinding {
                 .iter()
                 .map(|ct| ct.idx() as u8)
                 .collect(),
-        }
+            cache_actions: cache_actions_to_py(py, result.cache_actions)?,
+        })
     }
 }
 
@@ -1326,7 +1337,7 @@ macro_rules! tree_core_methods {
                 let result = py
                     .detach(|| self.core().inc_lock_ref(node_id, skip))
                     .map_err(node_access_error)?;
-                Ok(IncLockRefResultBinding::from_result(result))
+                Ok(IncLockRefResultBinding::from_result(py, result)?)
             }
 
             /// Pin only the FULL device values on a node's root path.
@@ -1915,6 +1926,12 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// Mark or clear the buffer-mode backup-pending flag the SWA
+            /// window-lock split consults.
+            fn set_buffer_backup_pending(&self, py: Python<'_>, node_id: NodeId, pending: bool) {
+                py.detach(|| self.core().set_buffer_backup_pending(node_id, pending))
+            }
+
             /// Whether the node's Full KV is present on host.
             fn node_backuped(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 py.detach(|| self.core().node_backuped(node_id))
@@ -2208,7 +2225,7 @@ macro_rules! tree_core_methods {
                 let result = py
                     .detach(|| self.core().inc_host_lock_ref(node_id))
                     .map_err(node_access_error)?;
-                Ok(IncLockRefResultBinding::from_result(result))
+                Ok(IncLockRefResultBinding::from_result(py, result)?)
             }
 
             /// Decrease the reference count on a node's host-side component locks.
@@ -3376,6 +3393,20 @@ macro_rules! tree_core_binding {
                 node_id: NodeId,
             ) -> PyResult<(Option<String>, Option<String>)> {
                 catch_native_panic(|| self.inner.prefetch_anchor_info(py, node_id))
+            }
+
+            /// Mark or clear the buffer-mode backup-pending flag the SWA
+            /// window-lock split consults.
+            fn set_buffer_backup_pending(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                pending: bool,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_buffer_backup_pending(py, node_id, pending);
+                    Ok(())
+                })
             }
 
             /// Whether the node's Full KV is present on host.
