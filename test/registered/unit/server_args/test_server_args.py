@@ -587,13 +587,18 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertEqual(prepare_server_args(argv).elastic_ep_backend, expected)
 
     def test_monokernel_flags_in_config_and_cli(self):
-        """--enable-amd-monokernel and --enable-nvidia-megakernel parse the same
-        from the command line and from a config file."""
+        """--enable-amd-monokernel, with or without an implementation name, and
+        --enable-nvidia-megakernel parse the same from the command line and from a
+        config file."""
         cases = (
             ("enable-amd-monokernel: true\n", [], (True, False)),
             ("enable-amd-monokernel: false\n", [], (False, False)),
+            ("enable-amd-monokernel: gluon\n", [], ("gluon", False)),
             ("enable-nvidia-megakernel: true\n", [], (False, True)),
             (None, ["--enable-amd-monokernel"], (True, False)),
+            (None, ["--enable-amd-monokernel", "gluon"], ("gluon", False)),
+            # a bare flag before another option takes no value
+            (None, ["--enable-amd-monokernel", "--tp-size", "1"], (True, False)),
             (None, ["--enable-nvidia-megakernel"], (False, True)),
         )
         for config, cli, expected in cases:
@@ -611,6 +616,10 @@ class TestPrepareServerArgs(CustomTestCase):
                     (args.enable_amd_monokernel, args.enable_nvidia_megakernel),
                     expected,
                 )
+        with self.assertRaises(SystemExit):  # not an implementation name
+            prepare_server_args(
+                ["--model-path", "dummy", "--enable-amd-monokernel", "Gluon"]
+            )
 
     def test_ple_embedding_offload_rejects_generic_weight_offload(self):
         for generic_offload in (

@@ -85,6 +85,8 @@ SPEC = MonoSpec(
     load_tensor=_load_tensor,
 )
 OLD_SPEC = replace(SPEC, api_version=registry.MONOKERNEL_API_VERSION - 1)
+# another implementation of the same model's monokernels
+OTHER_IMPL_SPEC = replace(SPEC, name="fake_other")
 
 
 def _refuse_unchecked(model, hf, copies):
@@ -112,13 +114,13 @@ def server_args(**kw):
     return ServerArgs(**{**defaults, **kw})
 
 
-def reasons_for(cfg, arch=ARCH, isa="gfx950", model_type="fake"):
+def reasons_for(cfg, arch=ARCH, isa="gfx950", model_type="fake", backend=BACKEND):
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=[arch], model_type=model_type),
         dtype="bfloat16",
     )
     return monokernel_disable_reasons(
-        cfg=cfg, backend=BACKEND, model_config=model_config, isa=isa
+        cfg=cfg, backend=backend, model_config=model_config, isa=isa
     )
 
 
@@ -521,6 +523,42 @@ class TestMonokernelFramework(CustomTestCase):
         ):
             self.assertTrue(binding.msa_serves([ARCH]))
             self.assertFalse(binding.msa_serves(["OtherForCausalLM"]))
+
+    def test_a_named_implementation_runs_its_own_spec(self):
+        """--enable-amd-monokernel <name> looks the model up under amd-<name>; a model
+        without that implementation is refused with the spellings it has."""
+        flag, other = registry.FLAG, registry.backend_of("other")
+        self.assertEqual(registry.backend_of(True), BACKEND)
+        self.assertEqual(other, f"{BACKEND}-other")
+        publish(
+            ServerArgs(model_path="dummy", enable_amd_monokernel="other"), role="test"
+        )
+        self.assertEqual(
+            (binding._backend(), binding._flag()), (other, f"{flag} other")
+        )
+        reset_context()
+        cfg = server_args(enable_amd_monokernel="other")
+        spec, reasons = reasons_for(cfg, backend=other)
+        self.assertIsNone(spec)
+        self.assertEqual(
+            reasons,
+            [
+                f"no installed plugin provides the 'other' implementation for "
+                f"[{ARCH!r}]; this model has: {flag}"
+            ],
+        )
+        registry.register(
+            backend=other, architecture=ARCH, path=f"{__name__}:OTHER_IMPL_SPEC"
+        )
+        self.assertEqual(
+            registry.amd_selections(architectures=[ARCH]), [flag, f"{flag} other"]
+        )
+        self.assertEqual(reasons_for(cfg, backend=other), (OTHER_IMPL_SPEC, []))
+        # a registered implementation that cannot serve keeps the registry's reason
+        spec, reasons = reasons_for(cfg, backend=other, isa="gfx942")
+        self.assertIsNone(spec)
+        self.assertIn(f"backend {other!r} has no spec for", reasons[0])
+        self.assertEqual(reasons_for(cfg), (SPEC, []))  # the default is untouched
 
     def test_the_legacy_spec_module_registers_into_the_same_registry(self):
         """The MSA plugin pinned in docker/Dockerfile imports
