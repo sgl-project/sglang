@@ -1,5 +1,4 @@
 import unittest
-from collections import deque
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -19,6 +18,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -30,7 +30,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _make_req(is_retracted: bool, holds_kv: bool = False) -> MagicMock:
@@ -67,7 +67,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
-        scheduler.result_queue = deque()
+        scheduler.inflight_steps = InflightSteps()
         scheduler.waiting_queue = []
         scheduler.dllm_manager = MagicMock()
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
@@ -97,7 +97,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.draft_worker = None
         scheduler.metrics_reporter = MagicMock()
         scheduler.invariant_checker = MagicMock()
-        scheduler.gc_freezer = MagicMock()
+        scheduler.gc_controller = MagicMock()
         return scheduler
 
     def test_flush_cache_succeeds_when_only_retracted_reqs_are_waiting(self):
@@ -106,7 +106,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
 
         self.assertTrue(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_called_once()
-        scheduler.gc_freezer.on_cache_reset.assert_called_once()
+        scheduler.gc_controller.on_cache_reset.assert_called_once()
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
 

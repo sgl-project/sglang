@@ -24,7 +24,7 @@ The [CPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xeon) en
 The image pulling command is like:
 
 ```bash Command
-docker pull lmsysorg/sglang:v0.5.23-xeon
+docker pull lmsysorg/sglang:v1.0.0-xeon
 ```
 
 #### Build from Dockerfile
@@ -334,11 +334,10 @@ Legacy convenience parameters remain supported:
 
 ## Benchmarking with Requests
 
-You can benchmark the performance via the `bench_serving` script.
-Run the command in another terminal. An example command would be:
+Benchmark from another terminal with `sglang.benchmark.server_traffic`, for example:
 
 ```bash Run Benchmark
-python -m sglang.benchmark.serving   \
+python -m sglang.benchmark.server_traffic   \
     --dataset-name random        \
     --random-input-len 1024      \
     --random-output-len 1024     \
@@ -350,7 +349,7 @@ python -m sglang.benchmark.serving   \
 Detailed parameter descriptions are available via the command:
 
 ```bash Benchmark Help
-python -m sglang.benchmark.serving -h
+python -m sglang.benchmark.server_traffic -h
 ```
 
 Additionally, requests can be formatted using
@@ -433,5 +432,4 @@ sglang serve                                            \
 Note: The `--torch-compile-max-bs` and `--tp` settings are examples that should be adjusted for your setup.
 For instance, use `--tp 3` to utilize 1 socket with 3 sub-NUMA clusters on an Intel® Xeon® 6980P server.
 
-Once the server have been launched, you can test it using the `bench_serving` command or create
-your own commands or scripts following [the benchmarking example](#benchmarking-with-requests).
+Once the server is up, benchmark it as in [Benchmarking with Requests](#benchmarking-with-requests).

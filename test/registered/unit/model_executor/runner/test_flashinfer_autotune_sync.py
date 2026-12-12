@@ -20,7 +20,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -34,7 +34,11 @@ class TestAutotuneCachePhases(CustomTestCase):
         tuner = AutoTuner.get()
         tuner.clear_cache()
         self.addCleanup(tuner.clear_cache)
-        runner = SimpleNamespace(device="cuda", forward_stream=torch.cuda.Stream())
+        runner = SimpleNamespace(
+            device="cuda", forward_stream=torch.cuda.Stream(), is_draft_worker=False
+        )
+        # The process-wide store decision this target records.
+        self.addCleanup(setattr, get_resources(), "flashinfer_autotune_root", None)
         with tempfile.TemporaryDirectory() as directory:
             target, draft = (
                 Path(directory) / name for name in ("target.json", "draft.json")
@@ -90,6 +94,86 @@ class TestAutotuneCachePhases(CustomTestCase):
                 ):
                     self.assertNotIn("target_prefill", tuner._file_configs)
                     self.assertNotIn("draft_decode", tuner._file_configs)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "FlashInfer requires CUDA")
+class TestAutotuneProfileReplays(CustomTestCase):
+    """SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS is forwarded uniformly to autotune."""
+
+    def test_replays_forwarded_to_autotune(self):
+        import contextlib
+
+        import flashinfer.autotuner as fi_autotuner
+
+        seen = []
+
+        @contextlib.contextmanager
+        def fake_autotune(*args, **kwargs):
+            if "cuda_graph_profile_replays" in kwargs:
+                seen.append(kwargs["cuda_graph_profile_replays"])
+            yield
+
+        orig_capture_stream = torch.cuda.graph.default_capture_stream
+        torch.cuda.graph.default_capture_stream = None
+        self.addCleanup(
+            setattr, torch.cuda.graph, "default_capture_stream", orig_capture_stream
+        )
+
+        runner = SimpleNamespace(
+            device="cuda",
+            forward_stream=torch.cuda.Stream(),
+            is_draft_worker=False,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "tactics.json"
+            with (
+                patch.object(
+                    autotune,
+                    "uses_flashinfer_managed_autotune_cache",
+                    return_value=False,
+                ),
+                patch.object(
+                    autotune,
+                    "flashinfer_autotune_cache_path",
+                    return_value=cache_path,
+                ),
+                patch.object(
+                    autotune, "get_flashinfer_autotune_skip_ops", return_value=set()
+                ),
+                patch.object(
+                    autotune,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(moe_runner_backend="flashinfer_cutedsl")
+                    ),
+                ),
+                patch.object(fi_autotuner, "autotune", side_effect=fake_autotune),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+                get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
+            ):
+                with (
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(
+                        20
+                    ),
+                    autotune.flashinfer_autotune_context(runner, run_lm_head=False),
+                ):
+                    self.assertEqual(
+                        torch.cuda.graph.default_capture_stream,
+                        runner.forward_stream,
+                    )
+                self.assertIsNone(torch.cuda.graph.default_capture_stream)
+                with (
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(
+                        None
+                    ),
+                    autotune.flashinfer_autotune_context(runner, run_lm_head=False),
+                ):
+                    self.assertEqual(
+                        torch.cuda.graph.default_capture_stream,
+                        runner.forward_stream,
+                    )
+                self.assertIsNone(torch.cuda.graph.default_capture_stream)
+        self.assertEqual(seen, [20, None])
 
 
 if __name__ == "__main__":

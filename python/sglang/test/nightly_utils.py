@@ -137,7 +137,7 @@ class NightlyBenchmarkRunner:
         command = [
             "python3",
             "-m",
-            "sglang.benchmark.one_batch_server",
+            "sglang.benchmark.server_batch",
             "--model",
             model_path,
             "--base-url",

@@ -11,7 +11,7 @@ from sglang.srt.speculative.domino_utils import validate_domino_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def _domino_config(**overrides):
@@ -63,6 +63,7 @@ def _projector_model(projector_type="domino"):
     model.projector_type = projector_type
     model.config = SimpleNamespace(hidden_size=8)
     model.layers = nn.ModuleList()
+    model.corrector = None
     if projector_type == "domino":
         model.prefix_gru = nn.GRU(8, 4, batch_first=True, bias=False)
         model.embed_proj = nn.Sequential(

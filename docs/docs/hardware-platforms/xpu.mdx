@@ -33,8 +33,9 @@ curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup
 source "$HOME/.cargo/env"
 
 # Install uv, then create and activate a virtual environment
+# --seed installs pip into the venv, which the pip fallback below needs
 pip install uv
-uv venv --python 3.12 sgl-xpu
+uv venv --python 3.12 --seed sgl-xpu
 source sgl-xpu/bin/activate
 
 uv pip install xgrammar==0.1.33 --no-deps # xgrammar will introduce CUDA-enabled triton which might conflict with XPU
@@ -42,6 +43,12 @@ uv pip install xgrammar==0.1.33 --no-deps # xgrammar will introduce CUDA-enabled
 # Clone the SGLang code
 git clone https://github.com/sgl-project/sglang.git
 cd sglang
+# Use a recent XPU-enabled tag: the commands below assume v0.5.22 or v0.5.23.
+# Earlier tags need changes here: v0.5.3.post1 ships no python/pyproject_xpu.toml
+# for the `cp` below, and v0.5.10.post1 has no `diffusion` extra and pins
+# torch==2.10.0+xpu. If SGLang-Omni is going to run on top of this build, use
+# v0.5.23: Omni's XPU port targets that release's APIs and carries no
+# compatibility shims for later ones.
 git checkout <YOUR-DESIRED-VERSION>
 
 # Use dedicated toml file
@@ -51,6 +58,15 @@ cp pyproject_xpu.toml pyproject.toml
 uv pip install -v ".[dev,diffusion]"
 ```
 
+> **Note**: the uv command above resolves `torch==2.14.0+xpu` through the `[[tool.uv.index]]`
+> and `[tool.uv.sources]` sections of `pyproject_xpu.toml`. The two tags that pin that torch —
+> `v0.5.22` and `v0.5.23` — carry neither section, so on them it stops with
+> `Because there is no version of torch==2.14.0+xpu and you require torch==2.14.0+xpu, we can
+> conclude that your requirements are unsatisfiable`. On those tags pass the indexes
+> explicitly (`uv pip install -v ".[dev,diffusion]" --extra-index-url
+> https://download.pytorch.org/whl/xpu --extra-index-url https://docs.sglang.io/whl/xpu/`) or
+> use the pip command below.
+
 pip ignores the `[tool.uv.*]` sections of `pyproject.toml`. To install with pip instead of uv, pass the package indexes explicitly:
 
 ```bash Command
@@ -58,6 +74,49 @@ pip install -v ".[dev,diffusion]" \
     --extra-index-url https://download.pytorch.org/whl/xpu \
     --extra-index-url https://docs.sglang.io/whl/xpu/
 ```
+
+> **Note**: `uv venv` ships no `pip`, so the pip command above fails with
+> `No module named pip` in the `sgl-xpu` environment. Creating it with `--seed`
+> (`uv venv --python 3.12 --seed sgl-xpu`, as `docker/xpu.Dockerfile` does) installs pip for
+> you; otherwise run `uv pip install pip` once, or keep using the `uv pip install` form.
+
+### Runtime environment
+
+Do **not** `source /opt/intel/oneapi/setvars.sh` in the shell that builds or runs SGLang unless
+the `/opt/intel/oneapi` install matches the runtime the `torch+xpu` wheel was built against.
+`setvars.sh` prepends `/opt/intel/oneapi/compiler/<version>/lib` to `LD_LIBRARY_PATH`, so the
+`libur_loader.so.0` found there is loaded in preference to the `intel-cmplr-lib-ur` copy that
+sits beside `libsycl.so.9` in the environment (`$ORIGIN`). With a toolchain newer than the wheel
+runtime the two disagree:
+
+```text
+ImportError: .../libsycl.so.9: undefined symbol: urKernelSetArgLocal, version LIBUR_LOADER_0.12
+```
+
+Both libraries declare the `LIBUR_LOADER_0.12` version node; the symbol itself was dropped from
+the toolkit. A oneAPI 2026.2 `libur_loader.so.0.12.0` exports no `urKernelSetArgLocal`, while
+the copy shipped by `intel-cmplr-lib-ur` 2026.1.0 (the runtime of `torch==2.14.0+xpu`) exports
+`urKernelSetArgLocal@@LIBUR_LOADER_0.12`. A host at the matching 2026.1 version — for example
+`intel/deep-learning-essentials:2026.1.3-devel-ubuntu24.04` — sources `setvars.sh` without harm.
+
+The shadowing breaks any step that imports torch, including the `setuptools-rust` build of
+SGLang itself. If the shell is already contaminated, `deactivate`, start a fresh shell and
+re-activate — or run the command with `LD_LIBRARY_PATH=` to drop the inherited value.
+
+A basic single-node launch then needs no further environment variables; the XPU backend is
+auto-detected. The sections below add their own, each scoped to the feature described there:
+`ZE_AFFINITY_MASK` with `--base-gpu-id` for device selection, `MC_USE_TENT` and
+`MOONCAKE_PROTOCOL` for P/D disaggregation, `SGLANG_ADMIN_API_KEY` for the memory-saver admin
+endpoints, and `SGLANG_ENABLE_WAR_BARRIER`/`SGLANG_FORCE_COARSE_WAR_BARRIER` for stream-level
+sync. The one source build that does need the toolkit — `torch_memory_saver` under Memory
+Saver below — is the case where `setvars.sh` has to be sourced.
+
+SGLang queries `torch.xpu.mem_get_info()` for device-wide free memory, clamped
+by `total_memory - torch.xpu.memory_allocated()` (and falling back to it when
+Level Zero Sysman is unavailable, such as WSL2 GPU-PV). Some `torch 2.14.0+xpu`
+environments report `free == total` from `mem_get_info()`; clamping protects
+single-process sizing, while cross-process visibility still depends on driver
+and PyTorch support.
 
 ### Install Using Docker
 
@@ -70,7 +129,7 @@ The [XPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xpu) end
 The image pulling command is like:
 
 ```bash Command
-docker pull lmsysorg/sglang:v0.5.23-xpu
+docker pull lmsysorg/sglang:v1.0.0-xpu
 ```
 
 #### Build from Dockerfile
@@ -184,11 +243,10 @@ exact erf GELU, or expert parallelism), as well as an explicit
 
 ## Benchmarking with Requests
 
-You can benchmark the performance via the `bench_serving` script.
-Run the command in another terminal.
+Benchmark from another terminal with `sglang.benchmark.server_traffic`:
 
 ```bash
-python -m sglang.benchmark.serving   \
+python -m sglang.benchmark.server_traffic   \
     --dataset-name random        \
     --random-input-len 1024      \
     --random-output-len 1024     \
@@ -200,7 +258,7 @@ python -m sglang.benchmark.serving   \
 The detail explanations of the parameters can be looked up by the command:
 
 ```bash
-python -m sglang.benchmark.serving -h
+python -m sglang.benchmark.server_traffic -h
 ```
 
 Additionally, the requests can be formed with
@@ -395,6 +453,13 @@ TMS_PLATFORM=xpu uv pip install --no-build-isolation \
     git+https://github.com/fzyzcjy/torch_memory_saver.git@a5c99f11b18ebb8e9fda71a68812e476ae49e417
 ```
 
+> **Note**: this is the one step that needs the oneAPI toolkit (`icpx` and its headers), so it is
+> the exception to [Runtime environment](#runtime-environment) above. When the host toolkit does
+> not match the `torch+xpu` wheel runtime, `setvars.sh` puts a `libur_loader` ahead of the
+> wheel's own and `--no-build-isolation` aborts at `import torch` with
+> `undefined symbol: urKernelSetArgLocal`; use a toolkit that matches the wheels (the Docker
+> image applies `setvars.sh` in its own layers) instead of dropping `LD_LIBRARY_PATH` here.
+
 **Use it** by launching with `--enable-memory-saver` (the XPU backend is
 selected automatically); optionally add `--enable-weights-cpu-backup` to keep
 weights in host RAM across a release. The release/resume endpoints are admin
@@ -424,6 +489,32 @@ the `cuda_graph` tag is a no-op there.
 > `torch.xpu.mem_get_info()` drops when physical pages are released — the first is
 > allocator accounting, and the second stays flat because torch keeps the freed block
 > cached. Query actual device memory via sysman (`ZES_ENABLE_SYSMAN=1`) instead.
+
+## Hierarchical Cache (HiCache) with Unified Memory on Intel XPU [Experimental]
+
+HiCache with `--enable-unified-memory` runs on Intel XPU for hybrid models. It is
+tested on XPU with sliding-window attention (SWA) models (Gemma 4), gated-delta-net
+(GDN) state models (Qwen3.5), and MLA with KDA state models (Kimi Linear).
+
+```bash
+python -m sglang.launch_server --model-path <hybrid model> --device xpu \
+    --enable-unified-memory --enable-hierarchical-cache --hicache-ratio 2 \
+    --attention-backend triton
+```
+
+- Use `--attention-backend triton`: the unified-memory pool needs a page-major KV
+  layout, which the `intel_xpu` backend does not provide.
+- GDN and MLA models keep full-attention KV in per-layer host pools, and the
+  unified-memory pool stores those device KV rows a page envelope apart. The XPU KV
+  transfer kernels step over them with a row stride
+  ([sgl-kernel-xpu#608](https://github.com/sgl-project/sgl-kernel-xpu/pull/608)),
+  which needs `sglang-kernel-xpu` 0.7.0 or newer, the version pinned in
+  `pyproject_xpu.toml`. With an older build, the server refuses to build the HiCache
+  host pool for these models at startup.
+- SWA models copy whole page envelopes between device and host, so they need no row
+  stride and the startup check above does not apply to them.
+- Tri-pool models (full attention, SWA and ShortConv state, such as Inkling) are
+  also not tested on XPU.
 
 ## Prefill-Decode (P/D) Disaggregation on Intel XPU [Experimental]
 
