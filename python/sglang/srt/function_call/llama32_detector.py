@@ -33,6 +33,7 @@ class Llama32Detector(BaseFormatDetector):
         # Here we use ';' as the separator, which might have compatibility issues
         # if users define to use a different separator in their prompt
         self.tool_call_separator = ";"
+        self._python_dict_style = False
 
     def _convert_python_dict_to_json(self, text: str) -> str:
         """Convert Python dict strings to JSON format."""
@@ -120,9 +121,13 @@ class Llama32Detector(BaseFormatDetector):
         self._buffer += new_text
         converted_buffer = self._buffer
 
-        # Convert Python dict syntax to JSON
-        converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
-        converted_buffer = re.sub(r":\s*'([^']*)'", r': "\1"', converted_buffer)
+        # Only Python-dict style output needs converting; JSON passes through as is.
+        tool_call_text = converted_buffer.split(self.bot_token)[-1].lstrip()
+        if tool_call_text.startswith("{'"):
+            self._python_dict_style = True
+        if self._python_dict_style:
+            converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
+            converted_buffer = re.sub(r":\s*'([^']*)'", r': "\1"', converted_buffer)
 
         # Temporarily replace buffer for parsing
         original_buffer = self._buffer
