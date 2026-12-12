@@ -15,6 +15,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     Launch,
     LaunchOverride,
     OpSwap,
+    RegionSwap,
     TopologyEdit,
     infer_launch_override,
     is_collective,
@@ -56,6 +57,54 @@ def _swap(**kw) -> KernelSwap:
 
 
 class TestCudaGraphPlan(CustomTestCase):
+    def test_region_all_signatures_verified_and_round_trip(self):
+        inv = GraphInventory(region_signatures={"rk": ("small", "large", "small")})
+        swap = RegionSwap(
+            region="rk",
+            verified={"small": "fn1", "large": "fn2"},
+            covered_functions=("f.py::f",),
+        )
+        gp = plan_graph_update(
+            plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[swap]
+        )
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertFalse(gp.release_graphs)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        self.assertEqual(gp.region_swaps, (swap,))
+
+    def test_regions_fail_closed(self):
+        inv = GraphInventory(region_signatures={"rk": ("a", "b")})
+        swap = RegionSwap(
+            region="rk",
+            verified={"a": "fn", "b": "fn"},
+            covered_kernel_paths=("activation.cuh",),
+        )
+        valid = dict(plan=_kernel_plan(), inventory=inv, region_swaps=[swap])
+        self.assertIs(plan_graph_update(**valid).action, GraphAction.REINSTANTIATE)
+        for change in (
+            dict(inventory=GraphInventory()),
+            dict(
+                inventory=msgspec.structs.replace(
+                    inv, region_errors={"rk": "aliased site"}
+                )
+            ),
+            dict(inventory=msgspec.structs.replace(inv, unpatchable=("stale graph",))),
+            dict(region_swaps=[msgspec.structs.replace(swap, verified={"a": "fn"})]),
+            dict(region_swaps=[msgspec.structs.replace(swap, mismatches=("b",))]),
+            dict(region_swaps=[msgspec.structs.replace(swap, covered_kernel_paths=())]),
+            dict(region_swaps=[swap, swap]),
+            dict(op_swaps=[OpSwap(op="rk")]),
+            dict(swaps=[_swap()]),
+            dict(plan=_function_plan(Stage.GRAPHS)),
+            dict(plan=msgspec.structs.replace(_kernel_plan(), rerun=(Stage.BACKENDS,))),
+        ):
+            with self.subTest(change=change):
+                gp = plan_graph_update(**(valid | change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.region_swaps)
+
     def test_runtime_edit_keeps_graphs(self):
         gp = plan_graph_update(plan=Plan(level=Level.RUNTIME), inventory=INVENTORY)
         self.assertIs(gp.action, GraphAction.KEEP)
@@ -198,14 +247,22 @@ class TestCudaGraphPlan(CustomTestCase):
             )
             for g in (3, 16, 128)
         ]
-        self.assertEqual(infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1)))
+        self.assertEqual(
+            infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1))
+        )
         # Non-rational / single-point scaling is not guessed.
         self.assertIsNone(infer_launch_override(pairs[:1]))
         self.assertIsNone(
             infer_launch_override(
                 [
-                    (Launch(grid=(16, 1, 1), block=(128, 1, 1)), Launch(grid=(10, 1, 1), block=(128, 1, 1))),
-                    (Launch(grid=(128, 1, 1), block=(128, 1, 1)), Launch(grid=(77, 1, 1), block=(128, 1, 1))),
+                    (
+                        Launch(grid=(16, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(10, 1, 1), block=(128, 1, 1)),
+                    ),
+                    (
+                        Launch(grid=(128, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(77, 1, 1), block=(128, 1, 1)),
+                    ),
                 ]
             )
         )
@@ -429,9 +486,7 @@ class TestCudaGraphPlan(CustomTestCase):
                 canary_verified=True,
                 collective_verified=True,
             )
-            gp = plan_graph_update(
-                plan=_kernel_plan(), inventory=inv, swaps=[verified]
-            )
+            gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[verified])
             self.assertIs(gp.action, GraphAction.PATCH)
             self.assertEqual(
                 msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp

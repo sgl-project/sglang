@@ -24,7 +24,15 @@ from __future__ import annotations
 
 import collections
 import gc
-from typing import Callable, Mapping, Optional, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import (
+    Callable,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    TypeVar,
+    runtime_checkable,
+)
 
 import torch
 
@@ -36,6 +44,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelRef,
     KernelSwap,
     OpSwap,
+    RegionSwap,
     TopologyEdit,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater, GraphReceipt
@@ -104,12 +113,18 @@ class GraphStep:
         plan: Plan,
         swaps: Optional[Sequence[KernelSwap]] = None,
         op_swaps: Sequence[OpSwap] = (),
+        region_swaps: Sequence[RegionSwap] = (),
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
         self.graph_plan = self.updater.plan(
-            plan=plan, swaps=swaps, op_swaps=op_swaps, edits=edits, compact=compact
+            plan=plan,
+            swaps=swaps,
+            op_swaps=op_swaps,
+            region_swaps=region_swaps,
+            edits=edits,
+            compact=compact,
         )
         return self.graph_plan
 

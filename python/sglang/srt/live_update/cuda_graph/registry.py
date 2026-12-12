@@ -17,14 +17,18 @@ import contextlib
 import functools
 import logging
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.spec import GraphInventory
+from sglang.srt.live_update.cuda_graph.spec import (
+    RANDOM_KERNEL_MARKERS,
+    GraphInventory,
+    is_collective,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,11 +113,62 @@ class OpSite:
     nodes: tuple  # ordered CUgraphNode handles (length >= 1) inside GraphEntry.template
     args: tuple
     kwargs: dict
+    # Only regions record the original return buffers (as the launcher's out= tuple).
+    region_signature: str = ""
 
     @property
     def node(self):
         """Entry node of this site's chain."""
         return self.nodes[0]
+
+
+def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
+    """Freeze a static, pure tensor region. No argument or return storage is retained."""
+    outputs = result if isinstance(result, tuple) else (result,)
+    if not args or not outputs:
+        raise ValueError("empty region boundary")
+    spans = []
+    layout = []
+    for t in (*args, *outputs):
+        if not (
+            isinstance(t, torch.Tensor)
+            and t.is_cuda
+            and t.device == args[0].device
+            and t.layout == torch.strided
+            and t.is_contiguous()
+            and t.numel()
+            and not t.is_conj()
+            and not t.is_neg()
+        ):
+            raise ValueError("expected nonempty contiguous CUDA tensors on one device")
+        start = t.data_ptr()
+        end = start + t.numel() * t.element_size()
+        if any(start < hi and end > lo for lo, hi in spans):
+            raise ValueError("aliasing region inputs or outputs")
+        spans.append((start, end))
+        layout.append(
+            (t.device.index, str(t.dtype), tuple(t.shape), t.stride(), start % 16)
+        )
+    return OpSite(
+        op=name,
+        nodes=nodes,
+        args=_freeze_value(args),
+        kwargs={"out": _freeze_value(outputs)},
+        region_signature=repr((len(args), layout)),
+    )
+
+
+def region_nodes(graph, nodes: tuple) -> tuple:
+    """Validate against the *finished* graph: later launches can add outgoing dependencies."""
+    ordered = driver.ordered_subgraph_nodes(graph, nodes)
+    if not ordered:
+        raise ValueError("empty region")
+    for node in ordered:
+        if driver.is_kernel_node(node):
+            name = driver.kernel_node_at(node).name
+            if is_collective(name) or any(tag in name for tag in RANDOM_KERNEL_MARKERS):
+                raise ValueError("region contains a collective or RNG kernel")
+    return tuple(ordered)
 
 
 @dataclass(eq=False)
@@ -134,6 +189,7 @@ class GraphEntry:
     stale: str = ""
     # Recorded op sites mapped to their exact CUgraphNode handles inside ``template``.
     sites: list[OpSite] = field(default_factory=list)
+    region_errors: dict[str, str] = field(default_factory=dict)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -148,8 +204,8 @@ class GraphRegistry:
         self._tags: list[str] = []
         self._suspended = 0
         self._hook = None
-        # int(capturing CUgraph) -> [(op_id, orig_CUgraphNode, frozen_args, frozen_kwargs)]
-        self._pending_sites: dict[int, list[tuple]] = {}
+        self._pending_sites: dict[int, list[OpSite]] = {}
+        self._pending_errors: dict[int, dict[str, str]] = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -183,11 +239,20 @@ class GraphRegistry:
             self._suspended -= 1
             _GLOBAL_SUSPENDED -= 1
 
-    def record_op(
-        self, op_id: str, fn: Callable, *args: Any, **kwargs: Any
-    ) -> Any:
+    def record_op(self, op_id: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         """Run ``fn(*args, **kwargs)`` and, if currently capturing inside a registered scope, record the linear
         chain of kernel/memset nodes it added along with non-owning metadata of its arguments."""
+        return self._record(op_id, fn, args, kwargs, region=False)
+
+    def record_region(self, name: str, fn: Callable, *args, **kwargs) -> Any:
+        """Record a pure positional tensor function returning one tensor or a flat tuple.
+
+        The function may allocate its outputs. It must not mutate inputs, communicate, use RNG,
+        or expose any additional state. Inputs stay alive until all outputs have been produced.
+        """
+        return self._record(name, fn, args, kwargs, region=True)
+
+    def _record(self, op_id, fn, args, kwargs, *, region: bool):
         if (
             self._suspended
             or _GLOBAL_SUSPENDED
@@ -201,6 +266,17 @@ class GraphRegistry:
         before_ids = {int(n) for n in driver.nodes(cap_graph)}
         out = fn(*args, **kwargs)
         added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
+        if region:
+            try:
+                if kwargs:
+                    raise ValueError("region inputs must be positional")
+                site = region_site(op_id, tuple(added), args, out)
+                self._pending_sites.setdefault(int(cap_graph), []).append(site)
+            except (ValueError, _Unfreezable) as exc:
+                self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
+                    str(exc) or "unsupported tensor"
+                )
+            return out
         if not added:
             return out
         try:
@@ -210,31 +286,41 @@ class GraphRegistry:
         except (ValueError, _Unfreezable):
             return out
         self._pending_sites.setdefault(int(cap_graph), []).append(
-            (op_id, ordered, f_args, f_kwargs)
+            OpSite(op_id, ordered, f_args, f_kwargs)
         )
         return out
 
     def _on_capture_end(self, g) -> None:
         raw = driver.as_graph(g.raw_cuda_graph())
         pending = self._pending_sites.pop(int(raw), ())
+        errors = self._pending_errors.pop(int(raw), {})
         if self._suspended or _GLOBAL_SUSPENDED:
             return
         template = driver.clone(raw)
-        sites = [
-            OpSite(
-                op=op_id,
-                nodes=tuple(driver.find_in_clone(n, template) for n in orig_nodes),
-                args=f_args,
-                kwargs=f_kwargs,
+        sites = []
+        owners = collections.Counter(int(n) for s in pending for n in s.nodes)
+        for site in pending:
+            nodes = site.nodes
+            if site.region_signature:
+                try:
+                    if any(owners[int(n)] != 1 for n in nodes):
+                        raise ValueError("overlaps another recorded site")
+                    nodes = region_nodes(raw, nodes)
+                except ValueError as exc:
+                    errors[site.op] = str(exc)
+                    continue
+            sites.append(
+                replace(
+                    site, nodes=tuple(driver.find_in_clone(n, template) for n in nodes)
+                )
             )
-            for op_id, orig_nodes, f_args, f_kwargs in pending
-        ]
         self._entries.append(
             GraphEntry(
                 weakref.ref(g),
                 template,
                 self._tags[-1] if self._tags else "other",
                 sites=sites,
+                region_errors=errors,
             )
         )
 
@@ -279,14 +365,27 @@ class GraphRegistry:
         return tuple(reasons)
 
     def inventory(
-        self, names: Iterable[str] = (), ops: Iterable[str] = ()
+        self,
+        names: Iterable[str] = (),
+        ops: Iterable[str] = (),
+        regions: Iterable[str] = (),
     ) -> GraphInventory:
         names = set(names)
         ops = set(ops)
+        regions = set(regions)
+        signatures = collections.defaultdict(list)
+        errors = {}
         nodes, pdl = collections.Counter(), collections.Counter()
         op_sites, op_pdl = collections.Counter(), collections.Counter()
         entries = self.entries()
-        for e in entries if (names or ops) else ():
+        for e in entries if (names or ops or regions) else ():
+            if regions:
+                errors.update(
+                    {k: v for k, v in e.region_errors.items() if k in regions}
+                )
+                for site in e.sites:
+                    if site.region_signature and site.op in regions:
+                        signatures[site.op].append(site.region_signature)
             hits = (
                 {
                     int(k.node): k.name
@@ -297,7 +396,13 @@ class GraphRegistry:
                 else {}
             )
             site_hits = (
-                {int(s.node): s.op for s in e.sites if s.op in ops} if ops else {}
+                {
+                    int(s.node): s.op
+                    for s in e.sites
+                    if not s.region_signature and s.op in ops
+                }
+                if ops
+                else {}
             )
             nodes.update(hits.values())
             op_sites.update(site_hits.values())
@@ -316,6 +421,8 @@ class GraphRegistry:
             pdl_in_edges=dict(pdl),
             op_sites=dict(op_sites),
             op_pdl_in_edges=dict(op_pdl),
+            region_signatures={k: tuple(v) for k, v in signatures.items()},
+            region_errors=errors,
             unpatchable=self.unpatchable(),
         )
 
@@ -392,6 +499,21 @@ def recorded_op(op_id: str):
             if not enabled():
                 return fn(*args, **kwargs)
             return get_registry().record_op(op_id, fn, *args, **kwargs)
+
+        return wrapper
+
+    return deco
+
+
+def recorded_region(name: str):
+    """Opt in a pure tensor function to RegionSwap before the original capture."""
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not enabled():
+                return fn(*args, **kwargs)
+            return get_registry().record_region(name, fn, *args, **kwargs)
 
         return wrapper
 
