@@ -292,6 +292,23 @@ def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
 
     assert _accepts(grammar, _tools_section(call))
     assert not _accepts(grammar, _tools_section("unstructured"))
+    # Tool declares required parameters ("city", "days"), so an empty `{}` call
+    # must be rejected under forced tool_choice even when strict=False.
+    assert not _accepts(grammar, _tools_section(_call("weather", 1)))
+
+
+def test_non_strict_tool_without_required_still_accepts_empty_arguments():
+    tool = Tool(
+        type="function",
+        function=Function(
+            name="ping",
+            strict=False,
+            parameters={"type": "object", "properties": {}},
+        ),
+    )
+    grammar = _grammar([tool], tool_choice="required")
+
+    assert _accepts(grammar, _tools_section(_call("ping", 1)))
 
 
 def test_strict_schema_supports_refs_and_mixed_unions():
