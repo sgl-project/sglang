@@ -49,6 +49,7 @@ def check_lora_server_args(server_args: Any):
                 "--enable-lora is set to True because --lora-paths is provided."
             )
         elif cfg.enable_lora is False:
+            declare_resolution(server_args, "check_lora_server_args", lora_paths=None)
             logger.warning(
                 "--enable-lora is set to False, any provided lora_paths will be ignored."
             )
