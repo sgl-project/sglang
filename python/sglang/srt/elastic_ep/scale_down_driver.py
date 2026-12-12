@@ -22,6 +22,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     try_retire_ranks,
 )
 from sglang.srt.elastic_ep.scale_down_state import ScaleDownStateMachine
+from sglang.srt.platforms import current_platform
 
 
 class ScaleDownDriver:
@@ -63,7 +64,7 @@ class ScaleDownDriver:
     def on_retiree_quiesce(self, sm):
         # FLIP_MASK narrows the device-side expert bound in-flight a2a asserts on, and
         # is_fully_idle() gates the scheduler, not the device.
-        torch.cuda.synchronize()
+        current_platform.synchronize()
 
     def on_nixl_retire_pre(self, sm):
         # Quiesce while both peers are connected: the barrier posts a tick early so a2a
