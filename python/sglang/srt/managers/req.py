@@ -986,7 +986,8 @@ class Req(ReqDllmMixin):
         """Bind request or prefix identities for the active cache backend."""
         self.mm_cache_proof = None
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
-        items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
+        mm = self.multimodal_inputs
+        items = mm.mm_items if mm else []
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
@@ -994,9 +995,26 @@ class Req(ReqDllmMixin):
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
-            or not self.multimodal_inputs.has_causal_image_positions
+            or not mm.has_causal_image_positions
+            or mm.has_independent_positions
         ):
             identities = tuple(item.cache_key for item in items)
+            if mm.has_independent_positions and (
+                mm.mrope_positions is not None
+                or mm.mrope_position_delta is not None
+                or mm.vision_position_ids is not None
+            ):
+                identities = (
+                    *identities,
+                    structured_digest(
+                        (
+                            "multimodal-positions-v1",
+                            mm.mrope_positions,
+                            mm.mrope_position_delta,
+                            mm.vision_position_ids,
+                        )
+                    ),
+                )
         else:
             if (
                 items

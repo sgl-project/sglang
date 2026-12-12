@@ -476,15 +476,25 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             mm_token_expansion_spec[audio_token_id] = audio_expansions
         return mm_token_expansion_spec
 
+    _SECOND_PER_GRID_MODEL_TYPES = frozenset(
+        {"qwen2_5_vl", "paddleocr_vl", "qwen3_omni_moe"}
+    )
+
+    @property
+    def uses_second_per_grid_ts(self) -> bool:
+        return self.model_type in self._SECOND_PER_GRID_MODEL_TYPES
+
     # Adapted from the M-RoPE block of sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._process_mm_data_uncached;
     # reads the processor output instead of precomputed M-RoPE or mm_items.
     def compute_mrope_positions(self, output):
         input_ids = torch.as_tensor(output["input_ids"], dtype=torch.long).flatten()
         image_grid_thw = output.get("image_grid_thw")
         video_grid_thw = output.get("video_grid_thw")
-        second_per_grid_ts = output.get("second_per_grid_ts")
-        if second_per_grid_ts is None:
-            second_per_grid_ts = output.get("video_second_per_grid")
+        second_per_grid_ts = None
+        if self.uses_second_per_grid_ts:
+            second_per_grid_ts = output.get("second_per_grid_ts")
+            if second_per_grid_ts is None:
+                second_per_grid_ts = output.get("video_second_per_grid")
         audio_feature_lengths = None
         if output.get("feature_attention_mask") is not None:
             audio_feature_lengths = output["feature_attention_mask"].sum(-1)

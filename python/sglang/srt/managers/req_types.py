@@ -418,13 +418,17 @@ def media_kv_namespace_identities(
         has_sentinel = ids.size > 0 and int(ids.max()) >= MM_PAD_SHIFT_VALUE
         return () if has_sentinel else None
 
-    # Reject malformed, overlapping and reordered spans before slicing the
-    # actual prompt. Even two identical items must not own the same sentinel.
-    cursor = 0
-    unowned = ids >= MM_PAD_SHIFT_VALUE
+    # Processors may emit mm_items grouped by modality rather than in prompt
+    # order, while embedding scatter still consumes each modality in mm_items
+    # order. Validate offset shapes and enforce strictly monotonic per-modality
+    # spans in raw mm_items order first, then verify strictly monotonic
+    # non-overlapping spans across modalities in prompt order (which also
+    # rejects cross-modality overlaps and straddling multi-span items).
+    modality_cursors: Dict[Modality, int] = {}
     for item in mm_items:
         if not isinstance(item.offsets, (tuple, list)) or not item.offsets:
             return all_identities
+        modality_cursor = modality_cursors.get(item.modality, 0)
         for offset in item.offsets:
             if not isinstance(offset, (tuple, list)) or len(offset) != 2:
                 return all_identities
@@ -432,20 +436,60 @@ def media_kv_namespace_identities(
             if (
                 type(start) is not int
                 or type(end) is not int
-                or not cursor <= start <= end < ids.size
+                or not modality_cursor <= start <= end < ids.size
             ):
+                return all_identities
+            modality_cursor = end + 1
+        modality_cursors[item.modality] = modality_cursor
+
+    ordered_items = sorted(mm_items, key=lambda item: item.offsets[0][0])
+
+    cursor = 0
+    unowned = ids >= MM_PAD_SHIFT_VALUE
+    for item in ordered_items:
+        for start, end in item.offsets:
+            if not cursor <= start <= end < ids.size:
                 return all_identities
             unowned[start : end + 1] = False
             cursor = end + 1
     if unowned.any():
         return all_identities
 
-    num_leading = len(mm_items)
-    for item in reversed(mm_items):
+    num_leading = len(ordered_items)
+    for item in reversed(ordered_items):
         if not _padding_binds_item(ids=ids, item=item):
             break
         num_leading -= 1
-    return all_identities[:num_leading] or None
+    return tuple(item.cache_key for item in ordered_items[:num_leading]) or None
+
+
+def unpad_mm_input_ids(
+    input_ids,
+    mm_items: Sequence[MultimodalDataItem],
+    *,
+    image_token_id: Optional[int] = None,
+    video_token_id: Optional[int] = None,
+    audio_token_id: Optional[int] = None,
+) -> List[int]:
+    """Restore per-modality placeholder token IDs over sentinel-padded spans."""
+    unpadded = (
+        input_ids.flatten().tolist()
+        if isinstance(input_ids, torch.Tensor)
+        else list(input_ids)
+    )
+    token_by_modality = {
+        Modality.IMAGE: image_token_id,
+        Modality.VIDEO: video_token_id,
+        Modality.AUDIO: audio_token_id,
+    }
+    for item in mm_items:
+        token_id = token_by_modality.get(item.modality)
+        if token_id is None or not item.offsets:
+            continue
+        for start, end in item.offsets:
+            if 0 <= start <= end < len(unpadded):
+                unpadded[start : end + 1] = [token_id] * (end - start + 1)
+    return unpadded
 
 
 class MultimodalProcessorOutput(
@@ -492,7 +536,7 @@ class MultimodalProcessorOutput(
 
     # Appending media leaves earlier model inputs, positions and attention
     # unchanged. A processor clears it when the model cross-attends to a
-    # request-wide encoder state.
+    # request-wide encoder state or accepts independently supplied positions.
     has_causal_image_positions: bool = True
 
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
@@ -500,6 +544,7 @@ class MultimodalProcessorOutput(
     shm_model_specific_data: ClassVar[bool] = False
 
     causal_media_prefix: bool = False
+    has_independent_positions: bool = False
 
     def map_object_fields(
         self, transform: Callable[[list], list]
@@ -699,6 +744,7 @@ class MultimodalInputs:
 
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
+    has_independent_positions: bool = False
 
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
@@ -823,6 +869,7 @@ class MultimodalInputs:
                 setattr(mm_inputs, arg, val)
 
         mm_inputs.causal_media_prefix = obj.causal_media_prefix
+        mm_inputs.has_independent_positions = obj.has_independent_positions
         return mm_inputs
 
     def contains_image_inputs(self) -> bool:
@@ -859,6 +906,7 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+        self.has_independent_positions |= other.has_independent_positions
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

@@ -283,6 +283,28 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # before any arithmetic; the processor then sends them in that dtype.
     pixel_values_in_model_dtype = False
 
+    # Attributes that unambiguously identify a single modality and may be moved
+    # off an explicitly labeled item of another modality during reconciliation.
+    # Shared visual fields (e.g. spatial_shapes, pixel_attention_mask) are
+    # intentionally omitted so explicitly labeled items retain them.
+    _CROSS_MODALITY_RECONCILABLE_ATTRS: Dict[str, Modality] = {
+        "image_grid_thw": Modality.IMAGE,
+        "image_sizes": Modality.IMAGE,
+        "image_attention_mask": Modality.IMAGE,
+        "image_emb_mask": Modality.IMAGE,
+        "images_spatial_crop": Modality.IMAGE,
+        "images_crop": Modality.IMAGE,
+        "has_local_crops": Modality.IMAGE,
+        "has_images": Modality.IMAGE,
+        "video_grid_thw": Modality.VIDEO,
+        "second_per_grid_ts": Modality.VIDEO,
+        "video_second_per_grid": Modality.VIDEO,
+        "audio_feature_lens": Modality.AUDIO,
+        "input_features_mask": Modality.AUDIO,
+        "audio_attention_mask": Modality.AUDIO,
+        "feature_attention_mask": Modality.AUDIO,
+    }
+
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
     ):
@@ -387,6 +409,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # Video-related attributes
             "pixel_values_videos": Modality.VIDEO,
             "second_per_grid_ts": Modality.VIDEO,
+            "video_second_per_grid": Modality.VIDEO,
             "video_grid_thw": Modality.VIDEO,
             # Generic attributes that could apply to multiple modalities
             # "precomputed_embeddings" - handled specially as it can be any modality
@@ -1283,29 +1306,36 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
                 items[current_modality].set(attr_name, value)
 
-        # deal with metadata fields when data_dict is preprocessed input: convert from tensor to expected python types
-        # the attribution of the metadata fields is only clear when number of MultimodalDataItem is 1
-        if len(items) == 1:
-            item = next(iter(items.values()))
-
-            # adjust offset
+        # Attribute record-level metadata when there is a single payload-bearing
+        # item (even if cross-modality metadata like video_second_per_grid
+        # temporarily creates a metadata-only stub) or a single item overall.
+        payload_items = [
+            item
+            for item in items.values()
+            if item.feature is not None or item.precomputed_embeddings is not None
+        ]
+        target_item = (
+            payload_items[0]
+            if len(payload_items) == 1
+            else (next(iter(items.values())) if len(items) == 1 else None)
+        )
+        if target_item is not None:
             offsets = get_data_value("offsets")
             if offsets is not None:
                 if isinstance(offsets, torch.Tensor):
                     offsets = offsets.detach().cpu().tolist()
-                item.offsets = [(int(start), int(end)) for start, end in offsets]
+                target_item.offsets = [(int(start), int(end)) for start, end in offsets]
 
-            # adjust hash_value
             hash_value = get_data_value("hash")
             if hash_value is not None:
                 if isinstance(hash_value, torch.Tensor):
                     hash_value = hash_value.item()
-                item.hash = int(hash_value)
+                target_item.hash = int(hash_value)
                 pad_value = get_data_value("pad_value")
                 if pad_value is not None:
                     if isinstance(pad_value, torch.Tensor):
                         pad_value = pad_value.item()
-                    item.pad_value = int(pad_value)
+                    target_item.pad_value = int(pad_value)
 
         return list(items.values())
 
@@ -1532,6 +1562,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         model_specific_data=dict_item,
                     )
                 )
+        self._reconcile_cross_modality_attributes(all_collected_items)
         # Fallback tokenization if no raw items were processed
         if ret is None and dict_ret is not None:
             ret = dict_ret
@@ -1572,6 +1603,73 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         )
 
         return all_collected_items, input_ids, ret
+
+    def _reconcile_cross_modality_attributes(
+        self, items: List[MultimodalDataItem]
+    ) -> None:
+        if len(items) <= 1:
+            return
+        timing_keys = ("second_per_grid_ts", "video_second_per_grid")
+        payload_by_modality: Dict[Modality, List[MultimodalDataItem]] = {}
+        for item in items:
+            if item.feature is not None or item.precomputed_embeddings is not None:
+                payload_by_modality.setdefault(item.modality, []).append(item)
+
+        def _invalidate_derived_identity(item: MultimodalDataItem) -> None:
+            # Reconciling metadata invalidates any identity/pad values frozen in
+            # __post_init__ (e.g. negative/wide caller hash), while keeping hash.
+            if item.identity is not None:
+                item.identity = None
+                item.pad_value = None
+                item.pad_values = None
+
+        def _merge_if_absent(
+            target: MultimodalDataItem, attr_name: str, value: Any
+        ) -> None:
+            if attr_name in timing_keys:
+                has_attr = any(
+                    target.model_specific_data.get(k) is not None for k in timing_keys
+                )
+            else:
+                has_attr = target.model_specific_data.get(attr_name) is not None
+            if not has_attr:
+                target.model_specific_data[attr_name] = value
+                _invalidate_derived_identity(target)
+
+        kept: List[MultimodalDataItem] = []
+        for item in items:
+            if item.feature is None and item.precomputed_embeddings is None:
+                targets = payload_by_modality.get(item.modality)
+                reconcilable_only = bool(
+                    payload_by_modality
+                    and item.model_specific_data
+                    and set(item.model_specific_data).issubset(
+                        self._CROSS_MODALITY_RECONCILABLE_ATTRS
+                    )
+                )
+                if targets or reconcilable_only:
+                    for attr_name, value in item.model_specific_data.items():
+                        target_mod = (
+                            self._CROSS_MODALITY_RECONCILABLE_ATTRS.get(attr_name)
+                            or item.modality
+                        )
+                        mod_targets = payload_by_modality.get(target_mod)
+                        if mod_targets and len(mod_targets) == 1:
+                            _merge_if_absent(mod_targets[0], attr_name, value)
+                    continue
+            kept.append(item)
+        items[:] = kept
+
+        for item in items:
+            for attr_name in list(item.model_specific_data):
+                attr_modality = self._CROSS_MODALITY_RECONCILABLE_ATTRS.get(attr_name)
+                if attr_modality is None or attr_modality == item.modality:
+                    continue
+                value = item.model_specific_data.pop(attr_name)
+                _invalidate_derived_identity(item)
+                targets = payload_by_modality.get(attr_modality)
+                if targets and len(targets) == 1:
+                    _merge_if_absent(targets[0], attr_name, value)
 
     def _finalize_mm_items(
         self,
