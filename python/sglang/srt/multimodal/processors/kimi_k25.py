@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
 from sglang.srt.multimodal import kimi_float_image_preprocess
+from sglang.srt.multimodal.kimi_k3_image_processing import to_pil_image
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -274,7 +275,13 @@ class KimiGPUProcessorWrapper:
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
-        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and (is_cuda() or is_hip()):
+        # device="cpu" is the base processor's retry after a GPU OOM.
+        if (
+            images
+            and not _FORCE_CPU_IMAGE_PREPROCESSING
+            and (is_cuda() or is_hip())
+            and kwargs.get("device") != "cpu"
+        ):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -354,6 +361,11 @@ class KimiGPUProcessorWrapper:
         input_text = text[0] if isinstance(text, list) else text
 
         if images:
+            # A GPU-decoded image reaches here when a GPU OOM is retried on CPU.
+            images = [
+                to_pil_image(image) if isinstance(image, torch.Tensor) else image
+                for image in images
+            ]
             # Token expansion via media_tokens_calculator
             image_token_counts = [
                 int(
