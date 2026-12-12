@@ -1056,6 +1056,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         set_is_extend_in_batch(False)
 
         with self._prefill_forward_context(forward_batch):
+            if self._is_full_backend:
+                # Record device metadata updates before attention reads them.
+                self.model_runner.attn_backend.init_forward_metadata_in_graph(
+                    forward_batch
+                )
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
                 # BCG / Full: capture the transformer body only.
