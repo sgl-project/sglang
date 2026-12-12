@@ -8,6 +8,7 @@ import contextlib
 import glob
 import json
 import os
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
@@ -17,6 +18,7 @@ from typing import Any, Dict, Type
 
 import torch
 from huggingface_hub import (
+    constants,
     hf_hub_download,
     model_info,
     parse_local_safetensors_file_metadata,
@@ -428,6 +430,7 @@ _FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
 # counting its dtype would make the checkpoint look quantized and unsized.
 _NON_WEIGHT_BUFFER_SUFFIXES = (".num_batches_tracked",)
 _UNSIZED_WEIGHT_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".gguf")
+VAE_COMPONENT_TYPES = ("vae", "audio_vae", "video_vae")
 
 
 def _index_shard_names(index_path: str) -> list[str]:
@@ -534,7 +537,7 @@ def dit_parameter_count(
     return sum(counts.values())
 
 
-def _component_shards(index, list_files, read_index):
+def _component_shards(index, list_files, read_index, select_vae_weight_files):
     """Select each component's serving shards; a partial snapshot is not a size estimate."""
     shards = {}
     for name, spec in index.items():
@@ -569,13 +572,17 @@ def _component_shards(index, list_files, read_index):
             )
             if any(count != int(total) for (_, total), count in families.items()):
                 raise FileNotFoundError(f"Incomplete shards for {name}")
-        if not selected:
+        paths = [f"{name}/{f}" for f in selected]
+        if _normalize_component_type(name) in VAE_COMPONENT_TYPES:
+            # as the VAE loader does; its selector may pick files below the component
+            paths = select_vae_weight_files(name, paths)
+        if not paths:
             if any(f.endswith(_UNSIZED_WEIGHT_SUFFIXES) for f in files):
                 raise ValueError(f"Cannot size non-safetensors weights for {name}")
             if not is_metadata_only_component(name):
                 raise FileNotFoundError(f"No weights available for {name}")
             continue
-        shards[name] = [f"{name}/{f}" for f in selected]
+        shards[name] = paths
     return shards
 
 
@@ -594,12 +601,13 @@ def _component_sizes(shards, read_headers):
     return sizes or None
 
 
-def _cached_component_sizes(root):
+def _cached_component_sizes(root, select_vae_weight_files):
     with open(os.path.join(root, "model_index.json")) as f:
         shards = _component_shards(
             json.load(f),
             lambda name: os.listdir(os.path.join(root, name)),
             lambda path: _index_shard_names(os.path.join(root, path)),
+            select_vae_weight_files,
         )
     return _component_sizes(
         shards,
@@ -609,9 +617,10 @@ def _cached_component_sizes(root):
     )
 
 
-def _hub_component_sizes(repo_id, subfolder, revision):
-    # Pin the listing, indexes and header range requests to the same commit.
-    info = model_info(repo_id, revision=revision)
+def _hub_component_sizes(repo_id, subfolder, revision, select_vae_weight_files):
+    # Pin the listing, indexes and header range requests to the same commit;
+    # model_info waits forever by default, unlike the downloads and header reads.
+    info = model_info(repo_id, revision=revision, timeout=constants.HF_HUB_ETAG_TIMEOUT)
     prefix = f"{subfolder}/" if subfolder else ""
     files = defaultdict(set)
     for sibling in info.siblings:
@@ -634,31 +643,50 @@ def _hub_component_sizes(repo_id, subfolder, revision):
             json.load(f),
             files.__getitem__,
             lambda path: _index_shard_names(local_json(path)),
+            select_vae_weight_files,
         )
     with ThreadPoolExecutor(max_workers=4) as pool:
         return _component_sizes(shards, lambda paths: pool.map(header, paths))
 
 
 def checkpoint_component_sizes(
-    model_path: str, *, subfolder: str | None, revision: str | None
+    model_path: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+    select_vae_weight_files: Callable[[str, list[str]], list[str]] = (
+        lambda component, paths: paths
+    ),
 ) -> dict[str, tuple[int, int]] | None:
-    """Count parameters and stored bytes per component without loading weights."""
+    """Count parameters and stored bytes per component without loading weights.
+
+    ``select_vae_weight_files(component, paths)`` is the VAE loader's file
+    selection, on paths relative to the partition root.
+    """
     try:
         model_path = os.path.expanduser(model_path)
         if os.path.isdir(model_path):
-            return _cached_component_sizes(os.path.join(model_path, subfolder or ""))
+            return _cached_component_sizes(
+                os.path.join(model_path, subfolder or ""), select_vae_weight_files
+            )
         if os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
             return None
         try:
+            # only this partition's index: a cached snapshot that lists other
+            # partitions (MiniMax-H3 Ref2VA beside FL2VA) but lacks them would raise
             root = snapshot_download(
                 repo_id=model_path,
                 revision=revision,
-                allow_patterns=["*model_index.json"],
+                allow_patterns=[posixpath.join(subfolder or "", "model_index.json")],
                 local_files_only=True,
             )
-            return _cached_component_sizes(os.path.join(root, subfolder or ""))
+            return _cached_component_sizes(
+                os.path.join(root, subfolder or ""), select_vae_weight_files
+            )
         except (LocalEntryNotFoundError, FileNotFoundError):
-            return _hub_component_sizes(model_path, subfolder, revision)
+            return _hub_component_sizes(
+                model_path, subfolder, revision, select_vae_weight_files
+            )
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
         return None

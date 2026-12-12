@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     WeightOverrideComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
+    VAE_COMPONENT_TYPES,
     _list_safetensors_files,
     _normalize_component_type,
     adopt_plain_weight_norm_state,
@@ -620,7 +621,7 @@ def _assign_direct_gpu_vae_state(
 class VAELoader(WeightOverrideComponentLoader):
     """Shared loader for (video/audio) VAE modules."""
 
-    component_names = ["vae", "audio_vae", "video_vae"]
+    component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
 
     def load(self, component_model_path, server_args, component_name, *args, **kwargs):

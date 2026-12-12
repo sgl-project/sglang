@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for multimodal weight-loading utilities."""
 
+import fnmatch
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from huggingface_hub import parse_local_safetensors_file_metadata
+from huggingface_hub import constants, parse_local_safetensors_file_metadata
 from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file as safetensors_save_file
@@ -326,6 +327,26 @@ def _write_pipeline(root: Path) -> None:
     )
 
 
+def _write_nested_vae_partition(root: Path) -> None:
+    """MiniMax-H3's FL2VA layout: video_vae holds code at its top level and its
+    weights in source/, where the pipeline's VAE selector points the loader."""
+    _write_pipeline(root)
+    vae = root / "video_vae"
+    (vae / "source").mkdir(parents=True)
+    (vae / "config.json").write_text("{}")
+    (vae / "autoencoder.py").write_text("")
+    safetensors_save_file({"v": torch.zeros(8)}, vae / "source" / "model.safetensors")
+    index = json.loads((root / "model_index.json").read_text())
+    index["video_vae"] = ["diffusers", "V"]
+    (root / "model_index.json").write_text(json.dumps(index))
+
+
+def _select_source_weights(component, paths):
+    return (
+        [f"{component}/source/model.safetensors"] if component == "video_vae" else paths
+    )
+
+
 class TestCheckpointComponentSizes(CustomTestCase):
     SIZES = {"transformer": (17, 58), "text_encoder": (4, 16)}
 
@@ -446,7 +467,11 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 ) as headers,
             ):
                 self.assertEqual(size(), self.SIZES)
-                listing.assert_called_once_with("org/model", revision="branch")
+                listing.assert_called_once_with(
+                    "org/model",
+                    revision="branch",
+                    timeout=constants.HF_HUB_ETAG_TIMEOUT,
+                )
                 self.assertEqual(headers.call_count, 3)
                 shutil.copytree(repo, cached)
                 encoder = Path("sub/text_encoder/model.safetensors")
@@ -459,6 +484,79 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 self.assertEqual(size(), self.SIZES)
                 listing.assert_not_called()
                 headers.assert_not_called()
+
+    def test_partition_with_nested_vae_weights_is_sized_from_cache_without_the_network(
+        self,
+    ):
+        """A partition whose VAE weights sit below the component folder must be
+        sized from a local directory or a warm cache that holds only that
+        partition, with no Hub request; a cold cache sizes it from the Hub."""
+        sizes = {**self.SIZES, "video_vae": (8, 32)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "upstream"
+            cached = Path(tmpdir) / "cache"
+            for partition in ("FL2VA", "Ref2VA"):
+                _write_nested_vae_partition(repo / partition)
+            listing = [
+                p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+            ]
+            shutil.copytree(repo / "FL2VA", cached / "FL2VA")
+
+            def warm_snapshot(*, repo_id, revision, allow_patterns, local_files_only):
+                # an online snapshot_download leaves the whole repo listing in the
+                # cache, so a pattern matching an absent partition fails the lookup
+                wanted = [
+                    f
+                    for f in listing
+                    if any(fnmatch.fnmatch(f, pattern) for pattern in allow_patterns)
+                ]
+                if not all((cached / f).is_file() for f in wanted):
+                    raise LocalEntryNotFoundError("incomplete snapshot")
+                return str(cached)
+
+            def size(model_path, select=_select_source_weights):
+                return checkpoint_component_sizes(
+                    model_path,
+                    subfolder="FL2VA",
+                    revision=None,
+                    select_vae_weight_files=select,
+                )
+
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=warm_snapshot),
+                patch(f"{_LOADER_UTILS}.model_info") as hub_listing,
+                patch(f"{_LOADER_UTILS}.hf_hub_download") as hub_json,
+                patch(f"{_LOADER_UTILS}.parse_safetensors_file_metadata") as headers,
+            ):
+                self.assertEqual(size(str(repo)), sizes)
+                self.assertEqual(size("org/model"), sizes)
+                # without the selector the VAE has no weights the loader would read
+                self.assertIsNone(size(str(repo), select=lambda c, paths: paths))
+                (cached / "FL2VA/video_vae/source/model.safetensors").unlink()
+                self.assertIsNone(size(str(cached)))
+                for hub_call in (hub_listing, hub_json, headers):
+                    hub_call.assert_not_called()
+
+            info = SimpleNamespace(
+                sha="pinned", siblings=[SimpleNamespace(rfilename=f) for f in listing]
+            )
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
+                patch(f"{_LOADER_UTILS}.model_info", return_value=info),
+                patch(
+                    f"{_LOADER_UTILS}.hf_hub_download",
+                    side_effect=lambda repo_id, filename, *, revision: str(
+                        repo / filename
+                    ),
+                ),
+                patch(
+                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+                    side_effect=lambda *, repo_id, filename, revision: (
+                        parse_local_safetensors_file_metadata(repo / filename)
+                    ),
+                ),
+            ):
+                self.assertEqual(size("org/model"), sizes)
 
     def test_missing_numbered_shard_without_an_index_is_not_a_size(self):
         with tempfile.TemporaryDirectory() as tmpdir:
