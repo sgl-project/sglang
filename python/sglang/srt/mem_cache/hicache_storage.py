@@ -1007,8 +1007,10 @@ class HiCacheFile(HiCacheStorage):
             return
         if self._unified_chunk_spans is not None:
             raise ValueError("Unified chunk spans require unified storage suffixes.")
-        model_name = storage_config.model_name
-        model_name = "-".join(model_name.split("/")) if model_name else ""
+        # Keep the legacy slash separator, but disambiguate literal dashes and
+        # escape the escape character first so "org%2Dmodel" stays distinct.
+        model_name = (storage_config.model_name or "").replace("%", "%25")
+        model_name = model_name.replace("-", "%2D").replace("/", "-")
         shard_suffix = ""
         if storage_config.pp_size > 1:
             shard_suffix += f"_{storage_config.pp_size}_{storage_config.pp_rank}"
