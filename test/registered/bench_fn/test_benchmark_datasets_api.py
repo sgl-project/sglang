@@ -32,7 +32,7 @@ from sglang.benchmark.datasets.agentic_trace import (
     DEFAULT_AGENTIC_OUTPUT_LEN,
     AgenticTraceDataset,
 )
-from sglang.benchmark.datasets.common import DatasetRow, gen_mm_prompt
+from sglang.benchmark.datasets.common import DatasetRow, gen_mm_prompt, gen_prompt_ids
 from sglang.benchmark.datasets.custom import sample_custom_requests
 from sglang.benchmark.datasets.generated_shared_prefix import (
     GeneratedSharedPrefixDataset,
@@ -1079,6 +1079,62 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertIn(f"Total input tokens: {12 * len(rows)}", printed)
         self.assertIn("Average system prompt length: 8.0 tokens", printed)
         self.assertIn("Average question length: 4.0 tokens", printed)
+
+    def test_gsp_prefix_only_token_ids_reuse_prompt_within_each_group(self):
+        args = make_args(
+            tokenize_prompt=True,
+            gsp_num_groups=2,
+            gsp_prompts_per_group=3,
+            gsp_system_prompt_len=8,
+            gsp_question_len=0,
+            gsp_range_ratio=1.0,
+            gsp_fast_prepare=True,
+            gsp_send_routing_key=True,
+        )
+        rows = GeneratedSharedPrefixDataset.from_args(args).load(self.tokenizer)
+
+        prompts_by_group = {}
+        for row in rows:
+            self.assertEqual(row.prompt_len, 8)
+            self.assertEqual(len(row.prompt), row.prompt_len)
+            self.assertIs(
+                row.prompt, prompts_by_group.setdefault(row.routing_key, row.prompt)
+            )
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(prompts_by_group), 2)
+        self.assertEqual(len({id(prompt) for prompt in prompts_by_group.values()}), 2)
+
+    def test_gsp_prefix_only_token_ids_sample_groups_and_cache_shared_lists(self):
+        dataset = GeneratedSharedPrefixDataset.from_args(
+            make_args(
+                tokenize_prompt=True,
+                gsp_num_groups=2,
+                gsp_prompts_per_group=3,
+                gsp_system_prompt_len=8,
+                gsp_question_len=0,
+                gsp_range_ratio=1.0,
+                gsp_ordered=True,
+            )
+        )
+        with patch(
+            "sglang.benchmark.datasets.generated_shared_prefix.gen_prompt_ids",
+            wraps=gen_prompt_ids,
+        ) as generate:
+            fresh = dataset.load(self.tokenizer)
+            self.assertEqual([call.args[1] for call in generate.call_args_list], [8, 8])
+            generate.reset_mock()
+            cached = dataset.load(self.tokenizer)
+            generate.assert_not_called()
+
+        self.assertEqual(fresh, cached)
+        self.assertEqual(len(cached), 6)
+        self.assertTrue(all(row.prompt_len == len(row.prompt) == 8 for row in cached))
+        self.assertIsNot(fresh[0].prompt, cached[0].prompt)
+        for batch in (fresh, cached):
+            self.assertIsNot(batch[0].prompt, batch[3].prompt)
+            for start in (0, 3):
+                for row in batch[start + 1 : start + 3]:
+                    self.assertIs(row.prompt, batch[start].prompt)
 
     def test_gsp_token_ids_reject_multiple_turns(self):
         parser = argparse.ArgumentParser()
