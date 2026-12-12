@@ -124,7 +124,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -159,7 +159,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -192,7 +192,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
@@ -219,12 +219,14 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
-        timeout-minutes: 30
+        timeout-minutes: 60
         run: |
           bash scripts/ci/musa/musa_install_dependency.sh
 
       - name: Run sgl-kernel test
         timeout-minutes: 20
+        env:
+          PYTEST_ADDOPTS: "-p torchada"
         run: |
           pytest test/registered/kernels/ops/speculative/test_eagle_utils.py
           pytest test/registered/kernels/ops/speculative/test_ngram_utils.py

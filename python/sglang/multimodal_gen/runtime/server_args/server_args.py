@@ -1930,6 +1930,10 @@ class ServerArgs(DisaggServerArgsMixin):
                 )
             self.use_fsdp_inference = False
 
+        if current_platform.is_musa():
+            # TODO: Remove once FSDP inference supports MUSA.
+            self.use_fsdp_inference = False
+
     def is_arg_explicitly_set(self, arg_name: str) -> bool:
         return arg_name in self._explicit_arg_names
 

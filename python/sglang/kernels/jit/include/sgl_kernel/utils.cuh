@@ -32,6 +32,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(USE_MUSA)
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 0
+#endif
+#endif
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -102,12 +107,15 @@ using fp32x4_t = float4;
 #endif
 
 // DLPack device type for the current platform
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(USE_MUSA)
 inline constexpr auto kDLGPU = kDLCUDA;
 inline constexpr auto kDLGPUHost = kDLCUDAHost;
-#else
+#elif defined(USE_ROCM)
 inline constexpr auto kDLGPU = kDLROCM;
 inline constexpr auto kDLGPUHost = kDLROCMHost;
+#elif defined(USE_MUSA)
+inline constexpr auto kDLGPU = kDLExtDev;
+inline constexpr auto kDLGPUHost = kDLExtDev;
 #endif
 
 namespace device {

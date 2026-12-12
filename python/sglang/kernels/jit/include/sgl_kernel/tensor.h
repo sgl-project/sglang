@@ -114,6 +114,34 @@ struct PrintAbleSpan {
 };
 
 // define DLDataType comparison and printing in root namespace
+#if defined(USE_MUSA)
+inline const auto kDeviceStringMap = [] {
+  const auto map = std::array<std::pair<DLDeviceType, const char*>, 16>{
+      std::pair{DLDeviceType::kDLCPU, "cpu"},
+      std::pair{DLDeviceType::kDLCUDA, "cuda"},
+      std::pair{DLDeviceType::kDLCUDAHost, "cuda_host"},
+      std::pair{DLDeviceType::kDLOpenCL, "opencl"},
+      std::pair{DLDeviceType::kDLVulkan, "vulkan"},
+      std::pair{DLDeviceType::kDLMetal, "metal"},
+      std::pair{DLDeviceType::kDLVPI, "vpi"},
+      std::pair{DLDeviceType::kDLROCM, "rocm"},
+      std::pair{DLDeviceType::kDLROCMHost, "rocm_host"},
+      std::pair{DLDeviceType::kDLExtDev, "ext_dev"},
+      std::pair{DLDeviceType::kDLCUDAManaged, "cuda_managed"},
+      std::pair{DLDeviceType::kDLOneAPI, "oneapi"},
+      std::pair{DLDeviceType::kDLWebGPU, "webgpu"},
+      std::pair{DLDeviceType::kDLHexagon, "hexagon"},
+      std::pair{DLDeviceType::kDLMAIA, "maia"},
+      std::pair{DLDeviceType::kDLTrn, "trn"},
+  };
+  constexpr auto max_type = DLDeviceType::kDLTrn;
+  auto result = std::array<std::string_view, max_type + 1>{};
+  for (const auto& entry : map) {
+    result[static_cast<std::size_t>(entry.first)] = entry.second;
+  }
+  return result;
+}();
+#else
 inline constexpr auto kDeviceStringMap = [] {
   constexpr auto map = std::array<std::pair<DLDeviceType, const char*>, 16>{
       std::pair{DLDeviceType::kDLCPU, "cpu"},
@@ -140,6 +168,7 @@ inline constexpr auto kDeviceStringMap = [] {
   }
   return result;
 }();
+#endif
 
 struct PrintableDevice {
   DLDevice device;
