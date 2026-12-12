@@ -1265,7 +1265,12 @@ class Scheduler(
                 self.draft_worker.draft_parallel_layout
                 if self.draft_worker is not None
                 else None
-            )
+            ),
+            draft_weights_version=(
+                self.draft_worker.draft_weights_version
+                if self.draft_worker is not None
+                else None
+            ),
         )
 
     def init_memory_pools(self):
@@ -7080,6 +7085,9 @@ class Scheduler(
                 success=False,
                 message="Current tree_cache implementation does not support dynamic attach.",
             )
+
+        if (error := self.weight_updater.storage_attach_error()) is not None:
+            return AttachHiCacheStorageReqOutput(success=False, message=error)
 
         try:
             ok, msg = self.tree_cache.attach_storage_backend(

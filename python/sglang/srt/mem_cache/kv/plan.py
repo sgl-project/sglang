@@ -48,7 +48,13 @@ from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
-from sglang.srt.mem_cache.kv.layout.unit import TypeRows, UnitLayout, identity
+from sglang.srt.mem_cache.kv.layout.unit import (
+    IDENTITY_VERSION,
+    LAYER_MAJOR,
+    TypeRows,
+    UnitLayout,
+    identity,
+)
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
@@ -188,10 +194,7 @@ class PlannedPart(msgspec.Struct, frozen=True, kw_only=True):
     layer_ids: Tuple[int, ...]
 
 
-# Omitting defaults from repr keeps existing plans' storage format tags stable.
-class PlannedSubPool(
-    msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True
-):
+class PlannedSubPool(msgspec.Struct, frozen=True, kw_only=True):
     name: str
     lifetime: KVLifetime
     # Entries per allocation unit: the page for token sub-pools, one entry (a
@@ -235,27 +238,23 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     fused_draft: Optional[FusedDraftPlacement] = None
 
     def storage_format_tag(self) -> Optional[str]:
-        """Separate persisted payloads by their layout and producer identity."""
-        if self.fused_draft is None:
+        """The L3 namespace of a plan whose pages no host pool's own tag
+        describes, one with a fused draft or pages that require its layout
+        identity: its unit layouts and the draft checkpoint that writes the
+        draft's rows. None leaves the host pools' tags."""
+        if self.fused_draft is None and not self.requires_layout_identity():
             return None
-        import hashlib
-
-        descriptor = repr((self.page_size, self.sub_pools, self.fused_draft.source))
-        return "declared-" + hashlib.sha256(descriptor.encode()).hexdigest()[:24]
+        producer = None if self.fused_draft is None else self.fused_draft.source
+        return f"ul{IDENTITY_VERSION}-" + identity(
+            self._cached_layouts(), producer=producer
+        )
 
     def unit_layout(self, name: str) -> UnitLayout:
         """Where sub-pool ``name``'s bytes live (`kv/layout/unit.py`), each row
         type bound to what reads it: the model layers the target's rows serve,
         or the lanes one draft runner reads."""
         sub_pool = self.sub_pool(name)
-        if isinstance(sub_pool.spec, MLASubPoolSpec):
-            # An MLA spec keeps its latent rows' storage dtype only.
-            layout = sub_pool.spec.unit_layout(
-                page_size=sub_pool.unit,
-                kv_cache_dtype=sub_pool.geometry.kv_cache_dtype,
-            )
-        else:
-            layout = sub_pool.spec.unit_layout(page_size=sub_pool.unit)
+        layout = sub_pool.spec.unit_layout(page_size=sub_pool.unit)
         types = []
         for rows in layout.types:
             if rows.owner == "target":
@@ -276,13 +275,23 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.structs.replace(layout, types=tuple(types))
 
     def layout_identity(self) -> str:
-        """What PD peers must lay out alike (`kv/layout/unit.py`): every
-        cached sub-pool's unit layout, owner first."""
-        return identity(
-            tuple(
-                (s.name, self.unit_layout(s.name))
-                for s in reversed(self.cached_sub_pools())
-            )
+        """What PD peers must lay out alike (`kv/layout/unit.py`)."""
+        return identity(self._cached_layouts())
+
+    def requires_layout_identity(self) -> bool:
+        """Whether a peer or a host store that predates layout identities could
+        misread these pages, so only one that states this plan's identity may
+        share them: a cached sub-pool is laid out layer by layer."""
+        return any(
+            layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
+        )
+
+    def _cached_layouts(self) -> Tuple[Tuple[str, UnitLayout], ...]:
+        """The cached sub-pools' unit layouts, owner first: request sub-pools
+        never leave this process."""
+        return tuple(
+            (s.name, self.unit_layout(s.name))
+            for s in reversed(self.cached_sub_pools())
         )
 
     def sub_pool(self, name: str) -> PlannedSubPool:
@@ -757,6 +766,7 @@ def _spec_for(
             kv_lora_rank=geometry.kv_lora_rank,
             qk_rope_head_dim=geometry.qk_rope_head_dim,
             store_dtype=store_dtype_for(geometry.kv_cache_dtype),
+            kv_cache_dtype=geometry.kv_cache_dtype,
             grow_direction=grow_direction,
             draft_region=draft_region,
         )

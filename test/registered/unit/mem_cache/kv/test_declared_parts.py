@@ -2862,6 +2862,8 @@ class TestDeclaredParts(CustomTestCase):
             )
 
     def test_storage_namespace_distinguishes_draft_weights_and_layout(self):
+        """A fused draft's L3 namespace moves with the version of its weights
+        and with its layout; the PD identity moves with the layout only."""
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
             FusedDraftPlacement,
@@ -2870,19 +2872,84 @@ class TestDeclaredParts(CustomTestCase):
         region = DenseDraftRegion(
             lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
         )
-        tags = []
-        for source, width in (("draft-a", 8), ("draft-b", 8), ("draft-a", 16)):
+        tags, identities = [], []
+        # Another commit, a local directory's files, another geometry.
+        for version, width in (
+            ("a" * 40, 8),
+            ("b" * 40, 8),
+            ("files-" + "c" * 24, 8),
+            ("a" * 40, 16),
+        ):
             # A wider region is another placement: its declared part widens too.
             candidate = msgspec.structs.replace(
                 FusedDraftPlacement.from_counts(
                     counts={"full": [1]},
                     regions={"full": msgspec.structs.replace(region, head_dim=width)},
                 ),
-                source=(source, "revision"),
+                source=version,
             )
             _, plan, _ = _build(fused_draft=candidate)
             tags.append(plan.storage_format_tag())
-        self.assertEqual(len(set(tags)), 3)
+            identities.append(plan.layout_identity())
+        self.assertEqual(len(set(tags)), 4)
+        self.assertEqual(len(set(identities[:3])), 1)
+        self.assertNotEqual(identities[3], identities[0])
+
+    def test_l3_pages_are_shared_by_one_draft_checkpoint_only(self):
+        """Two instances whose fused draft loads one version of a checkpoint
+        file pages under one L3 name, so the second reads what the first
+        stored; another version of the draft misses them."""
+        from tempfile import TemporaryDirectory
+
+        from sglang.srt.managers.cache_controller import storage_model_name
+        from sglang.srt.mem_cache.hicache_storage import (
+            HiCacheFile,
+            HiCacheStorageConfig,
+        )
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            DenseDraftRegion,
+            FusedDraftPlacement,
+        )
+
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]},
+            regions={
+                "full": DenseDraftRegion(
+                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                )
+            },
+        )
+        with TemporaryDirectory() as directory:
+            stores = []
+            for version in ("a" * 40, "a" * 40, "b" * 40):
+                storage, _, _ = _build(
+                    fused_draft=msgspec.structs.replace(placement, source=version)
+                )
+                # The tag the owner's host pool carries (hybrid_pool_assembler).
+                owner = SimpleNamespace(storage_format_tag=storage.storage_format_tag())
+                stores.append(
+                    HiCacheFile(
+                        HiCacheStorageConfig(
+                            tp_rank=0,
+                            tp_size=1,
+                            pp_rank=0,
+                            pp_size=1,
+                            attn_cp_rank=0,
+                            attn_cp_size=1,
+                            is_mla_model=False,
+                            enable_storage_metrics=False,
+                            is_page_first_layout=True,
+                            model_name=storage_model_name(
+                                "org/model", owner, torch.bfloat16
+                            ),
+                            extra_config={"file_storage_path": directory},
+                        )
+                    )
+                )
+            first, restarted, other_version = stores
+            self.assertTrue(first.set("page-0", torch.arange(64, dtype=torch.uint8)))
+            self.assertTrue(restarted.exists("page-0"))
+            self.assertFalse(other_version.exists("page-0"))
 
     def test_file_storage_roundtrip_preserves_fused_page_parts(self):
         from tempfile import TemporaryDirectory

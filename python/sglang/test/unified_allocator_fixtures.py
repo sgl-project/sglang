@@ -1101,13 +1101,15 @@ def _consumer_facts(storage, raw_base: int) -> dict:
 
 
 def _unit_layout_facts(plan) -> dict:
-    """Each sub-pool's unit layout, owner first, and the plan's identity."""
+    """Each sub-pool's unit layout, owner first, the plan's identity and
+    whether its peers and host stores must state that identity."""
     return {
         "unit_layouts": {
             s.name: msgspec.to_builtins(plan.unit_layout(s.name), enc_hook=encode_dtype)
             for s in plan.owner_first()
         },
         "layout_identity": plan.layout_identity(),
+        "requires_layout_identity": plan.requires_layout_identity(),
     }
 
 

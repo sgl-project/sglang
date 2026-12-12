@@ -810,7 +810,7 @@ def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
 
 def build_fused_case(name: str, *, source=None):
     """The built target pool of a case, its placement (whose draft checkpoint
-    is ``source``) and its runners' bindings."""
+    has version ``source``) and its runners' bindings."""
     target, draft = _FUSED[name]
     placement = None
     if draft is not None:
@@ -847,21 +847,21 @@ def fused_case_summary(name: str) -> dict:
     return fused_draft_layout_summary(bundle, placement, bindings)
 
 
-# The storages whose L3 namespace tag is pinned, with their draft checkpoint:
-# targets without a draft, a dense, an MLA and a state draft, and one draft at
-# two revisions.
+# The storages whose L3 namespace tag is pinned, with their draft checkpoint's
+# version: a target without a draft, one with layer-major pages (DSA), a dense,
+# an MLA and a state draft, and one draft at two commits.
 _TAGGED = (
     ("plain_swa", None),
     ("plain_dsa", None),
-    ("mha_asym_v_in_mha", ("org/draft", "rev-a")),
-    ("mha_asym_v_in_mha", ("org/draft", "rev-b")),
-    ("mla_in_mla", ("org/draft", "rev-a")),
-    ("state_per_depth", ("org/draft", "rev-a")),
+    ("mha_asym_v_in_mha", "a" * 40),
+    ("mha_asym_v_in_mha", "b" * 40),
+    ("mla_in_mla", "a" * 40),
+    ("state_per_depth", "a" * 40),
 )
 
 
 def storage_format_tags() -> list:
-    """[case, draft source, the storage's format tag] per `_TAGGED` entry."""
+    """[case, draft version, the storage's format tag] per `_TAGGED` entry."""
     tags = []
     for name, source in _TAGGED:
         bundle, _, _ = build_fused_case(name, source=source)
@@ -985,9 +985,10 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 self.assertEqual(json.loads(json.dumps(summary)), layouts[name])
 
     def test_storage_format_tags_match(self):
-        """The L3 namespace each storage files its pages under: a fused
-        draft's tag moves only with the layout or the draft checkpoint, and a
-        target without one keeps its host pools' own tags."""
+        """The L3 namespace each storage files its pages under: the unit
+        layouts and, with a fused draft, the draft checkpoint's version, so
+        another commit files elsewhere; a target with neither a draft nor pages
+        that require a layout identity keeps its host pools' own tags."""
         self.assertEqual(
             json.loads(json.dumps(storage_format_tags())),
             self.golden["storage_format_tags"],
@@ -1110,9 +1111,9 @@ class TestUnifiedLayoutGolden(CustomTestCase):
     def test_copies_follow_the_strategy_not_the_packing(self):
         """Packing says only whether a family's rows flatten across units. A
         page holding one layer of layer-major rows (64 x 656 B) packs like
-        token entries, yet its pages are copied whole; MXFP8 entries pack and
-        are copied by token, yet their host copies carry whole envelopes,
-        scale rows included."""
+        token entries, yet its pages are copied whole and a peer must state
+        its identity; MXFP8 entries pack and are copied by token, yet their
+        host copies carry whole envelopes, scale rows included."""
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -1132,6 +1133,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         self.assertTrue(layout.packed(rows))
         self.assertTrue(layout.whole_pages)
         self.assertTrue(plan.sub_pool("full").spec.copies_whole_units)
+        self.assertTrue(plan.requires_layout_identity())
 
         bundle, _, _ = build_fused_case("plain_mxfp8")
         plan = bundle.storage.plan

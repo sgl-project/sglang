@@ -24,6 +24,9 @@ REPLICATED = "replicated"
 LAYER_MAJOR = "layer_major"
 SLOTS = "slots"
 
+# The identity encoding's version; persisted namespaces name it (`ul1-`).
+IDENTITY_VERSION = 1
+
 
 class TypeRows(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """One family of one part: row ``r`` of layer ``layer_ids[i]`` in physical
@@ -137,13 +140,16 @@ def encode_dtype(value) -> str:
 def identity(
     sub_pools: Sequence[Tuple[str, UnitLayout]],
     *,
-    producer: Optional[Sequence[Optional[str]]] = None,
+    producer: Optional[str] = None,
 ) -> str:
     """24 hex digits of the SHA-256 of the sub-pools' layouts, and of the
-    producer of their bytes (a fused draft's checkpoint), canonically encoded:
-    field names and values with defaults omitted, so a field added with a
-    default leaves every identity as it was. Version 1."""
-    body = {"v": 1, "sub_pools": [[name, layout] for name, layout in sub_pools]}
+    producer of their bytes (the version of a fused draft's checkpoint),
+    canonically encoded: field names and values with defaults omitted, so a
+    field added with a default leaves every identity as it was."""
+    body = {
+        "v": IDENTITY_VERSION,
+        "sub_pools": [[name, layout] for name, layout in sub_pools],
+    }
     if producer is not None:
         body["producer"] = producer
     encoded = msgspec.json.encode(body, enc_hook=encode_dtype)
