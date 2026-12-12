@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import flashinfer_backend as fb
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -320,20 +322,79 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
 
     def test_runner_mode_spec_verify_cuda_graph_cases(self):
         for case, topk, spec_kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_dense_spec_verify_cuda_graph_case(
-                    self,
-                    case,
+            if spec_kind != "dflash":
+                with self.subTest(
+                    case=case.name,
+                    backend=case.backend,
                     topk=topk,
                     spec_kind=spec_kind,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+                ):
+                    run_dense_spec_verify_cuda_graph_case(
+                        self,
+                        case,
+                        topk=topk,
+                        spec_kind=spec_kind,
+                        head_dim=self.HEAD_DIM,
+                        hidden_size=self.HIDDEN_SIZE,
+                    )
+                continue
+
+            for pad_style in ("small_real", "prod_fill"):
+                with self.subTest(
+                    case=case.name,
+                    backend=case.backend,
+                    topk=topk,
+                    spec_kind=spec_kind,
+                    pad_style=pad_style,
+                ):
+                    orig_fast = fb.fast_prefill_plan
+                    recorded = []
+
+                    def spy_fast_prefill_plan(
+                        wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs
+                    ):
+                        recorded.append(
+                            (
+                                qo_indptr.detach().cpu().clone(),
+                                paged_kv_indptr.detach().cpu().clone(),
+                                kwargs["qo_indptr_host"].clone(),
+                                kwargs["kv_indptr_host"].clone(),
+                                kwargs["kv_lens_host"].clone(),
+                            )
+                        )
+                        return orig_fast(
+                            wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs
+                        )
+
+                    with patch.object(fb, "fast_prefill_plan", spy_fast_prefill_plan):
+                        run_dense_spec_verify_cuda_graph_case(
+                            self,
+                            case,
+                            topk=topk,
+                            spec_kind=spec_kind,
+                            head_dim=self.HEAD_DIM,
+                            hidden_size=self.HIDDEN_SIZE,
+                            pad_style=pad_style,
+                        )
+
+                    self.assertGreater(
+                        len(recorded),
+                        0,
+                        "SWA DFLASH_VERIFY CUDA graph replay must run fast_prefill_plan",
+                    )
+                    for qo_dev, kv_dev, qo_host, kv_host, kv_lens_host in recorded:
+                        self.assertTrue(
+                            torch.equal(qo_host, qo_dev),
+                            f"qo_indptr mismatch: host={qo_host.tolist()} vs device={qo_dev.tolist()}",
+                        )
+                        self.assertTrue(
+                            torch.equal(kv_host, kv_dev),
+                            f"kv_indptr mismatch: host={kv_host.tolist()} vs device={kv_dev.tolist()}",
+                        )
+                        self.assertTrue(
+                            torch.equal(kv_lens_host, kv_dev.diff()),
+                            f"kv_lens mismatch: host={kv_lens_host.tolist()} vs device={kv_dev.diff().tolist()}",
+                        )
 
 
 if __name__ == "__main__":

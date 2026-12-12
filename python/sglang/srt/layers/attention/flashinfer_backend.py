@@ -354,12 +354,40 @@ def fast_prefill_plan(
     self._plan_info = self._cached_module.plan(*args)
 
 
+def _has_full_attn_layers(model_runner: ModelRunner) -> bool:
+    """Return whether a sliding-window model also has full-attention layers.
+
+    Inspects instantiated ``RadixAttention`` modules when ``model_runner.model``
+    is an ``nn.Module`` (matching ``_get_wrapper_idx``, which routes
+    ``layer.sliding_window_size == -1`` to wrapper 1); otherwise falls back to
+    ``hf_text_config.layer_types``. Defaults conservatively to ``True``.
+    """
+    model = getattr(model_runner, "model", None)
+    if isinstance(model, torch.nn.Module):
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        attn_layers = [m for m in model.modules() if isinstance(m, RadixAttention)]
+        if attn_layers:
+            return any(layer.sliding_window_size == -1 for layer in attn_layers)
+
+    hf_text_config = getattr(model_runner.model_config, "hf_text_config", None)
+    layer_types = getattr(hf_text_config, "layer_types", None)
+    if layer_types:
+        num_layers = getattr(hf_text_config, "num_hidden_layers", None)
+        if isinstance(num_layers, int) and 0 < num_layers <= len(layer_types):
+            layer_types = layer_types[:num_layers]
+        return not all(lt == "sliding_attention" for lt in layer_types)
+    return True
+
+
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # Conservative default for tests that construct via __new__ without __init__.
+    has_full_attn: bool = True
 
     def __init__(
         self,
@@ -458,6 +486,12 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             self.num_wrappers = 1
             self.dispatch_reason = None
+
+        self.has_full_attn = (
+            _has_full_attn_layers(model_runner)
+            if self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            else True
+        )
 
         # Qwen2/Qwen3 models require higher flashinfer workspace size
         if (
@@ -963,6 +997,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=spec_info,
                 plan=forward_batch.iteration_ids,
+                num_padding=getattr(forward_batch, "num_padding", 0),
             )
         elif forward_mode.is_dllm_extend():
             self.dllm_graph_indices_updater_prefill.update(
@@ -1015,7 +1050,13 @@ class FlashInferAttnBackend(AttentionBackend):
         if in_capture and forward_mode.is_decode_or_idle():
             # fast_decode_plan needs _cached_module from the initial begin_forward
             # above, so install it only after that first plan has run.
-            for w in self.decode_cuda_graph_metadata[bs]:
+            wrappers = self.decode_cuda_graph_metadata[bs]
+            if (
+                self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+                and not self.has_full_attn
+            ):
+                wrappers = wrappers[:1]
+            for w in wrappers:
                 w.begin_forward = partial(fast_decode_plan, w)
 
         if (
@@ -1039,9 +1080,7 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
-            # Host-rebuilt layout only matches full attention (single wrapper);
-            # SWA/cross-attn keep the plain plan().
-            and self.dispatch_reason is None
+            and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
         ):
             # DFLASH target-verify replays are shape-static per
             # (bs, draft_token_num): qo_indptr is a constant arange stride of
@@ -1049,13 +1088,20 @@ class FlashInferAttnBackend(AttentionBackend):
             # prefix + draft_token_num (dspark_draft._run_forward /
             # dspark_verify.run_non_compact / dflash_worker_v2 all add the
             # verify window host-side), which equals the device kv length
-            # generate_attn_arg_prefill produces. The host-kwargs assembly in
-            # call_begin_forward therefore applies verbatim; installing the
-            # sync-free plan removes three blocking .to("cpu") reads per
-            # replay that otherwise stall the CPU behind the in-flight graph.
-            # EAGLE uses the separate opt-in branch below because it must
-            # also pack its actual tree mask on every replay.
-            for w in self.prefill_cuda_graph_metadata[bs]:
+            # generate_attn_arg_prefill produces (clamped to
+            # window + draft_token_num for SWA wrapper 0, with graph-padded
+            # rows widened by draft_token_num in call_begin_forward).
+            # Installing the sync-free plan removes blocking .to("cpu") reads
+            # per replay that otherwise stall the CPU behind the in-flight
+            # graph. EAGLE uses the separate opt-in branch below because it
+            # must also pack its actual tree mask on every replay.
+            wrappers = self.prefill_cuda_graph_metadata[bs]
+            if (
+                self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+                and not self.has_full_attn
+            ):
+                wrappers = wrappers[:1]
+            for w in wrappers:
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         if (
@@ -1824,7 +1870,13 @@ class FlashInferAttnBackend(AttentionBackend):
             return 0
 
         if self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:
-            return layer.sliding_window_size == -1
+            if layer.sliding_window_size == -1:
+                assert self.has_full_attn, (
+                    "Full-attention layer routed to wrapper 1 on a backend "
+                    "initialized with has_full_attn=False"
+                )
+                return 1
+            return 0
         if self.dispatch_reason == WrapperDispatch.CROSS_ATTENTION:
             return layer.is_cross_attention
 
@@ -1925,7 +1977,10 @@ class FlashInferIndicesUpdaterDecode:
         req_pool_indices: torch.Tensor,
     ):
         assert self.sliding_window_size is not None
-        for wrapper_id in range(2):
+        wrapper_ids = (
+            (0, 1) if getattr(self.attn_backend, "has_full_attn", True) else (0,)
+        )
+        for wrapper_id in wrapper_ids:
             if wrapper_id == 0:
                 # Sliding window attention
                 paged_kernel_lens_tmp = torch.clamp(
@@ -2200,6 +2255,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        num_padding: int = 0,
     ):
         # Keep the signature for type checking. It will be assigned during runtime.
         raise NotImplementedError()
@@ -2222,6 +2278,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        num_padding: int = 0,
     ):
         if use_ragged:
             assert prefix_lens is not None
@@ -2253,6 +2310,7 @@ class FlashInferIndicesUpdaterPrefill:
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
             plan=plan,
+            num_padding=num_padding,
         )
 
     def update_sliding_window(
@@ -2273,6 +2331,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        num_padding: int = 0,
     ):
         if custom_kv_indices is not None:
             raise RuntimeError(
@@ -2312,7 +2371,10 @@ class FlashInferIndicesUpdaterPrefill:
             window=sliding_window_size,
             prefix_only=use_ragged,
         )
-        for wrapper_id in range(2):
+        wrapper_ids = (
+            (0, 1) if getattr(self.attn_backend, "has_full_attn", True) else (0,)
+        )
+        for wrapper_id in wrapper_ids:
             swa_paged_custom_mask = None
             if wrapper_id == 0:
                 paged_kernel_lens = window.lens
@@ -2365,8 +2427,10 @@ class FlashInferIndicesUpdaterPrefill:
                 fixed_split_size=fixed_split_size,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
+                seq_lens_cpu=seq_lens_cpu,
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
+                num_padding=num_padding,
             )
 
     def _build_swa_prefix_custom_mask(
@@ -2428,6 +2492,7 @@ class FlashInferIndicesUpdaterPrefill:
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
         plan: IterationIds,
+        num_padding: int = 0,
     ):
         if custom_kv_indices is not None:
             raise RuntimeError(
@@ -2489,6 +2554,7 @@ class FlashInferIndicesUpdaterPrefill:
         window: Optional[WindowRead] = None,
         *,
         plan: IterationIds,
+        num_padding: int = 0,
     ):
         bs = len(seq_lens)
         # Unified SWA wrapper-0: gather from the swa canonical directly -- its
@@ -2630,6 +2696,20 @@ class FlashInferIndicesUpdaterPrefill:
                 # EAGLE carries the committed prefix length; its generated KV
                 # layout includes the complete candidate window after it.
                 seq_lens_cpu_i32 = seq_lens_cpu_i32 + num_tokens_per_req
+            elif (
+                spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                and num_padding > 0
+            ):
+                # Graph-padded verify rows carry seq_len_fill_value on CPU while
+                # device generate_attn_arg_prefill adds verify_lens to every row.
+                seq_lens_cpu_i32 = seq_lens_cpu_i32.clone()
+                pad_start = max(bs - num_padding, 0)
+                seq_lens_cpu_i32[pad_start:] += num_tokens_per_req
+            if window is not None and not eagle_verify:
+                # SWA wrapper 0 reads min(prefix, window) + verify_lens.
+                seq_lens_cpu_i32 = torch.clamp(
+                    seq_lens_cpu_i32, max=window.window + num_tokens_per_req
+                )
             qo_indptr_host = torch.arange(
                 0,
                 (bs + 1) * num_tokens_per_req,
