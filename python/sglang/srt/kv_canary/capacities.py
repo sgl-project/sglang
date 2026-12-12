@@ -64,14 +64,26 @@ def size_pool_beside_canary(
     fixed = fixed_bytes(config_from_budget(available_bytes))
     budget = available_bytes - fixed
     if budget <= 0:
-        raise ValueError(
-            f"kv-canary: its fixed allocations ({fixed} bytes, sized by the request "
-            f"count) leave nothing of the {available_bytes}-byte KV budget for the "
-            "pool; raise --mem-fraction-static or lower --max-running-requests, or "
-            "run without --kv-canary"
-        )
+        raise _budget_exhausted(fixed=fixed, available_bytes=available_bytes)
     share = budget * budget // (budget + grows(config_from_budget(budget)))
-    return config_from_budget(min(share, budget - grows(config_from_budget(share))))
+    # Even a pool of no slots has label rows (its padding page): what is left
+    # beside them must still fund a pool with a slot.
+    remainder = min(share, budget - grows(config_from_budget(share)))
+    if remainder <= 0:
+        raise _budget_exhausted(fixed=fixed, available_bytes=available_bytes)
+    config = config_from_budget(remainder)
+    if config.max_total_num_tokens <= 0:
+        raise _budget_exhausted(fixed=fixed, available_bytes=available_bytes)
+    return config
+
+
+def _budget_exhausted(*, fixed: int, available_bytes: int) -> ValueError:
+    return ValueError(
+        f"kv-canary: its fixed allocations ({fixed} bytes, sized by the request "
+        f"count) and the label rows of any pool leave nothing of the "
+        f"{available_bytes}-byte KV budget for a pool; raise --mem-fraction-static "
+        "or lower --max-running-requests, or run without --kv-canary"
+    )
 
 
 def pool_proportional_bytes(
