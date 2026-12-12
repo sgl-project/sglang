@@ -20,6 +20,7 @@ from sglang.srt.kv_canary.single_forward_manager.data import (
     PostOpsInsideGraphOutputBuffer,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.sweep_plan_builder import SweepWorkspace
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -91,18 +92,21 @@ class TestComputeLaunchCapacities(CustomTestCase):
         canary to run out of memory beside a full pool."""
         device = torch.device("cpu")
         page_size, slots, req_rows, row_width = 4, 64, 6, 16
-        for window_slots, labels_draft_pool, token_check in (
-            (0, False, False),
-            (0, False, True),
-            (32, True, True),
+        for window_slots, labels_draft_pool, token_check, sweep in (
+            (0, False, False, False),
+            (0, False, True, False),
+            (32, True, True, True),
         ):
             with self.subTest(
                 window_slots=window_slots,
                 labels_draft_pool=labels_draft_pool,
                 token_check=token_check,
+                sweep=sweep,
             ):
                 config = dataclasses.replace(
-                    make_base_config(), enable_verify_token_assert=token_check
+                    make_base_config(),
+                    enable_verify_token_assert=token_check,
+                    sweep_interval=4 if sweep else 0,
                 )
                 capacities = self._from_args(
                     max_bs=4,
@@ -143,6 +147,15 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     checker = SimplePhaseChecker(initial_phase=0, device=device)
                     allocated += _nbytes((workspace, state, labels, output))
                     allocated += _nbytes(list(vars(checker).values()))
+                if sweep:
+                    # The target's, at its largest chunk: a pool past 65,536 slots.
+                    allocated += _nbytes(
+                        SweepWorkspace.allocate(
+                            num_bands=len(managers[0]),
+                            chunk_rows=1 << 16,
+                            device=device,
+                        )
+                    )
                 reserved = pool_proportional_bytes(
                     full_slots=slots,
                     window_slots=window_slots,

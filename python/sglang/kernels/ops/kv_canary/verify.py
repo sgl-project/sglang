@@ -204,8 +204,8 @@ class VerifyPlan:
 
     Fields:
         verify_slot_indices: Label row per entry, shape [verify_capacity], int64, as the plan resolved it.
-            ``UNBOUND_ROW`` = a required row that resolves to none, reported as ``VERIFY_ROW_UNBOUND``;
-            0 = a sweep entry whose window row was evicted, skipped.
+            ``UNBOUND_ROW`` = a required row that resolves to none, reported as ``VERIFY_ROW_UNBOUND``.
+            Every other row is checked, the padding row 0 included: no plan resolves an id to it.
         verify_expected_tokens: Source-of-truth token id per entry, shape [verify_capacity], int64.
             The plan-side entries kernel gathers from
             ``CanaryDeviceState.req_to_verify_expected_tokens[rp, position + kv_token_id_vs_position_offset]``;
@@ -308,9 +308,9 @@ def launch_canary_verify_kernel(
         check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
             rows a forward's head stamps carry no fingerprint until its tail seals them.
 
-    Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
-    reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
-    a non-real KV slot. Canary-attached pools mirror that contract by reserving canary slot 0.
+    Label row 0, which SGLang's TokenToKVPoolAllocator reserves for padded-token dummy writes, is checked
+    like any row: a plan resolves an id without a label row to ``UNBOUND_ROW``, never to 0, so a 0 here
+    means a plan went wrong.
 
     Implementation:
         - CUDA __global__ `canary_verify_kernel`: fixed 1-D grid `(kPersistentBlocks=64, 1, 1)` blocks ×

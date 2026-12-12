@@ -16,6 +16,7 @@ from sglang.srt.kv_canary.runner.swa_divergence import (
 from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.kv_canary.single_forward_manager.manager import SingleForwardManager
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.sweep_plan_builder import SweepWorkspace
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -117,7 +118,8 @@ def fixed_canary_bytes(
     target's, and a labelled draft pool's) forward workspace but its verify
     plans, its device state, the expected-token table included, its
     ``forward_managers_per_runner`` single-forward managers, and the window
-    divergence reporter when its statistics are on."""
+    divergence reporter when its statistics are on; and with the sweep on, the
+    target's sweep workspace at its largest chunk."""
     capacities = CanaryLaunchCapacities.from_args(
         req_to_token_pool_size=req_pool_size,
         max_seq_len_per_req=req_to_token_row_width,
@@ -139,7 +141,14 @@ def fixed_canary_bytes(
     if swa_divergence_report:
         per_runner += SwaDivergenceReporter.allocation_bytes()
     bands_per_manager = (num_target_bands, *((1,) if labels_draft_pool else ()))
-    return sum(
+    sweep = (
+        SweepWorkspace.allocation_bytes(
+            num_bands=num_target_bands, chunk_rows=_SWEEP_CHUNK_ROWS
+        )
+        if config.sweep_interval > 0
+        else 0
+    )
+    return sweep + sum(
         ForwardWorkspace.request_bytes(
             num_bands=num_bands,
             write_req_capacity=capacities.per_forward_write_req_capacity,
@@ -158,6 +167,15 @@ def _verify_capacity(pool_slot_count: int) -> int:
     return int(pool_slot_count * 3)
 
 
+# Arbitrary; the rows one sweep step resolves and verifies before its forward.
+_SWEEP_CHUNK_ROWS = 1 << 16
+
+
+def _sweep_chunk_rows(pool_slot_count: int) -> int:
+    # The tree holds each slot at most once, so a pool's whole tree fits.
+    return min(_SWEEP_CHUNK_ROWS, pool_slot_count)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CanaryLaunchCapacities:
     """Sizes of the forward workspace a canary manager allocates at install. Computed
@@ -174,17 +192,22 @@ class CanaryLaunchCapacities:
             to size the static PlanInput buffers (= max batch size under cuda graph).
         per_forward_write_entry_capacity: Capacity for the expected_input_* placeholder tensors,
             one entry per token written in a single forward.
+        sweep_chunk_rows: The sweep's own budget: cached rows one sweep step checks, in the
+            workspace the sweep allocates when the radix cache is attached. A larger tree
+            takes several sweep steps per pass.
     """
 
     per_forward_verify_capacity: int
     per_forward_write_req_capacity: int
     per_forward_write_entry_capacity: int
+    sweep_chunk_rows: int
 
     def __post_init__(self) -> None:
         for name, value in (
             ("per_forward_verify_capacity", self.per_forward_verify_capacity),
             ("per_forward_write_req_capacity", self.per_forward_write_req_capacity),
             ("per_forward_write_entry_capacity", self.per_forward_write_entry_capacity),
+            ("sweep_chunk_rows", self.sweep_chunk_rows),
         ):
             if value <= 0:
                 raise ValueError(f"kv-canary: {name} must be positive, got {value}")
@@ -258,4 +281,5 @@ class CanaryLaunchCapacities:
             per_forward_verify_capacity=_verify_capacity(pool_slot_count),
             per_forward_write_req_capacity=max_bs,
             per_forward_write_entry_capacity=write_entry_capacity,
+            sweep_chunk_rows=_sweep_chunk_rows(pool_slot_count),
         )
