@@ -44,6 +44,7 @@ class Mm(msgspec.Struct):
             "at least 5% faster back to back and no slower on the GPU, also at the "
             "bucket's extremes. A bucket first met later runs the default until the "
             "next start; decisions are kept in SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR. "
+            "Multi-rank DP encoders keep the platform default. "
             "`fa2` is PyTorch's bundled FlashAttention-2.",
             choices=[
                 "auto",

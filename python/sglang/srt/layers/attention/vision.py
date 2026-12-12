@@ -944,22 +944,53 @@ class VisionTorchFlash2Attention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        cu_seqlens: torch.Tensor | SingletonCache | None,
+        cu_seqlens: torch.Tensor | SingletonCache | list | None,
         bsz: int,
         seq_len: int,
         softmax_scale: Optional[float] = None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
-        if forward_metadata is not None:
-            cu_seqlens_gpu = forward_metadata.cu_seqlens
-            max_seqlen = forward_metadata.max_seqlen
-        else:
-            cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
-            cu_seqlens_gpu = cu_seqlens_gpu.to(device=q.device, dtype=torch.int32)
-            max_seqlen = resolve_precomputed_max_seqlen(
-                cu_seqlens_gpu, kwargs.get("max_seqlen")
+        if (
+            kwargs.get("attention_mask") is not None
+            or tuple(kwargs.get("window_size", (-1, -1))) != (-1, -1)
+            or kwargs.get("s_aux") is not None
+        ):
+            raise NotImplementedError(
+                "Vision FA2 does not support masks, windows or sinks"
             )
+        if isinstance(cu_seqlens, list):
+            cu_seqlens_gpu, max_seqlen = cu_seqlens
+        else:
+            if forward_metadata is not None:
+                cu_seqlens_gpu = forward_metadata.cu_seqlens
+                max_seqlen = forward_metadata.max_seqlen
+            else:
+                cu_seqlens_gpu = resolve_seqlens(
+                    cu_seqlens, bsz, seq_len, device=q.device
+                )
+                cu_seqlens_gpu = cu_seqlens_gpu.to(device=q.device, dtype=torch.int32)
+            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            if padded is not None:
+                # aten FA2 has no seqused_q/k. Match the FA3 fallback for padded rows.
+                offsets, lengths = padded
+                output = torch.zeros_like(q)
+                context_attention_fwd(
+                    q,
+                    k,
+                    v,
+                    output,
+                    offsets,
+                    lengths,
+                    seq_len,
+                    is_causal=False,
+                    sm_scale=softmax_scale,
+                )
+                return output
+            if forward_metadata is None:
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens_gpu, kwargs.get("max_seqlen")
+                )
         # returns (output, logsumexp, rng_state, unused, debug_attn_mask)
         return torch.ops.aten._flash_attention_forward(
             q,
@@ -1787,6 +1818,13 @@ class VisionAttention(nn.Module):
             is_cuda()
             # ViT CUDA graph runners prepare metadata for one named backend
             and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+            # A warmup image may reach only one DP rank. Never start a timing
+            # sweep on another rank during the first live request.
+            and not (
+                get_context().is_config_namespace_published("mm")
+                and get_mm().mm_enable_dp_encoder
+                and get_parallel().attn_tp_size > 1
+            )
             and not deterministic
             and not self._uses_rl_on_policy_target()
             and not use_sink
@@ -2141,6 +2179,8 @@ class VisionAttention(nn.Module):
         else:
             backend = self.qkv_backend
             if self._measures_backends:
+                if cu_seqlens is None and forward_metadata is not None:
+                    cu_seqlens = forward_metadata.cu_seqlens
                 # skips a wrapper call per layer, which host-bound calls would feel
                 backend = (
                     backend.decided_for(forward_metadata, cu_seqlens, attention_mask)

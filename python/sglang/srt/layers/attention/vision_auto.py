@@ -410,6 +410,13 @@ class VisionAutoAttention(nn.Module):
         q = call["q"]
         return (
             len(self._backends) > 1
+            # Explicit offsets in a physical image batch can describe only
+            # the valid rows. They cannot reuse a packed layout's decision.
+            and not (
+                call["bsz"] > 1
+                and call["seq_len"] > 1
+                and call["cu_seqlens"] is not None
+            )
             and q.dim() == 3
             and q.dtype in _HALF_DTYPES
             and call.get("attention_mask") is None
@@ -488,7 +495,9 @@ class VisionAutoAttention(nn.Module):
         }
         buckets.update(pending, cached)
         # the largest layout of each bucket, smallest bucket first
-        for bucket in sorted(buckets, key=lambda bucket: bucket[1:4]):
+        for bucket in sorted(
+            buckets, key=lambda bucket: (bucket[2], bucket[1], bucket[3])
+        ):
             _, length_bucket, token_bucket, equal, bucket_host_offsets = bucket
             lengths = _layout(
                 1 << length_bucket,
@@ -500,14 +509,14 @@ class VisionAutoAttention(nn.Module):
             if not _fits(call, tokens=sum(lengths)):
                 logger.info(
                     "vision attention auto: %s does not fit in free memory; "
-                    "it and larger layouts are not timed",
+                    "skipping this layout",
                     _describe(bucket),
                 )
-                return
-            synthetic = _synthetic_call(
-                call, lengths=lengths, host_offsets=bucket_host_offsets
-            )
+                continue
             try:
+                synthetic = _synthetic_call(
+                    call, lengths=lengths, host_offsets=bucket_host_offsets
+                )
                 decision = _DECISIONS.get(bucket)
                 if decision is None:
                     self._decide(bucket, synthetic, state)
@@ -538,9 +547,10 @@ class VisionAutoAttention(nn.Module):
             return [at_call, *edges[name]]
 
         def holds(name: str) -> bool:
-            return all(
+            extremes = points_of(name)[1:]
+            return bool(extremes) and all(
                 _no_slower_at(point, name, incumbent=self._incumbent)
-                for point in points_of(name)[1:]
+                for point in extremes
             )
 
         def required(name: str) -> int:
@@ -583,6 +593,8 @@ class VisionAutoAttention(nn.Module):
         the first where it is slower."""
         points = []
         for lengths in _edge_layouts(key, state.timed_lengths):
+            if not _fits(call, tokens=sum(lengths)):
+                return []
             edge = _synthetic_call(call, lengths=lengths, host_offsets=key[-1])
             _note_lengths(edge, state)
             points.append(self._measure(edge, names=[self._incumbent, name]))
@@ -738,6 +750,9 @@ def _note_lengths(call: dict, state: _LayerShapeState) -> None:
 def _fits(call: dict, *, tokens: int) -> bool:
     q = call["q"]
     needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
+    # A packed SDPA probe can materialize a dense boolean mask.
+    if call["bsz"] > 1 and call["seq_len"] > 1:
+        needed += tokens * tokens
     free, _ = torch.cuda.mem_get_info(q.device)
     idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
     return needed <= free + idle
@@ -766,6 +781,7 @@ def _synthetic_like(tensors: tuple[torch.Tensor, ...], tokens: int):
     """Random tensors of ``tokens`` rows with the strides of ``tensors``: views
     of one buffer where they share one, as q/k/v sliced from a qkv projection do."""
     first = tensors[0]
+    generator = torch.Generator(device=first.device).manual_seed(0)
     row = first.stride(0)
     shared = all(
         t.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
@@ -785,7 +801,7 @@ def _synthetic_like(tensors: tuple[torch.Tensor, ...], tokens: int):
         )
         if span <= row:
             buffer = torch.empty(tokens * row, dtype=first.dtype, device=first.device)
-            buffer.normal_()
+            buffer.normal_(generator=generator)
             return tuple(
                 buffer.as_strided(
                     (tokens, *t.shape[1:]), t.stride(), t.storage_offset() - base
@@ -793,7 +809,9 @@ def _synthetic_like(tensors: tuple[torch.Tensor, ...], tokens: int):
                 for t in tensors
             )
     return tuple(
-        torch.randn((tokens, *t.shape[1:]), dtype=t.dtype, device=t.device)
+        torch.empty_strided(
+            (tokens, *t.shape[1:]), t.stride(), dtype=t.dtype, device=t.device
+        ).normal_(generator=generator)
         for t in tensors
     )
 
@@ -815,8 +833,12 @@ def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
             host_ends=ends if host_offsets else None,
         )
         cu_seqlens = metadata.cu_seqlens
-    # the caller's own convention: one sequence of tokens, or tokens of length 1
-    bsz, seq_len = (tokens, 1) if call["seq_len"] == 1 else (1, tokens)
+    if call["seq_len"] == 1:
+        bsz, seq_len = tokens, 1
+    elif call["bsz"] > 1 and tokens == len(lengths) * max_seqlen:
+        bsz, seq_len = len(lengths), max_seqlen
+    else:
+        bsz, seq_len = 1, tokens
     return {
         **call,
         "q": synthetic_q,
@@ -889,6 +911,7 @@ def _software_stack() -> dict[str, str]:
     _, driver = cuda_driver.cuDriverGetVersion()
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     stack = {
+        "layout_version": "2",
         "gpu": properties.name,
         "sm": f"{properties.major}.{properties.minor}",
         "sms": str(properties.multi_processor_count),

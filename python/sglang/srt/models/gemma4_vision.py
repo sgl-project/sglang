@@ -196,7 +196,8 @@ class Gemma4VisionAttention(nn.Module):
     @staticmethod
     def _select_backend() -> str:
         override = get_mm().mm_attention_backend
-        if override is not None:
+        # This tower supplies a mask and dispatches directly by backend name.
+        if override is not None and override != "auto":
             return override
         if is_cuda():
             major, _ = get_device_capability()

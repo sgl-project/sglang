@@ -466,6 +466,33 @@ def test_synthetic_layouts_keep_the_packed_qkv_strides():
     assert len({t.untyped_storage().data_ptr() for t in synthetic}) == 1
 
 
+@pytest.mark.parametrize("separate_qk", [True, False])
+def test_synthetic_inputs_preserve_rng_and_rotary_strides(separate_qk):
+    q, k, v = torch.randn(5, 3, HEADS, HEAD_DIM).unbind(1)
+    if separate_qk:
+        q, k = q.contiguous(), k.contiguous()
+    state = torch.random.get_rng_state()
+    synthetic = vision_auto._synthetic_like((q, k, v), 64)
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert [x.stride() for x in synthetic] == [q.stride(), k.stride(), v.stride()]
+
+
+def test_no_measured_edge_keeps_default(stubbed, monkeypatch):
+    monkeypatch.setattr(vision_auto, "_edge_layouts", lambda key, timed: [])
+    layer = _auto()
+    call = _call([1936, 64])
+    layer.forward(**call)
+    assert _chosen(layer, call).best == "default"
+
+
+def test_physical_batches_keep_their_layout(stubbed):
+    layer = _auto()
+    call = _call([20, 20], bsz=2, seq_len=20)
+    assert not layer._measurable(call)
+    probe = vision_auto._synthetic_call(call, lengths=[64] * 4, host_offsets=True)
+    assert (probe["bsz"], probe["seq_len"]) == (4, 64)
+
+
 def test_auto_measures_against_the_platform_default(monkeypatch):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: (12, 0))
