@@ -939,10 +939,12 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             try:
+                # The engine keeps its --load-format published; only its
+                # LoadConfig is switched to IPC_CACHE.
                 with _runtime_context(
                     model_path=model_config.model_path,
                     revision=model_config.revision,
-                    load_format=LoadFormat.IPC_CACHE.value,
+                    load_format=LoadFormat.AUTO.value,
                 ):
                     return loader._fetch_from_cache(
                         model_config,
@@ -1188,6 +1190,19 @@ class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
                     verify.assert_called_once_with(
                         model_path=folder, checksums_source=checksum_source
                     )
+
+    def test_formats_that_read_the_same_files_match(self):
+        """A daemon on --load-format auto and an engine on safetensors read the
+        same files of a safetensors checkpoint, so they load the same weights;
+        the format name must not keep them apart."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors").write_bytes(b"s" * 8)
+            self.assertEqual(
+                weight_files_of(folder, None, "auto"),
+                weight_files_of(folder, None, "safetensors"),
+            )
 
     def test_a_copy_of_the_same_files_matches(self):
         """A re-downloaded or rsynced checkpoint keeps the names and sizes of
