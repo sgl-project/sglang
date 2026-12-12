@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
-from sglang.srt.kv_canary.gate import CanaryGateConfig, refuse_unsupported_at_install
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    role_switch_refusal,
+)
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
@@ -48,6 +52,23 @@ def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
         and current_platform.capabilities.graph_capture
         and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
     )
+
+
+def refuse_role_switch(
+    *, model_runners: Iterable[ModelRunner], new_role: str
+) -> Optional[str]:
+    """Why the canary cannot keep checking these runners' pools after a live
+    PD role switch to ``new_role``, or None. Asked before the switch tears
+    anything down, so a refusal leaves the old role serving."""
+    for runner in model_runners:
+        if (manager := runner.canary_manager) is None:
+            continue
+        refusal = role_switch_refusal(
+            pool=runner.token_to_kv_pool, canary=manager.config, new_role=new_role
+        )
+        if refusal is not None:
+            return refusal
+    return None
 
 
 def install_canary(
