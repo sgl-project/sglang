@@ -5,10 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import numpy as np
+from mori.io import StatusCode
 
+from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
 from sglang.srt.disaggregation.mori.buffers import BufferKeys
+from sglang.srt.disaggregation.mori.transport import MoriTransport
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -227,6 +230,97 @@ class TestMoriDsaStateElision(unittest.TestCase):
         self.assertEqual(
             calls, [call(remote="remote", src="s5", dst="d5", plan="plan")]
         )
+
+
+class TestMoriCoalescedTransfers(CustomTestCase):
+    @staticmethod
+    def _manager(coalesce):
+        """A prefill manager with one peer and a two-layer MLA pool."""
+        manager = object.__new__(mori_conn.MoriKVManager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.enable_deferred_decode_kv_release = True
+        manager._coalesce_transfers = coalesce
+        manager._submission_local = mori_conn._SubmissionLocal()
+        manager.request_status = {7: mori_conn.KVPoll.WaitingForInput}
+        manager.transfer_lock = threading.Lock()
+        manager.is_mla_backend = True
+        manager.kv_args = SimpleNamespace(kv_item_lens=[64, 16])
+        manager._local_keys = SimpleNamespace(kv=["s0", "s1"], state=())
+        manager._peers = {
+            "peer": SimpleNamespace(
+                remote="remote", keys=SimpleNamespace(kv=["d0", "d1"])
+            )
+        }
+        manager.transfer_infos = {
+            7: {
+                "peer": SimpleNamespace(
+                    engine_key="peer",
+                    is_dummy=False,
+                    dst_kv_indices=np.array([5, 6, 9], dtype=np.int32),
+                    dst_aux_index=-1,
+                )
+            }
+        }
+        manager.decode_kv_args_table = {
+            "peer": SimpleNamespace(
+                engine_key="peer", requires_dcp_relayout=False, dst_kv_layer_ids=None
+            )
+        }
+        manager.update_status = Mock()
+        manager.transport = Mock()
+        manager.transport.write_all.side_effect = lambda remote, copies: [
+            object() for _ in copies
+        ]
+        return manager
+
+    _CHUNK = TransferKVChunk(
+        room=7,
+        prefill_kv_indices=np.array([1, 2, 4], dtype=np.int32),
+        index_slice=slice(0, 3),
+        is_last_chunk=True,
+        prefill_aux_index=None,
+        state_indices=None,
+    )
+
+    def _posts(self, coalesce):
+        """Handles returned, posts made, and the copies posted in order."""
+        manager = self._manager(coalesce)
+        handles = manager._submit_transfer_chunk(self._CHUNK)
+        posts = [c.kwargs["copies"] for c in manager.transport.write_all.call_args_list]
+        copies = [(c.src, c.dst, c.ranges.tolist()) for post in posts for c in post]
+        return len(handles), len(posts), copies
+
+    def test_one_post_carries_the_per_layer_copies_in_order(self):
+        num_handles, num_posts, copies = self._posts(coalesce=False)
+        self.assertEqual((num_handles, num_posts), (2, 2))
+        self.assertEqual(self._posts(coalesce=True), (2, 1, copies))
+
+    def test_rejected_post_hands_its_posted_copies_to_the_drainer(self):
+        """The engine keeps a pointer to the status of every copy it posted, so
+        when a later copy makes the post raise, the handles of that post must
+        reach the drainer instead of being dropped in flight."""
+
+        def reject_second_copy(*args):
+            args[5][0].SetCode(StatusCode.IN_PROGRESS)
+            raise RuntimeError("rejected")
+
+        engine = Mock()
+        engine._engine.BatchWrite.side_effect = reject_second_copy
+        transport = MoriTransport(engine=engine)
+        transport._registrations = {"s0": "src0", "s1": "src1"}
+        manager = self._manager(coalesce=True)
+        manager.transport = transport
+        manager._peers["peer"].remote = SimpleNamespace(
+            descs={"d0": "dst0", "d1": "dst1"}
+        )
+
+        with self.assertRaisesRegex(
+            mori_conn._MoriTransferSubmissionError, "rejected"
+        ) as raised:
+            manager._submit_transfer_chunk(self._CHUNK)
+
+        posted = engine._engine.BatchWrite.call_args.args[5][:1]
+        self.assertEqual([h.transfer_status for h in raised.exception.statuses], posted)
 
 
 # GLM-5.2 under PP4: get_pp_indices splits its 78 layers 19/19/20/20;
