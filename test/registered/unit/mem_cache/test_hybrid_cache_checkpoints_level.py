@@ -66,9 +66,9 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to, prompt=PROMPT):
+def _running_req(cache, allocator, pool, up_to, prompt=PROMPT, *, rid="running"):
     req = Req(
-        rid="running",
+        rid=rid,
         origin_input_text="",
         origin_input_ids=array("q", prompt),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
@@ -218,6 +218,43 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.checkpoint(req, up_to=8)
         self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_preserves_unaligned_branching_checkpoint_on_finish(self):
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=True)
+        shared = [1, 2, 3, 4, 5, 6]  # 6 % 4 == 2 -> branching depth 4
+        t0 = shared + [101, 102, 103, 104, 105, 106]
+        t1 = shared + [201, 202, 203, 204, 205, 206]
+        t1_ext = t1 + [207, 208, 209, 210]
+        t2 = shared + [301, 302, 303, 304, 305, 306]
+
+        req0 = _running_req(cache, allocator, pool, up_to=12, prompt=t0, rid="r0")
+        req0.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req0, up_to=12)
+        cache.unlock(req0.lock)
+
+        m1 = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", t1))))
+        self.assertEqual(m1.mamba_branching_seqlen, 4)
+
+        req1 = _running_req(cache, allocator, pool, up_to=4, prompt=t1, rid="r1")
+        req1.mamba_branching_seqlen = m1.mamba_branching_seqlen
+        cache.checkpoint(req1, up_to=12)
+
+        req1.kv.mamba_last_track_seqlen = 12
+        req1.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1, up_to=12)
+        cache.unlock(req1.lock)
+
+        # Follow up on t1 after req1 unlocks so eviction runs with the depth-4
+        # branching checkpoint unlocked.
+        req1_followup = _running_req(
+            cache, allocator, pool, up_to=16, prompt=t1_ext, rid="r1_followup"
+        )
+        req1_followup.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1_followup, up_to=16)
+        cache.unlock(req1_followup.lock)
+
+        self.assertEqual(_cached_len(cache, t2), 4)
         cache.sanity_check()
 
 
