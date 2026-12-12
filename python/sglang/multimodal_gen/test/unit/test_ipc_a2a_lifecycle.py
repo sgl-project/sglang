@@ -1,9 +1,9 @@
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     IpcA2AState,
@@ -449,68 +449,103 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
 
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
     dim, push_rows, shared_rows = 4, 11, 12
-    state = TpPeerPartials()
-    state.flag, state.peer_flag = object(), object()
-    state.memops, state.copy_stream = MagicMock(), MagicMock(name="copy")
+    state, ops, streams = TpPeerPartials(), [], []
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            ops.append(("record", self.name))
+            return f"{self.name}_ev"
+
+        def wait_event(self, ev):
+            ops.append(("wait", self.name, ev))
+
+        def __enter__(self):
+            streams.append(self)
+
+        def __exit__(self, *_):
+            streams.pop()
+
+    class _LogCopy(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.copy_:
+                ops.append(("copy", streams[-1].name, args[0].shape[0]))
+            return func(*args, **(kwargs or {}))
+
+    def partial_into(rows, out):
+        ops.append(("partial", streams[-1].name, rows.shape[0]))
+        out[:] = rows
+
+    streams.append(_Stream("main"))
+    state.flag, state.peer_flag = "flag", "peer_flag"
+    state.copy_stream = _Stream("copy")
+    state.memops = SimpleNamespace(
+        write=lambda s, flag, seq: ops.append(("write", s.name, flag, seq)),
+        wait=lambda s, flag, seq: ops.append(("wait_flag", s.name, flag, seq)),
+    )
     state.push_oom_bytes = 2 * shared_rows * dim * 2
-    recv_buf = torch.full((2, shared_rows * dim), -1.0, dtype=torch.bfloat16)
-    peer_recv_buf = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    recv_buf = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    peer_recv_buf = torch.zeros_like(recv_buf)
     mine_buf = torch.zeros(2, push_rows * dim, dtype=torch.bfloat16)
     state.buffers[torch.bfloat16] = (recv_buf, peer_recv_buf, mine_buf)
-    chunks: list[int] = []
     layer = SimpleNamespace(
         tp_size=2,
         reduce_results=True,
         tp_group=None,
         supports_partial_into=lambda _: True,
-        partial_into=lambda rows, out: (chunks.append(rows.shape[0]), out.copy_(rows)),
+        partial_into=partial_into,
     )
-    main = MagicMock(name="main")
-    main_ev = main.record_event.return_value
-    copy_ev = state.copy_stream.record_event.return_value
 
     with (
         patch(f"{_TP}.TP_PEER_PARTIALS", state),
         patch(f"{_TP}._PUSH_CHUNK_BYTES", 24),
         patch.object(state, "ready", return_value=True),
-        patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
-        patch(
-            f"{_TP}.torch.cuda.stream", side_effect=lambda _: nullcontext()
-        ) as stream_ctx,
+        patch(f"{_TP}.torch.cuda.current_stream", side_effect=lambda: streams[-1]),
+        patch(f"{_TP}.torch.cuda.stream", side_effect=lambda s: s),
+        _LogCopy(),
     ):
         empty = torch.empty(0, dim, dtype=torch.bfloat16)
         assert staged_partials(layer, empty, empty) is None and state.calls == 0
 
         cases = (
-            (2, [2], True, False),
-            (11, [4, 4, 3], True, False),
-            (12, [12], False, True),
-            (12, [12], False, False),
-            (2, [2], True, False),
+            (2, [2], False),
+            (11, [4, 4, 3], False),
+            (12, None, True),
+            (12, None, False),
+            (2, [2], False),
         )
-        for seq, (nrows, want_chunks, pushed, handoff) in enumerate(cases, 1):
-            chunks.clear()
-            for m in (state.memops, state.copy_stream, main, stream_ctx):
-                m.reset_mock()
-            x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
+        for seq, (nrows, chunks, handoff) in enumerate(cases, 1):
+            ops.clear()
+            x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim) + seq
             mine, theirs = staged_partials(layer, x, x)
             slot = seq & 1
-            assert chunks == want_chunks and torch.equal(mine, x)
-            if pushed:
-                assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
-                assert theirs.data_ptr() == recv_buf[slot].data_ptr()
-            else:
-                assert (mine.data_ptr(), theirs.data_ptr()) == (
-                    recv_buf[slot].data_ptr(),
-                    peer_recv_buf[slot].data_ptr(),
-                )
-            n = len(want_chunks) if pushed else 0
-            assert state.copy_stream.wait_event.call_args_list == [call(main_ev)] * n
-            assert main.record_event.call_count == n
-            assert stream_ctx.call_args_list == [call(state.copy_stream)] * n
-            assert main.wait_event.call_args_list == [call(copy_ev)] * handoff
-            assert state.copy_stream.record_event.call_count == handoff
-            state.memops.write.assert_called_once_with(
-                state.copy_stream if pushed else main, state.peer_flag, seq
+            want_mine, want_theirs = (
+                (mine_buf, recv_buf) if chunks else (recv_buf, peer_recv_buf)
             )
-            state.memops.wait.assert_called_once_with(main, state.flag, seq)
+            assert torch.equal(mine, x)
+            assert (mine.data_ptr(), theirs.data_ptr()) == (
+                want_mine[slot].data_ptr(),
+                want_theirs[slot].data_ptr(),
+            )
+            if chunks:
+                assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
+                body = [
+                    op
+                    for rows in chunks
+                    for op in (
+                        ("partial", "main", rows),
+                        ("record", "main"),
+                        ("wait", "copy", "main_ev"),
+                        ("copy", "copy", rows),
+                    )
+                ]
+            else:
+                body = [("record", "copy"), ("wait", "main", "copy_ev")] * handoff + [
+                    ("partial", "main", nrows)
+                ]
+            assert ops == body + [
+                ("write", "copy" if chunks else "main", "peer_flag", seq),
+                ("wait_flag", "main", "flag", seq),
+            ]
