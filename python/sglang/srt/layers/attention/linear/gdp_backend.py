@@ -394,7 +394,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
         )
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
         return out.unsqueeze(0)

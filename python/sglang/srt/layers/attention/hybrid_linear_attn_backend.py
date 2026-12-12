@@ -142,6 +142,8 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
+        # Set by each backend, with the conv window length (kernel_size - 1) last;
+        # extra_buffer conv state tracking reads it.
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -155,6 +157,45 @@ class MambaAttnBackendBase(AttentionBackend):
             if self.forward_metadata is None
             else self.forward_metadata.mamba_track_indices
         )
+
+    def extend_track_slots(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
+        """extra_buffer: each extend row's track slot (-1 if untracked), or None if
+        no row is tracked. The recurrent state after
+        ``forward_batch.mamba_track_aligned_lens()`` new tokens goes there."""
+        if not self.forward_metadata.has_mamba_track_mask:
+            return None
+        return torch.where(
+            forward_batch.mamba_track_mask, self.state_tracking_indices, -1
+        )
+
+    def track_conv_states_extend(
+        self,
+        forward_batch: ForwardBatch,
+        inputs: torch.Tensor,
+        conv_states: torch.Tensor,
+    ) -> None:
+        """extra_buffer: copy each tracked extend row's conv state at its tracked
+        position into its track slot.
+
+        ``inputs`` is ``[num_tokens, dim]`` and ``conv_states`` is
+        ``[num_slots, conv_window, dim]``. A pool stored as ``[dim, conv_window]``
+        (as in GDN) must copy itself."""
+        md = self.forward_metadata
+        if not md.has_mamba_track_mask:
+            return
+        if md.conv_states_mask_indices is None:
+            if md.mamba_track_mask_indices is None:
+                # nonzero syncs; once per forward, shared by every layer.
+                md.mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                    as_tuple=True
+                )[0]
+            md.conv_states_mask_indices = md.mamba_track_indices[
+                md.mamba_track_mask_indices
+            ]
+        tracked = inputs[md.track_conv_indices]
+        if tracked.dtype != conv_states.dtype:
+            tracked = tracked.to(conv_states.dtype)
+        conv_states[md.conv_states_mask_indices] = tracked
 
     def forward_state_slots(
         self, num_requests: int, track_ids: Optional[torch.Tensor]
@@ -501,6 +542,11 @@ class MambaAttnBackendBase(AttentionBackend):
     ):
         """Flattened input positions of conv states to track during extend (up to
         the last complete chunk boundary, mamba_track_mask rows only)."""
+        if self.conv_states_shape is None:
+            raise ValueError(
+                f"{type(self).__name__} must set conv_states_shape to use the "
+                "extra_buffer mamba radix cache strategy"
+            )
         conv_state_len = self.conv_states_shape[-1]
 
         # Shared with the Qwen4-Exp PLE side states so the boundary can never
@@ -1159,7 +1205,7 @@ class MambaAttnBackendBase(AttentionBackend):
             cached = pools
         return cached
 
-    def _track_mamba_state_decode(
+    def track_mamba_state_decode(
         self,
         forward_batch: ForwardBatch,
         conv_states: torch.Tensor,

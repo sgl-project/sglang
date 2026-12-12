@@ -1041,7 +1041,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
                 if core_attn_out is not None:
                     layer._k3_onorm_consumed = True
-                    self._track_mamba_state_decode(
+                    self.track_mamba_state_decode(
                         forward_batch,
                         conv_states,
                         ssm_states,
@@ -1111,7 +1111,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     lower_bound=layer.lower_bound,
                 )
                 layer._k3_onorm_consumed = True
-                self._track_mamba_state_decode(
+                self.track_mamba_state_decode(
                     forward_batch,
                     conv_states,
                     ssm_states,
@@ -1171,7 +1171,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return core_attn_out
@@ -1195,7 +1195,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
@@ -1316,14 +1316,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
         if self.forward_metadata.has_mamba_track_mask:
-            # Snapshot the conv sliding window at the last track-aligned chunk
-            # boundary into the ping-pong track slots (the prefix-cache restore
-            # source). The KDA pool stores conv states as [kernel-1, dim], so
-            # rows of the raw [tokens, dim] pre-conv input index in directly
-            # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+            # The KDA pool stores conv states as [kernel-1, dim], the layout
+            # track_conv_states_extend expects, so the raw pre-conv inputs index in.
+            self.track_conv_states_extend(
+                forward_batch, mixed_qkv, mamba_cache_params.conv[0]
+            )
 
         q, k, v = self._convolve_prefill(
             layer,
