@@ -282,6 +282,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
     )
     assert (state.copy_stream is not None) is push and (peer_recv is not None) is push
     assert len(exported) == 2 and all(a is b for a, b in zip(exported, shareable))
+    main.wait_event.assert_not_called()
     state.memops.write.assert_called_once_with(
         state.copy_stream if push else main, state.peer_flag, 1
     )
@@ -341,6 +342,7 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
     with (
         patch(f"{_TP}.torch.cuda.synchronize") as sync,
         patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
+        patch(f"{_TP}.torch.cuda.current_stream", return_value=MagicMock()),
         patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce) as reduce_mock,
         patch(
             f"{_TP}.ipc_shareable_zeros",
@@ -362,6 +364,7 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
             shared[1].data_ptr(),
             peer[1].data_ptr(),
         )
+        copy_stream.record_event.assert_not_called()
 
         # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
         fail_alloc, fail_peer = None, False
@@ -407,9 +410,10 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         supports_partial_into=lambda _: True,
         partial_into=lambda rows, out: (chunks.append(rows.shape[0]), out.copy_(rows)),
     )
-    ev = object()
+    main_ev, copy_ev = object(), object()
     main = MagicMock(name="main")
-    main.record_event.return_value = ev
+    main.record_event.return_value = main_ev
+    state.copy_stream.record_event.return_value = copy_ev
 
     with (
         patch(f"{_TP}.TP_PEER_PARTIALS", state),
@@ -423,28 +427,36 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         empty = torch.empty(0, dim, dtype=torch.bfloat16)
         assert staged_partials(layer, empty, empty) is None and state.calls == 0
 
-        cases = ((2, [2], True), (11, [4, 4, 3], True), (12, [12], False))
-        for seq, (nrows, want_chunks, pushed) in enumerate(cases, 1):
+        cases = (
+            (2, [2], True, False),
+            (11, [4, 4, 3], True, False),
+            (12, [12], False, True),
+            (12, [12], False, False),
+            (2, [2], True, False),
+        )
+        for seq, (nrows, want_chunks, pushed, handoff) in enumerate(cases, 1):
             chunks.clear()
-            state.memops.reset_mock()
-            state.copy_stream.reset_mock()
-            stream_ctx.reset_mock()
+            for m in (state.memops, state.copy_stream, main, stream_ctx):
+                m.reset_mock()
             x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
             mine, theirs = staged_partials(layer, x, x)
             slot = seq & 1
             assert chunks == want_chunks and torch.equal(mine, x)
             if pushed:
                 assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
-                assert theirs.data_ptr() == recv_buf[slot, : x.numel()].data_ptr()
+                assert theirs.data_ptr() == recv_buf[slot].data_ptr()
             else:
-                assert mine.data_ptr() == recv_buf[slot, : x.numel()].data_ptr()
-                assert theirs.data_ptr() == peer_recv_buf[slot, : x.numel()].data_ptr()
-            n = len(want_chunks)
-            assert state.copy_stream.wait_event.call_args_list == [call(ev)] * n
-            assert stream_ctx.call_args_list == (
-                [call(state.copy_stream)] * n if pushed else []
-            )
+                assert (mine.data_ptr(), theirs.data_ptr()) == (
+                    recv_buf[slot].data_ptr(),
+                    peer_recv_buf[slot].data_ptr(),
+                )
+            n = len(want_chunks) if pushed else 0
+            assert state.copy_stream.wait_event.call_args_list == [call(main_ev)] * n
+            assert main.record_event.call_count == n
+            assert stream_ctx.call_args_list == [call(state.copy_stream)] * n
+            assert main.wait_event.call_args_list == [call(copy_ev)] * handoff
+            assert state.copy_stream.record_event.call_count == handoff
             state.memops.write.assert_called_once_with(
-                state.copy_stream, state.peer_flag, seq
+                state.copy_stream if pushed else main, state.peer_flag, seq
             )
             state.memops.wait.assert_called_once_with(main, state.flag, seq)
