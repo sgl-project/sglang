@@ -34,7 +34,10 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
+from sglang.srt.layers.attention.linear.utils import (
+    kda_replayssm_verify_commits_in_place,
+    verify_scratch_source_rows,
+)
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -1258,6 +1261,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            ssm_committed_in_verify=kda_replayssm_verify_commits_in_place(
+                draft_token_num
+            ),
         )
         return
 

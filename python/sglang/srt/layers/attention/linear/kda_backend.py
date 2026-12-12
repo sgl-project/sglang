@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
+    kda_replayssm_verify_commits_in_place,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -1514,7 +1515,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         draft_token_num = forward_batch.spec_info.draft_token_num
         ragged_layout = forward_batch.ragged_verify_layout
-        if self._can_run_dspark_cutedsl_mtp(
+        step0_inplace = (
+            replayssm_on
+            and self.state_pool.replayssm_spec_fold
+            and kda_replayssm_verify_commits_in_place(draft_token_num)
+        )
+        if step0_inplace:
+            # The commit skips the fold on the same predicate; a ragged layout
+            # would need the ring.
+            assert ragged_layout is None
+            assert isinstance(self.kernel_dispatcher.verify_kernel, TritonKDAKernel)
+            ring_kwargs = {"inplace_single_step": True}
+        if not step0_inplace and self._can_run_dspark_cutedsl_mtp(
             layer=layer,
             mixed_qkv=mixed_qkv,
             a=a,
@@ -1553,7 +1565,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep
             # the reference kernels.
-            fused_ok = self._can_run_fused_chain_verify(
+            fused_ok = not step0_inplace and self._can_run_fused_chain_verify(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -1593,7 +1605,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     replayssm_on=replayssm_rawv is not None,
                 )
             )
-            if self._hip_chain_verify_fn is not None and not flydsl_first:
+            if (
+                self._hip_chain_verify_fn is not None
+                and not step0_inplace
+                and not flydsl_first
+            ):
                 core_attn_out = self._hip_chain_verify_fn(
                     layer,
                     mixed_qkv=mixed_qkv,
@@ -1696,6 +1712,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             padded_flat[: batch_size * draft_token_num] = mixed_qkv_flat
             mixed_qkv = padded_flat[dense_token_indices]
+
+        # One token per request, state updated in place: the plain-decode kernel,
+        # with no ring kwargs so it skips the ring write.
+        if (
+            step0_inplace
+            and self.kernel_dispatcher.supports_packed_decode
+            and (
+                layer.lower_bound is None
+                or self.kernel_dispatcher.supports_packed_decode_safe_gate
+            )
+        ):
+            return self.kernel_dispatcher.packed_decode(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices[:batch_size],
+                num_v_heads=layer.num_v_heads,
+                head_v_dim=layer.head_v_dim,
+                lower_bound=layer.lower_bound,
+            )
 
         q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
