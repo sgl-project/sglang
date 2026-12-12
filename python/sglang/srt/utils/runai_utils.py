@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/runai_utils.py
 
+import fnmatch
+import glob
 import hashlib
 import logging
 import os
@@ -12,6 +14,10 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SCHEMES = ["s3://", "gs://", "az://"]
+
+# Weight files, which the metadata download leaves in object storage for the
+# streamer to read.
+WEIGHT_FILE_PATTERNS = ["*.pt", "*.safetensors", "*.bin", "*.tensors", "*.pth"]
 
 # Design Pattern: Single Metadata Download Before Process Launch
 
@@ -101,15 +107,7 @@ class ObjectStorageModel:
         the local directory path. Safe for concurrent usage by multiple processes
         """
         with cls(url=model_path) as downloader:
-            downloader.pull_files(
-                ignore_pattern=[
-                    "*.pt",
-                    "*.safetensors",
-                    "*.bin",
-                    "*.tensors",
-                    "*.pth",
-                ],
-            )
+            downloader.pull_files(ignore_pattern=WEIGHT_FILE_PATTERNS)
             cache_dir = downloader.dir
             logger.info(f"Runai Model : {cache_dir}, metadata ready.")
         return cache_dir
@@ -130,3 +128,35 @@ class ObjectStorageModel:
             "model_streamer",
             model_hash,
         )
+
+
+def is_weight_file(filename: str) -> bool:
+    """Whether the metadata download leaves this file in object storage."""
+    return any(fnmatch.fnmatch(filename, p) for p in WEIGHT_FILE_PATTERNS)
+
+
+def pull_object_storage_file(model_path: str, filename: str) -> str | None:
+    """Download one top-level file of an object-storage checkpoint that the
+    metadata download left out, such as a `.safetensors` side file, into the
+    checkpoint's metadata directory. Returns its local path, or None when the
+    checkpoint has no such file.
+
+    `ObjectStorageModel` cannot do this: once the metadata download has written
+    its completion sentinel it skips every later pull. `pull_files` matches
+    patterns against the full object key, so the pattern is the key itself.
+    """
+    from runai_model_streamer import pull_files
+
+    local_dir = ObjectStorageModel.get_path(model_path)
+    path = os.path.join(local_dir, filename)
+    if not os.path.isfile(path):
+        # scheme://bucket/prefix/ -> prefix/
+        _, _, key_prefix = model_path.split("://", 1)[1].partition("/")
+        if key_prefix and not key_prefix.endswith("/"):
+            key_prefix += "/"
+        pull_files(
+            model_path,
+            local_dir,
+            allow_pattern=[glob.escape(key_prefix + filename)],
+        )
+    return path if os.path.isfile(path) else None
