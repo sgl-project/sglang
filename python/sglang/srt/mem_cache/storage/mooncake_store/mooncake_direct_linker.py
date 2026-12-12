@@ -932,10 +932,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not expanded:
             return False
         self.freeze_gc_once()
+        # A rank that writes none of these pools still ACKs through the queue,
+        # so completions stay in offload order on every rank.
         expanded = [t for t in expanded if t.name in self.offload_pools]
-        if not expanded:
-            self.offload_results.put(True)
-            return True
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
         tokens = len(kv.keys) * self.page_size
         ready = self.record_transfer_ready()

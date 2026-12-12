@@ -4276,21 +4276,18 @@ def configure_layerwise_offload_modules(
             )
         ]
     else:
-        selected_pipeline_component_names = (
-            get_layerwise_offload_component_names_for_pipeline(
+        required_resident = getattr(server_args, "_required_resident_components", ())
+        selected_pipeline_component_names = [
+            component_name
+            for component_name in get_layerwise_offload_component_names_for_pipeline(
                 modules,
                 normalized_component_names,
             )
-        )
-        # Startup auto residency may replace the configured layerwise baseline
-        # with a reversible resident seed before this post-load setup runs.
-        # Configure only components whose effective placement is still
-        # layerwise; warmup can create managers lazily if it later demotes one.
-        selected_pipeline_component_names = [
-            component_name
-            for component_name in selected_pipeline_component_names
-            if server_args.auto_residency_mode(component_name) is None
-            or server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            if component_name not in required_resident
+            and (
+                server_args.auto_residency_mode(component_name) is None
+                or server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            )
         ]
 
     if (
@@ -4383,8 +4380,9 @@ def configure_layerwise_offload_modules(
             if model_path:
                 model_info = get_model_info(
                     model_path,
-                    backend=server_args.backend,
-                    model_id=server_args.model_id,
+                    backend=getattr(server_args, "backend", None),
+                    model_id=getattr(server_args, "model_id", None),
+                    revision=getattr(server_args, "revision", None),
                 )
                 if model_info is not None:
                     sampling_cls = model_info.sampling_param_cls
