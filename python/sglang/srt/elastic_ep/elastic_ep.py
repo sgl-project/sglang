@@ -220,6 +220,8 @@ class ElasticEPStateManager:
             if get_exec().moe.moe_a2a_backend == "nixl":
                 cls._on_scale = cls._on_scale_nixl
                 cls._poll_faults = cls._poll_faults_nixl
+            elif get_exec().moe.moe_a2a_backend == "mooncake":
+                cls._on_scale = cls._on_scale_mooncake
 
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
@@ -466,6 +468,12 @@ class ElasticEPStateManager:
 
         NixlEPBuffer.on_scale(from_ep_size, to_ep_size)
 
+    @staticmethod
+    def _on_scale_mooncake(from_ep_size: int, to_ep_size: int) -> None:
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        EPBuffer.on_scale(from_ep_size, to_ep_size)
+
     @classmethod
     def poll_faults(cls) -> None:
         if cls._poll_faults is not None:
@@ -534,6 +542,10 @@ def _refresh_ep_members() -> None:
 
     buffer = EPBuffer.get_existing_buffer()
     if buffer is not None:
+        if EPBuffer.is_elastic_ep_enabled():
+            # Elastic Mooncake grows through on_scale() and the dispatcher's
+            # lazy connect path. Do not call the legacy PG-backed refresh API.
+            return
         buffer.update_ep_member()
 
 
@@ -626,6 +638,14 @@ def assert_shrink_supported() -> None:
     fault-tolerance-only deployments boot; parallel_hook asserts these only when
     --max-ep-size > tp_size."""
     from sglang.srt.runtime_context import get_disagg, get_serving
+
+    if get_exec().moe.moe_a2a_backend == "mooncake":
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        if EPBuffer.is_elastic_ep_enabled():
+            raise RuntimeError(
+                "Elastic Mooncake EP Buffer does not support scale-down."
+            )
 
     parallel = get_parallel()
     disagg = get_disagg()

@@ -55,6 +55,17 @@ _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
 _use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
+# SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
+# wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
+# default because its output differs from the default norm at BF16 rounding, and a
+# 40-step Wan2.2 run has not matched the default path yet.
+_use_rocm_triton_norm = _is_rocm and get_bool_env_var(
+    "SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT", "false"
+)
+if _use_rocm_triton_norm:
+    from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
+        rocm_norm_scale_shift,
+    )
 _npu_layer_norm = None
 
 if _is_cuda or _is_xpu:
@@ -402,7 +413,26 @@ class RMSNormNoWeight(CustomOp):
             return self.forward_native(x, eps=eps)
 
     def forward_npu(self, x: torch.Tensor, eps: float) -> torch.Tensor:
+        # fused_rmsnorm_without_weight serves 3-D [B, L, C]; callers also feed
+        # other ranks (1-D, 2-D, 4-D). Normalization runs over the last dim, so
+        # reshaping to [N, 1, C] and back is equivalent.
+        if x.dim() != 3:
+            shape = x.shape
+            return fused_rmsnorm_without_weight(
+                x.reshape(-1, 1, shape[-1]), eps
+            ).reshape(shape)
         return fused_rmsnorm_without_weight(x, eps)
+
+
+class BoundRMSNormNoWeight(RMSNormNoWeight):
+    """RMSNormNoWeight with eps bound at construction; called as ``norm(x)``."""
+
+    def __init__(self, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._forward_method(x, self.eps)
 
 
 # Copied and adapted from sglang
@@ -723,6 +753,19 @@ class _ScaleResidualNormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
+            if _use_rocm_triton_norm and self.norm_type == "layer":
+                fused = rocm_norm_scale_shift(
+                    x,
+                    getattr(self.norm, "weight", None),
+                    getattr(self.norm, "bias", None),
+                    scale,
+                    shift,
+                    self.eps,
+                    residual=residual,
+                    gate=gate,
+                )
+                if fused is not None:
+                    return fused
             return self.forward_native(residual, x, gate, shift, scale)
 
         try:
@@ -975,6 +1018,17 @@ class _NormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
+            if _use_rocm_triton_norm and self.norm_type == "layer":
+                fused = rocm_norm_scale_shift(
+                    x,
+                    getattr(self.norm, "weight", None),
+                    getattr(self.norm, "bias", None),
+                    scale,
+                    shift,
+                    self.eps,
+                )
+                if fused is not None:
+                    return fused[0]
             return self.forward_native(x, shift, scale)
 
         try:

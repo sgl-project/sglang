@@ -25,10 +25,6 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
@@ -215,9 +211,6 @@ class MellumAttention(Qwen3MoeAttention):
             base=self.rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = not isinstance(
-            self.rotary_emb, MRotaryEmbedding
-        )
         self.compatible_with_fused_qk_norm_rope = not isinstance(
             self.rotary_emb, MRotaryEmbedding
         ) and self.head_dim in (64, 128, 256)
@@ -240,7 +233,6 @@ class MellumAttention(Qwen3MoeAttention):
                 _yarn_factor != 1.0,
             )
         )
-        self._used_fused_qk_norm_rope_last_call = False
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -250,6 +242,7 @@ class MellumAttention(Qwen3MoeAttention):
             layer_id=layer_id,
             sliding_window_size=sliding_window_size,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -285,7 +278,7 @@ class MellumAttention(Qwen3MoeAttention):
                 self._yarn_params["attention_factor"],
             )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            self._used_fused_qk_norm_rope_last_call = True
+            rope_positions = None
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q, k = apply_qk_norm(
@@ -296,23 +289,8 @@ class MellumAttention(Qwen3MoeAttention):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    and self.compatible_with_fused_kv_buffer
-                    else None
-                ),
-            )
-            self._used_fused_qk_norm_rope_last_call = False
-        return q, k, v
+            rope_positions = positions
+        return q, k, v, rope_positions
 
 
 class MellumDecoderLayer(Qwen3MoeDecoderLayer):

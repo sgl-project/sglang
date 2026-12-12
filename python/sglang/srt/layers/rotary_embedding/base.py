@@ -26,7 +26,6 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
-from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.attention.rope import (
@@ -38,7 +37,6 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -171,6 +169,11 @@ class RotaryEmbedding(BaseFusedOp):
                 disable=_is_npu,
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
+        # The fused store covers only the rotated part of each head.
+        return self.rotary_dim == head_dim
 
     def try_bf16_rope_store(
         self,

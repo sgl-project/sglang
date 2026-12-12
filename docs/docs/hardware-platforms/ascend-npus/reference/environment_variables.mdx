@@ -48,6 +48,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT</code></td>
+      <td>Set to <code>1</code> before server startup to enable fused MoE GMM1, SwiGLU and INT8 quantization for eligible W4A8 and W8A8 models on Ascend A2/A3. The default uses separate operations.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
       <td>The maximum number of dispatched tokens on each rank.</td>
       <td><code>128</code></td>
@@ -188,6 +193,32 @@ Used by the built-in PyTorch Profiler — see
     </tr>
   </tbody>
 </table>
+
+## Mooncake TENT and MemFabric
+
+Set these variables on each prefill and decode service when you use Mooncake for PD KV cache transfer on A3 or 950PR/DT Series. This example uses SGLang's default `te` interface and enables TENT in the Mooncake library with `MC_USE_TENT`.
+
+| Environment variable | Example value | Description |
+| --- | --- | --- |
+| `MC_USE_TENT` | `1` | Enables TENT mode in Mooncake. |
+| `MC_TENT_CONF` | `/etc/sglang/memfabric_tent.json` | Path to the TENT JSON configuration readable by the service process. |
+| `MF_PROTOCOL` | `device_sdma` (A3 Series), `device_urma` (950PR/DT Series with URMA) | Selects the MemFabric protocol for PD transfers. |
+| `MF_TRANSFER_TIMEOUT` | `10000` | Sets the timeout in milliseconds for `quiesce()` to poll outstanding MemFabric transfers. Mooncake defaults to `10000`. |
+| `ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE` | `true` | Enables the Ascend initialization path for Mooncake transfers in SGLang. |
+
+See the [Mooncake PD setup](/docs/advanced_features/pd_disaggregation#mooncake-backend-with-tent-and-memfabric) for the launch environment and TENT configuration, and the [MemFabric transport reference](https://kvcache-ai.github.io/Mooncake/design/transfer-engine/transport/memfabric_transport.html#environment-variables) for Mooncake settings.
+
+## Mooncake Store for HiCache L3
+
+These settings apply to SGLang processes that use `--hicache-storage-backend mooncake` on Ascend NPU.
+
+| Environment variable | Description |
+| --- | --- |
+| `MF_STORE_PROTOCOL` | Selects the MemFabric transport protocol and host-memory allocation mode when the Store JSON sets `protocol` to `ascend`. Use `device_sdma` for the A3 Series example or `device_urma` for a 950PR/DT Series deployment using URMA. In Mooncake `0.3.14`, an unset or empty value falls back to `MF_PROTOCOL`. |
+| `SGLANG_HICACHE_MOONCAKE_REUSE_TE` | Allows reuse of a compatible existing Mooncake transfer engine. Defaults to `true`. Set to `0` to disable reuse. |
+| `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` | Optional path to the Store client JSON configuration readable by the SGLang process. |
+
+See [Mooncake Store deployment on Ascend NPU](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake-on-ascend-npu) for the Store configuration and launch command.
 
 ## Others
 

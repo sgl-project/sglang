@@ -29,7 +29,7 @@ def single_rank_native():
             # CPU runners have no CUDA rope kernel; keep RoPE on the native path.
             patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
             # The QK-norm reshape reads the CUDA graph config only on CUDA.
-            patch("sglang.srt.models.utils._is_cuda", False),
+            patch("sglang.srt.layers.qk_norm._is_cuda", False),
         ):
             yield
     finally:

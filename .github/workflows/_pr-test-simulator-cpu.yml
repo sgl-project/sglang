@@ -21,13 +21,19 @@ env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (fromJson(inputs.caller_inputs).skip_pr_test_health_check || fromJson(inputs.caller_inputs).test_parallel_dispatch || fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false' }}
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   USE_VENV: false
+  CUDA_VISIBLE_DEVICES: ""
+  SGLANG_USE_CPU_ENGINE: "1"
+  JAX_PLATFORMS: "cpu"
+  OMP_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
 
 jobs:
   run:
     name: simulator-test-cpu
     if: fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).simulator == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -103,3 +109,22 @@ jobs:
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
           python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
           python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
+          python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+
+      - name: Run PD CPU end-to-end tests
+        timeout-minutes: 15
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "2"
+          MALLOC_ARENA_MAX: "2"
+          MAX_JOBS: "1"
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          TORCH_EXTENSIONS_DIR: ${{ runner.temp }}/torch-extensions
+        run: |
+          python3 -m pytest -s -v -rs tools/sglang-simulator/test/test_simulation_pd_e2e.py --junitxml=pd-e2e.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("pd-e2e.xml").findall(".//testcase")
+          assert len(cases) == 5, f"Expected five xPyD E2E cases, got {len(cases)}"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases), "PD E2E must execute without skips or failures"
+          PY

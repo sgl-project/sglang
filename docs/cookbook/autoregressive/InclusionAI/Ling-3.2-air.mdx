@@ -1,7 +1,6 @@
 ---
 title: Ling-3.2-air
 description: "Deploy Ling-3.2-air with SGLang — FP8 hybrid KDA + MLA MoE vision-language model (124B total, 5.5B active) with image and video input, a 1M-token context, and built-in MTP, on NVIDIA Blackwell and Hopper GPUs."
-tag: NEW
 modalities: [text]
 ---
 
@@ -179,7 +178,7 @@ The ShareGPT runs used 4× GB300 at TP4 with the native 256K-token RoPE configur
 <Accordion title="ShareGPT benchmark command">
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host localhost --port 30000 \
   --model inclusionAI/Ling-3.2-air \

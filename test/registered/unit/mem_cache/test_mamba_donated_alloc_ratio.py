@@ -529,6 +529,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
             mambaish_config=SimpleNamespace(mamba2_cache_params=params),
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
+            _req_pool_pre_alloc_size=lambda: 0,
             fused_entry_bytes=lambda name: (
                 fused_state_entry if name == "mamba" else None
             ),
@@ -542,6 +543,8 @@ class TestPPMambaPoolSizing(CustomTestCase):
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         with rc.get_context().override_server_args(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -598,6 +601,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         dp_size=1,
         draft_tokens=None,
         tuple_bytes_per_req=None,
+        pp_spec=False,
+        gdn=False,
+        total_mib=120,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -607,7 +613,10 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         fake = SimpleNamespace(
             mambaish_config=SimpleNamespace(
                 mamba2_cache_params=SimpleNamespace(
-                    layers=[0, 1, 2, 3], mamba_cache_per_req=4 << 20
+                    layers=[0, 1, 2, 3],
+                    mamba_cache_per_req=4 << 20,
+                    replayssm_ring_bytes_per_req=lambda record_len: 0,
+                    is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
@@ -621,10 +630,14 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             model_config=SimpleNamespace(num_hidden_layers=4),
             _calculate_mamba_ratio=lambda: 2,
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
+            hybrid_gdn_config=object() if gdn else None,
+            hybrid_kda_config=None,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -641,8 +654,14 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
                 return_value=tuple_bytes_per_req,
             ),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.pp_spec_stable_rows_enabled",
+                return_value=pp_spec,
+            ),
         ):
-            remaining = KVCacheConfigurator._handle_max_mamba_cache(fake, 120 / 1024)
+            remaining = KVCacheConfigurator._handle_max_mamba_cache(
+                fake, total_mib / 1024
+            )
             return get_schedule().max_mamba_cache_size, remaining * (1 << 30)
 
     def test_auto_capacity_reserves_backend_state(self):
@@ -679,22 +698,35 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                         )
 
     def test_speculative_auto_capacity_keeps_scratch_separate(self):
+        # The mock's 3 pre-allocation scratch rows are guarded (upstream
+        # #44015): with neither the ReplaySSM-spec conjunction nor PP-spec
+        # stable rows on, the pools do not allocate them and the budget must
+        # not charge them. K=3 from the joint solve (40 MiB budget, 4 MiB per
+        # req, D=2, ratio=2); 120 - 4*(1+1)*2 - 4*(3+1) = 120 - 16 - 16 = 88.
         self.assertEqual(self._size(0, draft_tokens=2), (3, 88 << 20))
+        # 4 MiB extra per slot: K=2, 120 - 4*(1+1)*2 - (4+4)*(2+1)
+        # = 120 - 16 - 24 = 80 MiB.
         self.assertEqual(self._size(4 << 20, draft_tokens=2), (2, 80 << 20))
 
     def test_tuple_verify_auto_capacity_never_shrinks_slots_or_kv(self):
         """The auto solve prices each running request's scratch as per-draft
         snapshots. The tuple verify spends the difference on slots only while
-        they cap the running requests, and leaves the rest to the KV cache."""
-        # Snapshot: 3 slots // ratio 2 -> 1 running req, 2 rows of 2 x 4 MiB.
+        they cap the running requests, and leaves the rest to the KV cache.
+        With the #44015 guard off (the default) every intermediate row count
+        (charge and freed difference alike) excludes the mock's pre-allocation
+        rows, so the freed bytes can never overspend the solved budget."""
+        # Snapshot arm: solve K=3, 1 capped req + 1 padding row of 2 x 4 MiB
+        # scratch = 16 MiB; 120 - 16 - (3+1)*4 = 88 MiB.
         self.assertEqual(self._size(0, draft_tokens=2), (3, 88 << 20))
-        # The freed 2 x 7 MiB lifts the cap to 2 running reqs (one more slot
-        # and tuple row); the other 9 MiB goes to KV.
+        # The freed 2 x 7 MiB lifts the cap to 2 running reqs (1 more slot
+        # and tuple rows); K=4, 3 tuple rows of 1 MiB, (4+1)*4 main:
+        # 120 - 3 - 20 = 97 MiB to KV (mamba uses 23 <= the 40 MiB budget).
         self.assertEqual(
             self._size(0, draft_tokens=2, tuple_bytes_per_req=1 << 20),
             (4, 97 << 20),
         )
         # Already at max_running_requests: every freed byte goes to KV.
+        # K stays 3; 2 tuple rows of 1 MiB: 120 - 2 - (3+1)*4 = 102 MiB.
         self.assertEqual(
             self._size(
                 0,
@@ -707,7 +739,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
 
     def test_tuple_verify_fixed_capacity_frees_scratch_for_kv(self):
         """With the slots fixed, the tuple verify only shrinks each request's
-        scratch row, and the difference goes to the KV cache."""
+        scratch row, and the difference goes to the KV cache. With the
+        #44015 guard off the mock's pre-allocation rows are neither
+        allocated nor charged: 4 capped + 1 = 5 rows and 8 K + 1 = 9 rows."""
         for schedule, scratch_rows in (
             (dict(max_mamba_cache_size=8), 5),
             (dict(disable_radix_cache=True, max_running_requests=8), 9),
@@ -725,8 +759,10 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         """A PD prefill server's hybrid req pool never allocates the per-draft-token
         verify snapshots, so none of the three capacity branches may charge them."""
         prefill = dict(disaggregation_mode="prefill")
-        # Fixed capacity: 8 slots, ratio 2 -> 4 capped reqs; the (4 + 1) * 2 * 4 MiB
-        # scratch is only charged outside PD prefill.
+        # Fixed capacity: 8 slots, ratio 2 -> 4 capped reqs; with the guard
+        # off the scratch is (4 + 1) * 2 * 4 MiB = 40 MiB;
+        # 120 - 40 - (8+1)*4 = 44 MiB. The scratch is only charged outside
+        # PD prefill.
         self.assertEqual(
             self._size(0, draft_tokens=2, max_mamba_cache_size=8), (8, 44 << 20)
         )
@@ -735,6 +771,9 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             (8, 84 << 20),
         )
         # Capacity from max_running_requests with the radix cache disabled.
+        # The branch solves K to 8, so the scratch spans (8 + 1) rows:
+        # 120 - 4*(8+1)*2 - (8+1)*4 = 120 - 72 - 36 = 12 MiB (the synthetic
+        # fixture just pins the arithmetic; a real launch would refuse).
         fixed = dict(disable_radix_cache=True, max_running_requests=8)
         self.assertEqual(self._size(0, draft_tokens=2, **fixed), (8, 12 << 20))
         self.assertEqual(
@@ -742,7 +781,11 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         )
         # Auto capacity sizes like a non-speculative server.
         self.assertEqual(self._size(0, draft_tokens=2, **prefill), self._size(0))
-        # Prefill pools that still allocate the snapshots keep the reserve.
+        # Prefill pools that still allocate the snapshots keep the reserve,
+        # with the guard-off row count (capped + padding):
+        # 120 - 4*(4+1)*2 - (8+1)*4 = 120 - 40 - 36 = 44 MiB. Under
+        # role-switch the decode-shape raise adds (4+3)*1 rows, below the
+        # explicit K of 8, so main slots stay charged at 8.
         for allocates in (
             dict(enable_pd_role_switch=True),
             dict(enable_unified_memory=True),
@@ -758,6 +801,122 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     ),
                     (8, 44 << 20),
                 )
+
+    def test_pp_spec_guard_charges_scratch_rows_inside_budget(self):
+        # PP-spec stable rows make the pools allocate the mock's 3
+        # pre-allocation scratch rows; the guarded charge and the solve's
+        # budget deduction keep mamba inside its share. 720 MiB total ->
+        # 240 MiB budget; solve K0=(240-24-12)//8=25 (24 = 3 rows * 4 MiB * D
+        # priced in first); capped 12, freed (12+3+1)*7=112 -> extra 12 ->
+        # K=48; 24+3+1=28 tuple rows of 1 MiB, (48+1)*4 main:
+        # 720 - 28 - 196 = 496 MiB.
+        on_slots, on_kv = self._size(
+            0,
+            draft_tokens=2,
+            tuple_bytes_per_req=1 << 20,
+            pp_spec=True,
+            total_mib=720,
+        )
+        self.assertEqual((on_slots, on_kv), (48, 496 << 20))
+        # Guard off on the same shape: K0=(240-12)//8=28, freed (14+1)*7=105
+        # -> extra 11 -> K=50; 25+1=26 rows, (50+1)*4 main:
+        # 720 - 26 - 204 = 490 MiB.
+        off_slots, off_kv = self._size(
+            0, draft_tokens=2, tuple_bytes_per_req=1 << 20, total_mib=720
+        )
+        self.assertEqual((off_slots, off_kv), (50, 490 << 20))
+        # Regression pin for the overspend (review Finding 2): what the pools
+        # actually allocate must never exceed the mamba budget, in either arm.
+        mib = 1 << 20
+        for slots, kv in ((on_slots, on_kv), (off_slots, off_kv)):
+            rows = (min(slots // 2, 256) + (3 if slots == on_slots else 0) + 1) * mib
+            self.assertLessEqual((slots + 1) * 4 * mib + rows, 240 * mib)
+
+    def test_replayssm_conjunction_skips_scratch_reserve(self):
+        # The guard mirrors the pool's ReplaySSM conjunction, and replayssm
+        # also drops the intermediate reserve entirely (the pool keeps no
+        # per-step scratch), so K and KV match a non-speculative server.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, gdn=True, enable_linear_replayssm_spec=True),
+            (9, 80 << 20),
+        )
+
+    def test_main_slot_raise_ignores_scratch_guard(self):
+        # #44015 left the decode pool's MAIN raise unconditional, so the
+        # main-slot charge follows decode_pre_alloc_size, not the scratch
+        # guard: switching PP-spec must not move a decode launch. K=4,
+        # capped 2 -> the raise takes max(4, (2+3)*1) = 5 slots:
+        # 120 - (5+1)*4 = 96 MiB, in both arms.
+        off = self._size(
+            0,
+            disaggregation_mode="decode",
+            max_mamba_cache_size=4,
+        )
+        on = self._size(
+            0,
+            disaggregation_mode="decode",
+            max_mamba_cache_size=4,
+            pp_spec=True,
+        )
+        self.assertEqual(on, off)
+        self.assertEqual(off, (4, 96 << 20))
+
+
+class TestHostOnlyEmptyTrackingSlot(CustomTestCase):
+    """A running request's host-only checkpoint takes the empty-slot decision of
+    the device read from the request's host flag, without a sync."""
+
+    @staticmethod
+    def _prepare(buffer, empty, keep_idx):
+        comp = object.__new__(MambaComponent)
+        comp.host_only_checkpoint = True
+        comp.checkpoints_level = 3
+        comp.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=True,
+            is_swa_enabled=False,
+            req_to_token_pool=SimpleNamespace(
+                get_mamba_ping_pong_keep_idx=lambda req: req.kv.mamba_last_track_idx
+            ),
+        )
+        req = SimpleNamespace(
+            bidir_prefix_len=-1,
+            kv=SimpleNamespace(
+                mamba_last_track_seqlen=64,
+                mamba_last_track_idx=keep_idx,
+                mamba_ping_pong_track_buffer=buffer,
+                mamba_ping_pong_empty=empty,
+            ),
+        )
+        params = InsertParams()
+        cache_len = comp.prepare_for_caching_req(
+            req, params, token_ids_len=100, is_finished=False
+        )
+        return cache_len, params
+
+    def test_empty_slot_decision_needs_no_device_read(self):
+        cuda = torch.cuda.is_available()
+        buffer = torch.tensor([5, -1], device="cuda" if cuda else "cpu")
+        for keep_idx, empty in ((0, False), (1, True)):
+            with self.subTest(keep_idx=keep_idx):
+                # The device read the host flag replaces.
+                self.assertEqual(int(buffer[keep_idx].item()) < 0, empty)
+                if cuda:
+                    torch.cuda.set_sync_debug_mode("error")
+                try:
+                    with patch.object(
+                        torch.Tensor, "item", side_effect=AssertionError("read")
+                    ):
+                        cache_len, params = self._prepare(
+                            buffer, [False, True], keep_idx
+                        )
+                finally:
+                    if cuda:
+                        torch.cuda.set_sync_debug_mode(0)
+                self.assertEqual(cache_len, 0 if empty else 64)
+                if empty:
+                    self.assertIsNone(params.mamba_host_src)
+                else:
+                    self.assertEqual(params.mamba_host_src.tolist(), [5])
 
 
 class TestBidirMambaCacheBoundaries(CustomTestCase):
