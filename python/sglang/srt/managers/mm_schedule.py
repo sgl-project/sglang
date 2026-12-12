@@ -735,6 +735,7 @@ class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
     owner_rid: Optional[str]
     items: List[Any]
     split: List[bool]
+    clip_runs: Dict[int, int]
     temporal_patches_per_group: int
     chunk_start: int
     chunk_end: int
@@ -762,30 +763,38 @@ def _plan_frame_groups(
     bytes_per_token = data_embedding_func.__self__.video_embedding_bytes_per_token()
     if tokens * bytes_per_token <= embedding_cache.max_size:
         return None
-    split = [_can_split_video(item) for item in items]
-    if not any(split):
-        return None
     chunk_start = req_info.extend_prefix_len
     chunk_end = chunk_start + req_info.extend_seq_len
-    # Batch complete clips together in eager mode. Keep graph shapes and an
-    # explicit per-call patch budget under the frame-group packer's control.
-    if (
+    batch_clips = (
         len(items) > 1
         and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
-    ):
-        for i, item in enumerate(items):
-            if (
-                split[i]
-                and item.offsets[0][0] >= chunk_start
-                and item.offsets[-1][1] < chunk_end
-            ):
-                split[i] = False
+    )
+    split = []
+    clip_runs = {}
+    run_start = 0
+    for i, item in enumerate(items):
+        eligible = _can_split_video(item)
+        split.append(eligible)
+        if (
+            batch_clips
+            and eligible
+            and item.offsets[0][0] >= chunk_start
+            and item.offsets[-1][1] < chunk_end
+        ):
+            # Keep a lone clip on the frame-sharded path for DP encoders.
+            if i > run_start:
+                clip_runs[run_start] = i + 1
+        else:
+            run_start = i + 1
+    if not any(split):
+        return None
     return _FrameGroupRequest(
         req_idx=req_info.req_idx,
         owner_rid=owner_rid,
         items=items,
         split=split,
+        clip_runs=clip_runs,
         temporal_patches_per_group=temporal_patches,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
@@ -968,8 +977,20 @@ def _encode_frame_group_request(
         )
     )
     slices = []
-    for item, split in zip(request.items, request.split):
-        if split:
+    run_end = 0
+    for i, (item, split) in enumerate(zip(request.items, request.split)):
+        if i < run_end:
+            continue
+        if i in request.clip_runs:
+            # These rows are already in prompt order. The request exceeds the
+            # cache budget, so keep the pack together and out of the shared LRU.
+            run_end = request.clip_runs[i]
+            slices.append(
+                _encode_frame_group_pack(
+                    data_embedding_func, request.items[i:run_end], device
+                )
+            )
+        elif split:
             slices.extend(
                 _video_chunk_by_frame_group(data_embedding_func, item, request, device)
             )
