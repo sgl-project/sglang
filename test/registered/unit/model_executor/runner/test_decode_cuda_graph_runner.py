@@ -468,8 +468,12 @@ class TestKvCanaryReadFence(CustomTestCase):
         return r
 
     def test_read_end_follows_the_canary_resolve(self):
-        resolved = SimpleNamespace(shared_reads_done=True)
-        unresolved = SimpleNamespace(shared_reads_done=False)
+        resolved = SimpleNamespace(
+            shared_reads_done=True, reads_shared_tables_after_forward=False
+        )
+        unresolved = SimpleNamespace(
+            shared_reads_done=False, reads_shared_tables_after_forward=False
+        )
         cases = (
             (None, SharedReadEnds.PRE_REPLAY, SharedReadEnds.PRE_REPLAY),
             (resolved, SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY),
@@ -485,6 +489,28 @@ class TestKvCanaryReadFence(CustomTestCase):
                 self.assertIs(
                     r._resolve_shared_read_ends(backend, ForwardMode.DECODE),
                     expected,
+                )
+
+    def test_a_canary_read_after_the_forward_publishes_no_event(self):
+        """The post-forward window perturbation reads the window table after
+        the replay returns: an event recorded at the marker or right after
+        replay would let the scheduler rewrite the table first. Whatever the
+        backend declares, no event is published and the scheduler waits for
+        the whole forward."""
+        perturbed = SimpleNamespace(
+            shared_reads_done=False, reads_shared_tables_after_forward=True
+        )
+        for declared in (
+            SharedReadEnds.PRE_REPLAY,
+            SharedReadEnds.IN_REPLAY,
+            SharedReadEnds.POST_REPLAY,
+        ):
+            with self.subTest(declared=declared):
+                r = self._captured_runner(canary=perturbed)
+                backend = SimpleNamespace(shared_read_ends=lambda fm: declared)
+                self.assertIs(
+                    r._resolve_shared_read_ends(backend, ForwardMode.DECODE),
+                    SharedReadEnds.UNKNOWN,
                 )
 
 

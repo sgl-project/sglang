@@ -800,6 +800,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             event.record()
 
     def _resolve_shared_read_ends(self, attn_backend, forward_mode) -> SharedReadEnds:
+        canary = self.model_runner.canary_manager
+        if canary is not None and canary.reads_shared_tables_after_forward:
+            # A canary read follows the replay outside the graph: publish no
+            # event, so the scheduler waits for the whole forward.
+            return SharedReadEnds.UNKNOWN
         declared = attn_backend.shared_read_ends(forward_mode)
         if (
             declared is SharedReadEnds.PRE_REPLAY
