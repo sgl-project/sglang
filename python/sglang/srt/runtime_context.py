@@ -739,6 +739,9 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # One-shot NPU router contract: TopK emits valid, distinct expert ids on
+        # every row (including zero-weight padded rows). Consumed by ascend_ops.
+        "npu_moe_valid_topk_ids": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
@@ -765,6 +768,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_moe_valid_topk_ids",
         }
     )
 

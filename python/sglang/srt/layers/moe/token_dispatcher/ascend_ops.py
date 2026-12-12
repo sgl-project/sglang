@@ -151,6 +151,8 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    valid_topk_ids: bool = False
+    ep_size: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -316,6 +318,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
+        forward = get_forward()
+        valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
+        if valid_topk_ids:
+            forward.set("npu_moe_valid_topk_ids", False)
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,
@@ -329,6 +335,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                valid_topk_ids=valid_topk_ids,
+                ep_size=self.ep_size,
             ),
         )
 
