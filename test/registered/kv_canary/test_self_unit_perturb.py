@@ -489,6 +489,28 @@ class TestRealKvUnusedCachePerturb(CustomTestCase):
 
         self.assertEqual(slot, 2)
 
+    def test_pick_sweep_slot_for_group_resolves_a_page_map_a_page_at_a_time(
+        self,
+    ) -> None:
+        """An id reaches its row through a page map as in the plan kernels: its
+        page is translated and its offset in the page kept. Looked up id by id,
+        as a window table is read, it would land in the wrong row."""
+        device = DEFAULT_DEVICE
+        page_map = torch.tensor([0, 3], dtype=torch.int64, device=device)
+        group = make_band(
+            has_real_kv=True, id_table=page_map, id_table_unit=2, num_slots=16
+        )
+        cache = make_unified_radix_chain([[3]], device=device)
+
+        with patch.object(torch, "randint", return_value=torch.tensor(0)):
+            slot = real_kv_unused_cache_module._pick_sweep_slot_for_group(
+                radix_cache=cache,
+                group=group,
+                swa_window_size=0,
+            )
+
+        self.assertEqual(slot, 7)
+
     def test_real_kv_unused_cache_skips_without_radix_cache_when_forward_batch_is_none(
         self,
     ) -> None:

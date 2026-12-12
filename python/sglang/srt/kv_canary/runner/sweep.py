@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
@@ -47,7 +46,6 @@ class SweepOrchestrator:
         self._endpoints = endpoints
         self._chunk_rows = chunk_rows
         self._device = device
-        self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
         self._outer_step_counter_getter = outer_step_counter_getter
         self._radix_cache: Optional[BasePrefixCache] = None
         # Allocated with the radix cache: only the target runner's gets one.
@@ -105,8 +103,7 @@ class SweepOrchestrator:
                 ids=workspace.ids[:num_rows],
                 positions=workspace.positions[:num_rows],
                 prev_ids=workspace.prev_ids[:num_rows],
-                id_translation=band.id_translation,
-                num_label_rows=self._num_label_rows[band_index],
+                band=band,
                 drop_unbound=band.kind is PoolKind.SWA,
             )
             launch_endpoints_sweep(

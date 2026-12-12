@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import msgspec
 import torch
 
 from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
-from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.srt.kv_canary.storage.api import IdTranslation
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 
 class SweepWorkspace(msgspec.Struct, frozen=True, kw_only=True):
@@ -48,8 +45,7 @@ def resolve_sweep_chunk(
     ids: torch.Tensor,
     positions: torch.Tensor,
     prev_ids: torch.Tensor,
-    id_translation: Optional[IdTranslation],
-    num_label_rows: int,
+    band: CanaryBand,
     drop_unbound: bool,
 ) -> None:
     """Resolves one chunk of cached rows into ``plan`` as a forward's plan
@@ -59,14 +55,8 @@ def resolve_sweep_chunk(
 
     ``drop_unbound``: the tree still lists a window band's evicted rows; leave
     the rows without a label row out of the plan instead."""
-    table = None if id_translation is None else id_translation.table
-    unit = 1 if id_translation is None else id_translation.unit_tokens
-    rows = resolve_rows(
-        ids, id_table=table, id_table_unit=unit, num_label_rows=num_label_rows
-    )
-    prev_rows = resolve_rows(
-        prev_ids, id_table=table, id_table_unit=unit, num_label_rows=num_label_rows
-    )
+    rows = band.resolve_rows(ids)
+    prev_rows = band.resolve_rows(prev_ids)
     prev_rows = torch.where(
         prev_ids < 0, prev_ids, torch.where(prev_rows == UNBOUND_ROW, 0, prev_rows)
     )

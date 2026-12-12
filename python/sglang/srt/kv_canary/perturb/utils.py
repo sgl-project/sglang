@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
 from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
@@ -167,24 +168,21 @@ def flip_first_byte_in_source(
     """XOR 0xFF on byte 0 of slot_idx's tile in source.tensor (column
     `(physical_slot % page_size) * num_bytes_per_token`, not row offset 0).
 
-    For SWA groups, slot_idx is translated through the group's window table before computing
-    (row, col). Returns (row, col, original_byte) for logging, or None if the slot is
-    out-of-range / source is degenerate.
+    Unless ``slot_is_physical``, slot_idx is a request-table id, resolved to the group's
+    label row as the plan kernels resolve it before computing (row, col). Returns (row, col,
+    original_byte) for logging, or None if the slot is out-of-range / source is degenerate.
     """
     if source.num_bytes_per_token <= 0 or source.read_bytes <= 0:
         return None
 
     physical_slot = slot_idx
-    if (
-        not slot_is_physical
-        and group.kind == PoolKind.SWA
-        and group.id_translation is not None
-    ):
-        lut = group.id_translation.table
-        if slot_idx < 0 or slot_idx >= int(lut.shape[0]):
-            return None
-        physical_slot = int(lut[slot_idx].detach().to("cpu").item())
-        if physical_slot < 0:
+    if not slot_is_physical and group.id_translation is not None:
+        physical_slot = int(
+            group.resolve_rows(
+                torch.tensor([slot_idx], dtype=torch.int64, device=group.labels.device)
+            ).item()
+        )
+        if physical_slot == UNBOUND_ROW:
             return None
 
     page_size = max(1, source.page_size)

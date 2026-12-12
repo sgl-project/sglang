@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
 from sglang.srt.kv_canary.perturb.config import (
     PerturbConfig,
     require_target_group_kind,
@@ -126,37 +127,10 @@ def _pick_sweep_slot_for_group(
         unlocked_only=True,
         swa_resident_only=group.kind is PoolKind.SWA,
     )
-    slots = [
-        int(raw_slot)
-        for raw_slot in walk_result.slot_indices.detach().to("cpu").tolist()
-        if int(raw_slot) >= 0
-    ]
-    if group.kind is PoolKind.SWA:
-        slots = _translate_full_slots_to_swa_slots(
-            slots=slots,
-            full_to_swa_index_mapping=group.id_translation.table,
-        )
+    rows = group.resolve_rows(walk_result.slot_indices.to(group.labels.device))
+    slots = [row for row in rows.tolist() if row != UNBOUND_ROW]
     if not slots:
         return None
 
     pick = int(torch.randint(0, len(slots), (1,)).item())
     return slots[pick]
-
-
-def _translate_full_slots_to_swa_slots(
-    *,
-    slots: list[int],
-    full_to_swa_index_mapping: Optional[torch.Tensor],
-) -> list[int]:
-    if full_to_swa_index_mapping is None:
-        return []
-
-    lut = full_to_swa_index_mapping.detach().to("cpu").to(torch.int64)
-    translated: list[int] = []
-    for slot in slots:
-        if slot >= int(lut.shape[0]):
-            continue
-        physical_slot = int(lut[slot].item())
-        if physical_slot >= 0:
-            translated.append(physical_slot)
-    return translated

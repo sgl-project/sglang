@@ -13,6 +13,8 @@ from typing import Optional, Protocol
 import msgspec
 import torch
 
+from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
+from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
 
 
@@ -54,6 +56,17 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     real_kv_sources: tuple[RealKvSource, ...]
     id_translation: Optional[IdTranslation]
     kv_token_id_vs_position_offset: int
+
+    def resolve_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """The label rows of request-table ``ids`` in this band, or
+        ``UNBOUND_ROW``, as the plan kernels' ``resolve_row`` gives them."""
+        translation = self.id_translation
+        return resolve_rows(
+            ids,
+            id_table=None if translation is None else translation.table,
+            id_table_unit=1 if translation is None else translation.unit_tokens,
+            num_label_rows=num_label_rows(self.labels),
+        )
 
 
 class CanaryCarriage(msgspec.Struct, frozen=True, kw_only=True):
