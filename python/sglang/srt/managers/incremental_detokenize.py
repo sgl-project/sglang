@@ -211,8 +211,14 @@ class DetokenizeState(msgspec.Struct):
         surr_text: str,
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
+        last_token_text_len: Optional[int] = None,
     ) -> str:
-        """Advance by one row's decoded texts; return the text to send."""
+        """Advance by one row's decoded texts; return the text to send.
+
+        ``last_token_text_len`` is the length of the final token's own text. The
+        stop hit the scheduler found ends inside that token, so the trim uses it
+        to bound where the real hit can be; see ``trim_matched_stop``.
+        """
         new_text = read_text[len(surr_text) :]
         if finished_reason is None:
             # Streaming. Invariant: sent_offset >= decoded_text_len. The
@@ -240,6 +246,7 @@ class DetokenizeState(msgspec.Struct):
             self.get_decoded_text() + new_text,
             finished_reason,
             self.header.no_stop_trim,
+            last_token_text_len=last_token_text_len,
         )
         incremental_output = output_str[self.sent_offset :]
         self.sent_offset = len(output_str)
