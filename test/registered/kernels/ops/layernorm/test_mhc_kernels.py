@@ -388,9 +388,10 @@ def test_hopper_mhc_stats_stream_graph(num_tokens):
     layer = _hopper_mhc_layer(norm, w, scale, base)
     layer.hc_stats_stream = torch.cuda.Stream()
     DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
-    assert model_mhc.use_stats_stream(
-        layer.hc_cfg, SimpleNamespace(forward_mode=ForwardMode.DECODE), x
-    )
+    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        assert model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x
+        )
     stream = layer.hc_stats_stream
 
     def run(stats_stream):
