@@ -83,6 +83,10 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -94,8 +98,8 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec, get_stream
+from sglang.srt.utils import BumpAllocator, is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -1223,9 +1227,10 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
 class HYV4FlashMoE(nn.Module):
     """Router and shared expert on the full hidden; routed experts on a latent."""
 
-    def __init__(self, config, layer_id, quant_config, prefix):
+    def __init__(self, config, layer_id, quant_config, prefix, alt_stream=None):
         super().__init__()
         self.layer_id = layer_id
+        self.alt_stream = alt_stream
         self.routed_scaling_factor = config.routed_scaling_factor
         latent = config.routed_expert_hidden_size or config.hidden_size
         self.latent = latent
@@ -1301,9 +1306,7 @@ class HYV4FlashMoE(nn.Module):
     def out_norm(self):
         return self.combine_output_norm
 
-    def forward(self, hidden_states, forward_batch=None, apply_out_norm=True):
-        if hidden_states.shape[0] == 0:
-            return hidden_states
+    def _routed(self, hidden_states):
         router_logits = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         routed_input = hidden_states
@@ -1315,7 +1318,35 @@ class HYV4FlashMoE(nn.Module):
         # output: one all-reduce instead of two.
         if self.routed_latent_up is not None:
             routed = self.routed_latent_up(routed)[0]
-        out = _maybe_all_reduce(routed + self.shared_experts(hidden_states))
+        return routed
+
+    def _use_dual_stream(self) -> bool:
+        # Decode / verify CUDA graphs only, as DeepseekV2MoE. The routed experts
+        # must not write hidden_states, which the shared expert reads on the
+        # side stream: with the latent projection they consume its output.
+        return (
+            self.alt_stream is not None
+            and self.routed_latent_down is not None
+            and get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+        )
+
+    def forward(self, hidden_states, forward_batch=None, apply_out_norm=True):
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        if self._use_dual_stream():
+            # Routed chain first on the main stream, then the shared expert on
+            # the side stream, so capture reuses one side stream.
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            routed = self._routed(hidden_states)
+            with torch.cuda.stream(self.alt_stream):
+                shared = self.shared_experts(hidden_states)
+            current_stream.wait_stream(self.alt_stream)
+        else:
+            routed = self._routed(hidden_states)
+            shared = self.shared_experts(hidden_states)
+        out = _maybe_all_reduce(routed + shared)
         if apply_out_norm and self.combine_output_norm is not None:
             out = self.combine_output_norm(out)
         return out
@@ -1332,6 +1363,7 @@ class HYV4FlashDecoderLayer(nn.Module):
         rope_store=None,
         ihc_single_pass=False,
         ihc_cluster=False,
+        moe_alt_stream=None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -1350,7 +1382,13 @@ class HYV4FlashDecoderLayer(nn.Module):
         if config.mlp_layer_types[layer_id] == "dense":
             self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
         else:
-            self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
+            self.mlp = HYV4FlashMoE(
+                config,
+                layer_id,
+                quant_config,
+                f"{prefix}.mlp",
+                alt_stream=moe_alt_stream,
+            )
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
         self.engram_layer: Optional[FlashEngram] = None
@@ -1490,6 +1528,8 @@ class HYV4FlashModel(nn.Module):
             **get_embedding_tp_kwargs(),
         )
         self.alt_stream = None
+        # Side stream for the MoE shared expert only; attention keeps none.
+        moe_alt_stream = get_stream("alt") if is_cuda() else None
         ihc_single_pass = hy4_ihc_single_pass_supported(
             hc_mult=config.hc_mult,
             hidden_size=config.hidden_size,
@@ -1517,6 +1557,7 @@ class HYV4FlashModel(nn.Module):
                 rope_store=self.rope_store,
                 ihc_single_pass=ihc_single_pass,
                 ihc_cluster=ihc_cluster,
+                moe_alt_stream=moe_alt_stream,
             )
             for i in range(config.num_hidden_layers)
         )
