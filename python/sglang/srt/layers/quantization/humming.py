@@ -842,6 +842,7 @@ class HummingLinearMethod(LinearMethodBase):
                 for key, tensor in tensors.items():
                     param = getattr(layer, key)
                     param.weight_loader(param, tensor, shard_id)
+                layer._online_quant_derived_params.update(tensors.keys())
 
                 return None
             elif is_unquantized and not self.is_online_quant:
@@ -903,6 +904,8 @@ class HummingLinearMethod(LinearMethodBase):
         from sglang.srt.model_loader.weight_utils import default_weight_loader
 
         layer.is_fallback = False
+        layer._online_quant_derived_params = set()
+        layer._has_dummy_weight = False
         layer.param_dtype = params_dtype
         layer.input_size = input_size
         layer.output_size = output_size
@@ -970,6 +973,15 @@ class HummingLinearMethod(LinearMethodBase):
         if not hasattr(layer, "weight"):
             param = prepare_param(torch.tensor(0), "weight", extra_weight_attrs)
             layer.weight = param
+            layer._has_dummy_weight = True
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = set(getattr(layer, "_online_quant_derived_params", set()))
+        if getattr(layer, "_has_dummy_weight", False):
+            derived.add("weight")
+        return derived
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.is_fallback:
@@ -1077,6 +1089,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    layer._online_quant_derived_params.add(f"{sublayer_name}_{key}")
 
                 return None
 
@@ -1112,6 +1125,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         from sglang.srt.model_loader.weight_utils import default_weight_loader
 
         layer.num_experts = num_experts
+        layer._online_quant_derived_params = set()
         layer.param_dtype = params_dtype
         layer.intermediate_size = intermediate_size_per_partition
         layer.with_bias = with_bias
@@ -1171,6 +1185,11 @@ class HummingMoEMethod(FusedMoEMethodBase):
 
         locks = torch.zeros(1024, dtype=torch.int32)
         layer.register_buffer("locks", locks)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return set(getattr(layer, "_online_quant_derived_params", set()))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(self, "processed", False):

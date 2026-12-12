@@ -68,6 +68,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.inkling_common.attn import (
     InklingAttention,
     compute_log_scaling_tau,
@@ -1984,14 +1985,17 @@ class InklingForConditionalGenerationMTP(nn.Module):
                 loaded_params.add(name)
 
         unloaded = sorted(set(params_dict) - loaded_params)
-        if unloaded:
-            msg = (
-                f"MTP draft (idx {self.draft_model_idx}): {len(unloaded)} unloaded "
-                f"weights (loaded {len(loaded_params)}/{len(params_dict)}); an unloaded "
-                f"RMSNorm stays all-ones and silently miscalibrates the draft. "
-                f"First 20: {unloaded[:20]}"
-            )
-            raise RuntimeError(msg)
+        handle_unloaded_weights(
+            unloaded,
+            model=self,
+            params_dict=params_dict,
+            message_prefix=(
+                f"MTP draft (idx {self.draft_model_idx}): unloaded weights "
+                f"(loaded {len(loaded_params)}/{len(params_dict)})"
+            ),
+            log=logger,
+            max_display=20,
+        )
         return loaded_params
 
 

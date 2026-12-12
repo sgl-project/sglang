@@ -22,6 +22,7 @@ from typing import Callable, Dict, Optional
 import torch
 import zmq
 
+from sglang.srt.model_loader.weight_validation import allow_partial_weight_load
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import get_device, get_device_module, is_npu
 
@@ -125,7 +126,12 @@ class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExte
 
     def get_model_loader(self) -> Callable:
         """Get the model weight loader function."""
-        return self.model_runner.model.load_weights
+
+        def _load_weights(*args, **kwargs):
+            with allow_partial_weight_load():
+                return self.model_runner.model.load_weights(*args, **kwargs)
+
+        return _load_weights
 
     def get_post_hook(self) -> Optional[Callable]:
         """Get the post-processing hook after weight loading."""

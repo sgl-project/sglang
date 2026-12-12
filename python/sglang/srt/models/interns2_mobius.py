@@ -46,6 +46,7 @@ from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import mark_model_weights_checked
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
 from sglang.srt.models.qwen3_5 import (
     QWEN3_5_KV_SCALE_MAPPER,
@@ -307,6 +308,7 @@ def _load_mobius_weights_strict(
                 f"unexpected destinations: {sorted(map(str, unexpected))[:20]}"
             )
         raise ValueError("Mobius weight coverage failure; " + "; ".join(details))
+    mark_model_weights_checked(owner)
     return loaded_sources
 
 

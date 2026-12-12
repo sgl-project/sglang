@@ -62,6 +62,11 @@ class Mxfp4HummingMoEMethod:
             **extra_weight_attrs,
         )
 
+    def derived_loaded_param_names(
+        self, layer: Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return self._fp8.derived_loaded_param_names(layer, loaded_param_names)
+
     def process_weights_after_loading(self, layer: Module) -> None:
         from sglang.srt.layers.quantization.humming_utils import (
             prepare_humming_moe_layer,

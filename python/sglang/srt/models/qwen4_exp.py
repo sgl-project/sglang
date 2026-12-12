@@ -2913,6 +2913,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     lm_head_param, "weight_loader", default_weight_loader
                 )
                 weight_loader(lm_head_param, loaded_weight)
+                loaded_params.add("lm_head.weight")
 
             if (
                 not self.pp_group.is_last_rank

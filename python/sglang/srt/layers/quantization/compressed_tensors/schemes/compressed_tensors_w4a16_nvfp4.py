@@ -191,6 +191,11 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsLinearScheme):
             )
             layer.register_parameter("input_global_scale", input_global_scale)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"input_global_scale"} if self.has_input_global_scale else set()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # The activation scale is meaningless for a weight-only kernel.
         if self.has_input_global_scale:

@@ -302,6 +302,26 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             layer._original_shapes["w13_weight_zero_point"] = w13_qzeros.shape
             layer._original_shapes["w2_weight_zero_point"] = tuple(w2_qzeros.shape)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = {"w13_weight_shape", "w2_weight_shape"}
+        if self.actorder == "group":
+            if "w13_weight_g_idx" in loaded_param_names:
+                derived.add("w13_g_idx_sort_indices")
+            if "w2_weight_g_idx" in loaded_param_names:
+                derived.add("w2_g_idx_sort_indices")
+        else:
+            derived.update(
+                {
+                    "w13_weight_g_idx",
+                    "w2_weight_g_idx",
+                    "w13_g_idx_sort_indices",
+                    "w2_g_idx_sort_indices",
+                }
+            )
+        return derived
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
 
         # Skip if the layer is already converted to Marlin format to prevent double-packing.
@@ -767,6 +787,16 @@ class NPUCompressedTensorsW4A16Int4DynamicMoE(CompressedTensorsMoEScheme):
         )
         layer.register_parameter("w2_weight_shape", w2_weight_shape)
         set_weight_attrs(w2_weight_shape, extra_weight_attrs)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {
+            "w13_weight_offset",
+            "w2_weight_offset",
+            "w13_weight_shape",
+            "w2_weight_shape",
+        }
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.w13_kernel.process_weights_after_loading(layer, "w13")

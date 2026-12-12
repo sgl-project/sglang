@@ -31,6 +31,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
 )
+from sglang.srt.model_loader.weight_validation import allow_partial_weight_load
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
@@ -255,7 +256,13 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            partial_ctx = (
+                allow_partial_weight_load()
+                if weight_name_filter is not None
+                else contextlib.nullcontext()
+            )
+            with partial_ctx:
+                loader.load_weights_and_postprocess(model, iter, target_device)
             if weight_name_filter is None:
                 model._weights_invalid_error = None
             return model
@@ -391,7 +398,8 @@ class WeightUpdater:
         if error is not None:
             return False, error
         try:
-            self.get_model().load_weights(named_tensors)
+            with allow_partial_weight_load():
+                self.get_model().load_weights(named_tensors)
         except Exception as e:
             error_msg = (
                 f"Failed to update parameter online: {e}. "
@@ -449,9 +457,11 @@ class WeightUpdater:
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
             custom_loader = dynamic_import(load_format)
-            custom_loader(self.get_model(), named_tensors)
+            with allow_partial_weight_load():
+                custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
-            self.get_model().load_weights(named_tensors)
+            with allow_partial_weight_load():
+                self.get_model().load_weights(named_tensors)
         else:
             raise NotImplementedError(f"Unknown load_format={load_format}")
         return True, "Success"
@@ -484,7 +494,8 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        with allow_partial_weight_load():
+            self.get_model().load_weights(reconstructed_tensors)
 
         return True, "Success"
 
@@ -508,17 +519,18 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            if stageable := [
-                (m, qm)
-                for m, qm in _modules_with_quant_method(model)
-                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
-            ]:
-                loaded = self._update_ipc_with_staged_scales(
-                    worker, recv_req, model, stageable
-                )
-            else:
-                worker.update_weights_from_ipc(recv_req.zmq_handles)
-                loaded = True
+            with allow_partial_weight_load():
+                if stageable := [
+                    (m, qm)
+                    for m, qm in _modules_with_quant_method(model)
+                    if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+                ]:
+                    loaded = self._update_ipc_with_staged_scales(
+                        worker, recv_req, model, stageable
+                    )
+                else:
+                    worker.update_weights_from_ipc(recv_req.zmq_handles)
+                    loaded = True
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)

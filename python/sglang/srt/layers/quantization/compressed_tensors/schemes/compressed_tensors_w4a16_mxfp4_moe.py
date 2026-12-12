@@ -157,6 +157,13 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             layer.register_parameter("w2_input_global_scale", w2_input_global_scale)
             set_weight_attrs(w2_input_global_scale, tensor_attrs)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if self.has_input_global_scale:
+            return {"w13_input_global_scale", "w2_input_global_scale"}
+        return set()
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):

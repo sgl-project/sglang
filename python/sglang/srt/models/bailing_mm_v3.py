@@ -371,7 +371,7 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
             len(loaded_text),
             len(loaded_non_text),
         )
-        return set(loaded_text) | loaded_non_text
+        return {f"model.{name}" for name in loaded_text} | loaded_non_text
 
 
 EntryClass = [BailingMoeV3VLForConditionalGeneration]

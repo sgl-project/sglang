@@ -40,6 +40,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 
 logger = logging.getLogger(__name__)
 
@@ -697,10 +698,12 @@ class Llama4ForConditionalGeneration(nn.Module):
             loaded_params.add(name)
             self._handle_default_weight(name, loaded_weight, params_dict)
         unloaded_params = params_dict.keys() - loaded_params
-        if unloaded_params:
-            logger.warning(
-                f"Some weights are not initialized from checkpoints {unloaded_params}"
-            )
+        handle_unloaded_weights(
+            unloaded_params,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
 
     def _should_skip_weight(self, name: str) -> bool:
         """Check if we should skip loading this weight."""

@@ -2321,6 +2321,30 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         ):
             self._ensure_cutlass_buffers_initialized(layer)
 
+    def derived_loaded_param_names(
+        self, layer: Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived: set[str] = set()
+        if not self.quant_config.is_checkpoint_fp8_serialized:
+            scale_suffix = (
+                "weight_scale_inv"
+                if (self.is_fp4_expert or self.block_quant)
+                else "weight_scale"
+            )
+            for prefix in ("w13", "w2"):
+                if f"{prefix}_weight" in loaded_param_names:
+                    derived.add(f"{prefix}_{scale_suffix}")
+        for prefix in ("w13", "w2"):
+            scale1_name = f"{prefix}_weight_scale1"
+            param = layer._parameters.get(scale1_name)
+            if (
+                param is not None
+                and getattr(param, "weight_loader", None) is None
+                and f"{prefix}_weight" in loaded_param_names
+            ):
+                derived.add(scale1_name)
+        return derived
+
     def _tp_weight_block_sizes(
         self,
         *,

@@ -52,6 +52,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.gemma3_causal import Gemma3MLP
 from sglang.srt.models.gemma4_causal import Gemma4MoE, Gemma4Router
 from sglang.srt.models.gemma4_mm import (
@@ -736,11 +737,12 @@ class DiffusionGemmaForBlockDiffusion(PreTrainedModel):
                     loaded_params.add(name)
 
         unloaded = dict(self.named_parameters()).keys() - loaded_params
-        if unloaded:
-            logger.warning(
-                "Some weights were not initialized from checkpoint: %s",
-                sorted(unloaded),
-            )
+        handle_unloaded_weights(
+            unloaded,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
         return loaded_params
 
 

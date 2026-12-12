@@ -256,6 +256,13 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
         set_weight_attrs(w13_input_scale, extra_weight_attrs)
         set_weight_attrs(w2_input_scale, extra_weight_attrs)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if not self.with_bias:
+            return {"w13_weight_bias", "w2_weight_bias"}
+        return set()
+
     def _process_weights_gfx1250(self, layer: torch.nn.Module) -> None:
         """gfx1250: reshape MXFP4 W4A8 weights into the contraction-major,
         gate/up-interleaved layout consumed by aiter's triton ``moe_gemm_a8w4``

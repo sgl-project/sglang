@@ -32,6 +32,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.deepseek import DeepseekMLP, DeepseekMoE
 from sglang.srt.models.deepseek_ocr import clear_sam_rel_pos_cache
 from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
@@ -558,10 +559,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             loaded_params.add(name)
 
         unloaded = params_dict.keys() - loaded_params
-        if unloaded:
-            raise RuntimeError(
-                f"Some weights are not initialized from checkpoints: {unloaded}"
-            )
+        handle_unloaded_weights(
+            unloaded,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
         logger.info(
             "[Unlimited-OCR v2] loaded %d DASH router layers; dropped %d indexer "
             "tensors shadowed by dash_router weights",
