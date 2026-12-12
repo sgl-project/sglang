@@ -276,11 +276,12 @@ def base_link_flags(*, with_device: bool) -> List[str]:
 
 def _cudart_link_flag() -> str:
     # The pip wheels ship only the soname (libcudart.so.13), with no unversioned
-    # development link for a plain -lcudart to find.
+    # development link for a plain -lcudart to find. A dangling symlink (one left
+    # behind by a removed patch release) can't be linked, so it is skipped.
     lib_dir = pathlib.Path(cuda_lib_dir())
     if (lib_dir / "libcudart.so").exists():
         return "-lcudart"
-    sonames = [path.name for path in lib_dir.glob("libcudart.so.*")]
+    sonames = [path.name for path in lib_dir.glob("libcudart.so.*") if path.is_file()]
     return f"-l:{min(sonames, key=len)}" if sonames else "-lcudart"
 
 
