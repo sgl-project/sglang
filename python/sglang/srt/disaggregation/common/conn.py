@@ -1815,10 +1815,10 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
-                not kv_receiver._owns_bootstrap_room
-                or kv_receiver.conclude_state == KVPoll.Success
+            if (
+                kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
+                or not kv_receiver._owns_bootstrap_room
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
                 # Serialize errors with polling/retirement so an old callback
@@ -2031,8 +2031,9 @@ class CommonKVManager(BaseKVManager):
                 "the same speculative algorithm and draft KV layout."
             )
 
-        # Every send path rejects head-sharded MXFP8 block scales across
-        # attention TP sizes, so each request would fail at its first transfer.
+        # Every send path rejects head-sharded KV block scales (MXFP8, FP4)
+        # across attention TP sizes, so each request would fail at its first
+        # transfer.
         if (
             info.attn_tp_size != self.attn_tp_size
             and not self.is_mla_backend
@@ -2046,7 +2047,7 @@ class CommonKVManager(BaseKVManager):
             if block_scale_states:
                 raise RuntimeError(
                     "PD Disaggregation does NOT support different attention TP "
-                    "sizes with MXFP8 KV cache: prefill attn_tp_size="
+                    "sizes with a block-scaled (MXFP8/FP4) KV cache: prefill attn_tp_size="
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
@@ -3225,7 +3226,6 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
-    _lifecycle_lock = nullcontext()
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3242,8 +3242,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        if mgr.defer_decode_allocation:
-            self._lifecycle_lock = threading.RLock()
+        # Serializes the rebootstrap error callback with poll() and clear().
+        self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.

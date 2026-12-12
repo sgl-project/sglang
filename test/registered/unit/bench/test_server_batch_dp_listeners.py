@@ -1,4 +1,4 @@
-"""Unit tests for spreading a one-batch /generate over per-DP-rank listeners."""
+"""Unit tests for spreading a server_batch /generate over per-DP-rank listeners."""
 
 import json
 import os
@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import requests
 
-from sglang.benchmark import one_batch_server
+from sglang.benchmark import server_batch
 from sglang.benchmark.endpoint import BenchEndpoint
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -163,7 +163,7 @@ class _FakeListener:
         ]
 
 
-class _IndexRecorder(one_batch_server.BatchStreamRecorder):
+class _IndexRecorder(server_batch.BatchStreamRecorder):
     """Also keeps each batch index's last completion token count."""
 
     def __init__(self, batch_size):
@@ -222,10 +222,11 @@ class TestDpListenerSplit(CustomTestCase):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
         # A retried test method runs again without setUp.
         self.recorders = []
+        self.dataset_args = []
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
-        bench_args = one_batch_server.BenchArgs(
+        bench_args = server_batch.ServerBatchArgs(
             base_url=base.url,
             batch_size=(BATCH_SIZE,),
             input_len=(INPUT_LEN,),
@@ -236,17 +237,19 @@ class TestDpListenerSplit(CustomTestCase):
         )
         with (
             patch.object(
-                one_batch_server,
+                server_batch,
                 "acquire_endpoint",
                 lambda *args: BenchEndpoint(base_url=base.url),
             ),
+            patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
             patch.object(
-                one_batch_server, "get_tokenizer", lambda path: SimpleNamespace()
+                server_batch,
+                "get_dataset",
+                lambda args, *a, **k: self.dataset_args.append(args) or prompts,
             ),
-            patch.object(one_batch_server, "get_dataset", lambda *a, **k: prompts),
-            patch.object(one_batch_server, "BatchStreamRecorder", self._make_recorder),
+            patch.object(server_batch, "BatchStreamRecorder", self._make_recorder),
         ):
-            results, _ = one_batch_server.run_benchmark_internal(
+            results, _ = server_batch.run_benchmark_internal(
                 SimpleNamespace(admin_api_key=None), bench_args
             )
         return results
@@ -276,7 +279,7 @@ class TestDpListenerSplit(CustomTestCase):
         proxy_env.update({k.upper(): v for k, v in proxy_env.items()})
 
         snapshots = []
-        original_metrics = one_batch_server.get_cache_tokens_from_metrics
+        original_metrics = server_batch.get_cache_tokens_from_metrics
 
         def metrics_snapshot(url):
             snapshots.append(original_metrics(url))
@@ -284,7 +287,7 @@ class TestDpListenerSplit(CustomTestCase):
 
         with (
             patch.object(
-                one_batch_server, "get_cache_tokens_from_metrics", metrics_snapshot
+                server_batch, "get_cache_tokens_from_metrics", metrics_snapshot
             ),
             patch.dict(os.environ, proxy_env),
         ):
@@ -326,6 +329,14 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(self.recorders[0].tokens_by_index, [1, 2, 3, 4, 5])
         self.assertEqual(result.total_output_tokens, 15)
         self.assertEqual(result.cache_hit_rate, 0.5)
+
+    def test_dataset_uses_the_parsed_seed(self):
+        base = self._listener(serves_metrics=True)
+        base.server_info = _server_info([])
+
+        self._run(base, seed=7)
+
+        self.assertEqual(self.dataset_args[-1].seed, 7)
 
     def test_failed_sub_batch_fails_the_batch(self):
         # Rank 0 alone would stream for about 30 s.

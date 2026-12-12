@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FP4_SF_VEC_SIZE = 16
+_MXFP8_SF_VEC_SIZE = 32
 _cutedsl_logged_scalarize: set = set()
 
 
@@ -224,11 +225,16 @@ def resolve_cutedsl_standard_scales(
     return w1_alpha, fc2_input_scale, w2_alpha, used_input_scale
 
 
-def _cutedsl_wrapper_activation_type(activation: str, activation_type_cls: Any) -> Any:
+def _cutedsl_wrapper_activation_type(
+    activation: str, activation_type_cls: Any, clamp_limit: Optional[float] = None
+) -> Any:
     # FlashInfer selects SiTU as the gated Swiglu path plus situ_beta.
     if activation in ("silu", "situ"):
         return activation_type_cls.Swiglu
     if activation == "relu2":
+        # relu(L * tanh(x / L))^2 when the layer carries a clamp limit.
+        if clamp_limit is not None:
+            return activation_type_cls.ClampedRelu2
         return activation_type_cls.Relu2
     raise ValueError(
         f"CuteDSL MoE wrapper supports 'silu'/'situ' (gated) or 'relu2' "
@@ -297,8 +303,14 @@ def refresh_cutedsl_standard_scales_for_weight_update(
             current.copy_(new)
 
 
-def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
+def ensure_cutedsl_wrapper(
+    layer: torch.nn.Module, quant_mode: Optional[str] = None
+) -> None:
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
+
+    ``quant_mode`` defaults to the NVFP4 modes; ``"mxfp8"`` serves MXFP8
+    experts (E4M3 weights with UE8M0 block-32 scales and MXFP8 activations),
+    whose block scales carry the whole dequantization, so no alphas apply.
 
     The wrapper is created lazily (not in __init__ / create_weights) because
     it depends on final weight shapes and EP configuration.  The wrapper's
@@ -320,7 +332,10 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             "Install with: pip install flashinfer"
         ) from e
 
-    quant_mode = "w4a16" if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get() else "w4a4"
+    if quant_mode is None:
+        quant_mode = (
+            "w4a16" if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get() else "w4a4"
+        )
 
     assert layer.intermediate_size_per_partition > 0, (
         f"CuteDSL MoE: intermediate_size_per_partition must be > 0, "
@@ -349,6 +364,17 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     # be inplace-updated during later CUDA graph capture (which runs outside
     # inference_mode), so we must opt out here.
     situ_kwargs = {}
+    relu2_clamp = (
+        layer.moe_runner_config.gemm1_clamp_limit
+        if layer.moe_runner_config.activation == "relu2"
+        else None
+    )
+    if relu2_clamp is not None:
+        # Kept on the layer: captured CUDA graphs read it by address.
+        layer._cutedsl_clamped_relu2_limit = torch.tensor(
+            [relu2_clamp], dtype=torch.float32, device=layer.w13_weight.device
+        )
+        situ_kwargs = dict(clamped_relu2_limit=layer._cutedsl_clamped_relu2_limit)
     if layer.moe_runner_config.activation == "situ":
         # SiTU's beta / linear beta, applied in the GEMM1 epilogue.
         situ_kwargs = dict(
@@ -369,7 +395,7 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             device=str(layer.w13_weight.device),
             use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
             activation_type=_cutedsl_wrapper_activation_type(
-                layer.moe_runner_config.activation, ActivationType
+                layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
             swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
@@ -377,11 +403,24 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
 
-        w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
-            resolve_cutedsl_standard_scales(layer)
-        )
-        if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
-            used_input_scale = _make_per_token_global_scale(used_input_scale)
+        if quant_mode == "mxfp8":
+            ones = torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=layer.w13_weight.device,
+            )
+            w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
+                ones,
+                None,
+                ones,
+                None,
+            )
+        else:
+            w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
+                resolve_cutedsl_standard_scales(layer)
+            )
+            if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
+                used_input_scale = _make_per_token_global_scale(used_input_scale)
     layer._cutedsl_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     layer._cutedsl_input_scale = used_input_scale
 
@@ -443,6 +482,13 @@ class CuteDslFp4MoeQuantInfo(MoeQuantInfo):
     # v1 only: SBO down-GEMM overlap args.
     down_gemm_overlap_args: Optional[DownGemmOverlapArgs] = None
 
+    # v1 per-token NVFP4 dispatch only: GEMM1 fuses SwiGLU, so W13 rows are
+    # interleaved in 64-row up/gate blocks with the up projection first.
+    # w1_alpha_up dequantizes the up rows and swiglu_params holds
+    # (alpha, beta, limit) of gate * sigmoid(alpha * gate) * (up + beta).
+    w1_alpha_up: Optional[torch.Tensor] = None
+    swiglu_params: Optional[tuple[float, float, float]] = None
+
 
 @register_fused_func("none", "flashinfer_cutedsl")
 def fused_experts_none_to_flashinfer_cutedsl_fp4(
@@ -482,6 +528,15 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         x_fp4 = hidden_states
         x_sf = None
         per_token_scale = None
+    elif quant_info.quant_mode == "mxfp8":
+        from flashinfer import mxfp8_quantize
+
+        seq_len, hidden_size = hidden_states.shape
+        x_fp4, x_sf = mxfp8_quantize(hidden_states, is_sf_swizzled_layout=False)
+        x_sf = x_sf.view(torch.uint8).reshape(
+            seq_len, hidden_size // _MXFP8_SF_VEC_SIZE
+        )
+        per_token_scale = None
     else:
         x_fp4, x_sf = fp4_quantize(
             hidden_states,
@@ -491,7 +546,7 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         )
         per_token_scale = None
 
-    if quant_info.quant_mode != "w4a16":
+    if quant_info.quant_mode in ("w4a4", "w4a8"):
         seq_len, hidden_size = hidden_states.shape
         x_fp4 = x_fp4.reshape(seq_len, hidden_size // 2)
         x_sf = x_sf.view(torch.float8_e4m3fn).reshape(
@@ -638,14 +693,28 @@ def fused_experts_deepep_to_flashinfer_cutedsl_fp4(
     ), (
         f"CuteDSL masked MoE supports 'silu' or 'relu2', got {runner_config.activation!r}."
     )
-    assert runner_config.swiglu_limit is None, (
-        f"CuteDSL masked MoE does not support swiglu_limit, got {runner_config.swiglu_limit}."
-    )
     assert not runner_config.apply_router_weight_on_input, (
         "apply_router_weight_on_input is not supported for Flashinfer"
     )
+    assert runner_config.swiglu_limit is None, (
+        f"CuteDSL masked MoE does not support swiglu_limit, got {runner_config.swiglu_limit}."
+    )
+    if dispatch_output.per_token_scale is None:
+        assert (
+            runner_config.gemm1_clamp_limit is None
+            and runner_config.gemm1_alpha is None
+            and runner_config.gemm1_beta is None
+        ), (
+            "CuteDSL masked MoE only supports gemm1_clamp_limit/gemm1_alpha/gemm1_beta "
+            "with per-token NVFP4 dispatch, got "
+            f"gemm1_clamp_limit={runner_config.gemm1_clamp_limit}, "
+            f"gemm1_alpha={runner_config.gemm1_alpha}, "
+            f"gemm1_beta={runner_config.gemm1_beta}."
+        )
 
-    hidden_states, hidden_states_scale, _, _, masked_m, _ = dispatch_output
+    hidden_states = dispatch_output.hidden_states
+    hidden_states_scale = dispatch_output.hidden_states_scale
+    masked_m = dispatch_output.masked_m
 
     # flashinfer_cutedsl_moe_masked reinterprets scales as float8_e4m3fn.
     # Same-dtype .view is a no-op; only wider dtypes (e.g. int32-packed
@@ -677,6 +746,9 @@ def fused_experts_deepep_to_flashinfer_cutedsl_fp4(
         w2_alpha=quant_info.w2_alpha,
         masked_m=masked_m,
         activation=runner_config.activation,
+        per_token_scale=dispatch_output.per_token_scale,
+        w1_alpha_up=quant_info.w1_alpha_up,
+        swiglu_params=quant_info.swiglu_params,
         **(
             dict(
                 down_sm_count=overlap.num_sms,
