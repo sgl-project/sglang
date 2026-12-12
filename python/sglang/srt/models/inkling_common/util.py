@@ -45,6 +45,18 @@ def bf16_routed_uses_stock_fused_moe(
     return get_moe_runner_backend().is_flashinfer_trtllm_routed()
 
 
+def routed_uses_moe_tp_forward(
+    quant_method: object, quant_config: QuantizationConfig | None
+) -> bool:
+    """Whether routed experts run moe_tp_forward on the checkpoint's interleaved
+    w13; every other path runs the stock FusedMoE forward on [gate || up] w13."""
+    return (
+        isinstance(quant_method, UnquantizedFusedMoEMethod)
+        and not lora_compatible_layout_enabled()
+        and not bf16_routed_uses_stock_fused_moe(quant_config)
+    )
+
+
 def shared_sink_uses_trtllm_bf16() -> bool:
     """Use TRT-LLM's BF16 path for the fused shared-expert sink."""
     from sglang.srt.layers.moe import get_moe_runner_backend

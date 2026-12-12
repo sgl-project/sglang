@@ -94,6 +94,7 @@ from sglang.srt.models.inkling_common.util import (
     bf16_routed_uses_stock_fused_moe,
     deinterleave_gate_up,
     lora_compatible_layout_enabled,
+    routed_uses_moe_tp_forward,
     shared_sink_uses_trtllm_bf16,
     trtllm_bf16_weight_prep_enabled,
     use_inkling_shared_fused_moe,
@@ -1561,16 +1562,15 @@ class InklingForConditionalGeneration(nn.Module):
             if ".experts.w13_weight" in name:
                 experts = modules_dict.get(name.rsplit(".", 1)[0])
                 experts = getattr(experts, "base_layer", experts)
-                # bf16 routed layers run the stock FusedMoE forward (not moe_tp_forward)
-                # under --enable-lora, or natively on trtllm_routed for UNQUANTIZED
-                # checkpoints: de-interleave per moe_tp block for the stock weight prep.
+                # Routed experts off moe_tp_forward (LoRA, trtllm_routed bf16, online
+                # quantization such as --quantization fp8) run the stock FusedMoE:
+                # de-interleave per moe_tp block for the stock weight prep.
                 if (
                     experts is not None
                     and loaded_weight.dtype != torch.uint8
                     and self.text_config.inference_moe_w13_interleaved
-                    and (
-                        lora_compatible_layout_enabled()
-                        or bf16_routed_uses_stock_fused_moe(self.quant_config)
+                    and not routed_uses_moe_tp_forward(
+                        experts.quant_method, self.quant_config
                     )
                 ):
                     tp = experts.moe_tp_size
