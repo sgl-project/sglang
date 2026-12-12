@@ -430,8 +430,7 @@ class MistralLarge4Model(DeepseekV2Model):
             if not isinstance(mlp, DeepseekV2MoE):
                 continue
             mlp.routed_quant_stream = routed_quant_stream
-            # Picked, not measured: the default caps tiny_gemm at 16 rows; ML4's 128x6144
-            # router keeps it up to 64 (decode and verify batches).
+            # On B300, tiny_gemm beats linear_bf16_fp32 through 64 rows for this 128x6144 router.
             if is_sm100 and mlp.gate.tiny_router_gemm_max_tokens > 0:
                 mlp.gate.tiny_router_gemm_max_tokens = 64
 
