@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4 HC down/SiLU, derived from vLLM's Hopper skinny GEMM."""
+"""Small-row HC down-projection with fused SiLU."""
 
 import cutlass
 import cutlass.cute as cute

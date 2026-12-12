@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Kernel class preserved from vLLM 2d6353c9c7c85cd1ec215eddb3b87f48e041985c.
+# Adapted from vLLM's small-M HC up/gate/mix kernel.
 import cutlass
 import cutlass.cute as cute
 from cuda.bindings.driver import CUstream

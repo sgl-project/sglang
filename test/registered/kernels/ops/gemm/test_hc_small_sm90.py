@@ -74,10 +74,8 @@ def make_layer(rows):
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 8])
 def test_consumer_dispatch_and_graph(rows, hc_small_spy):
-    from sglang.srt.environ import envs
-
     layer, x = make_layer(rows)
-    with torch.inference_mode(), envs.SGLANG_QWEN4_HC_SMALL.override(True):
+    with torch.inference_mode():
         expected = layer.mix(x)[0]
         hc_small_spy.assert_called_once()
         if rows == 1:
@@ -102,16 +100,14 @@ def test_consumer_dispatch_and_graph(rows, hc_small_spy):
         torch.testing.assert_close(actual, expected_new, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [0, 3, 9, 16, 32])
-def test_unsupported_rows_keep_baseline(rows, hc_small_spy):
-    from sglang.srt.environ import envs
-
+@pytest.mark.parametrize("rows", [0, 3, 5, 6, 7, 9, 16, 32])
+def test_unsupported_rows_keep_baseline(rows, monkeypatch, hc_small_spy):
     layer, x = make_layer(rows)
     with torch.inference_mode():
-        with envs.SGLANG_QWEN4_HC_SMALL.override(False):
+        with monkeypatch.context() as baseline:
+            baseline.setattr(layer, "_hc_small_supported", lambda _: False)
             expected = layer.mix(x)[0]
-        with envs.SGLANG_QWEN4_HC_SMALL.override(True):
-            actual = layer.mix(x)[0]
+        actual = layer.mix(x)[0]
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         hc_small_spy.assert_not_called()
 
@@ -121,7 +117,6 @@ def test_unsupported_rows_keep_baseline(rows, hc_small_spy):
 )
 def test_guarded_modes_keep_baseline(mode, monkeypatch, hc_small_spy):
     from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
-    from sglang.srt.environ import envs
 
     layer, x = make_layer(1)
     if mode == "compiling":
@@ -133,10 +128,10 @@ def test_guarded_modes_keep_baseline(mode, monkeypatch, hc_small_spy):
         layer.params_dtype = torch.float32
     context = set_batch_invariant_mode() if mode == "batch_invariant" else nullcontext()
     with torch.inference_mode(), context:
-        with envs.SGLANG_QWEN4_HC_SMALL.override(False):
+        with monkeypatch.context() as baseline:
+            baseline.setattr(layer, "_hc_small_supported", lambda _: False)
             expected = layer.mix(x)[0]
-        with envs.SGLANG_QWEN4_HC_SMALL.override(True):
-            actual = layer.mix(x)[0]
+        actual = layer.mix(x)[0]
         assert actual.dtype == expected.dtype == layer.params_dtype
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         hc_small_spy.assert_not_called()

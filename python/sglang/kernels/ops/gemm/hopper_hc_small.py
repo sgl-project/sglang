@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4-35B SM90 small-row HC: FP32 down/SiLU and warp-MMA up/mix."""
+"""SM90 BF16 HC mix for four 2048-wide branches and rank 256."""
 
 from functools import lru_cache
 
