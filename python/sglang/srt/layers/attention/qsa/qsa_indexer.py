@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -38,7 +39,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_gfx95_supported, is_sm120
 
 _is_npu = is_npu()
 
@@ -497,11 +498,19 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
-        row_chunk_size = _qsa_prefill_row_chunk_size(
-            rows,
-            max_row_keys if relative else compressed_keys.shape[0],
-            q.shape[1],
+        use_streaming_topk = (
+            relative
+            and q.dtype == torch.float8_e4m3fn
+            and self.block_topk == 512
+            and is_sm120()
+            and not is_batch_invariant_mode_enabled()
+            and envs.SGLANG_TOPK_V2_MODE.get() in (1, 2)
         )
+        score_width = max_row_keys if relative else compressed_keys.shape[0]
+        if use_streaming_topk:
+            # The streaming radix selector reads aligned float4 vectors.
+            score_width = (score_width + 3) // 4 * 4
+        row_chunk_size = _qsa_prefill_row_chunk_size(rows, score_width, q.shape[1])
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -516,19 +525,41 @@ class QSAIndexer(MultiPlatformOp):
             elif relative:
                 chunk_starts = row_starts[chunk_slice]
                 chunk_lengths = row_ends[chunk_slice] - chunk_starts
-                logits = qsa_mqa_prefill_relative(
+                score_args = (
                     q[chunk_slice],
                     compressed_keys,
                     chunk_starts,
                     row_ends[chunk_slice],
-                    max_row_keys,
+                    score_width,
                 )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    torch.zeros_like(chunk_starts),
-                    chunk_lengths,
-                    topk=self.block_topk,
-                )
+                if use_streaming_topk:
+                    from sglang.kernels.ops.attention.dsv4.topk import (
+                        topk_transform_ragged_v2,
+                    )
+
+                    logits = qsa_mqa_prefill_relative(
+                        *score_args, min_scored_len=self.block_topk
+                    )
+                    block_indices = output.new_empty(
+                        (row_end - row_start, self.block_topk)
+                    )
+                    chunk_lengths = chunk_lengths.to(
+                        device=logits.device, dtype=torch.int32
+                    ).contiguous()
+                    topk_transform_ragged_v2(
+                        logits,
+                        chunk_lengths,
+                        out_offsets=torch.zeros_like(chunk_lengths),
+                        out_indices=block_indices,
+                    )
+                else:
+                    logits = qsa_mqa_prefill_relative(*score_args)
+                    block_indices = qsa_fast_topk(
+                        logits,
+                        torch.zeros_like(chunk_starts),
+                        chunk_lengths,
+                        topk=self.block_topk,
+                    )
             else:
                 logits = qsa_mqa_prefill(
                     q[chunk_slice],

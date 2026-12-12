@@ -12,6 +12,7 @@ from sglang.srt.utils.device import (
     is_gfx942_supported,
     is_hip,
     is_npu,
+    is_sm120,
 )
 
 _is_npu = is_npu()
@@ -238,6 +239,7 @@ if HAS_TILELANG:
         threads: int = 512,
         key_splits: int = 1,
         dtype: str = "bfloat16",
+        min_scored_len: int = 0,
     ):
         """The packed prefill kernel with request-relative columns: row r's score
         for key ``Starts[r] + j`` lands in ``Logits[r, j]``, so the workspace is
@@ -255,6 +257,7 @@ if HAS_TILELANG:
             Logits: T.Tensor([rows, width], T.float32),  # type: ignore
             Starts: T.Tensor([rows], T.int32),  # type: ignore
             Ends: T.Tensor([rows], T.int32),  # type: ignore
+            ScoreInvScale: T.float32,
         ):
             with T.Kernel(T.ceildiv(rows, block_q), key_splits, threads=threads) as (
                 bx,
@@ -268,12 +271,15 @@ if HAS_TILELANG:
                 row_base = bx * block_q
                 start_min = T.alloc_var(T.int32)
                 end_max = T.alloc_var(T.int32)
-                start_min = 2147483647
-                end_max = -2147483648
+                start_min = keys
+                end_max = 0
                 for qi in T.serial(block_q):
-                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
-                    end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
-                num_tiles = T.ceildiv(end_max - start_min, block_n)
+                    row_start = T.min(Starts[row_base + qi], keys)
+                    row_end = T.min(Ends[row_base + qi], keys)
+                    if min_scored_len == 0 or row_end - row_start > min_scored_len:
+                        start_min = T.min(start_min, row_start)
+                        end_max = T.max(end_max, row_end)
+                num_tiles = T.ceildiv(T.max(end_max - start_min, 0), block_n)
                 tiles_per_split = T.ceildiv(num_tiles, key_splits)
                 tile_begin = by * tiles_per_split
                 tile_count = T.max(T.min(num_tiles - tile_begin, tiles_per_split), 0)
@@ -299,7 +305,9 @@ if HAS_TILELANG:
                         # its own window.
                         if column >= 0:
                             if column < width:
-                                Logits[row_base + qi, column] = reduced[n, qi]
+                                Logits[row_base + qi, column] = (
+                                    reduced[n, qi] * ScoreInvScale
+                                )
 
         return kernel
 
@@ -631,6 +639,8 @@ def tilelang_qsa_mqa_prefill_relative(
     row_ends: torch.Tensor,
     width: int,
     score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
 ) -> torch.Tensor:
     """Packed prefill scoring into request-relative columns.
 
@@ -639,7 +649,10 @@ def tilelang_qsa_mqa_prefill_relative(
     ``[r, row_starts[r]:row_ends[r]]``. Columns past a row's length are left
     undefined: callers must read only each row's own section (the fast top-k
     reads ``[start, start + length)``). ``width`` must cover the longest row
-    and comes from host lengths, so no device sync is needed to size it."""
+    and comes from host lengths, so no device sync is needed to size it.
+    If ``min_scored_len`` is positive, rows at or below that length may also be
+    left undefined. A top-k consumer can return their indices without scoring.
+    """
 
     if not HAS_TILELANG:
         raise RuntimeError("TileLang is unavailable")
@@ -658,6 +671,14 @@ def tilelang_qsa_mqa_prefill_relative(
     padded_rows = rows + padding
     logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
+    # Eight warps lower the score tile's thread footprint on SM120 FP8.
+    threads = (
+        256
+        if (heads, head_dim) == (4, 128)
+        and scoring_dtype == torch.float8_e4m3fn
+        and is_sm120()
+        else 512
+    )
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
@@ -671,6 +692,7 @@ def tilelang_qsa_mqa_prefill_relative(
         head_dim=head_dim,
         block_n=block_n,
         block_q=block_q,
+        threads=threads,
         key_splits=_prefill_key_splits(
             padded_rows // block_q, width, block_n, q.device
         ),
@@ -678,16 +700,17 @@ def tilelang_qsa_mqa_prefill_relative(
             block_q, heads, block_n, head_dim, scoring_dtype
         ),
         dtype=_TILELANG_DTYPES[scoring_dtype],
+        min_scored_len=min_scored_len,
     )(
         q_padded.reshape(-1, head_dim),
         k[:, 0].to(scoring_dtype).contiguous(),
         logits,
         starts,
         ends,
+        # Match CUDA div_ with a CPU scalar: an FP32 multiply by the reciprocal.
+        1.0 / (score_scale or math.sqrt(head_dim)),
     )
-    logits = logits[:rows]
-    logits.div_(score_scale or math.sqrt(head_dim))
-    return logits
+    return logits[:rows]
 
 
 # CTAs per decode row: few enough levels to bound the TileLang specializations, and
@@ -849,11 +872,19 @@ def qsa_mqa_prefill_relative(
     row_ends: torch.Tensor,
     width: int,
     score_scale: Optional[float] = None,
+    *,
+    min_scored_len: int = 0,
 ) -> torch.Tensor:
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
-            q, k, row_starts, row_ends, width, score_scale
+            q,
+            k,
+            row_starts,
+            row_ends,
+            width,
+            score_scale,
+            min_scored_len=min_scored_len,
         )
     return torch_qsa_mqa_prefill_relative(
         q, k, row_starts, row_ends, width, score_scale

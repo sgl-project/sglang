@@ -339,7 +339,10 @@ def _packed_prefill_case(
         ([9000], 8),  # one short request: many key splits
     ],
 )
-def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
+@pytest.mark.parametrize("score_scale", [None, 7.3])
+def test_relative_prefill_scores_equal_absolute(
+    dtype, lengths, rows_per_block, score_scale
+):
     """Request-relative scoring puts the same fp32 values in each row's own
     window as the absolute-layout kernel does, bit for bit."""
     from sglang.srt.layers.attention.qsa.mqa import (
@@ -354,14 +357,14 @@ def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
     q, k, starts, ends, width = _packed_prefill_case(
         lengths, rows_per_block, torch.device("cuda"), dtype, seed=11
     )
-    absolute = tilelang_qsa_mqa_prefill(q, k, starts, ends)
-    relative = tilelang_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    absolute = tilelang_qsa_mqa_prefill(q, k, starts, ends, score_scale)
+    relative = tilelang_qsa_mqa_prefill_relative(q, k, starts, ends, width, score_scale)
     assert relative.shape == (q.shape[0], width)
     for row in range(q.shape[0]):
         s, e = int(starts[row]), int(ends[row])
         assert torch.equal(relative[row, : e - s], absolute[row, s:e]), row
     # The torch reference agrees on the windows (and masks the rest).
-    reference = torch_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    reference = torch_qsa_mqa_prefill_relative(q, k, starts, ends, width, score_scale)
     lengths_t = (ends - starts).long().reshape(-1, 1)
     window = torch.arange(width, device=q.device) < lengths_t
     torch.testing.assert_close(
@@ -435,6 +438,81 @@ def test_select_prefill_tokens_relative_matches_absolute(
         assert torch.equal(picked[0], picked[1]), row
         longer_than_topk += length > indexer.block_topk
     assert longer_than_topk > 0, "no row exercises the top-k cut"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_relative_prefill_min_scored_len_matches_long_rows(dtype):
+    """Rows above min_scored_len match full scoring bit for bit, even when
+    short rows share the same query tile or fill an entire skipped tile."""
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_prefill_relative,
+    )
+
+    if not HAS_TILELANG:
+        pytest.skip("tilelang unavailable")
+    q, k, starts, ends, width = _packed_prefill_case(
+        [128, 512, 1200, 256], 37, torch.device("cuda"), dtype, seed=19
+    )
+    full = tilelang_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    skipped = tilelang_qsa_mqa_prefill_relative(
+        q, k, starts, ends, width, min_scored_len=512
+    )
+    long_rows = 0
+    for row in range(q.shape[0]):
+        length = int(ends[row] - starts[row])
+        if length > 512:
+            assert torch.equal(skipped[row, :length], full[row, :length]), row
+            long_rows += 1
+    assert long_rows > 0
+
+
+def test_sm120_prefill_indexer_keeps_best_keys_in_a_dense_topk_bucket():
+    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG
+    from sglang.srt.utils.device import is_sm120
+
+    if not HAS_TILELANG or not is_sm120():
+        pytest.skip("requires the SM120 TileLang prefill path")
+
+    device = torch.device("cuda")
+    width, block_topk = 8193, 512
+    starts = torch.tensor([0, 3, 3, 3 + width], device=device, dtype=torch.int32)
+    lengths = torch.tensor([0, 17, width, width], device=device, dtype=torch.int32)
+    q = torch.zeros((len(starts), NUM_Q_HEADS, HEAD_DIM), device=device)
+    q[:, 0, 0] = 1
+    q[:, 0, 1] = 1 / 64
+    k = torch.zeros((3 + 2 * width, 1, HEAD_DIM), device=device)
+    k[:, 0, 0] = 1
+    k[:, 0, 1] = 0.25
+    # More than 4096 distinct positions share one coarse bin. Exactly 512
+    # positions per long row have the highest score, all near the end.
+    k[3 + width - block_topk : 3 + width, 0, 1] = 0.5
+    k[-block_topk:, 0, 1] = 0.5
+    seq_lens = (lengths * RATIO).clamp_min(1)
+    indexer = SimpleNamespace(
+        token_topk=block_topk * RATIO, compress_ratio=RATIO, block_topk=block_topk
+    )
+    selected = QSAIndexer.select_prefill_tokens(
+        indexer,
+        q.to(torch.float8_e4m3fn),
+        k.to(torch.float8_e4m3fn),
+        starts,
+        starts + lengths,
+        seq_lens - 1,
+        seq_lens,
+        max_row_keys=width,
+    )
+    assert selected[0, 0].item() == 0
+    assert (selected[0, 1:] == -1).all()
+    assert torch.equal(
+        selected[1, : 17 * RATIO], torch.arange(17 * RATIO, device=device)
+    )
+    assert torch.equal(
+        selected[2:, : block_topk * RATIO].sort(dim=1).values,
+        torch.arange((width - block_topk) * RATIO, width * RATIO, device=device).expand(
+            2, -1
+        ),
+    )
 
 
 def test_prefill_max_row_keys_reads_host_lengths_only():
