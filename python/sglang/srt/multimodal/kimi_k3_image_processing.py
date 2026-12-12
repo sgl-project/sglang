@@ -171,25 +171,7 @@ def prepare_kimi_k3_encoder_inputs(
 
 def materialize_kimi_k3_cpu_features(items, image_processor) -> torch.Tensor:
     """Run the checkpoint's exact processor only on locally owned images."""
-    medias = []
-    for item in items:
-        image = item.feature
-        if not isinstance(image, Image.Image):
-            if not isinstance(image, torch.Tensor) or image.dtype != torch.uint8:
-                raise TypeError(
-                    "Kimi-K3 deferred CPU preprocessing expects PIL or uint8 tensors"
-                )
-            image = to_hwc_uint8(image).numpy()
-            channels = image.shape[-1]
-            if channels == 1:
-                image = Image.fromarray(image[..., 0], mode="L")
-            elif channels == 3:
-                image = Image.fromarray(image, mode="RGB")
-            elif channels == 4:
-                image = Image.fromarray(image, mode="RGBA")
-            else:
-                raise ValueError(f"Unsupported Kimi-K3 image channel count: {channels}")
-        medias.append({"type": "image", "image": image})
+    medias = [{"type": "image", "image": to_pil_image(item.feature)} for item in items]
 
     output = image_processor.preprocess(medias, return_tensors="pt")
     expected_grids = torch.cat(
@@ -212,6 +194,23 @@ def materialize_kimi_k3_cpu_item_features(items, image_processor) -> list[torch.
             f"{pixel_values.shape[0]} != {sum(patch_counts)}"
         )
     return list(pixel_values.split(patch_counts))
+
+
+def to_pil_image(image: Union[torch.Tensor, Image.Image]) -> Image.Image:
+    """The image as the checkpoint's CPU processor takes it; tensors stay exact."""
+    if isinstance(image, Image.Image):
+        return image
+    if not isinstance(image, torch.Tensor) or image.dtype != torch.uint8:
+        raise TypeError("Kimi CPU preprocessing expects PIL or uint8 tensors")
+    array = to_hwc_uint8(image).numpy()
+    channels = array.shape[-1]
+    if channels == 1:
+        return Image.fromarray(array[..., 0], mode="L")
+    if channels == 3:
+        return Image.fromarray(array, mode="RGB")
+    if channels == 4:
+        return Image.fromarray(array, mode="RGBA")
+    raise ValueError(f"Unsupported Kimi image channel count: {channels}")
 
 
 def to_hwc_uint8(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:
