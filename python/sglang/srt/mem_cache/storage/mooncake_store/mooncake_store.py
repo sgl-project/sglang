@@ -2152,14 +2152,28 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not keys or not probe:
             return self._batch_exist(keys) if keys else []
         exists = [0] * len(keys)
+        probe_ranges = []
         leased = []
         for transfer, key_multiplier, start, end in prepared:
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 # Only the window at the restore point is read; it is leased later.
                 stop = start + kv_pages * key_multiplier
-                exists[start:stop] = self.store.batch_probe_key(keys[start:stop])
+                probe_ranges.append((start, stop))
             else:
                 leased.extend(range(start, end))
+        if probe_ranges:
+            start, stop = probe_ranges[0]
+            probe_keys = keys[start:stop]
+            for start, stop in probe_ranges[1:]:
+                probe_keys.extend(keys[start:stop])
+            results = self.store.batch_probe_key(probe_keys)
+            if len(results) != len(probe_keys):
+                raise ValueError("Mooncake returned the wrong number of probe results")
+            offset = 0
+            for start, stop in probe_ranges:
+                next_offset = offset + stop - start
+                exists[start:stop] = results[offset:next_offset]
+                offset = next_offset
         if leased:
             results = self._batch_exist([keys[i] for i in leased])
             for i, result in zip(leased, results):
