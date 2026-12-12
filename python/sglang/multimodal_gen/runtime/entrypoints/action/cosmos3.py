@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,56 @@ from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+
+# Server-side upper bounds for user-controlled Cosmos3 action sampling
+# parameters. Without these, an unbounded ``num_inference_steps`` monopolizes
+# the GPU and extreme ``height``/``width`` values reach tensor allocation and
+# trigger CUDA OOM (HTTP 500) instead of being rejected at the request boundary.
+# ``max_sequence_length`` controls text-token padding and is capped for the
+# same reason. Each default may be raised via the corresponding environment
+# variable (e.g. to relax the cap for a trusted internal deployment).
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+COSMOS3_ACTION_MAX_HEIGHT = _env_int("SGLANG_COSMOS3_ACTION_MAX_HEIGHT", 4096)
+COSMOS3_ACTION_MAX_WIDTH = _env_int("SGLANG_COSMOS3_ACTION_MAX_WIDTH", 4096)
+COSMOS3_ACTION_MAX_NUM_INFERENCE_STEPS = _env_int(
+    "SGLANG_COSMOS3_ACTION_MAX_NUM_INFERENCE_STEPS", 200
+)
+COSMOS3_ACTION_MAX_ACTION_HORIZON = _env_int(
+    "SGLANG_COSMOS3_ACTION_MAX_ACTION_HORIZON", 400
+)
+COSMOS3_ACTION_MAX_SEQUENCE_LENGTH = _env_int(
+    "SGLANG_COSMOS3_ACTION_MAX_SEQUENCE_LENGTH", 4096
+)
+
+
+def _validate_bounded_positive_int(name: str, value: Any, max_value: int) -> int:
+    """Parse ``value`` as a positive int no greater than ``max_value``.
+
+    Raises ``ValueError`` (mapped to HTTP 400 by the action route) for
+    non-integers, non-positive values, or values exceeding ``max_value``.
+    """
+    if isinstance(value, (bool, float)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    if parsed > max_value:
+        raise ValueError(f"{name} must not exceed {max_value}, got {value!r}")
+    return parsed
 
 
 def cosmos3_action_metadata(server_args: ServerArgs) -> dict[str, Any]:
@@ -148,18 +199,24 @@ def build_cosmos3_action_sampling_params(
     if action_horizon is None and num_frames is None:
         action_horizon = 16
     if action_horizon is not None:
-        action_horizon = int(action_horizon)
-        if action_horizon <= 0:
-            raise ValueError("action_horizon must be a positive integer")
+        action_horizon = _validate_bounded_positive_int(
+            "action_horizon", action_horizon, COSMOS3_ACTION_MAX_ACTION_HORIZON
+        )
         expected_num_frames = action_horizon + 1
-        if num_frames is not None and int(num_frames) != expected_num_frames:
-            raise ValueError(
-                "Cosmos3 requires num_frames == action_horizon + 1, got "
-                f"num_frames={num_frames}, action_horizon={action_horizon}"
+        if num_frames is not None:
+            num_frames_int = _validate_bounded_positive_int(
+                "num_frames", num_frames, COSMOS3_ACTION_MAX_ACTION_HORIZON + 1
             )
+            if num_frames_int != expected_num_frames:
+                raise ValueError(
+                    "Cosmos3 requires num_frames == action_horizon + 1, got "
+                    f"num_frames={num_frames}, action_horizon={action_horizon}"
+                )
         num_frames = expected_num_frames
     else:
-        num_frames = int(num_frames)
+        num_frames = _validate_bounded_positive_int(
+            "num_frames", num_frames, COSMOS3_ACTION_MAX_ACTION_HORIZON + 1
+        )
         if num_frames <= 1:
             raise ValueError("Cosmos3 action num_frames must be greater than 1")
     if (num_frames - 1) % 4 != 0:
@@ -201,9 +258,6 @@ def build_cosmos3_action_sampling_params(
     prompt = _action_prompt(prompt, batch_size)
     sampling_kwargs = {
         "request_id": payload.get("request_id") or payload.get("id"),
-        "allow_dynamic_batching": (payload.get("runtime") or {}).get(
-            "allow_dynamic_batching"
-        ),
         "prompt": prompt,
         "image_path": image_path,
         "video_path": video_path,
@@ -217,13 +271,29 @@ def build_cosmos3_action_sampling_params(
         "action_stats_path": server_args.pipeline_config.action_stats_path,
         "num_frames": num_frames,
         "fps": int(options.get("fps", 5)),
-        "height": int(options.get("height", 480)),
-        "width": int(options.get("width", 832)),
-        "num_inference_steps": int(options.get("num_inference_steps", 35)),
+        "height": _validate_bounded_positive_int(
+            "height", options.get("height", 480), COSMOS3_ACTION_MAX_HEIGHT
+        ),
+        "width": _validate_bounded_positive_int(
+            "width", options.get("width", 832), COSMOS3_ACTION_MAX_WIDTH
+        ),
+        "num_inference_steps": _validate_bounded_positive_int(
+            "num_inference_steps",
+            options.get("num_inference_steps", 35),
+            COSMOS3_ACTION_MAX_NUM_INFERENCE_STEPS,
+        ),
         "guidance_scale": float(options.get("guidance_scale", 1.0)),
         "seed": int(options.get("seed", 42)),
         "flow_shift": options.get("flow_shift"),
-        "max_sequence_length": options.get("max_sequence_length"),
+        "max_sequence_length": (
+            _validate_bounded_positive_int(
+                "max_sequence_length",
+                options["max_sequence_length"],
+                COSMOS3_ACTION_MAX_SEQUENCE_LENGTH,
+            )
+            if options.get("max_sequence_length") is not None
+            else None
+        ),
         "condition_frame_indexes": options.get("condition_frame_indexes"),
         "condition_video_keep": options.get("condition_video_keep", "first"),
         "use_duration_template": False,
