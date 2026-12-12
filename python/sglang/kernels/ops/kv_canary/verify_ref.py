@@ -136,7 +136,11 @@ def launch_canary_verify_kernel_torch_reference(
         if prev_reachable and stored_chain_hash != expected_chain_hash:
             fail_reason |= consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         if check_verify_expected_token:
-            if expected_input_id != -1 and stored_token != expected_input_id:
+            if (
+                expected_input_id != consts.UNKNOWN_TOKEN
+                and stored_token != consts.UNKNOWN_TOKEN
+                and stored_token != expected_input_id
+            ):
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH

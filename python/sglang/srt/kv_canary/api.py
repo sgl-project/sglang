@@ -106,10 +106,12 @@ def install_canary(
     kv_token_id_vs_position_offset = (
         1 + draft_step if model_runner.is_draft_worker else 0
     )
-    if draft_step > 0:
-        # Step k > 0 leaves its own guesses in the last k rows of every window, never
-        # rewritten: its rows keep their position, chain and fingerprint checks, but
-        # no row's token is compared with the request's, at any position.
+    if draft_step > 0 and config.enable_write_input_assert:
+        # Step k > 0 writes the last k rows of each window from its own guesses,
+        # which no later forward writes again; its labels record them unknown
+        # (draft_guesses), so only they skip the token check. The write-input
+        # oracle compares the ids those labels replace: under it, such a step
+        # checks no row's token.
         config = dataclasses.replace(config, enable_verify_token_assert=False)
     storage = StaticCanaryStorage.attach(
         pool=model_runner.token_to_kv_pool,
