@@ -113,6 +113,50 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
     )
 
 
+def handle_manifold_kv_cache_compatibility(server_args: Any) -> None:
+    """Resolve ManifoldKV dtypes (`manifold_2b2b`, `manifold_4b4b`,
+    `manifold_5b5b_fp16`) to the `manifold` attention backend and 64-token pages."""
+    cfg = resolving_view(server_args)
+    kv_cache_dtype = cfg.kv_cache_dtype
+    if not (isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("manifold_")):
+        return
+    if use_mla_backend(server_args):
+        raise ValueError(
+            f"--kv-cache-dtype={kv_cache_dtype} does not support MLA models."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(
+            f"--kv-cache-dtype={kv_cache_dtype} does not currently support "
+            "--enable-unified-memory."
+        )
+    for flag_name, val in (
+        ("--attention-backend", cfg.attention_backend),
+        ("--prefill-attention-backend", cfg.prefill_attention_backend),
+        ("--decode-attention-backend", cfg.decode_attention_backend),
+    ):
+        if val not in (None, "manifold"):
+            raise ValueError(
+                f"--kv-cache-dtype={kv_cache_dtype} requires the 'manifold' "
+                f"attention backend, but {flag_name}={val!r} was set."
+            )
+    updates: dict[str, Any] = {
+        "attention_backend": "manifold",
+        "prefill_attention_backend": "manifold",
+        "decode_attention_backend": "manifold",
+    }
+    if cfg.page_size is None or cfg.page_size < 64 or cfg.page_size % 64 != 0:
+        if cfg.page_size is not None and cfg.page_size != 1:
+            logger.warning(
+                "ManifoldKV requires page_size to be a multiple of 64; "
+                "overriding page_size=%d to 64.",
+                cfg.page_size,
+            )
+        updates["page_size"] = 64
+    declare_resolution(
+        server_args, "_handle_manifold_kv_cache_compatibility", **updates
+    )
+
+
 def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
     """MXFP8 KV cache runs on SM100+ (Blackwell) and, for Inkling 2, on SM90
     through a BF16 copy of the cache for prefill."""
@@ -195,7 +239,6 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
             "platform has kernels that read an INT8 KV cache."
         )
     import torch
-
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     model_config = model_config_of(server_args)
@@ -1133,6 +1176,13 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "--prefill-only-disable-kv-cache does not currently support "
             "--kv-cache-dtype=mxfp8 because the MXFP8 pool stores separate "
             "scale-factor buffers."
+        )
+    if isinstance(cfg.kv_cache_dtype, str) and cfg.kv_cache_dtype.startswith(
+        "manifold_"
+    ):
+        raise ValueError(
+            "--prefill-only-disable-kv-cache does not currently support "
+            f"--kv-cache-dtype={cfg.kv_cache_dtype}."
         )
     if registered_kv_cache_storage_dtype(cfg.kv_cache_dtype) is not None:
         raise ValueError(
