@@ -217,6 +217,24 @@ def _chosen(auto, call):
     return vision_auto._DECISIONS[auto._bucket_key(dict(call))]
 
 
+@pytest.mark.parametrize("missing", ["best", "fallback"])
+def test_missing_cached_backend_retimes_the_bucket(stubbed, monkeypatch, missing):
+    layer = _auto()
+    call = _call([2048])
+    key = layer._bucket_key(dict(call))
+    names = {"best": "default", "fallback": "default"}
+    names[missing] = "unavailable"
+    stale = vision_auto._Decision(**names)
+    monkeypatch.setattr(
+        vision_auto._disk_cache(), "load", lambda shape: ({key: stale}, [])
+    )
+
+    layer.forward(**call)
+
+    assert _chosen(layer, call).best == "long"
+    assert _chosen(layer, call).fallback in layer._backends
+
+
 def test_each_shape_bucket_gets_its_own_winner(stubbed):
     small, large = _call([256]), _call([1936] * 4)
     _auto().forward(**small)

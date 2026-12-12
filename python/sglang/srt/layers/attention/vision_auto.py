@@ -301,6 +301,8 @@ class VisionAutoAttention(nn.Module):
                 self._backends[name] = _IMPL[name](**ctor_kwargs)
             except Exception as exc:
                 logger.debug("vision attention auto: %s unavailable (%s)", name, exc)
+        # Layers with different successful constructors cannot share decisions.
+        self._backend_names = tuple(sorted(self._backends))
 
     def forward(
         self,
@@ -457,6 +459,7 @@ class VisionAutoAttention(nn.Module):
             call["v"].stride(0),
             call["softmax_scale"],
             self._incumbent,
+            self._backend_names,
         )
         self._layer_shape = _LAYER_SHAPES.setdefault(shape, shape)
         return self._layer_shape
@@ -467,7 +470,10 @@ class VisionAutoAttention(nn.Module):
         runs once, so its own first-use compile happens now."""
         layer_shape, *_, host_offsets = key
         cached, pending = _disk_cache().load(layer_shape)
-        _DECISIONS.update(cached)
+        # Keep rejected buckets in the warmup set so they are timed again.
+        for bucket, decision in cached.items():
+            if decision.best in self._backends and decision.fallback in self._backends:
+                _DECISIONS[bucket] = decision
         buckets = {
             (
                 layer_shape,
@@ -785,12 +791,22 @@ class _CacheFile(msgspec.Struct):
 
 
 def _layer_label(layer_shape: tuple) -> str:
-    _, dtype, heads, head_dim, q_stride, k_stride, v_stride, scale, incumbent = (
-        layer_shape
-    )
+    (
+        _,
+        dtype,
+        heads,
+        head_dim,
+        q_stride,
+        k_stride,
+        v_stride,
+        scale,
+        incumbent,
+        backends,
+    ) = layer_shape
     return (
         f"{str(dtype).removeprefix('torch.')} {heads}x{head_dim} "
         f"strides {q_stride},{k_stride},{v_stride} scale {scale!r} {incumbent}"
+        f" backends {','.join(backends)}"
     )
 
 
