@@ -261,12 +261,13 @@ class Pooler(nn.Module):
         self.pooling_type = pooling_type
         self.normalize = normalize and not _disable_normalize_embedding()
 
+    def _pool(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
+        return pool_hidden_states(self.pooling_type, hidden_states, forward_batch)
+
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> EmbeddingPoolerOutput:
-        pooled_data = pool_hidden_states(
-            self.pooling_type, hidden_states, forward_batch
-        )
+        pooled_data = self._pool(hidden_states, forward_batch)
 
         if forward_batch.dimensions is not None:
             all_same_dimensions = len(set(forward_batch.dimensions)) == 1
