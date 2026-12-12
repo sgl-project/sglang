@@ -6,6 +6,7 @@ import os
 import tempfile
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from typing import Any, Awaitable, Callable
 
 from tqdm.auto import tqdm
@@ -169,8 +170,7 @@ async def maybe_apply_auto_residency(
         "Server warmup complete; adjusting component residency for the "
         "default workload (--performance-mode auto)."
     )
-    # Same fail-open contract as the warmup itself: implicit warmups must
-    # never abort startup, explicit --warmup-resolutions ones must succeed.
+    # An optional placement adjustment may fail before changing any weights.
     fail_open = server_args.warmup_resolutions is None
 
     async def rollback_and_rewarm(error: Exception) -> None:
@@ -189,9 +189,7 @@ async def maybe_apply_auto_residency(
         # Restore warm caches for the previous calibrated placement before
         # turning ready. Once placement was mutated, failure to revalidate the
         # restored state is unsafe to ignore.
-        await run_async_client_warmup(
-            server_args, forward, fail_open=False, rewarm=True
-        )
+        await run_async_client_warmup(server_args, forward, rewarm=True)
 
     try:
         response = await forward(AutoResidencyReq(action="apply"))
@@ -212,9 +210,7 @@ async def maybe_apply_auto_residency(
         raise RuntimeError(f"auto residency rollback failed: {response.error}")
     if response.error is not None:
         if status == PLACEMENT_STATUS_ROLLED_BACK:
-            await run_async_client_warmup(
-                server_args, forward, fail_open=False, rewarm=True
-            )
+            await run_async_client_warmup(server_args, forward, rewarm=True)
         logger.warning(
             "Auto residency adjustment not applied; continuing on the original "
             "strategy: %s",
@@ -240,7 +236,6 @@ async def maybe_apply_auto_residency(
         await run_async_client_warmup(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
             **validation_options,
         )
@@ -257,9 +252,7 @@ async def maybe_apply_auto_residency(
     if validation_status == PLACEMENT_STATUS_ROLLBACK_FAILED:
         raise RuntimeError(f"auto residency rollback failed: {validation.error}")
     if validation_status == PLACEMENT_STATUS_ROLLED_BACK:
-        await run_async_client_warmup(
-            server_args, forward, fail_open=False, rewarm=True
-        )
+        await run_async_client_warmup(server_args, forward, rewarm=True)
         return
     if validation.error is not None or validation_status != PLACEMENT_STATUS_VALIDATED:
         await rollback_and_rewarm(
@@ -347,14 +340,23 @@ def build_client_warmup_reqs(
     rewarm: bool = False,
     step_limit: int | None = None,
 ) -> list[Req]:
-    warmup_reqs = build_warmup_reqs(
-        server_args,
-        warmup_resolutions=server_args.warmup_resolutions,
-        warmup_input_path=warmup_input_path,
-        warmup_audio_path=warmup_audio_path,
-        return_warmup_result=True,
-        server_based_warmup=True,
-    )
+    def build_case(config: ServerArgs) -> list[Req]:
+        return build_warmup_reqs(
+            config,
+            warmup_resolutions=config.warmup_resolutions,
+            warmup_input_path=warmup_input_path,
+            warmup_audio_path=warmup_audio_path,
+            return_warmup_result=True,
+            server_based_warmup=True,
+        )
+
+    warmup_reqs = build_case(server_args)
+    for overrides in (
+        getattr(server_args, "bcg_extra_warmup_sampling_params", None) or ()
+    ):
+        case = copy(server_args)
+        case.warmup_sampling_params = overrides
+        warmup_reqs.extend(build_case(case))
     if warmup_reqs:
         # include real-path compile prewarms, whose is_warmup is deliberately false
         warmup_reqs[-1].extra["warmup_last"] = True
@@ -371,6 +373,10 @@ def build_client_warmup_reqs(
     return warmup_reqs
 
 
+class AutoResidencyProbeOOM(RuntimeError):
+    """An eligible GPU worker ran out of memory during its warmup probe."""
+
+
 async def _warm_replica(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
@@ -384,7 +390,7 @@ async def _warm_replica(
                 break
             # preserve the planner's failed target-shape measurement per replica
             if auto_residency_skip_reason(server_args) is None:
-                break
+                raise AutoResidencyProbeOOM(response.error)
             lighter = _degrade_after_oom(server_args, req)
             if lighter is None:
                 break
@@ -398,7 +404,6 @@ async def run_async_client_warmup(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
     *,
-    fail_open: bool = False,
     rewarm: bool = False,
     step_limit: int | None = None,
     check_backend: Callable[[], None] | None = None,
@@ -407,8 +412,7 @@ async def run_async_client_warmup(
 
     `forward(req, replica=i)` must deliver to replica i: each replica compiles
     and allocates on its own GPUs, and each counts the same `warmup_total`.
-    `check_backend` must raise if serving is no longer possible; backend death
-    must not be suppressed by the synthetic probe's `fail_open` fallback.
+    `check_backend` must raise if serving is no longer possible.
     """
     try:
         warmup_input_path = None
@@ -434,17 +438,19 @@ async def run_async_client_warmup(
             ),
             return_exceptions=True,
         )
+        # Only a worker's probe OOM is recoverable. Never hide a different
+        # replica's fatal error behind the first replica's OOM.
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, BaseException) and not isinstance(
+                result, AutoResidencyProbeOOM
+            ):
+                raise result
+        for result in results:
+            if isinstance(result, AutoResidencyProbeOOM):
                 raise result
     except Exception:
         if check_backend is not None:
             check_backend()
-        if fail_open:
-            logger.warning(
-                "Synthetic server warmup failed; continuing startup", exc_info=True
-            )
-            return
         raise
 
 

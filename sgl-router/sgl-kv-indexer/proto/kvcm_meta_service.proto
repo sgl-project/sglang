@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Client subset of the Global KVCM MetaService protocol (Apache-2.0).
+// Source: kv_cache_manager/protocol/protobuf/meta_service.proto.
+// Preserve upstream package, RPC paths, and field numbers when updating.
+
+syntax = "proto3";
+
+package kv_cache_manager.proto.meta;
+
+option cc_generic_services = false;
+option cc_enable_arenas = true;
+
+enum ErrorCode {
+    UNSPECIFIED = 0;
+    OK = 1;
+    UNSUPPORTED = 2;
+    INTERNAL_ERROR = 3;
+    SERVICE_NOT_READY = 4;
+    INVALID_ARGUMENT = 5;
+    DUPLICATE_ENTITY = 6; // Returned when registering with conflicting model info
+    REACH_MAX_ENTITY_CAPACITY = 7;
+    INSTANCE_NOT_EXIST = 8;
+    SERVER_NOT_LEADER = 9; // Returned in HA mode when a leader-only RPC hits a follower
+    NODE_NOT_REGISTERED = 10;
+    SNAPSHOT_IN_PROGRESS = 11;
+    reserved 12; // DELTA_IN_PROGRESS was removed: admitted deltas wait behind the snapshot gate.
+    SNAPSHOT_RATE_LIMITED = 13;
+    SNAPSHOT_REQUIRED = 14;
+
+    IO_ERROR = 20;
+    UNKNOWN_ERROR = 100;
+    ERROR_MAX = 65535;
+}
+
+message Status {
+    ErrorCode code = 1;
+    string message = 2;
+}
+
+message CommonResponseHeader {
+    Status status = 1;
+    string request_id = 2;
+    string tracer_result = 3;
+}
+
+enum StorageType {
+    ST_UNSPECIFIED = 0;
+    ST_3FS = 1;
+    ST_MOONCAKE = 2;
+    ST_TAIRMEMPOOL = 3;
+    ST_NFS = 4;
+    ST_VCNS_3FS = 5;
+    ST_DUMMY = 6;
+    ST_EVENT_REPORT_L1P5 = 7;
+    ST_EVENT_REPORT_L2 = 8;
+    ST_TAIRMEMPOOL_SSD = 9;
+}
+
+enum ReportEventType {
+    EVENT_UNSPECIFIED = 0;
+    // Optional startup signal. A fresh reporter, including one observed after
+    // KVCM restart, may also be lazily initialized by its first valid
+    // HEARTBEAT/ADD/DELETE/SNAPSHOT. REGISTER is required to clear a
+    // same-process HOST_DOWN or liveness-cleanup tombstone.
+    EVENT_NODE_REGISTER = 1;
+    EVENT_BLOCK_ADD = 2;     // Reporter stored a block in one location
+    EVENT_BLOCK_DELETE = 3;  // Reporter removed a block from one location
+    EVENT_HOST_DOWN = 4;     // Reporter node is going down (graceful or detected)
+    EVENT_HEARTBEAT = 5;     // Reporter periodic heartbeat
+    EVENT_BLOCK_SNAPSHOT = 6; // Reporter sends one complete all-medium host snapshot
+}
+
+message NodeRegisterEventParams {
+    repeated string mediums = 1; // mediums supported by the node, e.g. ["mem","disk"]
+}
+
+message BlockAddEventParams {
+    // Signed int64 decimal, or unsigned uint64 decimal mapped to the same
+    // internal 64-bit key (e.g. UINT64_MAX is equivalent to -1).
+    string block_key = 1;
+    string uri = 2;       // deprecated, use specs instead
+    string medium = 3;    // cache tier/namespace, e.g. "mem", "disk", "gpu", "hbm"
+    repeated LocationSpec specs = 4;
+}
+
+message BlockDeleteEventParams {
+    string block_key = 1;
+    string medium = 2; // cache tier/namespace, e.g. "mem", "disk", "gpu", "hbm"
+    // Required component names to remove from this block location.
+    repeated string spec_names = 3;
+}
+
+message BlockSnapshotItem {
+    string block_key = 1;
+    string medium = 2; // cache tier/namespace, e.g. "mem", "disk", "gpu", "hbm"
+    repeated LocationSpec specs = 3;
+}
+
+message BlockSnapshotEventParams {
+    // Legacy single-medium form. New callers should set medium on every block.
+    string medium = 1 [deprecated = true];
+    // Complete block set for (instance_id, reporter host_ip_port), across every
+    // medium owned by the reporter. Empty means the host owns no blocks.
+    // Do not paginate.
+    repeated BlockSnapshotItem blocks = 2;
+}
+
+message HostDownEventParams {
+}
+
+message HeartbeatEventParams {
+    // KVCM only refreshes last_heartbeat; system_status is opaque observability data
+    map<string, string> system_status = 1;
+}
+
+message EventItem {
+    ReportEventType event_type = 1;
+    oneof event_params {
+        NodeRegisterEventParams node_register = 2;
+        BlockAddEventParams block_add = 3;
+        BlockDeleteEventParams block_delete = 4;
+        HostDownEventParams host_down = 5;
+        HeartbeatEventParams heartbeat = 6;
+        BlockSnapshotEventParams block_snapshot = 7;
+    }
+}
+
+message ReportEventRequest {
+    string trace_id = 1;
+    string instance_id = 2;
+    string host_ip_port = 3;
+    repeated EventItem events = 4;
+    StorageType storage_type = 5; // required: declares the reporter's storage/event_report
+}
+
+message ReportEventResponse {
+    CommonResponseHeader header = 1;
+    // Non-empty only when partial failures happen.
+    repeated ErrorCode item_results = 2;
+    // Current process-local reconciliation generation for
+    // (instance_id, storage_type, reporter host_ip_port). The first
+    // ADD/DELETE may create it. After a successful full snapshot it is also
+    // the strict query-visibility generation; restart or snapshot failure
+    // temporarily falls back to soft visibility until a later snapshot.
+    string committed_snapshot_version = 3;
+    uint64 retry_after_ms = 4;
+    // Advisory: true while this process has no generation yet, and once on
+    // the ADD/DELETE request that lazily creates the first generation. The
+    // caller should schedule a full snapshot for reconciliation; realtime
+    // mutations remain accepted while that snapshot is pending.
+    bool snapshot_required = 5;
+    string extra_info = 6; // opaque JSON passed through from InstanceGroup
+}
+
+message LocationSpec {
+    string name = 1; // Matches LocationSpecInfo.name
+    string uri = 2;
+}
+
+message LocationSpecInfo {
+    string name = 1; // Partition spec name within a block (e.g. TP0, TP1)
+    int64 size = 2;
+}
+
+message ModelDeployment {
+    string model_name = 1;
+    string dtype = 2;             // Tensor dtype (e.g. FP8, BF16)
+    bool use_mla = 3;             // Whether latent attention (MLA) is enabled
+    int32 tp_size = 4;            // Tensor-parallel partition count
+    int32 dp_size = 5;            // Data-parallel size
+    string lora_name = 6;         // Optional LoRA checkpoint identifier/hash
+    int32 pp_size = 7;            // Pipeline-parallel stage count
+    string extra = 8;             // Extra model identifier participating in uniqueness check
+    string user_data = 9;         // User-defined metadata excluded from uniqueness check
+    bool use_eagle_pop = 10;      // Decrement full-attention prefix length by 1 in EaglePop mode
+}
+
+message LocationSpecGroup {
+    string name = 1;
+    repeated string spec_names = 2;
+}
+
+message RegisterInstanceRequest {
+    string trace_id = 1;
+    string instance_group = 2;
+    string instance_id = 3;        // Unique deployment identifier for a model
+    int32 block_size = 4;          // Tokens per KV block
+    repeated LocationSpecInfo location_spec_infos = 5; // Specs within a location for cache allocation
+    ModelDeployment model_deployment = 6;
+    repeated LocationSpecGroup location_spec_groups = 7; // Named groups of location specs
+    QueryType default_query_type = 8; // Instance-level default when query_type is unspecified
+}
+
+message RegisterInstanceResponse {
+    CommonResponseHeader header = 1;
+    string storage_configs = 2;
+    string extra_info = 3; // opaque JSON passed through from InstanceGroup
+}
+
+enum QueryType {
+    QT_UNSPECIFIED = 0;
+    QT_BATCH_GET = 1;
+    QT_PREFIX_MATCH = 2;
+    QT_REVERSE_ROLL_SW_MATCH = 3;
+    QT_PREFIX_MATCH_WITH_MAMBA = 4;
+}
+
+message GetHostCacheStateRequest {
+    string trace_id = 1;
+    string instance_id = 2;
+    QueryType query_type = 3;
+    repeated int64 block_cache_keys = 4;   // Ordered prompt block cache keys
+    repeated string medium = 5;            // Target media list; empty matches all media
+    int32 p2p_host_count = 6;              // Top local hosts considered for P2P; 0 disables P2P
+}
+
+message HostCacheMatch {
+    string host_ip_port = 1;   // Worker endpoint in ip:port format
+    int64 local = 2;           // Locally matched prefix block count
+    int64 p2p_1_fetch = 3;     // Deduplicated block keys fetched via 1-hop P2P
+    int64 p2p_1_total_match = 4;   // Total matched prefix blocks after 1-hop P2P
+}
+
+message GetHostCacheStateResponse {
+    CommonResponseHeader header = 1;
+    repeated HostCacheMatch hosts = 2;
+}
+
+service MetaService {
+    rpc RegisterInstance(RegisterInstanceRequest) returns (RegisterInstanceResponse);
+    rpc ReportEvent(ReportEventRequest) returns (ReportEventResponse);
+    rpc GetHostCacheState(GetHostCacheStateRequest) returns (GetHostCacheStateResponse);
+}
