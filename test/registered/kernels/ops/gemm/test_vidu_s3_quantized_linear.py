@@ -216,6 +216,7 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         # FC1 (group 128) and FC2 (group 64) widths, partial M/N tiles, FP32
         # input as in the tensor-parallel FC2, and rows of +-127 and -128.
         cases = (
+            (25, 256, 512, 128, torch.bfloat16),
             (128, 128, 256, 64, torch.bfloat16),
             (300, 1000, 4096, 128, torch.bfloat16),
             (517, 384, 1088, 64, torch.float32),
@@ -263,15 +264,22 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                 gate, up = int8_linear(x, w1, s1).chunk(2, dim=-1)
                 hidden = (F.silu(gate.float()) * up.float()).bfloat16()
                 expected_q, expected_s = quantize_rows(hidden, 64)
-                expected = int8_linear(hidden, w2, s2)
+                expected = {
+                    x.dtype: int8_linear(hidden, w2, s2),
+                    torch.float32: int8_linear(hidden.float(), w2, s2),
+                }
                 w1i = interleave_gate_up(w1).contiguous()
                 s1i = interleave_gate_up(s1).contiguous()
-                for fc1_scales in (s1i, s1i.T.contiguous().T):
+                for fc1_scales, fc2_scales in (
+                    (s1i, s2),
+                    (s1i.T.contiguous().T, s2.T.contiguous().T),
+                ):
                     q, scales = int8_swiglu_quantize(x, w1i, fc1_scales)
                     self.assertTrue(torch.equal(q, expected_q))
                     self.assertTrue(torch.equal(scales, expected_s))
-                    out = int8_linear_quantized(q, scales, w2, s2, x.dtype)
-                    self.assertTrue(torch.equal(out, expected))
+                    for dtype, ref in expected.items():
+                        out = int8_linear_quantized(q, scales, w2, fc2_scales, dtype)
+                        self.assertTrue(torch.equal(out, ref))
 
     def test_fused_swiglu_int8_linear_matches_reference_bits(self):
         gen = torch.Generator().manual_seed(17)
@@ -296,11 +304,71 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                             hidden.float() if out_dtype == torch.float32 else hidden
                         )
                         expected = int8_linear(ref_in, w_cur, scales)
-                        actual = int8_swiglu_linear(
-                            fc1_out, w_cur, scales, out_dtype=out_dtype
-                        )
-                        self.assertEqual(actual.dtype, expected.dtype)
-                        self.assertTrue(torch.equal(actual, expected))
+                        for weight_scales in (scales, scales.T.contiguous().T):
+                            actual = int8_swiglu_linear(
+                                fc1_out, w_cur, weight_scales, out_dtype=out_dtype
+                            )
+                            self.assertEqual(actual.dtype, expected.dtype)
+                            self.assertTrue(torch.equal(actual, expected))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),
+        "The fused FC1 + SwiGLU path is used on SM12x",
+    )
+    def test_gated_mlp_tp_interleaved_matches_reference_bits(self):
+        """TP GatedMLP interleaves FC1 on SM12x and reduces bit-exact FP32 partials."""
+        from types import SimpleNamespace
+
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
+            _INT8_SWIGLU,
+            GatedMLP,
+            dequantize_int8_linears,
+            prepare_int8_weights,
+        )
+
+        dev = torch.device("cuda")
+        gen = torch.Generator().manual_seed(29)
+        partials = []
+
+        def all_reduce(tensor):
+            partials.append(tensor.clone())
+            return tensor
+
+        tp_group = SimpleNamespace(rank_in_group=0, world_size=2, all_reduce=all_reduce)
+        mlp = GatedMLP(256, 320, quantized=True, tp_group=tp_group)
+        fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+        w1 = torch.randint(
+            -127, 128, fc1.weight.shape, dtype=torch.int8, generator=gen
+        ).to(dev)
+        s1 = (torch.rand(fc1.weight_scale.shape, generator=gen) / 128).to(dev)
+        w2 = torch.randint(
+            -127, 128, fc2.weight.shape, dtype=torch.int8, generator=gen
+        ).to(dev)
+        s2 = (torch.rand(fc2.weight_scale.shape, generator=gen) / 64).to(dev)
+        fc1.weight, fc1.weight_scale = w1, s1
+        fc2.weight, fc2.weight_scale = w2, s2
+        x = (torch.randn(25, 256, generator=gen) * 3.0).bfloat16().to(dev)
+
+        gate, up = int8_linear(x, w1, s1).chunk(2, dim=-1)
+        ref = int8_linear(
+            (F.silu(gate.float()) * up.float()).bfloat16().float(), w2, s2
+        )
+
+        prepare_int8_weights(mlp, dev)
+        self.assertTrue(mlp.fc1_interleaved)
+        out = mlp(x)
+        self.assertEqual(partials[-1].dtype, torch.float32)
+        self.assertTrue(torch.equal(partials[-1], ref))
+        self.assertTrue(torch.equal(out, ref.bfloat16()))
+        self.assertFalse(_INT8_SWIGLU.disabled)
+        self.assertTrue(
+            _INT8_SWIGLU.is_verified((x.device, fc1.weight.shape[0], torch.float32))
+        )
+
+        dequantize_int8_linears(mlp, torch.bfloat16)
+        out_bf16 = mlp(x)
+        self.assertEqual(partials[-1].dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out_bf16, partials[-1]))
 
 
 if __name__ == "__main__":

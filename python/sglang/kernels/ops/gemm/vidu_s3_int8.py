@@ -96,6 +96,8 @@ def grouped_matmul(
     K: tl.constexpr,
     GROUPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    W_SCALE_N: tl.constexpr,
+    W_SCALE_G: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -131,7 +133,9 @@ def grouped_matmul(
             dot = tl.dot(a, b, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
         weight_scale = tl.load(
-            WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0
+            WEIGHT_SCALES + columns * W_SCALE_N + group * W_SCALE_G,
+            columns < N,
+            other=0,
         )
         # Each K group has its own scale. Match addcmul(dot, a_scale * w_scale)
         # in the original group order, rather than scaling one full-K dot.
@@ -430,6 +434,8 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
         k,
         groups,
         group_size,
+        weight_scale.stride(0),
+        weight_scale.stride(1),
         block_m,
         block_n,
         block_k,
@@ -445,6 +451,7 @@ def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
     """int8_matmul for INT8 values held in BF16 activations and weights."""
     from triton.tools.tensor_descriptor import TensorDescriptor
 
+    weight_scale = weight_scale.contiguous()
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
@@ -694,8 +701,6 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
                 )
                 by_group_matmul(quantized, scales, weight, weight_scale, output)
                 return output.reshape(*x.shape[:-1], n)
-            # The kernels below read row-major weight scales.
-            weight_scale = weight_scale.contiguous()
             if weight.dtype == torch.bfloat16:
                 quantized, scales = quantize_rows(flat, k // groups, torch.bfloat16)
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
