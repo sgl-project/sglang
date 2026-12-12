@@ -690,6 +690,7 @@ class MHAView(MHAKVView):
 
     def _page_envelope_info(self) -> "Optional[PageEnvelopeBufferInfo]":
         from sglang.srt.mem_cache.device_pool_info import PageEnvelopeBufferInfo
+        from sglang.srt.mem_cache.kv.layout.page import packs_token_entries
 
         return PageEnvelopeBufferInfo(
             allocation=self._arena.raw,
@@ -697,6 +698,9 @@ class MHAView(MHAKVView):
             pages=self.get_page_envelope_buffer(),
             page_size=self.page_size,
             grow_direction=self.grow_direction,
+            token_rows=packs_token_entries(
+                self._arena.band(self._sub_pool_name), self.page_size
+            ),
         )
 
     def get_contiguous_buf_infos(self):
