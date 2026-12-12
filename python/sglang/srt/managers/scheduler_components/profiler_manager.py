@@ -423,7 +423,10 @@ class SchedulerProfilerManager:
                 torch.cuda.memory._dump_snapshot(memory_profile_path)
                 torch.cuda.memory._record_memory_history(enabled=None)
 
-        if self.profiler_activities is not None and "ROCPROF" in self.profiler_activities:
+        if (
+            self.profiler_activities is not None
+            and "ROCPROF" in self.profiler_activities
+        ):
             roctx_profiler_pause(0)
 
         if (

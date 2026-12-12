@@ -165,10 +165,14 @@ def start_profile(
         try:
             if "ROCPROF" in profile_activities:
                 roctx_profiler_resume(0)
-                rank_print("ROCPROF started (rocprofv3 --selected-regions will begin capturing)")
+                rank_print(
+                    "ROCPROF started (rocprofv3 --selected-regions will begin capturing)"
+                )
             else:
                 start_native_profiler(first_rank_in_node=True)
-                rank_print("Native profiler started (nsys/rocprofv3 will begin capturing)")
+                rank_print(
+                    "Native profiler started (nsys/rocprofv3 will begin capturing)"
+                )
         except Exception as e:
             rank_print(f"Failed to start native profiler: {e}")
         return None
