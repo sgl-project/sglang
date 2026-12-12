@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
 )
+from sglang.srt.mem_cache.utils import storage_namespace_seed
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -477,13 +478,23 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_target_update_with_failed_draft_moves_the_storage_epoch(self):
         """A target weight update must move the storage keys even if the draft update fails."""
         manager = self._manager(_runner(), _runner((False, "boom")), session=False)
-        manager.flush_cache = Mock(return_value=False)
-        result = manager.update_weights_from_disk(_request())
-        self.assertFalse(result.success)
-        self.assertIn("boom", result.message)
-        manager.flush_cache.assert_called_once()
-        self.assertIsNotNone(get_flags().storage.weight_epoch)
-        self.assertEqual(self.recorded, [])
+        for update in (
+            manager.update_weights_from_disk,
+            manager.update_weights_from_ipc,
+        ):
+            with (
+                self.subTest(update=update.__name__),
+                get_flags().storage.override(weight_epoch="v1"),
+            ):
+                previous = storage_namespace_seed(None, None)
+                manager.flush_cache = Mock(return_value=False)
+                result = update(_request())
+                self.assertFalse(result.success)
+                self.assertIn("boom", result.message)
+                manager.flush_cache.assert_called_once()
+                self.assertIsNotNone(get_flags().storage.weight_epoch)
+                self.assertNotEqual(previous, storage_namespace_seed(None, None))
+                self.assertEqual(self.recorded, [])
 
     def test_session_without_loads_moves_the_storage_epoch(self):
         """Storage written before a P2P weight write must not be read back after it."""
