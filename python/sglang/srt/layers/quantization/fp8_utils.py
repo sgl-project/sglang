@@ -14,6 +14,7 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     w8a8_block_fp8_matmul_deepgemm,
     w8a8_block_fp8_matmul_triton,
 )
+from sglang.kernels.ops.gemm.fused_a_gemm import _FP8_MAX_TOKENS
 from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv,
@@ -1915,8 +1916,7 @@ def get_block_fp8_tuple_input_layout(
     if not isinstance(quant_method, Fp8LinearMethod):
         return None
     if not (
-        getattr(linear, "input_is_parallel", True)
-        and quant_method.block_quant
+        quant_method.block_quant
         and not quant_method.use_marlin
         and not quant_method.use_npu_block_fp8
         and not quant_method.use_mxfp8
@@ -1928,6 +1928,10 @@ def get_block_fp8_tuple_input_layout(
         is deepgemm_w8a8_block_fp8_linear_with_fallback
         and tuple(quant_method.weight_block_size) == (128, 128)
     ):
+        return None
+
+    # Fp8LinearMethod.apply needs BF16 activations for its small-M W8A16 kernel.
+    if m <= _FP8_MAX_TOKENS and getattr(linear, "small_m_w8a16", False):
         return None
 
     weight = getattr(linear, "weight", None)

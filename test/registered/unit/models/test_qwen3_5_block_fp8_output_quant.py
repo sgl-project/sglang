@@ -172,6 +172,14 @@ class TestBlockFp8TupleInputLayout(CustomTestCase):
             self._eval(linear_768, k=768, dg_ue8m0=True, dg_supported=True, gemv=False)
         )
 
+    def test_small_m_w8a16_keeps_bf16_input(self):
+        linear = _make_linear(n=2048, k=2048)
+        linear.small_m_w8a16 = True
+        self.assertIsNone(self._eval(linear, m=16, k=2048, dg_ue8m0=True))
+        self.assertEqual(self._eval(linear, m=64, k=2048, dg_ue8m0=True), (True, True))
+        linear.small_m_w8a16 = False
+        self.assertEqual(self._eval(linear, m=16, k=2048, dg_ue8m0=True), (True, True))
+
     def test_rejection_gates(self):
         from sglang.kernels.spec import KernelBackend
 
