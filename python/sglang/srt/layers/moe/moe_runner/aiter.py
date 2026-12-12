@@ -25,6 +25,7 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
+_MOE_DOWN_PREFILL_ON = envs.SGLANG_ROCM_MOE_DOWN_PREFILL.get()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput
@@ -335,6 +336,48 @@ class AiterRunnerCore(MoeRunnerCore):
         activation = extra.pop("activation", None) if is_gfx95 else None
         if activation is None:
             activation = _aiter_activation(self.config)
+
+        # gfx950 prefill down GEMM for block-scale FP8 (on by default, SGLANG_ROCM_MOE_DOWN_PREFILL=0 disables):
+        # aiter sorts, runs gate/up and quantizes the intermediate; only the down stage is replaced.
+        if (
+            _MOE_DOWN_PREFILL_ON
+            and is_gfx95
+            and quant_info.w2_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.fp8_activations
+        ):
+            from sglang.kernels.ops.moe import down_prefill_gfx950 as _down
+
+            try:
+                if _down.down_prefill_supported(
+                    runner_input.hidden_states,
+                    quant_info.w13_weight,
+                    quant_info.w2_weight,
+                    runner_input.topk_ids,
+                    quant_info.w2_scale,
+                    quant_info.expert_mask,
+                    quant_info.doweight_stage1,
+                    quant_info.b13 is not None or quant_info.b2 is not None,
+                    bool(quant_info.hidden_pad or quant_info.intermediate_pad),
+                    extra,
+                ):
+                    out = _down.fused_moe_down_prefill(
+                        runner_input.hidden_states,
+                        quant_info.w13_weight,
+                        quant_info.w2_weight,
+                        runner_input.topk_weights,
+                        runner_input.topk_ids,
+                        _aiter_quant_type(runner_input.quant_type),
+                        activation,
+                        quant_info.w13_scale,
+                        quant_info.w2_scale,
+                        a1_scale,
+                        quant_info.a2_scale,
+                        extra,
+                    )
+                    if out is not None:
+                        return AiterRunnerOutput(hidden_states=out)
+            except _down.DownPrefillUnavailable:
+                pass
 
         output = fused_moe(
             hidden_states=runner_input.hidden_states,
