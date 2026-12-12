@@ -156,6 +156,7 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
+| `rmsnorm_modulate_preserve_reduction` | Triton + aten | native FP32 mean, FP32 `1 + weight` or scale/shift, final dtype cast; packed modulation also returns an owned gate | contiguous CUDA FP16/BF16 `[B,T,D]`, inference only; caller verifies against its eager chain |
 | `head_rmsnorm_fp32_bitexact` | Triton | ATen-ordered FP32 RMS, learned weight and FP32 output | Vidu S3 refiner Q/K, 128-wide token-major heads, before rotary embedding |
 | `rmsnorm_indexed_scale_bitexact` | Triton | ATen-ordered FP32 RMS and scale, BF16 round before residual | Vidu S3 refiner, 4096-wide rows with shared or per-token scale |
 | `rmsnorm_cast_before_weight_modulate_bitexact` | Triton | ATen-ordered FP32 reduction and exact BF16 modulation | MOSS-Image BSC, width 3072 |

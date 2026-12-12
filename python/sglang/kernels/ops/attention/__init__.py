@@ -83,6 +83,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="attention.pi05_split_kv",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.pi05_split_kv:split_kv_attention",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qk_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.qk_norm_rope:qk_norm_rope",
