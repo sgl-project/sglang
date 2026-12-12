@@ -478,6 +478,7 @@ def test_sm120_kernel_eligibility_and_jit_fallback() -> None:
     # Keep the mocked capability and JIT failure out of the process-wide cache.
     eligible = vsa_block_sparse_sm120_jit.can_use_vsa_block_sparse_sm120.__wrapped__
     with (
+        mock.patch.object(torch.version, "hip", None),
         mock.patch.object(
             torch.cuda, "get_device_capability", return_value=(12, 0)
         ) as cap,
@@ -485,6 +486,8 @@ def test_sm120_kernel_eligibility_and_jit_fallback() -> None:
     ):
         assert not eligible(0, torch.float16, 128)
         assert not eligible(0, torch.bfloat16, 64)
+        with mock.patch.object(torch.version, "hip", "mock"):
+            assert not eligible(0, torch.bfloat16, 128)
         cap.return_value = (12, 1)
         assert not eligible(0, torch.bfloat16, 128)
         load.assert_not_called()

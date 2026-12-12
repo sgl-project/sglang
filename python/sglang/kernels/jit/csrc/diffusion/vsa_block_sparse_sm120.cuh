@@ -27,12 +27,12 @@ constexpr int kStatsOffset = 2 * kTileBytes;
 constexpr float kScale = 0x1.0527dcp-3f;  // log2(e) / sqrt(128)
 
 struct Params {
-  const int32_t* indices;
-  const int32_t* counts;
-  const int32_t* sizes;
+  const int32_t* __restrict__ indices;
+  const int32_t* __restrict__ counts;
+  const int32_t* __restrict__ sizes;
   __nv_bfloat16* out;
-  int blocks;
-  int width;
+  int32_t blocks;
+  int32_t width;
 };
 
 namespace ptx = device::ptx;
@@ -51,22 +51,22 @@ SGL_DEVICE float4 ld_cluster_v4_f32(uint32_t peer_addr) {
   return v;
 }
 
-SGL_DEVICE void load_tile(uint32_t dst, const CUtensorMap* map, uint32_t barrier, int row) {
+SGL_DEVICE void load_tile(uint32_t dst, const CUtensorMap* __restrict__ map, uint32_t barrier, int32_t row) {
   ptx::mbar_arrive_expect_tx(barrier, kTileBytes);
   ptx::cp_async_bulk_tensor_2d(dst, map, 0, row, barrier);
   ptx::cp_async_bulk_tensor_2d(dst + kTileBytes / 2, map, 64, row, barrier);
 }
 
-SGL_DEVICE uint32_t sw128_64x128_addr(uint32_t base_u32, int row, int col) {
+SGL_DEVICE uint32_t sw128_64x128_addr(uint32_t base_u32, int32_t row, int col) {
   const int kb = col >> 6;
   const int kk = col & 63;
   const int sw_kk = kk ^ ((row & 7) << 3);
-  return base_u32 + (uint32_t)((kb << 13) + (row << 7) + (sw_kk << 1));
+  return base_u32 + static_cast<uint32_t>((kb << 13) + (row << 7) + (sw_kk << 1));
 }
 
 SGL_DEVICE void load_a_sw128(uint32_t base_u32, int row_base, int col_base, int lane, uint32_t (&a)[4]) {
   const int matrix = lane >> 3;
-  const int row = row_base + (lane & 7) + (matrix & 1) * 8;
+  const int32_t row = row_base + (lane & 7) + (matrix & 1) * 8;
   const int col = col_base + (matrix >> 1) * 8;
   const uint32_t addr = sw128_64x128_addr(base_u32, row, col);
   ptx::ldmatrix_x4(addr, a);
@@ -80,11 +80,11 @@ SGL_DEVICE void load_v_transposed(uint32_t addr, uint32_t (&b)[4]) {
 }
 
 SGL_DEVICE uint32_t k_pair_addr(uint32_t base, int kk, int n) {
-  return (base ^ ((kk & 3) * 32u)) + (uint32_t)(kk / 4) * 8192u + (uint32_t)n * 1024u;
+  return (base ^ ((kk & 3) * 32u)) + static_cast<uint32_t>(kk / 4) * 8192u + static_cast<uint32_t>(n) * 1024u;
 }
 
 SGL_DEVICE uint32_t v_pair_addr(uint32_t base, int kk, int n) {
-  return (base ^ ((n & 7) * 16u)) + (uint32_t)(n / 8) * 8192u + (uint32_t)kk * 2048u;
+  return (base ^ ((n & 7) * 16u)) + static_cast<uint32_t>(n / 8) * 8192u + static_cast<uint32_t>(kk) * 2048u;
 }
 
 SGL_DEVICE float exp2f_ftz(float x) {
@@ -167,7 +167,7 @@ SGL_DEVICE void store_unnorm_part_swizzled(
 SGL_DEVICE void store_slab_bf16_epilogue(
     __nv_bfloat16* g_out_base,
     int slab_row_off,
-    int n_q_total,
+    int32_t n_q_total,
     int lane,
     const float (&output_acc)[16][4],
     float denom0,
@@ -177,7 +177,7 @@ SGL_DEVICE void store_slab_bf16_epilogue(
   const int r0 = slab_row_off + g;
   const int r1 = r0 + 8;
 
-  uint32_t* dst0 = reinterpret_cast<uint32_t*>(g_out_base + (size_t)r0 * D_HEAD);
+  uint32_t* dst0 = reinterpret_cast<uint32_t*>(g_out_base + static_cast<size_t>(r0) * D_HEAD);
   if (r0 < n_q_total) {
     const float inv_d0 = (denom0 > 0.0f) ? fast_rcp_f32(denom0) : 0.0f;
 #pragma unroll
@@ -190,7 +190,7 @@ SGL_DEVICE void store_slab_bf16_epilogue(
       dst0[n * 4 + t_sub] = 0u;
   }
 
-  uint32_t* dst1 = reinterpret_cast<uint32_t*>(g_out_base + (size_t)r1 * D_HEAD);
+  uint32_t* dst1 = reinterpret_cast<uint32_t*>(g_out_base + static_cast<size_t>(r1) * D_HEAD);
   if (r1 < n_q_total) {
     const float inv_d1 = (denom1 > 0.0f) ? fast_rcp_f32(denom1) : 0.0f;
 #pragma unroll
@@ -207,7 +207,8 @@ SGL_DEVICE void store_slab_bf16_epilogue(
 // Rescale unnormalized partial outputs to the global softmax maximum.
 // Each CTA writes a disjoint subset of the merged rows.
 template <int CLUSTER_K>
-__device__ __noinline__ void merge_cluster(uint32_t sK_u32, int n_q, int q_row0, __nv_bfloat16* out) {
+__device__ __noinline__ void merge_cluster(uint32_t sK_u32, int32_t n_q, int32_t q_row0, __nv_bfloat16* out) {
+  static_assert(CLUSTER_K > 0 && 64 % (4 * CLUSTER_K) == 0);
   constexpr int ROWS_PER_CTA = 64 / CLUSTER_K;
   constexpr int ROWS_PER_WARP = ROWS_PER_CTA / 4;
   const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -218,22 +219,22 @@ __device__ __noinline__ void merge_cluster(uint32_t sK_u32, int n_q, int q_row0,
   uint32_t peer_md_base[CLUSTER_K];
 #pragma unroll
   for (int kk = 0; kk < CLUSTER_K; ++kk) {
-    const uint32_t p = (cta_rank + (uint32_t)kk) % (uint32_t)CLUSTER_K;
+    const uint32_t p = (cta_rank + static_cast<uint32_t>(kk)) % static_cast<uint32_t>(CLUSTER_K);
     peer_part_base[kk] = ptx::mapa_shared(sK_u32, p);
-    peer_md_base[kk] = ptx::mapa_shared(sK_u32 + (uint32_t)kStatsOffset, p);
+    peer_md_base[kk] = ptx::mapa_shared(sK_u32 + static_cast<uint32_t>(kStatsOffset), p);
   }
 
   const int cta_row_base = static_cast<int>(cta_rank) * ROWS_PER_CTA;
 #pragma unroll
   for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
     const int r = cta_row_base + warp * ROWS_PER_WARP + rw;
-    uint2* dst_u2 = reinterpret_cast<uint2*>(out + (size_t)(q_row0 + r) * D_HEAD);
+    uint2* dst_u2 = reinterpret_cast<uint2*>(out + static_cast<size_t>(q_row0 + r) * D_HEAD);
     if (r < n_q) {
       float2 mds[CLUSTER_K];
       float m_glob = -INFINITY;
 #pragma unroll
       for (int kk = 0; kk < CLUSTER_K; ++kk) {
-        mds[kk] = ld_cluster_v2_f32(peer_md_base[kk] + (uint32_t)(r * sizeof(float2)));
+        mds[kk] = ld_cluster_v2_f32(peer_md_base[kk] + static_cast<uint32_t>(r * sizeof(float2)));
         if (mds[kk].y > 0.0f) m_glob = fmaxf(m_glob, mds[kk].x);
       }
       float scales[CLUSTER_K];
@@ -248,7 +249,7 @@ __device__ __noinline__ void merge_cluster(uint32_t sK_u32, int n_q, int q_row0,
       const float inv_d = (denom_glob > 0.0f) ? fast_rcp_f32(denom_glob) : 0.0f;
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
       if (inv_d > 0.0f) {
-        const uint32_t byte_off = (uint32_t)((r * 32 + (lane ^ (r & 7))) * sizeof(float4));
+        const uint32_t byte_off = static_cast<uint32_t>((r * 32 + (lane ^ (r & 7))) * sizeof(float4));
 #pragma unroll
         for (int kk = 0; kk < CLUSTER_K; ++kk) {
           const float w_k = scales[kk] * inv_d;
@@ -276,7 +277,7 @@ __device__ __noinline__ void merge_cluster(uint32_t sK_u32, int n_q, int q_row0,
 SGL_DEVICE void merge_halves(
     uint8_t* smem_raw,
     __nv_bfloat16* g_out,
-    int n_q,
+    int32_t n_q,
     const float (&output_acc)[16][4],
     float max0,
     float max1,
@@ -301,7 +302,7 @@ SGL_DEVICE void merge_halves(
 #pragma unroll
     for (int half_r = 0; half_r < 2; ++half_r) {
       const int r = local_slab * 16 + g + half_r * 8;
-      uint32_t* dst = reinterpret_cast<uint32_t*>(g_out + (size_t)r * D_HEAD);
+      uint32_t* dst = reinterpret_cast<uint32_t*>(g_out + static_cast<size_t>(r) * D_HEAD);
       if (r < n_q) {
         const float m0_s = (denom0 > 0.0f && max0 > -INFINITY) ? (max0 * kScale) : -INFINITY;
         const float m1_s = (denom1 > 0.0f && max1 > -INFINITY) ? (max1 * kScale) : -INFINITY;
@@ -353,13 +354,13 @@ SGL_DEVICE void merge_halves(
 
 template <int Parts, bool SplitColumns>
 SGL_DEVICE void attention(
-    const CUtensorMap* tmQ,
-    const CUtensorMap* tmK,
-    const CUtensorMap* tmV,
+    const CUtensorMap* __restrict__ tmQ,
+    const CUtensorMap* __restrict__ tmK,
+    const CUtensorMap* __restrict__ tmV,
     const Params& p,
-    int row,
-    int n_q,
-    int count) {
+    int32_t row,
+    int32_t n_q,
+    int32_t count) {
   // Each m16n8k16 fragment covers eight columns of QK^T. A warp owns
   // either one 16 x 64 slab or half a slab for the two-way KV split.
   constexpr int kFragments = SplitColumns ? 4 : 8;
@@ -369,11 +370,11 @@ SGL_DEVICE void attention(
   const int slab = SplitColumns ? warp % 2 : warp;
   const int frag_base = SplitColumns ? (warp / 2) * kFragments : 0;
   const bool warp_has_q = slab * 16 < n_q;
-  const int q_row0 = row * 64;
-  const int head_base = (row / p.blocks) * p.blocks;
+  const int32_t q_row0 = row * 64;
+  const int32_t head_base = (row / p.blocks) * p.blocks;
   const int rank = Parts == 1 ? 0 : static_cast<int>(ptx::cluster_ctarank());
-  const int first = (rank * count) / Parts;
-  const int end = ((rank + 1) * count) / Parts;
+  const int32_t first = static_cast<int32_t>((static_cast<int64_t>(rank) * count) / Parts);
+  const int32_t end = static_cast<int32_t>((static_cast<int64_t>(rank + 1) * count) / Parts);
 
   extern __shared__ __align__(128) uint8_t smem_raw[];
   const uint32_t sK_u32 = ptx::to_shared(smem_raw);
@@ -408,16 +409,16 @@ SGL_DEVICE void attention(
   const auto* keys = p.indices + static_cast<size_t>(row) * p.width;
   // Only the first count entries are initialized. A short list may give a
   // cluster rank no work; it must still take part in both cluster barriers.
-  int key = first < end ? keys[first] : 0;
+  int32_t key = first < end ? keys[first] : 0;
   if (tid == 0 && first < end) {
-    const int key_row = (head_base + min(max(key, 0), p.blocks - 1)) * 64;
+    const int32_t key_row = (head_base + min(max(key, 0), p.blocks - 1)) * 64;
     load_tile(sK_u32, tmK, bar_k_u32, key_row);
     load_tile(sV_u32, tmV, bar_v_u32, key_row);
   }
   for (int s = first; s < end; ++s) {
-    const int valid_cols = static_cast<unsigned>(key) < static_cast<unsigned>(p.blocks) ? p.sizes[key] : 0;
-    const int next = s + 1 < end ? keys[s + 1] : 0;
-    const int next_row = (head_base + min(max(next, 0), p.blocks - 1)) * 64;
+    const int32_t valid_cols = static_cast<unsigned>(key) < static_cast<unsigned>(p.blocks) ? p.sizes[key] : 0;
+    const int32_t next = s + 1 < end ? keys[s + 1] : 0;
+    const int32_t next_row = (head_base + min(max(next, 0), p.blocks - 1)) * 64;
     const int parity = (s - first) & 1;
     ptx::mbar_wait_parity(bar_k_u32, parity ^ 1);  // Q also used the K barrier.
     float scores[kFragments][4];
@@ -548,11 +549,11 @@ __global__ void __launch_bounds__(128, 3) forward(
     const __grid_constant__ CUtensorMap k,
     const __grid_constant__ CUtensorMap v,
     Params p,
-    int start) {
-  const int qb = start + blockIdx.x / Parts;
-  const int row = blockIdx.y * p.blocks + qb;
-  const int n_q = p.sizes[qb];
-  const int count = min(p.counts[row], p.width);
+    int32_t start) {
+  const int32_t qb = start + blockIdx.x / Parts;
+  const int32_t row = blockIdx.y * p.blocks + qb;
+  const int32_t n_q = p.sizes[qb];
+  const int32_t count = min(p.counts[row], p.width);
   if (n_q <= 0 || count <= 0) {
     if (blockIdx.x % Parts == 0) {
       auto* out = reinterpret_cast<uint4*>(p.out + static_cast<size_t>(row) * 64 * D_HEAD);
@@ -605,7 +606,15 @@ struct VsaBlockSparseSm120Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({B, H, S, D_HEAD}).with_dtype<bf16_t>().with_device(device).verify(q).verify(k).verify(v).verify(out);
+    // TMA loads and vectorized output stores both need 16-byte alignment.
+    TensorMatcher({B, H, S, D_HEAD})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(q)
+        .verify(k)
+        .verify(v)
+        .verify(out);
     TensorMatcher({R, K}).with_dtype<int32_t>().with_device(device).verify(indices);
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device).verify(counts);
     TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(sizes);
@@ -621,8 +630,8 @@ struct VsaBlockSparseSm120Kernel {
         static_cast<const int32_t*>(counts.data_ptr()),
         static_cast<const int32_t*>(sizes.data_ptr()),
         static_cast<__nv_bfloat16*>(out.data_ptr()),
-        static_cast<int>(n),
-        static_cast<int>(K.unwrap())};
+        static_cast<int32_t>(n),
+        static_cast<int32_t>(K.unwrap())};
     const auto rows = R.unwrap() * 64;
     const auto tq = tensor_map(q.data_ptr(), rows);
     const auto tk = tensor_map(k.data_ptr(), rows);
@@ -630,7 +639,8 @@ struct VsaBlockSparseSm120Kernel {
 
     // Amortize the cluster reduction only on long prefix queries. Both
     // launches use the caller's stream, with no shared events or scratch.
-    const int prefix = n > 160 ? static_cast<int>(num_prefix_blocks) : 0;
+    constexpr int kClusterThreshold = 160;
+    const int32_t prefix = n > kClusterThreshold ? static_cast<int32_t>(num_prefix_blocks) : 0;
     if (prefix) {
       constexpr int parts = 4;
       LaunchKernel(dim3(prefix * parts, heads), 128, device.unwrap(), kStatsOffset + 64 * sizeof(float2) + 128)

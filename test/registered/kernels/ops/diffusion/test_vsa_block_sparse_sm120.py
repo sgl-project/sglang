@@ -80,5 +80,16 @@ def test_matches_masked_reference(batch, heads, n, prefix):
         assert torch.all(actual[:, :, ~valid.flatten()] == 0)
 
 
+def test_rejects_unaligned_output():
+    shape = (1, 1, BLOCK, 128)
+    q = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+    out = q.new_empty(q.numel() + 1)[1:].view(shape)
+    idx = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    counts = idx.new_ones(1)
+    sizes = idx.new_full((1,), BLOCK)
+    with pytest.raises(RuntimeError, match="not aligned to 16 bytes"):
+        vsa_block_sparse_sm120(q, q, q, idx, counts, sizes, out, 0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
