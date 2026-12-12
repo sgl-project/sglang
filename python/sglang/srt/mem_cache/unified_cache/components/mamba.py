@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-from sglang.srt.mem_cache.kv.plan import TREE_STATE
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -74,11 +74,230 @@ def branching_checkpoint_depth(
     return aligned if aligned > mamba_boundary_len else None
 
 
+class _MambaCostTier:
+    """State-cost (FlashStates) priority tracker for one Mamba tier (device or host).
+
+    A checkpoint's priority is ``stamp + restore_cost(fallback, depth)``, where
+    ``stamp`` is the tier's eviction watermark at last use and ``fallback`` is
+    the depth of the nearest surviving shallower checkpoint.
+
+    When ``is_host=True``, the heap persists across ``drive_host_eviction``
+    calls using per-node generation counters and 2x compaction so single-slot
+    ``evict_host(1)`` calls stay O(log N + D) amortized.
+    """
+
+    def __init__(
+        self,
+        component: MambaComponent,
+        strategy: StateCostStrategy,
+        *,
+        is_host: bool,
+    ):
+        self.component = component
+        self.strategy = strategy
+        self.is_host = is_host
+        self.persistent = is_host
+        self.stamp_key = "host_cost_stamp" if is_host else "cost_stamp"
+        self.gain_key = "host_cost_gain" if is_host else "cost_gain"
+        self.gen_key = "host_cost_gen" if is_host else "cost_gen"
+        self.watermark = 0.0
+        self.heap: list[tuple[float, int, int]] = []
+
+    def reset(self) -> None:
+        self.watermark = 0.0
+        self.heap.clear()
+
+    def _active(self) -> bool:
+        return not self.is_host or self.component.tree_core.enable_hicache
+
+    def _lru(self):
+        ct = self.component.component_type
+        return (
+            self.component.tree_core.host_lru_lists[ct]
+            if self.is_host
+            else self.component.tree_core.lru_lists[ct]
+        )
+
+    def _has_tier_value(self, cd) -> bool:
+        if self.is_host:
+            return cd.value is None and cd.host_value is not None
+        return cd.value is not None
+
+    def _has_fallback_checkpoint(self, cd) -> bool:
+        if self.is_host:
+            return cd.value is not None or cd.host_value is not None
+        return cd.value is not None
+
+    def _get_or_init_stamp(self, metadata: dict) -> float:
+        stamp = metadata.get(self.stamp_key)
+        if stamp is None:
+            stamp = self.watermark
+            metadata[self.stamp_key] = stamp
+        return stamp
+
+    def priority(self, node: UnifiedTreeNode) -> float:
+        metadata = node.component_data[self.component.component_type].metadata
+        return self._get_or_init_stamp(metadata) + metadata.get(self.gain_key, 0.0)
+
+    def mark_used(self, node: UnifiedTreeNode) -> None:
+        """Stamp a checkpoint at the current watermark. Because the watermark is
+        monotonic non-decreasing, any existing heap entry stays a valid lower bound."""
+        if not self._active():
+            return
+        cd = node.component_data[self.component.component_type]
+        cd.metadata[self.stamp_key] = self.watermark
+
+    def _push(self, node: UnifiedTreeNode) -> None:
+        cd = node.component_data[self.component.component_type]
+        gen = cd.metadata.get(self.gen_key, 0) + 1
+        cd.metadata[self.gen_key] = gen
+        heapq.heappush(self.heap, (self.priority(node), node.id, gen))
+
+    def admit(self, node: UnifiedTreeNode, *, clear_gain: bool = False) -> None:
+        """Stamp a checkpoint entering this tier and enqueue it if persistent.
+
+        On persistent tiers, seeds the initial gain on fresh admission (or after
+        invalidation while locked) so fresh checkpoints enter at their true
+        priority instead of piling up tied at ``watermark + 0``.
+        """
+        if not self._active():
+            return
+        cd = node.component_data[self.component.component_type]
+        metadata = cd.metadata
+        metadata[self.stamp_key] = self.watermark
+        if clear_gain:
+            metadata.pop(self.gain_key, None)
+        if self.persistent:
+            if self.gain_key not in metadata:
+                self.refresh_gain(node)
+            self._push(node)
+            self.maybe_compact()
+
+    def forget_gains(self, node: UnifiedTreeNode) -> None:
+        """Drop cached gains a checkpoint set on ``node`` can make too high: its
+        own, which may predate a shallower checkpoint, and those of the nearest
+        checkpoints below it. On persistent tiers, recomputes live descendants'
+        gains before pushing so their heap entries stay accurate lower bounds."""
+        if not self._active():
+            return
+        ct = self.component.component_type
+        node.component_data[ct].metadata.pop(self.gain_key, None)
+        lru = self._lru() if self.persistent else None
+        stack = list(node.children.values())
+        while stack:
+            x = stack.pop()
+            cd = x.component_data[ct]
+            if self._has_fallback_checkpoint(cd):
+                if self._has_tier_value(cd):
+                    if lru is not None and lru.in_list(x):
+                        self.refresh_gain(x)
+                        self._push(x)
+                    else:
+                        cd.metadata.pop(self.gain_key, None)
+            else:
+                stack.extend(x.children.values())
+        if self.persistent:
+            self.maybe_compact()
+
+    def refresh_gain(self, node: UnifiedTreeNode) -> float:
+        """Recompute the prefill to rebuild ``node`` from the nearest shallower
+        checkpoint, or from token 0 without one, and return its priority."""
+        ct = self.component.component_type
+        root = self.component.tree_core.root_node
+        depth = 0
+        gap = None
+        x = node
+        while x is not root:
+            depth += len(x.key)
+            x = x.parent
+            if (
+                gap is None
+                and x is not root
+                and self._has_fallback_checkpoint(x.component_data[ct])
+            ):
+                gap = depth
+        fallback = 0 if gap is None else depth - gap
+        metadata = node.component_data[ct].metadata
+        metadata[self.gain_key] = self.strategy.restore_cost(fallback, depth)
+        return self._get_or_init_stamp(metadata) + metadata[self.gain_key]
+
+    def _rebuild_heap(self) -> None:
+        ct = self.component.component_type
+        lru = self._lru()
+        heap: list[tuple[float, int, int]] = []
+        x = lru.get_lru_no_host_lock() if self.is_host else lru.get_lru_no_lock()
+        while x is not None:
+            cd = x.component_data[ct]
+            if self.persistent and self.gain_key not in cd.metadata:
+                self.refresh_gain(x)
+            gen = cd.metadata.get(self.gen_key, 0) + 1
+            cd.metadata[self.gen_key] = gen
+            heap.append((self.priority(x), x.id, gen))
+            x = (
+                lru.get_prev_no_host_lock(x)
+                if self.is_host
+                else lru.get_prev_no_lock(x)
+            )
+        heapq.heapify(heap)
+        self.heap = heap
+
+    def begin_walk(self) -> None:
+        """Seed a per-walk heap with cached gains (device eviction walk)."""
+        self._rebuild_heap()
+
+    def end_walk(self) -> None:
+        """Release a per-walk heap."""
+        self.heap.clear()
+
+    def maybe_compact(self) -> None:
+        """Compact a persistent heap once stale entries exceed live members."""
+        lru_len = len(self._lru().cache)
+        if lru_len == 0:
+            self.heap.clear()
+        elif len(self.heap) > 2 * lru_len + 64:
+            self._rebuild_heap()
+
+    def is_candidate(self, node: UnifiedTreeNode) -> bool:
+        cd = node.component_data[self.component.component_type]
+        lru = self._lru()
+        if self.is_host:
+            return (
+                cd.value is None
+                and cd.host_value is not None
+                and cd.host_lock_ref == 0
+                and lru.in_list(node)
+            )
+        return cd.value is not None and cd.lock_ref == 0 and lru.in_list(node)
+
+    def pop(self) -> Optional[UnifiedTreeNode]:
+        ct = self.component.component_type
+        arena = self.component.tree_core._node_arena
+        heap = self.heap
+        while heap:
+            priority, node_id, gen = heapq.heappop(heap)
+            node = arena.get(node_id)
+            if node is None:
+                continue
+            if node.component_data[ct].metadata.get(self.gen_key, 0) != gen:
+                continue
+            if not self.is_candidate(node):
+                continue
+            current = self.refresh_gain(node)
+            if current > priority:
+                heapq.heappush(heap, (current, node_id, gen))
+                continue
+            self.watermark = max(self.watermark, current)
+            return node
+        return None
+
+
 class MambaComponent(TreeComponent):
     component_type = ComponentType.MAMBA
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    _device_cost: Optional[_MambaCostTier] = None
+    _host_cost: Optional[_MambaCostTier] = None
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -109,8 +328,20 @@ class MambaComponent(TreeComponent):
             if params.eviction_policy.lower() == "state_cost"
             else None
         )
-        self._cost_watermark = 0.0
-        self._cost_heap: list[tuple[float, int, UnifiedTreeNode]] = []
+        self._device_cost = (
+            _MambaCostTier(self, self.state_cost, is_host=False)
+            if self.state_cost is not None
+            else None
+        )
+        # Window-gated trees (Full+SWA+Mamba) keep host LRU: an ancestor can
+        # hold a Mamba slot after its SWA segment is evicted, so counting it as
+        # a resumable fallback would underprice the deeper resumable checkpoint.
+        has_window = any(slot.family == TREE_WINDOW for slot in params.tree_slots)
+        self._host_cost = (
+            _MambaCostTier(self, self.state_cost, is_host=True)
+            if self.state_cost is not None and not has_window
+            else None
+        )
         from sglang.srt.mem_cache.kv_cache_configurator import (
             host_only_mamba_checkpoint,
         )
@@ -118,6 +349,12 @@ class MambaComponent(TreeComponent):
         self.host_only_checkpoint = host_only_mamba_checkpoint()
         # HiCache state
         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
+
+    def on_reset(self) -> None:
+        if self._device_cost is not None:
+            self._device_cost.reset()
+        if self._host_cost is not None:
+            self._host_cost.reset()
 
     def needs_incremental_backup(self, node: UnifiedTreeNode) -> bool:
         data = node.component_data[self.component_type]
@@ -173,9 +410,17 @@ class MambaComponent(TreeComponent):
             case LRURefreshPhase.WALKDOWN:
                 return
             case LRURefreshPhase.MATCH_END:
-                if node.component_data[ct].value is not None:
+                cd = node.component_data[ct]
+                if cd.value is not None:
                     self.tree_core.lru_lists[ct].reset_node_mru(node)
-                    self._cost_mark_used(node)
+                    if self._device_cost is not None:
+                        self._device_cost.mark_used(node)
+                elif cd.host_value is not None:
+                    host_lru = self.tree_core.host_lru_lists[ct]
+                    if host_lru.in_list(node):
+                        host_lru.reset_node_mru(node)
+                    if self._host_cost is not None:
+                        self._host_cost.mark_used(node)
             case LRURefreshPhase.INSERT_END:
                 return
             case _:
@@ -376,14 +621,31 @@ class MambaComponent(TreeComponent):
     ) -> None:
         ct = self.component_type
         cd = node.component_data[ct]
-        if cd.host_value is not None or cd.value is not None:
+        if cd.value is not None:
+            self.tree_core.lru_lists[ct].reset_node_mru(node)
+            node.last_access_time = get_and_increase_time_counter()
+            if self._device_cost is not None:
+                self._device_cost.mark_used(node)
+            result.mamba_exist = True
+            return
+        if cd.host_value is not None:
+            host_lru = self.tree_core.host_lru_lists[ct]
+            if host_lru.in_list(node):
+                host_lru.reset_node_mru(node)
+            node.last_access_time = get_and_increase_time_counter()
+            if self._host_cost is not None:
+                self._host_cost.mark_used(node)
             result.mamba_exist = True
             return
         cd.host_value = params.mamba_host_value.clone()
         cd.value = None
+        if self._host_cost is not None:
+            self._host_cost.forget_gains(node)
         host_lru = self.tree_core.host_lru_lists[ct]
         if not host_lru.in_list(node):
             host_lru.insert_mru(node)
+        if self._host_cost is not None:
+            self._host_cost.admit(node, clear_gain=True)
         node.last_access_time = get_and_increase_time_counter()
         result.mamba_exist = False
         self._emit_excess_path_states_eviction(node, cache_actions)
@@ -410,21 +672,32 @@ class MambaComponent(TreeComponent):
             self.tree_core.component_evictable_size_[self.component_type] += (
                 self.reclaimable_value_len(node)
             )
-            self._cost_mark_used(node)
+            if self._device_cost is not None:
+                self._device_cost.mark_used(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
-        if node.component_data[self.component_type].value is None:
+        cd = node.component_data[self.component_type]
+        if cd.value is None:
+            had_host_value = cd.host_value is not None
             self.tree_core.set_component_device_value(
                 node.id, self.component_type, params.mamba_value
             )
             node.last_access_time = get_and_increase_time_counter()
-            self._cost_mark_used(node)
-            self._cost_forget_gains(node)
+            if self._device_cost is not None:
+                self._device_cost.mark_used(node)
+                self._device_cost.forget_gains(node)
+            if (
+                self._host_cost is not None
+                and self.tree_core.enable_hicache
+                and not had_host_value
+            ):
+                self._host_cost.forget_gains(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
         self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
         node.last_access_time = get_and_increase_time_counter()
-        self._cost_mark_used(node)
+        if self._device_cost is not None:
+            self._device_cost.mark_used(node)
         result.mamba_exist = True
 
     def _emit_excess_path_states_eviction(
@@ -559,14 +832,16 @@ class MambaComponent(TreeComponent):
         ):
             if not host_lru.in_list(node):
                 host_lru.insert_mru(node)
+            if self._host_cost is not None:
+                self._host_cost.admit(node, clear_gain=True)
 
         return freed, host_freed
 
     def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
-        if self.state_cost is not None:
-            self._cost_begin_walk()
+        if self._device_cost is not None:
+            self._device_cost.begin_walk()
             self._evict_device_cursor = None
         elif self.tree_core.enable_session_radix_cache:
             lru = self.tree_core.lru_lists[self.component_type]
@@ -592,7 +867,7 @@ class MambaComponent(TreeComponent):
         from the partition sentinel with session refs on, else it restarts at
         the LRU tail.
         """
-        if self.state_cost is not None:
+        if self._device_cost is not None:
             return self._cost_next_node(
                 tracker, device_frees, host_frees, cache_actions
             )
@@ -673,91 +948,11 @@ class MambaComponent(TreeComponent):
 
     def _evict_device_end(self) -> None:
         """Clear the device-eviction walk cursor state."""
-        if self.state_cost is not None:
-            self._cost_heap = []
+        if self._device_cost is not None:
+            self._device_cost.end_walk()
         elif self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
-
-    def _cost_mark_used(self, node: UnifiedTreeNode) -> None:
-        """Stamp a state at the watermark: cached, resumed, or released by its
-        last request."""
-        if self.state_cost is not None:
-            cd = node.component_data[self.component_type]
-            cd.metadata["cost_stamp"] = self._cost_watermark
-
-    def _cost_forget_gains(self, node: UnifiedTreeNode) -> None:
-        """Drop the cached gains a state set on ``node`` can make too high: its
-        own, which may predate a shallower state, and those of the nearest
-        states below it. Their seeds fall to their stamps, a lower bound, so the
-        walk recomputes them before trusting the order."""
-        if self.state_cost is None:
-            return
-        ct = self.component_type
-        node.component_data[ct].metadata.pop("cost_gain", None)
-        stack = list(node.children.values())
-        while stack:
-            x = stack.pop()
-            cd = x.component_data[ct]
-            if cd.value is not None:
-                cd.metadata.pop("cost_gain", None)
-            else:
-                stack.extend(x.children.values())
-
-    def _cost_priority(self, node: UnifiedTreeNode) -> float:
-        metadata = node.component_data[self.component_type].metadata
-        return metadata.get("cost_stamp", self._cost_watermark) + metadata.get(
-            "cost_gain", 0.0
-        )
-
-    def _cost_refresh_gain(self, node: UnifiedTreeNode) -> float:
-        """Recompute the prefill to rebuild ``node`` from the nearest shallower
-        device state, or from token 0 without one, and return its priority."""
-        ct = self.component_type
-        root = self.tree_core.root_node
-        depth = 0
-        gap = None
-        x = node
-        while x is not root:
-            depth += len(x.key)
-            x = x.parent
-            if gap is None and x is not root and x.component_data[ct].value is not None:
-                gap = depth
-        fallback = 0 if gap is None else depth - gap
-        metadata = node.component_data[ct].metadata
-        metadata["cost_gain"] = self.state_cost.restore_cost(fallback, depth)
-        return self._cost_priority(node)
-
-    def _cost_begin_walk(self) -> None:
-        """Seed the walk with the last known gains; a popped entry is rechecked,
-        since evicting a shallower state during the walk raises its gain."""
-        lru = self.tree_core.lru_lists[self.component_type]
-        heap = []
-        x = lru.get_lru_no_lock()
-        while x is not None:
-            heap.append((self._cost_priority(x), x.id, x))
-            x = lru.get_prev_no_lock(x)
-        heapq.heapify(heap)
-        self._cost_heap = heap
-
-    def _cost_is_candidate(self, node: UnifiedTreeNode) -> bool:
-        cd = node.component_data[self.component_type]
-        lru = self.tree_core.lru_lists[self.component_type]
-        return cd.value is not None and cd.lock_ref == 0 and lru.in_list(node)
-
-    def _cost_pop(self) -> Optional[UnifiedTreeNode]:
-        heap = self._cost_heap
-        while heap:
-            priority, node_id, node = heapq.heappop(heap)
-            if not self._cost_is_candidate(node):
-                continue
-            current = self._cost_refresh_gain(node)
-            if current > priority:
-                heapq.heappush(heap, (current, node_id, node))
-                continue
-            self._cost_watermark = max(self._cost_watermark, current)
-            return node
-        return None
 
     def _cost_next_node(
         self,
@@ -767,13 +962,14 @@ class MambaComponent(TreeComponent):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> NodeId | InternalStateBackup | None:
         """One eviction step in priority order, with the LRU walk's contract."""
+        assert self._device_cost is not None
         if tracker[self.component_type] >= self._evict_device_request_cnt:
             return None
         # A resumed backup that found its victim changed re-selects it here.
         x = self._evict_device_cursor
         self._evict_device_cursor = None
-        if x is None or not self._cost_is_candidate(x):
-            x = self._cost_pop()
+        if x is None or not self._device_cost.is_candidate(x):
+            x = self._device_cost.pop()
         if x is None:
             return None
         if x in self.tree_core.evictable_device_leaves:
@@ -832,6 +1028,8 @@ class MambaComponent(TreeComponent):
                     host_lru = self.tree_core.host_lru_lists[ct]
                     if not host_lru.in_list(node):
                         host_lru.insert_mru(node)
+                    if self._host_cost is not None:
+                        self._host_cost.admit(node)
                 self.tree_core._update_evictable_leaf_sets(node)
             return
 
@@ -842,8 +1040,8 @@ class MambaComponent(TreeComponent):
             self.tree_core.component_protected_size_[ct] -= vlen
         cd.lock_ref -= 1
         if cd.lock_ref == 0:
-            if value is not None:
-                self._cost_mark_used(node)
+            if value is not None and self._device_cost is not None:
+                self._device_cost.mark_used(node)
             self.tree_core._update_evictable_leaf_sets(node)
 
     def _try_alloc_mamba_slot(
@@ -1490,8 +1688,9 @@ class MambaComponent(TreeComponent):
                 self.tree_core.set_component_device_value(
                     node.id, ct, transfer.device_indices.clone()
                 )
-                self._cost_mark_used(node)
-                self._cost_forget_gains(node)
+                if self._device_cost is not None:
+                    self._device_cost.mark_used(node)
+                    self._device_cost.forget_gains(node)
 
         elif phase == CacheTransferPhase.PREFETCH:
             if not transfers:
@@ -1525,11 +1724,58 @@ class MambaComponent(TreeComponent):
 
             target_node.component_data[ct].host_value = host_indices.clone()
             if target_node.component_data[ct].value is None:
+                if self._host_cost is not None:
+                    self._host_cost.forget_gains(target_node)
                 host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
                     host_lru.insert_mru(target_node)
+                if self._host_cost is not None:
+                    self._host_cost.admit(target_node, clear_gain=True)
             if insert_result is not None:
                 insert_result.mamba_exist = False
+
+    def _evict_host_node(
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+        *,
+        check_session_leaf: bool,
+    ) -> None:
+        """Evict one host Mamba victim: atomic host-leaf delete or private tombstone."""
+        ct = self.component_type
+        if node in self.tree_core.evictable_host_leaves and (
+            not check_session_leaf or self._can_evict_leaf_atomically(node)
+        ):
+            self.tree_core._evict_host_leaf(
+                node,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions=cache_actions,
+            )
+            return
+        assert node.component_data[ct].host_value is not None
+        self.tree_core._evict_component_and_detach_lru(
+            node,
+            self,
+            target=EvictLayer.HOST,
+            tracker=tracker,
+            device_frees=device_frees,
+            host_frees=host_frees,
+            cache_actions=cache_actions,
+        )
+        self.tree_core._cascade_evict(
+            node,
+            self,
+            tracker,
+            device_frees=device_frees,
+            host_frees=host_frees,
+            target=EvictLayer.HOST,
+            cache_actions=cache_actions,
+        )
 
     def drive_host_eviction(
         self,
@@ -1545,6 +1791,21 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
+        if self._host_cost is not None and not enabled:
+            self._host_cost.maybe_compact()
+            while tracker[ct] < num_tokens:
+                x = self._host_cost.pop()
+                if x is None:
+                    break
+                self._evict_host_node(
+                    x,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    check_session_leaf=False,
+                )
+            return
         if enabled:
             host_lru.cursor_begin()
             x = host_lru.cursor_next(host_lock=True)
@@ -1553,36 +1814,14 @@ class MambaComponent(TreeComponent):
         while tracker[ct] < num_tokens and x is not None and host_lru.in_list(x):
             if not enabled:
                 x_next = host_lru.get_prev_no_host_lock(x)
-            cd = x.component_data[ct]
-            if x in self.tree_core.evictable_host_leaves and (
-                not enabled or self._can_evict_leaf_atomically(x)
-            ):
-                # Host leaf: atomic eviction (all components host + delete)
-                self.tree_core._evict_host_leaf(
-                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
-                )
-            else:
-                # Internal (or a leaf a session still pins): tombstone Mamba + cascade
-                assert cd.host_value is not None
-                self.tree_core._evict_component_and_detach_lru(
-                    x,
-                    self,
-                    target=EvictLayer.HOST,
-                    tracker=tracker,
-                    device_frees=device_frees,
-                    host_frees=host_frees,
-                    cache_actions=cache_actions,
-                )
-                self.tree_core._cascade_evict(
-                    x,
-                    self,
-                    tracker,
-                    device_frees=device_frees,
-                    host_frees=host_frees,
-                    target=EvictLayer.HOST,
-                    cache_actions=cache_actions,
-                )
-                self.tree_core._update_evictable_leaf_sets(x)
+            self._evict_host_node(
+                x,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+                check_session_leaf=enabled,
+            )
             if enabled:
                 x = host_lru.cursor_next(host_lock=True)
             else:

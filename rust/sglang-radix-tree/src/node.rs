@@ -275,9 +275,9 @@ pub struct Node<K: ChildKeyType> {
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
-    /// state_cost eviction watermark at this state's last use; NaN before its first.
+    /// state_cost eviction watermark at this device state's last use; NaN before its first.
     pub cost_stamp: f64,
-    /// Last computed prefill to rebuild this state from a shallower one.
+    /// Last computed prefill to rebuild this device state from a shallower one.
     pub cost_gain: f64,
     /// Tick stamped at construction.
     pub creation_counter: i64,

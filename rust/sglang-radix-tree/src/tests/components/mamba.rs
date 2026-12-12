@@ -1044,6 +1044,422 @@ fn state_cost_rechecks_a_state_whose_ancestor_left_during_the_walk() {
     assert!(resumes_at(&mut tc, &child));
 }
 
+fn host_only_core(state_cost: Option<(f64, f64)>) -> UnifiedTreeCore<Vec<i64>> {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            mamba_cache_chunk_size: Some(256),
+            mamba_host_only_checkpoint: true,
+            eviction_policy: if state_cost.is_some() {
+                "state_cost".to_string()
+            } else {
+                "lru".to_string()
+            },
+            state_cost,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    tc.set_hicache_enabled();
+    tc
+}
+
+fn insert_host_mamba(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, slot: i64) -> NodeId {
+    let kv: Vec<i64> = (1..=key.len() as i64).map(|i| slot * 1000 + i).collect();
+    let mut params = insert_params_mamba(key, &kv, None);
+    params.mamba_host_value = Some(Tensor::from_slice(&[slot]));
+    tc.insert(&params)
+        .last_device_node_id
+        .expect("host-only mamba insert returns last_device_node_id")
+}
+
+fn resumes_host_at(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>) -> bool {
+    let res = tc.match_prefix(&match_params(key));
+    res.device_prefix_len + res.host_hit_length == key.len()
+}
+
+fn host_slot_present(tc: &UnifiedTreeCore<Vec<i64>>, node_id: NodeId) -> bool {
+    tc.arena
+        .resolve(node_id)
+        .is_ok_and(|idx| tc.arena.has_host_value(idx, MAMBA))
+}
+
+#[test]
+fn host_match_end_refreshes_host_lru_and_tolerates_host_locked_node() {
+    let mut tc = host_only_core(None);
+    let hot_key = vec![10, 11];
+    let cold_key = vec![20, 21];
+    let hot = insert_host_mamba(&mut tc, &hot_key, 1);
+    let cold = insert_host_mamba(&mut tc, &cold_key, 2);
+
+    // Cache hit refreshes host_lru so `hot` outlives `cold`.
+    assert!(resumes_host_at(&mut tc, &hot_key));
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert!(host_slot_present(&tc, hot));
+    assert!(!host_slot_present(&tc, cold));
+
+    // A MATCH_END on a host-locked node (absent from host_lru) must not panic.
+    let lock = tc.inc_host_lock_ref(hot).expect("live host node");
+    assert!(resumes_host_at(&mut tc, &hot_key));
+    tc.dec_host_lock_ref(hot, &lock.to_dec_params())
+        .expect("release host lock");
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_reinsert_refreshes_host_lru_and_state_cost_stamp() {
+    let mut tc = host_only_core(None);
+    let first_key = vec![10, 11];
+    let second_key = vec![20, 21];
+    let first = insert_host_mamba(&mut tc, &first_key, 1);
+    let second = insert_host_mamba(&mut tc, &second_key, 2);
+
+    // Re-inserting an existing host checkpoint must move it to MRU.
+    let kv = vec![1001, 1002];
+    let mut params = insert_params_mamba(&first_key, &kv, None);
+    params.mamba_host_value = Some(Tensor::from_slice(&[99]));
+    let res = tc.insert(&params);
+    assert!(res.mamba_exist);
+
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert!(host_slot_present(&tc, first));
+    assert!(!host_slot_present(&tc, second));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_state_cost_evicts_shallow_before_older_deep() {
+    let mut tc = host_only_core(Some((1.0, 0.0)));
+    let deep = insert_host_mamba(&mut tc, &vec![100, 101, 102, 103, 104, 105], 1);
+    let shallow = insert_host_mamba(&mut tc, &vec![1, 2], 2);
+
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert!(!host_slot_present(&tc, shallow));
+    assert!(host_slot_present(&tc, deep));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_state_cost_recomputes_gain_when_parent_evicted_mid_walk() {
+    let mut tc = host_only_core(Some((1.0, 0.0)));
+    let parent = insert_host_mamba(&mut tc, &vec![1, 2], 1);
+    let child = insert_host_mamba(&mut tc, &vec![1, 2, 3, 4, 5], 2);
+    let lone = insert_host_mamba(&mut tc, &vec![100, 101, 102, 103], 3);
+
+    // Gains start as parent=2, child=3, lone=4. Evicting parent raises child to 5 > lone(4).
+    let step = tc.drive_host_eviction(MAMBA, 2);
+    assert_eq!(step.tracker[&MAMBA], 2);
+    assert!(!host_slot_present(&tc, parent));
+    assert!(!host_slot_present(&tc, lone));
+    assert!(host_slot_present(&tc, child));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_state_cost_shallower_host_or_device_insert_lowers_descendant_gain() {
+    for ancestor_is_device in [false, true] {
+        let mut tc = host_only_core(Some((1.0, 0.0)));
+        let parent_key = vec![1, 2, 3];
+        let child_key = vec![1, 2, 3, 4];
+        let lone_key = vec![100, 101];
+        let victim_key = vec![200];
+
+        let child = insert_host_mamba(&mut tc, &child_key, 1);
+        let lone = insert_host_mamba(&mut tc, &lone_key, 2);
+        let _victim = insert_host_mamba(&mut tc, &victim_key, 3);
+        // Evict victim (gain=1) and trigger gain caching on child (gain=4) / lone (gain=2).
+        assert_eq!(tc.drive_host_eviction(MAMBA, 1).tracker[&MAMBA], 1);
+
+        // Now insert a shallower checkpoint at depth 3 above `child` (depth 4).
+        // `child`'s rebuild gap drops from 4 to 1, below `lone` (2).
+        if ancestor_is_device {
+            tc.insert(&insert_params_mamba(
+                &parent_key,
+                &[301, 302, 303],
+                Some(10),
+            ));
+        } else {
+            insert_host_mamba(&mut tc, &parent_key, 10);
+        }
+
+        let step = tc.drive_host_eviction(MAMBA, 1);
+        assert_eq!(step.tracker[&MAMBA], 1);
+        assert!(
+            !host_slot_present(&tc, child),
+            "ancestor_is_device={ancestor_is_device}: child must evict once shallower checkpoint lowers its gain"
+        );
+        assert!(host_slot_present(&tc, lone));
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn host_state_cost_watermark_aging_and_match_release_restamp() {
+    for mode in ["match", "release", "reinsert"] {
+        let mut tc = host_only_core(Some((1.0, 0.0)));
+        let unused_key = vec![100, 101, 102, 103, 104]; // gain=5
+        let used_key = vec![200, 201, 202, 203]; // gain=4
+        let victim_key = vec![300, 301, 302]; // gain=3 -> raises watermark to 3
+
+        let unused = insert_host_mamba(&mut tc, &unused_key, 1);
+        let used = insert_host_mamba(&mut tc, &used_key, 2);
+        let _victim = insert_host_mamba(&mut tc, &victim_key, 3);
+        assert_eq!(tc.drive_host_eviction(MAMBA, 1).tracker[&MAMBA], 1);
+
+        match mode {
+            "match" => {
+                assert!(resumes_host_at(&mut tc, &used_key));
+            }
+            "release" => {
+                let lock = tc.inc_host_lock_ref(used).expect("live host node");
+                tc.dec_host_lock_ref(used, &lock.to_dec_params())
+                    .expect("release host lock");
+            }
+            "reinsert" => {
+                let mut params = insert_params_mamba(&used_key, &[9, 9, 9, 9], None);
+                params.mamba_host_value = Some(Tensor::from_slice(&[99]));
+                assert!(tc.insert(&params).mamba_exist);
+            }
+            _ => unreachable!(),
+        }
+
+        // `used` now has priority 3 + 4 = 7 > `unused` (0 + 5 = 5).
+        let step = tc.drive_host_eviction(MAMBA, 1);
+        assert_eq!(step.tracker[&MAMBA], 1);
+        assert!(!host_slot_present(&tc, unused), "mode={mode}");
+        assert!(host_slot_present(&tc, used), "mode={mode}");
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn host_state_cost_demotion_prefetch_host_leaf_and_reset() {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            mamba_cache_chunk_size: Some(256),
+            eviction_policy: "state_cost".to_string(),
+            state_cost: Some((1.0, 0.0)),
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    tc.set_hicache_enabled();
+
+    // Insert deep device checkpoint, back up Full + Mamba to host, and demote to host leaf.
+    let deep_key = vec![10, 11, 12, 13, 14];
+    let deep = tc
+        .insert(&insert_params_mamba(&deep_key, &[1, 2, 3, 4, 5], Some(1)))
+        .last_device_node_id
+        .expect("deep node");
+    let deep_idx = tc.arena.resolve(deep).expect("live deep");
+    tc.arena.set_host_value(
+        deep_idx,
+        FULL,
+        Tensor::from_slice(&[101, 102, 103, 104, 105]),
+    );
+    let mut cache_actions = Vec::new();
+    tc.commit_hicache_transfers(
+        deep,
+        CacheTransferPhase::BackupHost,
+        HashMap::from([(
+            MAMBA,
+            vec![PoolTransfer {
+                name: PoolName::Mamba,
+                host_indices: Some(Tensor::from_slice(&[51])),
+                ..Default::default()
+            }],
+        )]),
+        &mut cache_actions,
+        None,
+        None,
+    )
+    .expect("backup host mamba");
+    tc.demote(deep).expect("demote deep");
+
+    // Prefetch a shallower host-only leaf from storage.
+    let root = tc.arena.node(tc.arena.root()).id;
+    let mut insert_res = tc
+        .insert_host(
+            root,
+            /* extra_key = */ None,
+            vec![20, 21],
+            Tensor::from_slice(&[201, 202]),
+            vec!["h0".to_string(), "h1".to_string()],
+        )
+        .expect("insert_host");
+    let shallow = insert_res.inserted_host_node.expect("shallow host leaf");
+    tc.commit_hicache_transfers(
+        root,
+        CacheTransferPhase::Prefetch,
+        HashMap::from([(
+            MAMBA,
+            vec![PoolTransfer {
+                name: PoolName::Mamba,
+                host_indices: Some(Tensor::from_slice(&[52])),
+                ..Default::default()
+            }],
+        )]),
+        &mut cache_actions,
+        Some(&mut insert_res),
+        Some(&PoolTransferResult {
+            kv_hit_pages: 2,
+            extra_pool_hit_pages: HashMap::from([(PoolName::Mamba, 1)]),
+        }),
+    )
+    .expect("commit prefetch");
+
+    // Both are evictable host leaves; shallow (gain=2) must evict atomically before deep (gain=5).
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert!(tc.arena.resolve(shallow).is_err());
+    assert!(host_slot_present(&tc, deep));
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
+    assert!(host_state.watermark >= 2.0);
+    tc.sanity_check(&[], &[]);
+
+    // Reset must clear host watermark, heap, and records.
+    tc.reset();
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
+    assert_eq!(host_state.watermark, 0.0);
+    assert!(host_state.heap.is_empty());
+    assert!(host_state.records.is_empty());
+}
+
+#[test]
+fn host_state_cost_persistent_heap_compacts_under_churn() {
+    let mut tc = host_only_core(Some((1.0, 0.0)));
+    // Create 100 host checkpoints of distinct depths 1..=100, lock/unlock each
+    // repeatedly to generate stale heap entries, then evict the 10 shallowest.
+    let mut nodes = Vec::new();
+    for depth in 1..=100usize {
+        let key: Vec<i64> = (0..depth as i64).map(|j| depth as i64 * 1000 + j).collect();
+        let nid = insert_host_mamba(&mut tc, &key, depth as i64);
+        let lock = tc.inc_host_lock_ref(nid).expect("lock");
+        tc.dec_host_lock_ref(nid, &lock.to_dec_params())
+            .expect("unlock");
+        let lock2 = tc.inc_host_lock_ref(nid).expect("lock2");
+        tc.dec_host_lock_ref(nid, &lock2.to_dec_params())
+            .expect("unlock2");
+        nodes.push((depth, nid));
+    }
+    // Compaction keeps heap bounded by 2 * len(host_lru) + 64.
+    assert!(tc.mamba_host_cost.as_ref().unwrap().heap.len() <= 2 * 100 + 64);
+
+    let step = tc.drive_host_eviction(MAMBA, 10);
+    assert_eq!(step.tracker[&MAMBA], 10);
+    for (depth, nid) in &nodes {
+        if *depth <= 10 {
+            assert!(
+                !host_slot_present(&tc, *nid),
+                "depth={depth} should be evicted"
+            );
+        } else {
+            assert!(host_slot_present(&tc, *nid), "depth={depth} should survive");
+        }
+    }
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn lru_tree_does_not_allocate_mamba_cost_state() {
+    let tc = mamba_core(/* page_size = */ 1);
+    assert!(tc.mamba_host_cost.is_none());
+}
+
+#[test]
+fn state_cost_hicache_off_skips_host_cost_bookkeeping() {
+    let mut tc = state_cost_core();
+    let parent = vec![1, 2];
+    let child = vec![1, 2, 3, 4];
+    tc.insert(&insert_params_mamba(&parent, &[10, 11], Some(1)));
+    tc.insert(&insert_params_mamba(&child, &[10, 11, 12, 13], Some(2)));
+    // Evict the internal parent state (gain=2), then restore it with HiCache off.
+    walk_state_cost(&mut tc, /* states = */ 1);
+    tc.insert(&insert_params_mamba(&parent, &[10, 11], Some(3)));
+    assert!(tc.mamba_host_cost.is_none());
+}
+
+#[test]
+fn device_state_cost_reuses_heap_backing_capacity() {
+    let mut tc = state_cost_core();
+    for i in 0..8i64 {
+        let key = vec![100 + i, 200 + i];
+        tc.insert(&insert_params_mamba(
+            &key,
+            &[i * 10 + 1, i * 10 + 2],
+            Some(i + 1),
+        ));
+    }
+    walk_state_cost(&mut tc, /* states = */ 1);
+    let cap_after_first = tc.mamba_cost_heap.capacity();
+    assert!(cap_after_first >= 7);
+    walk_state_cost(&mut tc, /* states = */ 1);
+    let cap_after_second = tc.mamba_cost_heap.capacity();
+    assert_eq!(cap_after_first, cap_after_second);
+    assert!(tc.mamba_host_cost.is_none());
+}
+
+#[test]
+fn host_state_cost_seeds_initial_gain_on_admission() {
+    let mut tc = host_only_core(Some((1.0, 0.0)));
+    // Insert 32 fresh equal-depth checkpoints; each must enter the host heap
+    // with its true restore cost (depth=4) rather than tying at priority=0.
+    for i in 0..32i64 {
+        let key = vec![1000 + i, 2000 + i, 3000 + i, 4000 + i];
+        insert_host_mamba(&mut tc, &key, i + 1);
+    }
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
+    assert_eq!(host_state.heap.len(), 32);
+    let top_priority = host_state.heap.peek().unwrap().0.0.0;
+    assert_eq!(top_priority, 4.0);
+    // Evicting 1 slot pops exactly the top entry without repushing the other 31.
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert_eq!(tc.mamba_host_cost.as_ref().unwrap().heap.len(), 31);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_state_cost_keeps_host_lru_on_window_gated_tree() {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            swa_sliding_window_size: Some(2),
+            mamba_cache_chunk_size: Some(256),
+            mamba_host_only_checkpoint: true,
+            eviction_policy: "state_cost".to_string(),
+            state_cost: Some((1.0, 0.0)),
+            ..CacheInitParams::default()
+        },
+        vec![FULL, SWA, MAMBA],
+    );
+    tc.set_hicache_enabled();
+
+    let insert_hybrid_host = |tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, slot: i64| {
+        let kv: Vec<i64> = (1..=key.len() as i64).map(|i| slot * 1000 + i).collect();
+        let mut params = insert_params_mamba(key, &kv, None);
+        params.mamba_host_value = Some(Tensor::from_slice(&[slot]));
+        tc.insert(&params)
+            .last_device_node_id
+            .expect("hybrid host insert returns last_device_node_id")
+    };
+
+    // Deep checkpoint inserted first (older in host LRU), shallow second (newer).
+    let deep = insert_hybrid_host(&mut tc, &vec![1, 2, 3, 4, 5, 6], 1);
+    let shallow = insert_hybrid_host(&mut tc, &vec![9, 10], 2);
+
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    // Window-gated trees keep host LRU, so the older deep checkpoint evicts first.
+    assert!(!host_slot_present(&tc, deep));
+    assert!(host_slot_present(&tc, shallow));
+    assert!(tc.mamba_host_cost.is_none());
+}
+
 #[test]
 fn device_walk_advances_one_allocator_mutation_per_call() {
     let mut tc = mamba_core(/* page_size = */ 1);

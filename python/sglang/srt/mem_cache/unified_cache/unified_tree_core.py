@@ -564,6 +564,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             if component.is_evict_device_ongoing:
                 component.evict_device_end()
+            component.on_reset()
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
         # Maintains the NodeId -> active tree node mapping.
