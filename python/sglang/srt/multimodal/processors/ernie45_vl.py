@@ -1,6 +1,6 @@
 import math
 import os
-from typing import List, Union
+from typing import List, Tuple, Union
 
 import numpy as np
 import torch
@@ -13,12 +13,11 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.ernie45_vl import Ernie4_5_VLMoeForConditionalGeneration
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
-)
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     ceil_by_factor,
     floor_by_factor,
@@ -209,6 +208,8 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_start_token_id = hf_config.image_start_token_id
         self.image_end_token_id = hf_config.image_end_token_id
+        self.video_start_token_id = getattr(hf_config, "video_start_token_id", None)
+        self.video_end_token_id = getattr(hf_config, "video_end_token_id", None)
 
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|IMAGE_START|><|image@placeholder|><|IMAGE_END|>",
@@ -218,6 +219,33 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
         ).build(_processor)
 
         self.image_processor = self._processor.image_processor
+
+    def get_mm_item_offsets(
+        self,
+        input_ids: torch.Tensor,
+        mm_tokens,  # MultimodalSpecialTokens
+        modality,
+    ) -> List[Tuple[int, int]]:
+        if (
+            modality not in (Modality.IMAGE, Modality.VIDEO)
+            or mm_tokens.image_token_id != mm_tokens.video_token_id
+            or self.video_start_token_id is None
+            or self.video_end_token_id is None
+        ):
+            return super().get_mm_item_offsets(input_ids, mm_tokens, modality)
+
+        all_offsets = self.get_mm_items_offset(input_ids, mm_tokens.image_token_id)
+        video_ranges = self.get_mm_items_offset_by_pair(
+            input_ids, self.video_start_token_id, self.video_end_token_id
+        )
+
+        def _is_video_offset(offset: Tuple[int, int]) -> bool:
+            start, end = offset
+            return any(vs <= start and end <= ve for vs, ve in video_ranges)
+
+        if modality == Modality.VIDEO:
+            return [o for o in all_offsets if _is_video_offset(o)]
+        return [o for o in all_offsets if not _is_video_offset(o)]
 
     def _pixel_values_norm(
         self,
