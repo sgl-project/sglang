@@ -2531,21 +2531,37 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
 
 
 class TestFa4PageSizeAutoForce(CustomTestCase):
-    """FA4 requires page_size 128 for non-MLA models on SM100. The auto-force
-    must trigger for `--attention-backend fa4` (combined) too, not only for the
-    explicit `--prefill-attention-backend fa4` path."""
+    """FA4 runs non-MLA models at page_size 128 on SM100 when it serves every
+    attention phase. The auto-force must trigger for `--attention-backend fa4`
+    (combined) too, not only for explicit per-phase fa4 flags."""
 
-    def _make_args(self, attention_backend, prefill=None, decode=None, page_size=1):
+    def _make_args(
+        self,
+        attention_backend,
+        prefill=None,
+        decode=None,
+        page_size=1,
+        kv_cache_dtype="auto",
+        head_dim=128,
+        disaggregation_mode="null",
+    ):
         args = ServerArgs(model_path="dummy")
+        args.disaggregation_mode = disaggregation_mode
         args.attention_backend = attention_backend
         args.prefill_attention_backend = prefill
         args.decode_attention_backend = decode
         args.page_size = page_size
+        args.kv_cache_dtype = kv_cache_dtype
         # Short-circuit model_config_of(): the fa4 page_size branch only needs
         # use_mla_backend() (mocked) and override_platform(is_sm100=...), not a
         # real model_config. Pre-set the attribute so get_model_config returns
         # early without touching ModelConfig.from_server_args.
-        args._model_config = MagicMock()
+        args._model_config = MagicMock(
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            swa_head_dim=head_dim,
+            swa_v_head_dim=head_dim,
+        )
         return args
 
     @override_platform(is_sm100=True)
@@ -2561,9 +2577,10 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
     @override_platform(is_sm100=True)
-    def test_explicit_prefill_fa4_forces_page_size_128(self):
-        # `--prefill-attention-backend fa4`: the previously-covered path.
-        args = self._make_args(attention_backend=None, prefill="fa4", page_size=1)
+    def test_explicit_fa4_on_both_phases_forces_page_size_128(self):
+        args = self._make_args(
+            attention_backend=None, prefill="fa4", decode="fa4", page_size=1
+        )
 
         handle_attention_backend_compatibility(args)
 
@@ -2571,6 +2588,145 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 
         self.assertEqual(args.page_size, 1)  # the field stays pristine
         self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_keeps_the_other_backends_page_size(self):
+        """FA4's general kernels read any page size, so fa4 on one phase of a
+        head_dim 128 model must not move the other phase off its page size
+        (e.g. Qwen3 fa4 prefill with trtllm_mha decode keeps page 64)."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for prefill, decode in (("fa4", None), (None, "fa4")):
+            with self.subTest(prefill=prefill, decode=decode):
+                args = self._make_args(
+                    attention_backend="trtllm_mha",
+                    prefill=prefill,
+                    decode=decode,
+                    page_size=64,
+                )
+
+                handle_attention_backend_compatibility(args)
+
+                self.assertEqual(resolved_view(args).page_size, 64)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_head_dim_256_forces_page_size_128(self):
+        """FA4's dedicated head_dim 256 kernel (Gemma 3, Gemma 4 sliding
+        layers) asserts page_size == 128, so fa4 on one phase of an hd256
+        model must still force 128 rather than keep the other backend's 64."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for prefill, decode in (("fa4", None), (None, "fa4")):
+            with self.subTest(prefill=prefill, decode=decode):
+                args = self._make_args(
+                    attention_backend="trtllm_mha",
+                    prefill=prefill,
+                    decode=decode,
+                    page_size=64,
+                    head_dim=256,
+                )
+
+                handle_attention_backend_compatibility(args)
+
+                self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_irregular_head_dim_forces_page_size_128(self):
+        """Pages other than 128 take FA4's cp.async paged-KV path, which
+        rejects head dims that are not a multiple of 16 ("Paged KV does not
+        support irregular head dim"). FA4 still serves such dims (72, 88,
+        104, 120) at page 128, so fa4 on one phase must force 128 for them,
+        while a multiple of 16 keeps the other backend's page size."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for head_dim, expected in ((72, 128), (88, 128), (120, 128), (96, 1)):
+            for prefill, decode in (("fa4", None), (None, "fa4")):
+                with self.subTest(head_dim=head_dim, prefill=prefill, decode=decode):
+                    args = self._make_args(
+                        attention_backend="triton",
+                        prefill=prefill,
+                        decode=decode,
+                        page_size=1,
+                        head_dim=head_dim,
+                    )
+
+                    handle_attention_backend_compatibility(args)
+
+                    self.assertEqual(resolved_view(args).page_size, expected)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_irregular_swa_head_dim_forces_page_size_128(
+        self,
+    ):
+        # Only the sliding-window layers have the irregular head dim.
+        args = self._make_args(
+            attention_backend="triton", prefill="fa4", page_size=1, head_dim=128
+        )
+        args._model_config.swa_head_dim = 72
+        args._model_config.swa_v_head_dim = 72
+
+        handle_attention_backend_compatibility(args)
+
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_with_mxfp8_kv_forces_page_size_128(self):
+        # The MXFP8 pool's interleaved scale layout exists only at page 128.
+        args = self._make_args(
+            attention_backend="trtllm_mha",
+            prefill="fa4",
+            page_size=64,
+            kv_cache_dtype="mxfp8",
+        )
+
+        handle_attention_backend_compatibility(args)
+
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
+    def test_pd_prefill_and_decode_servers_resolve_the_same_page_size(self):
+        """PD peers must agree on the page size (the decode server's connect
+        raises `Page size mismatch` otherwise), and each resolves it from its
+        own args. A pair that names fa4 on different phases, e.g. prefill
+        `--attention-backend fa4` with decode `--attention-backend trtllm_mha
+        --decode-attention-backend fa4`, must therefore not split into 128 on
+        one side and 64 on the other: on PD, fa4 in any configured phase keeps
+        forcing 128."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # (prefill server backends, decode server backends) as
+        # (attention_backend, prefill, decode, page size before the fa4 rule).
+        pairs = (
+            # The same flags on both servers.
+            (("trtllm_mha", "fa4", None, 64), ("trtllm_mha", "fa4", None, 64)),
+            (("trtllm_mha", None, "fa4", 64), ("trtllm_mha", None, "fa4", 64)),
+            # fa4 named on the phase each server runs.
+            (("fa4", None, None, 1), ("trtllm_mha", None, "fa4", 64)),
+            (("trtllm_mha", "fa4", None, 64), ("fa4", None, None, 1)),
+            (("flashinfer", "fa4", None, 1), ("flashinfer", None, "fa4", 1)),
+        )
+        for prefill_server, decode_server in pairs:
+            with self.subTest(prefill=prefill_server, decode=decode_server):
+                page_sizes = []
+                for mode, (base, prefill, decode, page_size) in (
+                    ("prefill", prefill_server),
+                    ("decode", decode_server),
+                ):
+                    args = self._make_args(
+                        attention_backend=base,
+                        prefill=prefill,
+                        decode=decode,
+                        page_size=page_size,
+                        disaggregation_mode=mode,
+                    )
+                    handle_attention_backend_compatibility(args)
+                    page_sizes.append(resolved_view(args).page_size)
+
+                self.assertEqual(page_sizes, [128, 128])
 
 
 class TestContextParallelServerArgs(CustomTestCase):
