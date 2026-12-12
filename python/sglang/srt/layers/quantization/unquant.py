@@ -1793,36 +1793,23 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        # SAIL's DeepGEMM MoE engines only implement gated SiLU and SiTU. A gelu
-        # or ungated checkpoint routed there trips the runner's assertion during
-        # construction, far from the cause, so decide that here instead; which
-        # layers the engines take -- the DeepEP-family rule and the opt-in one --
-        # is their own knowledge and stays in the SAIL package.
         use_sail_deepgemm_for_a2a = False
         use_sail_deepgemm_for_auto = False
         if is_sail() and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
             from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
-                deepgemm_moe_selected_for_a2a,
-                deepgemm_moe_selected_for_auto,
-                sail_deepgemm_moe_unsupported_reason,
+                select_unquantized_deepgemm_routes,
             )
 
-            reason = sail_deepgemm_moe_unsupported_reason(moe_runner_config)
-            if reason is None:
-                use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
-                use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
-            else:
-                message = f"SAIL DeepGEMM MoE cannot run this layer: {reason}"
-                if (
-                    get_moe_runner_backend().is_deep_gemm()
-                    or get_moe_a2a_backend().is_deepep()
-                    or get_moe_a2a_backend().is_mooncake()
-                ):
-                    raise ValueError(
-                        f"{message}; use --moe-runner-backend triton or a gated "
-                        "SiLU/SiTU checkpoint."
-                    )
-                logger.warning_once(f"{message}; using the triton MoE runner.")
+            use_sail_deepgemm_for_a2a, use_sail_deepgemm_for_auto = (
+                select_unquantized_deepgemm_routes(
+                    moe_runner_config,
+                    with_bias=self.with_bias,
+                    explicit_deepgemm=self.use_deep_gemm,
+                    runner_backend=get_moe_runner_backend(),
+                    a2a_backend=get_moe_a2a_backend(),
+                    warn=logger.warning_once,
+                )
+            )
         if use_sail_deepgemm_for_a2a:
             backend = MoeRunnerBackend.DEEP_GEMM
         elif self.use_flashinfer_trtllm_moe:

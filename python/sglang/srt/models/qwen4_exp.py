@@ -166,6 +166,12 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0:
+        # Idle DP ranks replay a dummy EXTEND graph for collective participation.
+        # Their skipped metadata init can leave the preceding request mapping.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -2202,8 +2208,13 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        # Hybrid attention ignores sparse indices for logical IDLE, even when DP
+        # rewrites it to TARGET_VERIFY with physical padding rows.
+        run_qsa_indexer = (
+            self.is_qsa and not _get_ple_forward_mode(forward_batch).is_idle()
+        )
         overlap_indexer = (
-            self.is_qsa
+            run_qsa_indexer
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2233,7 +2244,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
-        elif self.is_qsa:
+        elif run_qsa_indexer:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
                 # Every CP rank issues the K/V gather before the index-key
                 # gather, overlapping it with the indexer's local computation.

@@ -2695,17 +2695,28 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 self._kda_hip_fused_decode_ready = not replayssm_ring
             return
-        layer = self.attn
-        w = layer.conv_weights
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.kernels.kda import (
+                prepare_kimi_fused_decode,
+            )
+
+            prepare_kimi_fused_decode(self)
+            return
         from sglang.kernels.ops.attention import kda_fused_decode
 
+        self._prepare_fused_decode_cuda(kda_fused_decode.SUPPORTED_HEADS)
+
+    def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
+        """Build graph-stable shared inputs for the selected kernel's head set."""
+        layer = self.attn
+        w = layer.conv_weights
         heads = self.local_num_heads
         seg = heads * 128
         if (
-            heads not in kda_fused_decode.SUPPORTED_HEADS
+            heads not in supported_heads
             or w is None
             or w.ndim != 2
             or w.shape != (3 * seg, 4)
@@ -2719,13 +2730,13 @@ class KimiK3DeltaAttention(nn.Module):
         ):
             rank0_log(
                 f"K3 fused KDA decode disabled: {heads} local heads "
-                f"(kernel supports {sorted(kda_fused_decode.SUPPORTED_HEADS)}) or "
+                f"(kernel supports {sorted(supported_heads)}) or "
                 "unexpected conv/A_log/dt_bias "
                 f"layout (conv {None if w is None else tuple(w.shape)}, "
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
-            return
+            return False
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
         wt = w.t().contiguous()  # [4, 3*seg]
@@ -2752,6 +2763,7 @@ class KimiK3DeltaAttention(nn.Module):
         else:
             layer._k3_fused_decode_args = fused_decode_args
         self._kda_fused_decode_ready = True
+        return True
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
@@ -3559,8 +3571,13 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
-        if forward_batch.forward_mode.is_idle():
+        # (matching the idle skip in other DP-attention models). Hybrid
+        # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
+        # the saved logical mode as well as the physical routing mode.
+        original_mode = getattr(forward_batch, "_original_forward_mode", None)
+        if forward_batch.forward_mode.is_idle() or (
+            original_mode is not None and original_mode.is_idle()
+        ):
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the

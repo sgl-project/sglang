@@ -4,11 +4,12 @@ forward leaves no prefetch pending."""
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -17,6 +18,203 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestQwen4QSAIdle(CustomTestCase):
+    def test_prefill_then_rewritten_idle_never_reads_stale_indexer_metadata(self):
+        compute = (
+            qwen4_exp.Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager
+        )
+        forward = qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention
+        live_output = torch.zeros(8, 5, dtype=torch.int32)
+        indexer = Mock(return_value=live_output, token_topk=4, compress_ratio=2)
+        layer = SimpleNamespace(
+            indexer=indexer,
+            layer_id=0,
+            is_qsa=True,
+            alt_stream=None,
+            _prepare_qkv_gate=Mock(return_value=(None, None, None, None)),
+            _compute_qsa_topk_indices=lambda *args: compute(layer, *args),
+            attn=Mock(return_value=live_output),
+            o_proj=Mock(side_effect=lambda x: (x, None)),
+        )
+        metadata = Mock()
+        backend = SimpleNamespace()
+        resolver = SimpleNamespace(resolve=lambda mode: backend)
+        prefill = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+        )
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=resolver),
+            patch(
+                "sglang.srt.layers.attention.qsa.glue.get_qsa_indexer_metadata",
+                return_value=metadata,
+            ) as read,
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+            patch.object(qwen4_exp, "get_is_capture_mode", return_value=False),
+        ):
+            self.assertIs(
+                forward(layer, torch.arange(8), torch.zeros(8, 4), prefill), live_output
+            )
+            self.assertIs(layer.attn.call_args.kwargs["topk_indices"], live_output)
+            read.assert_called_once()
+            indexer.assert_called_once()
+            read.reset_mock()
+            indexer.reset_mock()
+            layer.alt_stream = object()
+            with (
+                patch.object(qwen4_exp, "get_is_capture_mode", return_value=True),
+                patch.object(
+                    torch.cuda,
+                    "current_stream",
+                    side_effect=AssertionError("idle overlap"),
+                ),
+                patch.object(
+                    torch, "full", side_effect=AssertionError("idle top-k fill")
+                ),
+                patch.object(
+                    layer,
+                    "_compute_qsa_topk_indices",
+                    side_effect=AssertionError("idle indexer"),
+                ) as compute_idle,
+            ):
+                for mode in (ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
+                    for rows in (0, 3):
+                        idle = SimpleNamespace(
+                            forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
+                        )
+                        hidden = torch.zeros(rows, 4)
+                        layer.attn.return_value = hidden
+                        self.assertIs(
+                            forward(layer, torch.arange(rows), hidden, idle), hidden
+                        )
+                        self.assertNotIn("topk_indices", layer.attn.call_args.kwargs)
+                compute_idle.assert_not_called()
+            read.assert_not_called()
+            indexer.assert_not_called()
+
+    def test_prefill_then_idle_draft_uses_the_standalone_backend(self):
+        backend = object.__new__(QwenSparseAttnBackend)
+        router = Mock()
+        backend.token_to_kv_pool = SimpleNamespace(layer_router=router)
+        backend.forward_metadata = object()
+        live_output = torch.ones(8, 6)
+        backend._try_fused_kv_attention = Mock(return_value=live_output)
+        backend._resolve_metadata = Mock(side_effect=AssertionError("stale metadata"))
+        attn_layer = SimpleNamespace(layer_id=0, tp_q_head_num=2, v_head_dim=3)
+        indexer = Mock(return_value=torch.zeros(8, 5, dtype=torch.int32))
+        layer = SimpleNamespace(
+            is_qsa=True,
+            alt_stream=None,
+            _prepare_qkv_gate=Mock(
+                side_effect=lambda **kw: (kw["hidden_states"], None, None, None)
+            ),
+            _compute_qsa_topk_indices=indexer,
+            attn=lambda q, k, v, batch, **kw: backend.forward(
+                q, k, v, attn_layer, batch, **kw
+            ),
+            o_proj=Mock(side_effect=lambda x: (x, None)),
+        )
+        forward = qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention
+        with (
+            patch.object(qwen4_exp, "get_is_capture_mode", return_value=False),
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            prefill = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+            )
+            self.assertIs(
+                forward(layer, torch.arange(8), torch.ones(8, 8), prefill), live_output
+            )
+            indexer.assert_called_once()
+            backend._try_fused_kv_attention.assert_called_once()
+            indexer.reset_mock()
+            indexer.side_effect = AssertionError("idle indexer")
+            backend._try_fused_kv_attention.reset_mock()
+            backend._try_fused_kv_attention.side_effect = AssertionError("idle kernel")
+            layer.alt_stream = object()
+            with (
+                patch.object(qwen4_exp, "get_is_capture_mode", return_value=True),
+                patch.object(
+                    torch.cuda,
+                    "current_stream",
+                    side_effect=AssertionError("idle stream"),
+                ),
+                patch.object(
+                    QwenSparseAttnBackend,
+                    "forward_metadata",
+                    new_callable=PropertyMock,
+                    side_effect=AssertionError("stale metadata"),
+                ),
+            ):
+                for mode in (
+                    ForwardMode.EXTEND,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DECODE,
+                ):
+                    for rows in (0, 3):
+                        with self.subTest(mode=mode, rows=rows):
+                            batch = SimpleNamespace(
+                                forward_mode=mode,
+                                _original_forward_mode=ForwardMode.IDLE,
+                            )
+                            hidden = torch.full((rows, 8), float("nan"))
+                            output = forward(layer, torch.arange(rows), hidden, batch)
+                            torch.testing.assert_close(output, torch.zeros(rows, 6))
+                            self.assertIs(layer.o_proj.call_args.args[0], output)
+        indexer.assert_not_called()
+        backend._try_fused_kv_attention.assert_not_called()
+        backend._resolve_metadata.assert_not_called()
+        router.layer.assert_not_called()
+        self.assertEqual(layer._prepare_qkv_gate.call_count, 7)
+        self.assertEqual(layer.o_proj.call_count, 7)
+
+    def test_idle_draft_ignores_stale_indices_and_preserves_output_layout(self):
+        backend = object.__new__(QwenSparseAttnBackend)
+        layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            batch = SimpleNamespace(
+                forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
+            )
+            for rows in (0, 3):
+                for dtype in (torch.float32, torch.bfloat16):
+                    q = torch.full((rows, 2, 4), float("nan"), dtype=dtype)
+                    output = backend.forward(
+                        q, None, None, layer, batch, topk_indices=object()
+                    )
+                    self.assertEqual(output.shape, (rows, 6))
+                    self.assertEqual(output.dtype, dtype)
+                    self.assertEqual(output.device, q.device)
+                    torch.testing.assert_close(output, torch.zeros_like(output))
+
+    def test_hybrid_mode_entries_do_not_repeat_the_idle_check(self):
+        class Batch:
+            @property
+            def _original_forward_mode(self):
+                raise AssertionError("duplicate idle check")
+
+        backend = object.__new__(QwenSparseAttnBackend)
+        output = torch.ones(3, 6)
+        backend._try_fused_kv_attention = Mock(return_value=output)
+        layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)
+        for forward in (backend.forward_extend, backend.forward_decode):
+            self.assertIs(
+                forward(
+                    torch.ones(3, 8), None, None, layer, Batch(), topk_indices=object()
+                ),
+                output,
+            )
+
+    def test_live_draft_still_requires_sparse_indices(self):
+        backend = object.__new__(QwenSparseAttnBackend)
+        layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            for original in (None, ForwardMode.TARGET_VERIFY):
+                batch = SimpleNamespace(
+                    forward_mode=mode, _original_forward_mode=original
+                )
+                with self.assertRaisesRegex(ValueError, "requires topk_indices"):
+                    backend.forward(torch.ones(3, 8), None, None, layer, batch)
 
 
 class TestQwen4PLEVerifyPadding(CustomTestCase):

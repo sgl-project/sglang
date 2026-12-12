@@ -1749,6 +1749,22 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        # Hybrid targets handle IDLE before calling the mode-specific methods.
+        # Standalone MTP drafts enter here with DP-padded EXTEND/DECODE rows.
+        if getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE:
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+
     def forward_extend(
         self,
         q: torch.Tensor,
