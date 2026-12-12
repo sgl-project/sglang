@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     install_model_execution_configs,
+    is_control_broadcast_local,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -1576,7 +1577,15 @@ class Scheduler(
         self.forward_sleep_time = None
 
     def init_pause_state(self):
-        self.pause_state = PauseState()
+        parallel = get_parallel()
+        self.pause_state = PauseState(
+            align_pp_controls=(
+                parallel.pp_size > 1
+                and parallel.pp_rank == 0
+                and is_control_broadcast_local()
+                and not should_skip_scheduler_all_gather(parallel.num_dp_ranks)
+            )
+        )
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -2613,9 +2622,8 @@ class Scheduler(
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
-        With stop_at_pause, retain the first pause and all following inputs
-        until the caller reaches a scheduling boundary. Receiving and broadcasting
-        continue each pass; all ranks retain the same suffix.
+        During a pipeline drain, all ranks keep receiving and broadcasting
+        while retaining the same suffix for later dispatch.
 
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
@@ -2637,6 +2645,10 @@ class Scheduler(
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if self.pause_state.pp_controls is not None:
+            received_reqs = self.pause_state.pp_controls.take(
+                received_reqs, paused=self.pause_state.paused
+            )
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
@@ -3112,6 +3124,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            pp_controls=self.pause_state.pp_controls,
             **self.gc_controller.full_gc_vote_callbacks(),
             **self._dp_drain_column_callbacks(),
         )

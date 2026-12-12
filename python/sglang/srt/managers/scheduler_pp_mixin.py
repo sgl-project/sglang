@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -191,6 +191,7 @@ class PPBatchMetadata:
 class SchedulerPPMixin:
     _pp_flush_probe = False
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
+    _pp_deferred_controls: tuple[tuple[object, Callable[[], object]], ...] = ()
 
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
@@ -317,9 +318,7 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_verdict_requests()
-                self._pp_finish_flush()
-                self._pp_finish_checkpoint()
+                self._pp_finish_control_requests()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
@@ -618,9 +617,7 @@ class SchedulerPPMixin:
                     self._pp_send_capacity_digest()
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_verdict_requests()
-                self._pp_finish_flush()
-                self._pp_finish_checkpoint()
+                self._pp_finish_control_requests()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
@@ -673,17 +670,21 @@ class SchedulerPPMixin:
                 next_batch_result = None
 
                 self._pp_mark_capacity_digest()
-                recv_reqs = self._pp_ingest_requests()
+                # Even an empty retract list has a consensus reply in flight.
+                pending_pd = any(rids is not None for rids in rmbs)
+                recv_reqs = self._pp_ingest_requests(pending_pd=pending_pd)
                 self._pp_check_capacity_digest()
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
-                # Paused: open no new queue consensus; every stage skips together.
                 may_launch = self.pause_state.may_launch()
                 retract_rids = prealloc_rids = transferred_rids = None
-                if may_launch:
-                    # reaching consensus through PP ranks
+                # A new queue reply may need PP0's next turn to finish its send.
+                # Keep batch admission independent for cross-DP MLP sync.
+                if may_launch and not (
+                    self._pp_deferred_controls or self._pp_flush_probe
+                ):
                     retract_rids = self._pp_pd_get_retract_ids(mb_id)
                     prealloc_rids = self._pp_pd_get_prealloc_ids()
                     transferred_rids = self._pp_pd_get_decode_transferred_ids()
@@ -741,30 +742,14 @@ class SchedulerPPMixin:
                         )
                     )
 
-                # reach consensus on last rank and send to PP=0
-                # otherwise, just pass along previous consensus
-                send_consensus_retract_work, consensus_retract_rids = (
-                    self._pp_pd_send_consensus_bootstrapped_ids(
-                        rmbs,
-                        next_first_rank_mb_id,
-                        consensus_retract_rids,
-                        retract_rids,
-                    )
+                send_consensus_retract_work = self._pp_pd_send_consensus(
+                    slot=rmbs[next_first_rank_mb_id], forwarded=consensus_retract_rids
                 )
-
-                send_consensus_prealloc_work, consensus_prealloc_rids = (
-                    self._pp_pd_send_consensus_bootstrapped_ids(
-                        pmbs,
-                        next_first_rank_mb_id,
-                        consensus_prealloc_rids,
-                        prealloc_rids,
-                    )
+                send_consensus_prealloc_work = self._pp_pd_send_consensus(
+                    slot=pmbs[next_first_rank_mb_id], forwarded=consensus_prealloc_rids
                 )
-
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                    )
+                send_release_work = self._pp_pd_send_consensus(
+                    slot=tmbs[next_first_rank_mb_id], forwarded=release_rids
                 )
 
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
@@ -807,7 +792,7 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
-                    if may_launch:
+                    if retract_rids is not None:
                         send_retract_work = self._pp_send_pyobj_to_next_stage(
                             retract_rids, async_send=True
                         )
@@ -822,9 +807,11 @@ class SchedulerPPMixin:
                         send_transfer_work = []
                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_verdict_requests()
-                self._pp_finish_flush()
-                self._pp_finish_checkpoint()
+
+                if pending_pd and self._pp_flush_probe:
+                    # PP0 keeps the caller and retries after the queue drains.
+                    self._pp_flush_probe = False
+                self._pp_finish_control_requests()
 
                 self.pp_outputs = next_pp_outputs
                 release_rids = next_release_rids
@@ -851,11 +838,10 @@ class SchedulerPPMixin:
                 if queue_size == 0:
                     self.on_idle()
 
-    def _pp_ingest_requests(self: Scheduler) -> List:
-        """Hold a pause, and the inputs after it, until no micro-batch is
-        unprocessed."""
+    def _pp_ingest_requests(self: Scheduler, *, pending_pd: bool = False) -> List:
+        """Relay all inputs while control requests wait for the pipeline to drain."""
         has_unprocessed_mb = any(mb is not None for mb in self.mbs)
-        received = self.ingest_requests(stop_at_pause=has_unprocessed_mb)
+        received = self.ingest_requests(stop_at_pause=has_unprocessed_mb or pending_pd)
         if self.pp_group.is_first_rank:
             self._pp_flush_probe = self.flush_wrapper.prepare_pp_probe(
                 self._pp_vote_on_flush_probe
@@ -939,6 +925,24 @@ class SchedulerPPMixin:
                     self._pp_flush_vote([ok], across_stages=True)[0]
                 ),
             )
+
+    def defer_pp_control(self: Scheduler, req, run: Callable[[], object]) -> None:
+        """Queue a control that needs all stages, in dispatch order."""
+        self._pp_deferred_controls += ((req, run),)
+
+    def _pp_finish_control_requests(self: Scheduler) -> None:
+        self._pp_answer_verdict_requests()
+        self._pp_finish_flush()
+        self._pp_finish_checkpoint()
+        if self._pp_deferred_controls:
+            self._pp_run_deferred_controls()
+
+    def _pp_run_deferred_controls(self: Scheduler) -> None:
+        for req, run in self._pp_deferred_controls:
+            result = run()
+            if self.pp_group.is_first_rank:
+                self.send_control_output(result, req)
+        self._pp_deferred_controls = ()
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.
@@ -1072,50 +1076,13 @@ class SchedulerPPMixin:
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
-    def _pp_pd_send_consensus_bootstrapped_ids(
-        self: Scheduler,
-        bmbs: List[List[str]],
-        next_first_rank_mb_id: int,
-        consensus_bootstrapped_rids: List[str],
-        bootstrapped_rids: List[str],
-    ):
-        # 3 (Release): send the release rids from last stage to the first stage
-        send_consensus_bootstrapped_work = []
-        if self.pp_group.is_last_rank:
-            if bmbs[next_first_rank_mb_id] is not None:
-                consensus_bootstrapped_rids = bootstrapped_rids
-                send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
-                    consensus_bootstrapped_rids, async_send=True
-                )
-        # 4 (Release): send the release rids from non last rank to the next rank
-        else:
-            if consensus_bootstrapped_rids is not None:
-                send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
-                    consensus_bootstrapped_rids, async_send=True
-                )
-        return send_consensus_bootstrapped_work, consensus_bootstrapped_rids
-
-    def _pp_pd_send_consensus_release_ids(
-        self: Scheduler,
-        tmbs: List[List[str]],
-        next_first_rank_mb_id: int,
-        release_rids: List[str],
-        transferred_rids: List[str],
-    ):
-        send_release_work = []
-        if self.pp_group.is_last_rank:
-            if tmbs[next_first_rank_mb_id] is not None:
-                release_rids = transferred_rids
-                send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
-                )
-        # 4 (Release): send the release rids from non last rank to the next rank
-        else:
-            if release_rids is not None:
-                send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
-                )
-        return send_release_work, release_rids
+    def _pp_pd_send_consensus(self: Scheduler, *, slot, forwarded) -> List[P2PWork]:
+        # The last stage owes PP0 the selected slot, even while the current
+        # slot drains. An empty result is a message, None means no message.
+        payload = slot if self.pp_group.is_last_rank else forwarded
+        if payload is None:
+            return []
+        return self._pp_send_pyobj_to_next_stage(payload, async_send=True)
 
     def _pp_record_comm_event(self: Scheduler) -> Optional[torch.Event]:
         """Mark the tail of the PP comm stream; None when not overlapping."""
