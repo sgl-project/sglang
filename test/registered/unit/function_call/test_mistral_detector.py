@@ -7,7 +7,17 @@ from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
+
+
+class _Vocab:
+    def __init__(self, tokens):
+        self._vocab = {token: i for i, token in enumerate(tokens)}
+        self.get_vocab_calls = 0
+
+    def get_vocab(self):
+        self.get_vocab_calls += 1
+        return self._vocab
 
 
 class TestMistralDetector(CustomTestCase):
@@ -95,13 +105,14 @@ class TestMistralDetector(CustomTestCase):
 
     # ==================== Compact Format Tests ====================
 
-    def test_compact_format_single_tool_call(self):
-        text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Beijing"}'
+    def test_compact_format_multiple_tool_calls(self):
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Beijing"}[TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}'
         result = self.detector.detect_and_parse(text, self.tools)
-        self.assertEqual(len(result.calls), 1)
-        self.assertEqual(result.calls[0].name, "get_weather")
-        args = json.loads(result.calls[0].parameters)
-        self.assertEqual(args["city"], "Beijing")
+        self.assertEqual(
+            [json.loads(call.parameters)["city"] for call in result.calls],
+            ["Beijing", "Tokyo"],
+        )
+        self.assertEqual(result.normal_text, "")
 
     def test_compact_format_with_leading_text(self):
         text = 'Let me help. [TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}'
@@ -161,11 +172,27 @@ class TestMistralDetector(CustomTestCase):
     # ==================== structure_info Tests ====================
 
     def test_structure_info(self):
-        info_func = self.detector.structure_info()
-        info = info_func("get_weather")
-        self.assertIn("get_weather", info.begin)
-        self.assertIn("[TOOL_CALLS]", info.trigger)
-        self.assertEqual(info.end, "}]")
+        for detector, compact in (
+            (self.detector, False),
+            (MistralDetector(_Vocab({"[TOOL_CALLS]"})), False),
+            (MistralDetector(_Vocab({"[TOOL_CALLS]", "[ARGS]"})), True),
+        ):
+            info = detector.structure_info()("get_weather")
+            self.assertEqual(info.trigger, "[TOOL_CALLS]")
+            if compact:
+                self.assertEqual(info.begin, "[TOOL_CALLS]get_weather[ARGS]")
+                self.assertEqual(info.end, "")
+            else:
+                self.assertIn("get_weather", info.begin)
+                self.assertEqual(info.end, "}]")
+
+    def test_vocab_read_once_per_tokenizer(self):
+        """Parsers are built per request; read the full vocab once per tokenizer."""
+        compact, legacy = _Vocab({"[ARGS]"}), _Vocab({"[TOOL_CALLS]"})
+        for _ in range(2):
+            self.assertTrue(MistralDetector(compact)._compact_format)
+            self.assertFalse(MistralDetector(legacy)._compact_format)
+        self.assertEqual((compact.get_vocab_calls, legacy.get_vocab_calls), (1, 1))
 
     # ==================== Streaming Tests ====================
 
@@ -216,6 +243,40 @@ class TestMistralDetector(CustomTestCase):
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
+
+    def test_streaming_content_keeps_closing_brackets(self):
+        """Content streamed while tools are declared keeps every closing
+        bracket, including one that starts a chunk."""
+        detector = MistralDetector()
+        chunks = ["See [1", "] and a[0]", " = b[1]."]
+        normal_text = "".join(
+            detector.parse_streaming_increment(chunk, self.tools).normal_text
+            for chunk in chunks
+        )
+        self.assertEqual(normal_text, "See [1] and a[0] = b[1].")
+
+    def test_streaming_json_array_consumes_only_its_closing_bracket(self):
+        """The bracket that closes a JSON-array call is not content; brackets
+        in the text after the call are."""
+        detector = MistralDetector()
+        chunks = [
+            "[TOOL_CALLS] [",
+            '{"name": "get_weather", ',
+            '"arguments": {"city": "Beijing"}}',
+            "]",
+            " Done [1].",
+        ]
+        all_calls = []
+        normal_text = ""
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+            normal_text += result.normal_text
+
+        self.assertEqual(normal_text, " Done [1].")
+        self.assertEqual([c.name for c in all_calls if c.name], ["get_weather"])
+        params = json.loads("".join(c.parameters for c in all_calls))
+        self.assertEqual(params, {"city": "Beijing"})
 
 
 if __name__ == "__main__":

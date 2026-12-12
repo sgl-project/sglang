@@ -11,7 +11,7 @@ from sglang.kernels.ops.attention import k3_attn_res_read_hip
 from sglang.srt.layers.attn_residual import AttnResidual, get_cw
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.layers.utils.common import bind_or_assign
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication.k3_ll_comm_hip import LLComm

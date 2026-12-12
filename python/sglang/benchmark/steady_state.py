@@ -1,9 +1,4 @@
-"""Steady-state metrics for online serving benchmarks.
-
-This module deliberately owns only the interval-selection and interval-throughput
-logic.  The regular serving benchmark remains responsible for issuing requests
-and reporting its full-run metrics.
-"""
+"""Steady-state window, metrics and report of ``server_traffic --steady-state-concurrency-ratio``."""
 
 from __future__ import annotations
 
@@ -34,7 +29,7 @@ class Tokenizer(Protocol):
 
 
 @dataclass(frozen=True)
-class SteadyStateWindow:
+class ConcurrencyWindow:
     start: float
     end: float
     duration: float
@@ -63,7 +58,7 @@ class SteadyStateMetrics:
 
 def find_steady_state_window(
     outputs: Sequence[RequestOutput], concurrency_ratio: float
-) -> SteadyStateWindow:
+) -> ConcurrencyWindow:
     """Select the longest continuous interval above the concurrency threshold."""
     if not 0 < concurrency_ratio <= 1:
         raise ValueError("steady-state concurrency ratio must be in (0, 1]")
@@ -109,7 +104,7 @@ def find_steady_state_window(
 
     # max() keeps the first span when durations tie, making selection deterministic.
     window_start, window_end = max(spans, key=lambda span: span[1] - span[0])
-    return SteadyStateWindow(
+    return ConcurrencyWindow(
         start=window_start,
         end=window_end,
         duration=window_end - window_start,
@@ -129,7 +124,7 @@ def _output_tokens_in_window(
     outputs: Sequence[RequestOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
-    window: SteadyStateWindow,
+    window: ConcurrencyWindow,
 ) -> Tuple[float, float, List[Tuple[float, float]]]:
     output_tokens = 0.0
     retokenized_tokens = 0.0
@@ -266,3 +261,42 @@ def steady_state_output_throughput(
         window.duration,
         window.concurrency_threshold,
     )
+
+
+def print_steady_state_metrics(metrics: SteadyStateMetrics) -> None:
+    print("\n{s:{c}^{n}}".format(s=" Steady-State Result ", n=50, c="="))
+    print("{:<40} {:<10.2f}".format("Concurrency ratio:", metrics.concurrency_ratio))
+    print("{:<40} {:<10.2f}".format("Measurement duration (s):", metrics.duration))
+    print("{:<40} {:<10}".format("Minimum concurrency:", metrics.concurrency_threshold))
+    print("{:<40} {:<10}".format("Completed requests:", metrics.completed))
+    if metrics.input_throughput is None:
+        print("{:<40} {:<10}".format("Input token throughput (tok/s):", "N/A"))
+    else:
+        print("{:<40} {:<10}".format("Input tokens:", metrics.total_input))
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Input token throughput (tok/s):", metrics.input_throughput
+            )
+        )
+    print("{:<40} {:<10.2f}".format("Generated tokens:", metrics.total_output))
+    print(
+        "{:<40} {:<10.2f}".format(
+            "Output token throughput (tok/s):", metrics.output_throughput
+        )
+    )
+    print(
+        "{:<40} {:<10.2f}".format(
+            "Output throughput, retokenized (tok/s):",
+            metrics.output_throughput_retokenized,
+        )
+    )
+    print(
+        "{:<40} {:<10.2f}".format("Average concurrency:", metrics.average_concurrency)
+    )
+    print("{:<40} {:<10}".format("Peak concurrency:", metrics.peak_concurrency))
+    print(
+        "{:<40} {:<10.2f}".format(
+            "Peak output throughput (tok/s):", metrics.peak_output_throughput
+        )
+    )
+    print("=" * 50)

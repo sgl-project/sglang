@@ -22,8 +22,9 @@ from sglang.srt.sampling.custom_logit_processor import (
     Qwen3ThinkingBudgetLogitProcessor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
+    SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.utils import is_hip, kill_process_tree
@@ -36,7 +37,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=221, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=220, stage="extra-a", runner_config="2-gpu-large")
 register_amd_ci(est_time=320, suite="extra-a-test-1-gpu-small-amd")
 
 _MAX_NEW_TOKENS = 4
@@ -73,7 +74,7 @@ class TestSamplingMaskCapture(CustomTestCase):
     def test_default_sampling_does_not_construct_capture_helpers(self):
         """Requests without masks must bypass capture-only allocations."""
         probs = torch.tensor([[0.6, 0.4]])
-        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seed=None)
+        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seeds=None)
         with patch.object(
             sampler_module, "partial", side_effect=AssertionError("capture helper")
         ):
@@ -92,14 +93,16 @@ class TestSamplingMaskCapture(CustomTestCase):
         if requested_rows is None:
             requested_rows = range(batch_size)
         sampling_info = SimpleNamespace(
-            sampling_seed=None,
-            need_top_k_sampling=True,
-            need_top_p_sampling=top_p < 1.0,
-            need_min_p_sampling=min_p > 0.0,
+            sampling_seeds=None,
+            facts=SamplingFacts(
+                need_top_k=True,
+                need_top_p=top_p < 1.0,
+                need_min_p=min_p > 0.0,
+                max_top_k=top_k,
+            ),
             top_ks=torch.full((batch_size,), top_k, dtype=torch.int32, device="cuda"),
             top_ps=torch.full((batch_size,), top_p, device="cuda"),
             min_ps=torch.full((batch_size,), min_p, device="cuda"),
-            max_top_k=top_k,
             sampling_mask_batch_indices=torch.tensor(requested_rows, device="cuda"),
         )
         with patch.object(
@@ -208,21 +211,20 @@ class TestSamplingMaskCapture(CustomTestCase):
                     top_ps=torch.full((2,), 0.9, device="cuda"),
                     top_ks=torch.full((2,), 3, dtype=torch.int32, device="cuda"),
                     min_ps=torch.zeros(2, device="cuda"),
-                    is_all_greedy=False,
-                    is_any_greedy=False,
-                    need_top_p_sampling=True,
-                    need_top_k_sampling=True,
-                    need_min_p_sampling=False,
+                    facts=SamplingFacts(
+                        need_top_p=True,
+                        need_top_k=True,
+                        custom_logit_processor=True,
+                    ),
                     vocab_size=5,
-                    has_custom_logit_processor=True,
                     custom_params=[{"token_ids": [2]}, None],
-                    custom_logit_processor={
-                        0: ProcessorEntry(
+                    custom_logit_processors=[
+                        ProcessorRows(
                             processor=DisallowedTokensLogitsProcessor(),
-                            rows=[0],
-                            indices=torch.tensor([0], device="cuda"),
+                            rows_host=[0],
+                            rows=torch.tensor([0], device="cuda"),
                         )
-                    },
+                    ],
                     sampling_mask_batch_indices=torch.tensor([0, 1], device="cuda"),
                 )
                 logits = _adjust_after_watermark(logits, info)

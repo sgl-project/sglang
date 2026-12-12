@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,11 +18,30 @@ from sglang.srt.runtime_context import get_parallel
 if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 
+logger = logging.getLogger(__name__)
+
 # Packed MXFP4 routed-expert shards (w13, w2) per TP size.
 _EXPERT_SHARDS = {
     8: ((896, 768, 1792), (896, 3584, 192)),
     16: ((896, 512, 1792), (896, 3584, 128)),
 }
+
+
+# wk and weights_proj rows the plugin's query front reads (sgl_nvidia_mega kimi_k31 projection_storage.qf_columns).
+_INDEXER_ROWS = (128, 32)
+
+
+def check_mla_parts(parts):
+    if any(p.dtype != torch.bfloat16 or p.shape[1] != 7168 for p in parts):
+        raise ValueError(
+            "K31 verify packs BF16 [rows, 7168] MLA and indexer projections, got "
+            + ", ".join(f"{p.dtype} {tuple(p.shape)}" for p in parts)
+        )
+    rows = tuple(int(p.shape[0]) for p in parts[2:])
+    if rows != _INDEXER_ROWS:
+        raise ValueError(
+            f"K31 verify packs the indexer's wk and weights_proj as {_INDEXER_ROWS} rows, got {rows}"
+        )
 
 
 def covers_short_verify(forward_batch, query_width):
@@ -30,6 +50,35 @@ def covers_short_verify(forward_batch, query_width):
     if lengths is None:
         return False
     return int(lengths.max()) + query_width <= 2048
+
+
+def attach_verify_head(lm, rows):
+    """Give the logits processor the plugin's verify lm_head (one split-K GEMM instead of
+    cuBLAS's GEMM + split-K reduce) where SGLang would run a plain BF16 matmul; logs why not
+    otherwise. Same decision on every rank (same weights, flags and installed plugin)."""
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
+    try:
+        from sgl_nvidia_mega.kimi_k31.verify_head import verify_head
+    except ImportError:
+        verify_head = None
+    processor, lm_head = lm.logits_processor, lm.lm_head
+    if verify_head is None:
+        head, why = None, "the installed megakernel has no verify head"
+    elif hasattr(lm_head, "set_lora"):
+        head, why = None, "LoRA lm_head"
+    elif should_apply_lm_head_quant_method(
+        lm_head, getattr(lm_head, "quant_method", None)
+    ):
+        head, why = None, "quantized lm_head"
+    elif processor.use_fp32_lm_head or processor.use_fp32_lm_head_output:
+        head, why = None, "FP32 lm_head"
+    else:
+        head, why = verify_head(lm_head.weight, rows)
+    processor.verify_lm_head = head
+    logger.info(
+        "K31 verify lm_head: %s", why if head is None else "megakernel split-K GEMM"
+    )
 
 
 class K31VerifyHostBinding:
@@ -71,7 +120,14 @@ class K31VerifyHostBinding:
                     raise ValueError(
                         "K31 verify requires NoPE index-K on every MLA layer"
                     )
-                parts = (m.fused_qkv_a_proj_with_mqa.weight, m.g_proj.weight)
+                # [q_a | kv_a | gate | wk | weights_proj]; the MLA kernels read the same gate columns.
+                parts = (
+                    m.fused_qkv_a_proj_with_mqa.weight,
+                    m.g_proj.weight,
+                    m.indexer.wk.weight,
+                    m.indexer.weights_proj.weight,
+                )
+                check_mla_parts(parts)
                 padding = 0
             else:
                 parts = (m.fused_qkvg_proj.weight, m.f_a_proj.weight, m.b_proj.weight)
@@ -89,6 +145,12 @@ class K31VerifyHostBinding:
                 param.data = packed[offset : offset + rows]
                 offset += rows
             m.__dict__["_k31_verify_projection_storage"] = packed
+            if is_mla and m.indexer._wk_gate_weight is not None:
+                # Repoint prepare_merged_k_gate's [wk | weights_proj] alias here, freeing its copy.
+                k0 = parts[0].shape[0] + parts[1].shape[0]
+                m.indexer._wk_gate_weight = packed[
+                    k0 : k0 + parts[2].shape[0] + parts[3].shape[0]
+                ]
             if is_mla:
                 full_ids.append(idx)
                 indexer = m.indexer
@@ -121,6 +183,8 @@ class K31VerifyHostBinding:
                     scalar(1.0 if qm.q_scale_float is None else qm.q_scale_float),
                     scalar(1.0 if qm.k_scale_float is None else qm.k_scale_float),
                     float(indexer.k_norm.variance_epsilon),
+                    # The plugin sizes its sparse selection by the indexer's top-k.
+                    float(indexer.index_topk),
                 )
             else:
                 linear_ids.append(idx)
@@ -196,7 +260,7 @@ class K31VerifyHostBinding:
             )
         if (len(full_ids), len(linear_ids)) != (24, 69):
             raise ValueError("K31 verify requires 24 MLA and 69 KDA layers")
-        return VerifyWeights(
+        weights = VerifyWeights(
             tuple(records),
             backbone.embed_tokens.weight,
             (
@@ -218,6 +282,8 @@ class K31VerifyHostBinding:
             int(context_length),
             query_width=int(query_width),
         )
+        attach_verify_head(lm, [query_width * b for b in weights.request_batches])
+        return weights
 
     def can_run_graph(self, built, forward_batch):
         return forward_batch.forward_mode.is_target_verify() and covers_short_verify(

@@ -4,11 +4,12 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.attention.kda_input_pack import contiguous_kda_inputs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def make_inputs(tokens, heads=96, dim=128, dtype=torch.bfloat16):
@@ -127,11 +128,19 @@ class TestKDAInputPack(CustomTestCase):
             wrapper_cls=kernel.prefill_graph_wrapper_cls,
             num_tokens=257,
             max_seqs=1,
+            num_heads=6,
             track=False,
             device="cuda",
         )
-        adapter.cu_seqlens.copy_(torch.tensor([0, 257], device="cuda"))
-        adapter.cache_indices.fill_(1)
+        adapter.fill(
+            SimpleNamespace(
+                max_seqs=1,
+                cu_seqlens=torch.tensor([0, 257], device="cuda"),
+                cache_indices=torch.tensor([1], device="cuda"),
+            ),
+            [257],
+            None,
+        )
 
         def run():
             return adapter.run(

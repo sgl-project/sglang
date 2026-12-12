@@ -74,6 +74,7 @@ def _stub_for_initialize(
         num_hidden_layers=1,
         num_attention_layers=1,
         context_len=64,
+        vocab_size=32000,
         use_ngram_embedding=False,
         ngram_embedding_n=0,
         use_engram=False,

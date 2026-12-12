@@ -82,18 +82,52 @@ pub fn string_list_or_list(v: api::StringListOrList) -> Option<OneOrMany<Vec<Str
 pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
     use api::media_item::Value;
     match item.value {
-        // Only `url` and the hints a Rust processor reads reach the MM
-        // pipeline; the rest serve model families it does not run (Python's
-        // `load_image` reduces an item to `.url` the same way).
-        Some(Value::Ref(r)) if !r.url.is_empty() => Ok(MmItem::Ref {
-            url: r.url,
-            hints: MediaHints {
-                fps: r.fps,
-                detail: r.detail,
-                max_frames: r.max_frames,
-                max_tokens_per_frame: r.max_tokens_per_frame,
-            },
-        }),
+        // The hints a Rust processor reads reach the MM pipeline; the rest
+        // only by name, so a processor can refuse what it would ignore.
+        Some(Value::Ref(r)) if !r.url.is_empty() => {
+            // Exhaustive, so a new `MediaRef` field must be read or listed here.
+            let api::MediaRef {
+                url,
+                detail,
+                max_dynamic_patch,
+                content_hash,
+                min_pixels,
+                max_pixels,
+                total_max_pixels,
+                fps,
+                num_frames,
+                min_frames,
+                max_frames,
+                max_tokens_per_frame,
+                max_image_tokens,
+                use_audio,
+                image_grid_thw,
+            } = r;
+            let unread = [
+                ("max_dynamic_patch", max_dynamic_patch.is_some()),
+                ("content_hash", content_hash.is_some()),
+                ("min_pixels", min_pixels.is_some()),
+                ("max_pixels", max_pixels.is_some()),
+                ("total_max_pixels", total_max_pixels.is_some()),
+                ("max_image_tokens", max_image_tokens.is_some()),
+                ("use_audio", use_audio.is_some()),
+                ("image_grid_thw", image_grid_thw.is_some()),
+            ];
+            Ok(MmItem::Ref {
+                url,
+                hints: MediaHints {
+                    fps,
+                    detail,
+                    num_frames,
+                    min_frames,
+                    max_frames,
+                    max_tokens_per_frame,
+                    unread: (unread.into_iter())
+                        .filter_map(|(name, set)| set.then_some(name))
+                        .collect(),
+                },
+            })
+        }
         Some(Value::Ref(_)) => Err(Error::Validation(
             "a multimodal item object needs a non-empty `url`".into(),
         )),
@@ -299,6 +333,30 @@ pub fn fill_preferred_sampling(
     serde_json::from_value(body["sampling_params"].take()).map_err(|e| e.to_string())
 }
 
+/// `use_remaining_context` is protobuf's `"max_new_tokens": null`: drop the limit
+/// the fills gave, but keep one the client sent. Runs before `into_requests`,
+/// which verifies against it.
+pub fn clear_remaining_context(
+    params: Option<&mut api::SamplingParamsOrList>,
+    client_max_new_tokens: &ClientMaxNewTokens,
+) {
+    use api::sampling_params_or_list::Value;
+    let clear = |params: &mut api::SamplingParams, sent: bool| {
+        if params.use_remaining_context == Some(true) && !sent {
+            params.max_new_tokens = None;
+        }
+    };
+    match params.and_then(|params| params.value.as_mut()) {
+        Some(Value::One(params)) => clear(params, client_max_new_tokens.sent(0)),
+        Some(Value::Many(list)) => {
+            for (i, params) in list.items.iter_mut().enumerate() {
+                clear(params, client_max_new_tokens.sent(i));
+            }
+        }
+        None => {}
+    }
+}
+
 /// Which requests of a `/generate` body sent their own `max_new_tokens`, read
 /// before any launch-time fill: a single (or absent) `sampling_params` object
 /// answers for every item, a list answers per object. Only a value the client
@@ -329,6 +387,14 @@ impl ClientMaxNewTokens {
             Some(Value::Many(list)) => Self::Many(list.items.iter().map(sent).collect()),
             Some(Value::One(params)) => Self::One(sent(params)),
             None => Self::One(false),
+        }
+    }
+
+    /// Whether the `i`th `sampling_params` object sent a limit.
+    fn sent(&self, i: usize) -> bool {
+        match self {
+            Self::One(sent) => *sent,
+            Self::Many(sent) => sent.get(i).copied().unwrap_or(false),
         }
     }
 
@@ -457,6 +523,22 @@ mod tests {
                     detail: Some("high".into()),
                     max_frames: Some(16),
                     max_tokens_per_frame: Some(64),
+                    ..Default::default()
+                },
+            })
+        );
+        assert_eq!(
+            conv(
+                r#"{"url": "u", "num_frames": 8, "min_frames": 4, "max_frames": 16, "max_pixels": 9}"#
+            ),
+            MmDataInput::One(MmItem::Ref {
+                url: "u".into(),
+                hints: MediaHints {
+                    num_frames: Some(8),
+                    min_frames: Some(4),
+                    max_frames: Some(16),
+                    unread: vec!["max_pixels"],
+                    ..Default::default()
                 },
             })
         );

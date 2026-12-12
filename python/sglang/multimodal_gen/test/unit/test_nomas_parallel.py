@@ -15,6 +15,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     maybe_init_distributed_environment_and_model_parallel,
 )
 from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
+from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
+    current_parallel_info,
+    ulysses_input_qkv,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.denoise_loop import (
     NomasLatentSession,
 )
@@ -56,6 +60,19 @@ def _run(rank, world_size, tp_size, backend, port, output_dir):
     maybe_init_distributed_environment_and_model_parallel(
         tp_size=tp_size, sp_size=sp_size, ulysses_degree=sp_size, ring_degree=1
     )
+    if sp_size == 2:
+        # Each destination owns two heads. Backward must return its gradient to
+        # those heads on both source ranks, independently for Q, K and V.
+        qkv = [
+            torch.ones(1, 2, 4, 8, device=rank, requires_grad=True) for _ in range(3)
+        ]
+        local = ulysses_input_qkv(*qkv, current_parallel_info())
+        sum((i + 1) * (rank + 1) * x.sum() for i, x in enumerate(local)).backward()
+        owner = torch.tensor([1, 1, 2, 2], device=rank, dtype=qkv[0].dtype).view(
+            1, 1, 4, 1
+        )
+        for i, x in enumerate(qkv):
+            torch.testing.assert_close(x.grad, (owner * (i + 1)).expand_as(x))
     # FA3 and Flex run in BF16; SDPA in FP32 is the tight reference.
     dtype = torch.float32 if backend == "sdpa" else torch.bfloat16
     config = NomasConfig(

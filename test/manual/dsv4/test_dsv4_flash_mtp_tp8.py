@@ -9,8 +9,8 @@ import unittest
 
 import requests
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
-from sglang.benchmark.one_batch_server import run_benchmark as run_one_batch_benchmark
+from sglang.benchmark.server_batch import ServerBatchArgs
+from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
@@ -76,10 +76,10 @@ class TestDSV4FlashMTPSimulatedAcc(CustomTestCase):
         if hasattr(cls, "process") and cls.process:
             kill_process_tree(cls.process.pid)
 
-    def _run_one_batch(self, input_len):
+    def _run_server_batch(self, input_len):
         requests.get(self.base_url + "/flush_cache")
         server_args = ServerArgs(model_path=DSV4_FLASH_MODEL_PATH)
-        bench_args = OneBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             run_name=f"dsv4_flash_simacc_isl{input_len}",
             batch_size=(1,),
             input_len=(input_len,),
@@ -91,12 +91,12 @@ class TestDSV4FlashMTPSimulatedAcc(CustomTestCase):
             ),
             append_to_github_summary=False,
         )
-        results, _ = run_one_batch_benchmark(server_args, bench_args)
-        self.assertTrue(results, "bench_one_batch_server returned no results")
+        results, _ = run_server_batch_benchmark(server_args, bench_args)
+        self.assertTrue(results, "server_batch returned no results")
         return results[0]
 
     def test_isl_4096(self):
-        r = self._run_one_batch(4096)
+        r = self._run_server_batch(4096)
         print(
             f"[flash simacc isl=4096] output_throughput={r.output_throughput:.2f} tok/s "
             f"latency={r.latency:.2f}s last_ttft={r.last_ttft:.2f}s "
@@ -107,7 +107,7 @@ class TestDSV4FlashMTPSimulatedAcc(CustomTestCase):
         self.assertGreater(r.acc_length, 2.85)
 
     def test_isl_900k(self):
-        r = self._run_one_batch(900_000)
+        r = self._run_server_batch(900_000)
         print(
             f"[flash simacc isl=900k] output_throughput={r.output_throughput:.2f} tok/s "
             f"latency={r.latency:.2f}s last_ttft={r.last_ttft:.2f}s "

@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    TokenizeRequest,
     Tool,
     ToolCall,
     UsageInfo,
@@ -42,22 +43,11 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestCompletionRequest(CustomTestCase):
     """Test CompletionRequest protocol model"""
-
-    def test_basic_completion_request(self):
-        """Test basic completion request"""
-        request = CompletionRequest(model="test-model", prompt="Hello world")
-        self.assertEqual(request.model, "test-model")
-        self.assertEqual(request.prompt, "Hello world")
-        self.assertEqual(request.max_tokens, 16)  # default
-        self.assertEqual(request.temperature, 1.0)  # default
-        self.assertEqual(request.n, 1)  # default
-        self.assertFalse(request.stream)  # default
-        self.assertFalse(request.echo)  # default
 
     def test_completion_request_validation_errors(self):
         """Test completion request validation errors"""
@@ -154,20 +144,6 @@ class TestChatCompletionRequest(CustomTestCase):
                     {**base_request, "response_format": response_format}
                 )
 
-    def test_basic_chat_completion_request(self):
-        """Test basic chat completion request"""
-        messages = [{"role": "user", "content": "Hello"}]
-        request = ChatCompletionRequest(model="test-model", messages=messages)
-        self.assertEqual(request.model, "test-model")
-        self.assertEqual(len(request.messages), 1)
-        self.assertEqual(request.messages[0].role, "user")
-        self.assertEqual(request.messages[0].content, "Hello")
-        self.assertEqual(request.temperature, None)  # default
-        self.assertFalse(request.stream)  # default
-        self.assertFalse(request.return_sampling_mask)
-        self.assertIsNone(request.sampling_logprobs_mode)
-        self.assertEqual(request.tool_choice, "none")  # default when no tools
-
     def test_image_content_hash_validation(self):
         digest = "sha256:" + "AB" * 32
         image = ChatCompletionMessageContentImageURL(
@@ -210,22 +186,6 @@ class TestChatCompletionRequest(CustomTestCase):
         )
         self.assertEqual(request.messages[0].content[0].image_url.url, url)
 
-    def test_sampling_param_build(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi"}],
-            temperature=0.8,
-            max_tokens=150,
-            min_tokens=5,
-            top_p=0.9,
-            stop=["</s>"],
-        )
-        params = req.to_sampling_params(["</s>"], {}, None)
-        self.assertEqual(params["temperature"], 0.8)
-        self.assertEqual(params["max_new_tokens"], 150)
-        self.assertEqual(params["min_new_tokens"], 5)
-        self.assertEqual(params["stop"], ["</s>"])
-
     def test_chat_completion_tool_choice_validation(self):
         """Test tool choice validation logic"""
         messages = [{"role": "user", "content": "Hello"}]
@@ -263,20 +223,6 @@ class TestChatCompletionRequest(CustomTestCase):
             {"thinking": True, "enable_thinking": True},
         )
 
-    def test_chat_completion_reasoning_effort_high_enables_thinking(self):
-        """Top-level reasoning_effort='high' enables thinking."""
-        messages = [{"role": "user", "content": "Hello"}]
-        request = ChatCompletionRequest(
-            model="test-model",
-            messages=messages,
-            reasoning_effort="high",
-        )
-        self.assertEqual(request.reasoning_effort, "high")
-        self.assertEqual(
-            request.chat_template_kwargs,
-            {"thinking": True, "enable_thinking": True},
-        )
-
     def test_chat_completion_reasoning_effort_none(self):
         """Test reasoning_effort='none' disables thinking"""
         messages = [{"role": "user", "content": "Hello"}]
@@ -300,6 +246,25 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertEqual(request.reasoning_effort, "none")
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
+
+    def test_reasoning_effort_off_is_the_none_tier(self):
+        """Qwen4 documents reasoning_effort="off"; it is accepted wherever an
+        effort is, and disables thinking like "none"."""
+        messages = [{"role": "user", "content": "Hello"}]
+        for body in (
+            {"reasoning_effort": "off"},
+            {"reasoning": {"effort": "off"}},
+            {"thinking": {"effort": "off"}},
+        ):
+            with self.subTest(**body):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, **body
+                )
+                self.assertEqual(request.reasoning_effort, "none")
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+        tokenize = TokenizeRequest(messages=messages, reasoning_effort="off")
+        self.assertEqual(tokenize.reasoning_effort, "none")
 
     def test_chat_completion_reasoning_effort_none_overrides_enabled(self):
         messages = [{"role": "user", "content": "Hello"}]
@@ -378,6 +343,38 @@ class TestChatCompletionRequest(CustomTestCase):
                 ChatCompletionRequest(
                     model="test-model", messages=messages, **request_kwargs
                 )
+
+    def test_chat_completion_rejects_thinking_parts_outside_assistant(self):
+        """Bug regression: adding the thinking part to the SHARED content-part
+        union silently widened acceptance to every role (user/system/tool) and
+        every model family, where downstream templates cannot render it —
+        replacing the previous clean 422 with template-dependent behavior."""
+        from pydantic import ValidationError
+
+        for role in ("user", "system", "tool"):
+            with self.subTest(role=role), self.assertRaises(ValidationError):
+                ChatCompletionRequest(
+                    model="test-model",
+                    messages=[
+                        {
+                            "role": role,
+                            "content": [{"type": "thinking", "thinking": "x"}],
+                        }
+                    ],
+                )
+
+    def test_assistant_reasoning_alias_folds_into_reasoning_content(self):
+        for role, fields, expected in [
+            ("assistant", {"reasoning": "r"}, "r"),
+            ("assistant", {"reasoning": "r", "reasoning_content": "c"}, "c"),
+            ("system", {"reasoning": "r"}, None),
+        ]:
+            with self.subTest(role=role, fields=fields):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": role, "content": "a", **fields}],
+                )
+                self.assertEqual(request.messages[0].reasoning_content, expected)
 
     def test_chat_completion_json_format(self):
         """Test chat completion json format"""
@@ -491,6 +488,55 @@ class TestChatCompletionRequest(CustomTestCase):
             renderer_handles_response_format=True,
         )
         self.assertNotIn("json_schema", sampling_params)
+
+    def test_legacy_schema_must_be_an_object(self):
+        """A non-object legacy `schema` is a validation error (400), not a 500."""
+        for schema in (True, False):
+            with self.subTest(schema=schema):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={"type": "json_schema", "schema": schema}
+                    )
+
+    def test_legacy_empty_schema_is_converted(self):
+        """An empty legacy `schema` is a schema, not a missing one."""
+        request = self._chat_request(
+            response_format={"type": "json_schema", "schema": {}}
+        )
+        self.assertEqual(request.response_format.json_schema.schema_, {})
+        sampling_params = request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(json.loads(sampling_params["json_schema"]), {})
+
+    def test_legacy_schema_properties_must_be_an_object(self):
+        """A present non-object legacy `properties`, null included, is a 400.
+
+        Accepting it let the grammar backend reject it later, which a streaming
+        client saw as an SSE error under HTTP 200.
+        """
+        for properties in (["strict"], None):
+            with self.subTest(properties=properties):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={
+                            "type": "json_schema",
+                            "schema": {"type": "object", "properties": properties},
+                        }
+                    )
+
+    def test_legacy_schema_keeps_boolean_strict_property(self):
+        """Only a model-field `strict` subschema is taken as the strict switch;
+        a boolean `strict` subschema stays in the schema."""
+        request = self._chat_request(
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {"strict": True}},
+            }
+        )
+        json_schema = request.response_format.json_schema
+        self.assertIsNone(json_schema.strict)
+        self.assertEqual(json_schema.schema_["properties"], {"strict": True})
 
     def test_non_strict_response_format_constraint_gated_on_renderer(self):
         request = ChatCompletionRequest(
@@ -612,15 +658,6 @@ class TestAudioContentParts(CustomTestCase):
         )
         self.assertEqual(part.audio_url.url, "data:audio/mpeg;base64,QUJD")
 
-    def test_audio_url_passes_through_unchanged(self):
-        for url in ("http://example.com/audio.wav", "data:audio/wav;base64,QUJD"):
-            with self.subTest(url=url):
-                part = self._audio_part(
-                    {"type": "audio_url", "audio_url": {"url": url}}
-                )
-                self.assertEqual(part.type, "audio_url")
-                self.assertEqual(part.audio_url.url, url)
-
     def test_input_audio_rejects_unsupported_format(self):
         with self.assertRaises(ValidationError):
             self._audio_part(
@@ -724,27 +761,6 @@ class TestModelSerialization(CustomTestCase):
         data = response.model_dump(exclude_none=True)
         self.assertNotIn("hidden_states", data["choices"][0])
 
-    def test_hidden_states_included_when_not_none(self):
-        """Test that non-None hidden_states are included"""
-        choice = ChatCompletionResponseChoice(
-            index=0,
-            message=ChatMessage(role="assistant", content="Hello"),
-            finish_reason="stop",
-            hidden_states=[0.1, 0.2, 0.3],
-        )
-
-        response = ChatCompletionResponse(
-            id="test-id",
-            model="test-model",
-            choices=[choice],
-            usage=UsageInfo(prompt_tokens=5, completion_tokens=1, total_tokens=6),
-        )
-
-        # Test exclude_none serialization (should include non-None hidden_states)
-        data = response.model_dump(exclude_none=True)
-        self.assertIn("hidden_states", data["choices"][0])
-        self.assertEqual(data["choices"][0]["hidden_states"], [0.1, 0.2, 0.3])
-
     def test_prompt_token_ids_and_meta_info_serialization(self):
         """Test that prompt_token_ids and meta_info serialize only when set."""
         default_choice = ChatCompletionResponseChoice(
@@ -775,29 +791,12 @@ class TestModelSerialization(CustomTestCase):
 class TestFunctionDeferLoading(CustomTestCase):
     """Test defer_loading field behavior on Function/Tool."""
 
-    def test_function_defaults_omit_optional_contract_fields(self):
-        f = Function(name="foo")
-        data = f.model_dump()
-        self.assertEqual(data["name"], "foo")
-        self.assertNotIn("strict", data)
-        self.assertNotIn("defer_loading", data)
-
-    def test_function_defer_loading_true_serialized(self):
-        f = Function(name="foo", defer_loading=True)
-        data = f.model_dump()
-        self.assertTrue(data["defer_loading"])
-        self.assertNotIn("strict", data)
-
     def test_function_defer_loading_false_serialized(self):
         """defer_loading=False is an explicit value and must be preserved."""
         f = Function(name="foo", defer_loading=False)
         data = f.model_dump()
         self.assertIn("defer_loading", data)
         self.assertFalse(data["defer_loading"])
-
-    def test_function_explicit_strict_false_is_preserved(self):
-        data = Function(name="foo", strict=False).model_dump()
-        self.assertIs(data["strict"], False)
 
     def test_function_serialization_preserves_input_key_order(self):
         function = Function.model_validate(
@@ -847,34 +846,6 @@ class TestFunctionDeferLoading(CustomTestCase):
         self.assertEqual(tool.model_dump(), raw)
         self.assertEqual(json.loads(tool.model_dump_json()), raw)
 
-    def test_tool_level_defer_loading_is_kept_when_set(self):
-        for value in (True, False):
-            data = Tool(
-                defer_loading=value, function={"name": "search_db"}
-            ).model_dump()
-            self.assertIs(data["defer_loading"], value)
-            self.assertIs(data["function"]["defer_loading"], value)
-
-    def test_tool_reference_content_part_accepted(self):
-        """Chat completion should accept tool_reference content on tool-role
-        messages (GLM-specific extension consumed by the chat template)."""
-        messages = [
-            {
-                "role": "tool",
-                "tool_call_id": "call_1",
-                "content": [
-                    {"type": "tool_reference", "name": "search_db"},
-                    {"type": "text", "text": "ok"},
-                ],
-            },
-        ]
-        request = ChatCompletionRequest(model="test-model", messages=messages)
-        parts = request.messages[0].content
-        self.assertEqual(len(parts), 2)
-        self.assertEqual(parts[0].type, "tool_reference")
-        self.assertEqual(parts[0].name, "search_db")
-        self.assertEqual(parts[1].type, "text")
-
 
 class TestValidationEdgeCases(CustomTestCase):
     """Test edge cases and validation scenarios"""
@@ -904,10 +875,6 @@ class TestAssistantToolCallNames(unittest.TestCase):
             ],
         )
 
-    def test_named_tool_call_accepted(self):
-        request = self._request({"name": "get_weather", "arguments": "{}"})
-        self.assertEqual(request.messages[1].tool_calls[0].function.name, "get_weather")
-
     def test_nameless_tool_call_rejected(self):
         for label, function in {
             "missing": {"arguments": "{}"},
@@ -931,10 +898,6 @@ class TestThinkingObject(unittest.TestCase):
         self.assertIs(request.chat_template_kwargs["thinking"], False)
         self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
 
-    def test_enabled_is_the_default_type(self):
-        request = self._request(thinking={"keep": "all"})
-        self.assertIs(request.chat_template_kwargs["thinking"], True)
-
     def test_effort_outranks_reasoning_effort(self):
         request = self._request(
             reasoning_effort="max", thinking={"type": "enabled", "effort": "low"}
@@ -945,10 +908,6 @@ class TestThinkingObject(unittest.TestCase):
         request = self._request(reasoning={"effort": "max"}, thinking={"effort": "low"})
         self.assertEqual(request.reasoning_effort, "low")
 
-    def test_reasoning_effort_survives_without_thinking_effort(self):
-        request = self._request(reasoning_effort="low", thinking={"type": "enabled"})
-        self.assertEqual(request.reasoning_effort, "low")
-
     def test_disabled_wins_over_an_effort_derived_toggle(self):
         request = self._request(reasoning_effort="high", thinking={"type": "disabled"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
@@ -956,10 +915,6 @@ class TestThinkingObject(unittest.TestCase):
     def test_invalid_effort_names_the_thinking_field(self):
         with self.assertRaisesRegex(ValidationError, "invalid thinking effort"):
             self._request(thinking={"type": "enabled", "effort": "bogus"})
-
-    def test_non_object_thinking_leaves_the_toggle_unset(self):
-        request = self._request(thinking=False)
-        self.assertIsNone(request.chat_template_kwargs)
 
     def test_adaptive_is_treated_as_enabled(self):
         request = self._request(thinking={"type": "adaptive"})

@@ -23,7 +23,7 @@ from sglang.srt.disaggregation.prefill import (
     should_force_retry,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -53,7 +53,7 @@ from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import DEFAULT_MODEL_NAME_FOR_TEST, CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
-register_cuda_ci(est_time=310, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=418, stage="extra-a", runner_config="2-gpu-large")
 
 
 FORCE_RETRY_PROB = 0.1
@@ -416,7 +416,7 @@ class TestOptimisticPrefillMambaRetryRelease(CustomTestCase):
             size=4,
             mamba_size=self.MAMBA_SIZE,
             mamba_spec_state_size=4,
-            max_context_len=64,
+            row_width=64,
             device=device,
             enable_memory_saver=False,
             cache_params=cache_params,
@@ -534,7 +534,7 @@ class TestOptimisticPrefillWriteThroughRetryPublish(CustomTestCase):
             need_sort=False,
         )
         req_to_token_pool = ReqToTokenPool(
-            size=4, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
         )
         tree = UnifiedRadixCache(
             params=CacheInitParams(

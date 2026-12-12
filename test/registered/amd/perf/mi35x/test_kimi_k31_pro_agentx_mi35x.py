@@ -13,9 +13,6 @@ main, tp8-c4's monokernel wide launch (more than one request) imports
 Kimi-K3.1 HIP modules main does not have yet, and the DCP8 points need the
 cutedsl_mla draft backend for DCP + DFLASH, which ROCm does not have.
 
-The row is pinned to its own InferenceX commit: the harness's commit has an
-older version of it (no c24, other draft-token counts).
-
 moonshotai/Kimi-K3.1-Pro (~1.56 TB) must already be in the node's HF cache: a
 cold download does not finish within the server start timeout.
 
@@ -33,8 +30,6 @@ register_amd_ci(
     est_time=9000, suite="nightly-perf-8-gpu-mi35x-kimi-k31-pro-agentx", nightly=True
 )
 
-INFERENCEX_COMMIT = "d40220b7bc455a6f146f202ea08b64597a9b27f4"
-
 
 # Not CustomTestCase: its CI retry would rerun a failed two-hour point and report
 # the second attempt's numbers as a pass.
@@ -45,7 +40,6 @@ class TestKimiK31ProAgentXMI35x(unittest.TestCase):
             self,
             config_key="kimik3.1-fp4-mi355x-sglang-agentic-dflash",
             title="Kimi-K3.1-Pro MXFP4 DFlash",
-            inferencex_commit=INFERENCEX_COMMIT,
         )
 
 

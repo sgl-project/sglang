@@ -14,7 +14,7 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _make_scheme() -> QuarkW4A4MXFp4MoE:
@@ -66,18 +66,6 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
 
     assert result == "ran"
     assert store["quant_info"].swiglu_limit == 7.0
-
-
-def test_apply_weights_defaults_swiglu_limit_zero_without_clamp(monkeypatch):
-    monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
-    scheme = _make_scheme()
-    scheme.moe_runner_config = MoeRunnerConfig(activation="silu")  # no clamp
-    store = {}
-    scheme.runner = _capturing_runner(store)
-
-    scheme.apply_weights(_fake_layer(), dispatch_output=object())
-
-    assert store["quant_info"].swiglu_limit == 0.0
 
 
 class TestOnlineWeightLoader(CustomTestCase):

@@ -53,7 +53,7 @@ class TestNightlyDeepseekV31Performance(unittest.TestCase):
         cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
         cls.runner.setup_result_directory()
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         failed_variants = []
 
         try:

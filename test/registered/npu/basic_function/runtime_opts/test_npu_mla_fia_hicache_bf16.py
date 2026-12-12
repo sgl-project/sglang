@@ -17,6 +17,7 @@ from sglang.test.test_utils import (
 register_npu_ci(
     est_time=800,
     suite="extra-b-test-2-npu-a3",
+    nightly=True,
 )
 register_npu_ci(est_time=1400, suite="nightly-test-2-npu-a3", nightly=True)
 
@@ -70,9 +71,7 @@ class TestAscendMlaFiaHicacheBf16(CustomTestCase, NPUGSM8KMixin):
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             env={
                 **os.environ,
-                "PYTORCH_NPU_ALLOC_CONF": (
-                    "expandable_segments:True,pin_memory_expandable_segments:True"
-                ),
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             },
             other_args=other_args,
         )

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV: bool = False
     SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION: bool = False
     SGLANG_DIFFUSION_TORCH_PROFILER_DIR: str | None = None
+    SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING: bool = False
     SGLANG_DIFFUSION_CACHE_ROOT: str = os.path.expanduser("~/.cache/sgl_diffusion")
     SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST: bool = False
     SGLANG_DIFFUSION_DISABLE_VAE_DECODER_STORE: bool = False
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     SGLANG_EXTERNAL_MODEL_PACKAGE: str = ""
     SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK: bool = False
     SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK: bool = False
+    SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER: bool = False
     SGLANG_DIFFUSION_HOST_SPILL_DIR: str = os.path.expanduser(
         "~/.cache/sglang/diffusion/host_spill"
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB: float | None = None
     SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB: float | None = None
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None = None
+    SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool = False
     SGLANG_DIFFUSION_STAGE_LOGGING: bool = False
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
@@ -61,6 +64,8 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
     SGLANG_DIFFUSION_CFG_GATE_STEP: float = 1.0
     SGLANG_DIFFUSION_WAN_TEXT_PADDING: str = "max"
+    SGLANG_DIFFUSION_BCG_MAX_ENTRIES: int = 32
+    SGLANG_DIFFUSION_BCG_MAX_SEGMENTS: int = 512
     # on by default; engages only on 2 ranks with peer-to-peer access and falls
     # back to NCCL when unavailable. Set 0 to force NCCL. Keep this in step with
     # the resolver below -- that is the value the runtime reads.
@@ -69,13 +74,19 @@ if TYPE_CHECKING:
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
     # 1 forces it for every exchange, 0 keeps NCCL
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None = None
+    # Ulysses Q/K/V exchange in the attention backend's own operand format when
+    # the backend offers one (UlyssesQKVFormat): the same output bytes, fewer
+    # bytes on the wire. Set 0 to exchange BF16.
+    SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT: bool = True
     # Ordinary unquantized FlashInfer Ulysses; overrides the IPC pipeline.
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool = False
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str = "auto"
     # head groups for pipelining the Ulysses exchange against dense attention
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
-    # or over the collective one for MiniMax-H3 on aiter:
+    # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
+    # dense path on ROCm, where only N >= 2 enables it (-1 keeps the sequential
+    # exchange):
     # -1 picks the most groups that divide the heads per rank while each group's
     # call still fills the GPU (two on the collective path), and steps aside when
     # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
@@ -91,6 +102,15 @@ if TYPE_CHECKING:
     # distinct (n_local, n_peer, dtype) staging pairs kept; each is two
     # slots and is never freed, so multi-resolution serving needs a cap
     SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS: int = 16
+    # device-IPC K/V gather for a 2-rank K/V-gather SP group; ROCm only and off
+    # by default while it is validated. Falls back to NCCL when unavailable.
+    SGLANG_DIFFUSION_IPC_KV_GATHER: bool = False
+    # distinct (shape, dtype) staging pairs kept; each is two slots and is
+    # never freed, so multi-resolution serving needs a cap
+    SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS: int = 8
+    # debug: also gather over NCCL every call and count mismatches. Doubles the
+    # exchange cost, so this is for validation runs only.
+    SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK: bool = False
     # two-rank TP on one host: a row-parallel layer's epilogue kernel reads both
     # ranks' partial sums instead of an all-reduced tensor. Set 0 to all-reduce.
     SGLANG_DIFFUSION_TP_PEER_PARTIALS: bool = True
@@ -135,6 +155,7 @@ if TYPE_CHECKING:
     SGLANG_CACHE_DIT_SECONDARY_DMD_SVD_PRECISION: str = "medium"
     # model loading
     SGLANG_USE_RUNAI_MODEL_STREAMER: bool = True
+    SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY: bool = True
     SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW: bool = False
     SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES: int | None = None
     SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND: str | None = None
@@ -153,6 +174,7 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool = False
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool = False
     SGLANG_USE_ROCM_AITER_TGEMM: bool = False
+    SGLANG_USE_NVENC: bool = False
 
 
 def get_default_cache_root() -> str:
@@ -275,6 +297,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE": _lazy_int(
         "SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", 4
     ),
+    # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
+    # limit the oldest captured graph is evicted.
+    "SGLANG_DIFFUSION_BCG_MAX_ENTRIES": _lazy_int(
+        "SGLANG_DIFFUSION_BCG_MAX_ENTRIES", 32
+    ),
+    # A capture with more segments disables its runner. LTX-2 captures ~289:
+    # 48 dual-tower blocks with 6 attention break points each.
+    "SGLANG_DIFFUSION_BCG_MAX_SEGMENTS": _lazy_int(
+        "SGLANG_DIFFUSION_BCG_MAX_SEGMENTS", 512
+    ),
     # Drop the SP tail-pad attention mask and run dense (unmasked) attention on
     # the padded layout, instead of the packed-varlen path. Applies only when
     # sequence parallelism is active and the mask is derived purely from the
@@ -288,6 +320,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK": _lazy_bool(
         "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK"
     ),
+    # Encode large compressed PNG outputs with Pillow on one thread instead of
+    # the strip-parallel encoder; pixels are identical either way.
+    "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG": _lazy_bool(
+        "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG"
+    ),
     # Select a built-in platform or an installed platform entry point.
     # Empty means automatic plugin activation followed by built-in detection.
     "SGLANG_DIFFUSION_PLATFORM_OVERRIDE": _lazy_str(
@@ -300,6 +337,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # profiling. Falls back to SGLANG_TORCH_PROFILER_DIR, then ./logs.
     "SGLANG_DIFFUSION_TORCH_PROFILER_DIR": _lazy_path(
         "SGLANG_DIFFUSION_TORCH_PROFILER_DIR"
+    ),
+    # Opt-in for per-request torch profiling over HTTP (profile /
+    # profile_all_stages / num_profiled_timesteps). Off by default so a client
+    # cannot make the server write unbounded profiler traces to disk; the
+    # CLI and Python API (--profile) are not affected.
+    "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING": _lazy_bool(
+        "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING"
     ),
     # Kill-switch for the courier thread that ships checkpoint-mapped layers to
     # the device off the compute thread. The courier already falls back to the
@@ -337,6 +381,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_TEST_NUM_INFERENCE_STEPS": _lazy_int("SGLANG_TEST_NUM_INFERENCE_STEPS"),
     # If set, sgl_diffusion will enable stage logging, which will print the time
     # taken for each stage
+    "SGLANG_DIFFUSION_CI_DIAGNOSTICS": _lazy_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS"),
     "SGLANG_DIFFUSION_STAGE_LOGGING": _lazy_bool("SGLANG_DIFFUSION_STAGE_LOGGING"),
     # Kill-switch for the warmup-calibrated auto residency promotion that runs
     # under `--performance-mode auto` with server warmup. Set to disable the
@@ -441,6 +486,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Ulysses / IPC all-to-all ==================
     # CUDA-IPC transport for 2-rank Ulysses all-to-all (NVLink same-node)
     "SGLANG_DIFFUSION_IPC_A2A": _lazy_bool("SGLANG_DIFFUSION_IPC_A2A", "true"),
+    "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT": _lazy_bool(
+        "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true"
+    ),
     "SGLANG_DIFFUSION_FLASHINFER_ULYSSES": _lazy_bool(
         "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false"
     ),
@@ -458,6 +506,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS": _lazy_int(
         "SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS", 16
+    ),
+    # device-IPC K/V gather for a 2-rank K/V-gather SP group
+    "SGLANG_DIFFUSION_IPC_KV_GATHER": _lazy_bool(
+        "SGLANG_DIFFUSION_IPC_KV_GATHER", "false"
+    ),
+    "SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS": _lazy_int(
+        "SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS", 8
+    ),
+    "SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK": _lazy_bool(
+        "SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK", "false"
     ),
     "SGLANG_DIFFUSION_TP_PEER_PARTIALS": _lazy_bool(
         "SGLANG_DIFFUSION_TP_PEER_PARTIALS", "true"
@@ -511,6 +569,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # model loading
     "SGLANG_USE_RUNAI_MODEL_STREAMER": _lazy_bool(
         "SGLANG_USE_RUNAI_MODEL_STREAMER", "true"
+    ),
+    # a DiT that every rank loads whole reaches the GPUs as one host slice per
+    # rank plus an all-gather; 0 has every rank copy the whole checkpoint
+    "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY": _lazy_bool(
+        "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY", "true"
     ),
     "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW": _lazy_bool(
         "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW"
@@ -583,6 +646,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
     # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
     "SGLANG_USE_ROCM_AITER_TGEMM": _lazy_bool("SGLANG_USE_ROCM_AITER_TGEMM"),
+    # Use NVENC to accelerate video output encoding on the GPU.
+    "SGLANG_USE_NVENC": _lazy_bool("SGLANG_USE_NVENC"),
 }
 
 # Add cache-dit Secondary Transformer Env Vars via programmatic generation to reduce duplication

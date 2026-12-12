@@ -1,11 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import fnmatch
 import os
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from sglang.srt.connector import BaseConnector
+from sglang.srt.connector import BaseKVConnector
+
+
+def filter_allow(paths: list[str], patterns: list[str]) -> list[str]:
+    return [
+        path
+        for path in paths
+        if any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+    ]
+
+
+def filter_ignore(paths: list[str], patterns: list[str]) -> list[str]:
+    return [
+        path
+        for path in paths
+        if not any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+    ]
 
 
 def parse_model_name(url: str) -> str:
@@ -18,7 +35,7 @@ def parse_model_name(url: str) -> str:
 
 
 def pull_files_from_db(
-    connector: BaseConnector,
+    connector: BaseKVConnector,
     model_name: str,
     allow_pattern: Optional[list[str]] = None,
     ignore_pattern: Optional[list[str]] = None,
@@ -29,7 +46,14 @@ def pull_files_from_db(
 
     for file in files:
         destination_file = os.path.join(local_dir, file.removeprefix(prefix))
-        local_dir = Path(destination_file).parent
-        os.makedirs(local_dir, exist_ok=True)
+        # KV keys are arbitrary strings: refuse keys whose destination
+        # would resolve outside the local model directory (e.g. a key
+        # containing "..", or a key that becomes absolute once the
+        # prefix is stripped).
+        if not os.path.realpath(destination_file).startswith(
+            os.path.realpath(local_dir) + os.sep
+        ):
+            raise ValueError(f"Key {file!r} resolves outside the local model directory")
+        os.makedirs(Path(destination_file).parent, exist_ok=True)
         with open(destination_file, "wb") as f:
             f.write(connector.getstr(file).encode("utf-8"))

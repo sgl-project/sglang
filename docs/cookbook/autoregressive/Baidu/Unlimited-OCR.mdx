@@ -1,6 +1,7 @@
 ---
 title: Unlimited-OCR
 description: "Deploy Baidu Unlimited-OCR with SGLang for long document OCR using prefill-aware sliding-window attention."
+modalities: [text]
 ---
 
 ## Deployment

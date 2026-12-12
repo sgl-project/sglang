@@ -1,0 +1,122 @@
+import unittest
+from unittest import mock
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer
+from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
+from sglang.srt.layers.attention.dsa.dsa_indexer import (
+    FLASHINDEXER_TOPK_HEADS,
+    Indexer,
+    SampledPrefillTopk,
+)
+from sglang.srt.layers.attention.dsa.halops_prefill_topk import _estimate_ragged_work
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+LITE_TOPK, HALOPS = SampledPrefillTopk.LITE_TOPK, SampledPrefillTopk.HALOPS
+
+
+def _indexer(cls=Indexer, n_heads=64, gated=False):
+    indexer = object.__new__(cls)
+    indexer.n_heads, indexer.head_dim, indexer.index_topk = n_heads, 128, 2048
+    indexer.num_init_tokens = indexer.num_local_tokens = 0
+    indexer.linear_gate = object() if gated else None
+    indexer.sm_count = 148
+    return indexer
+
+
+def _halops_config(qkv_dtype, num_heads):
+    return dict(
+        qkv_dtype=qkv_dtype, num_heads=num_heads, head_dim=128, topk=2048, num_sms=148
+    )
+
+
+class TestChooseSampledPrefillTopk(CustomTestCase):
+    def test_choice_per_layer(self):
+        flash = _halops_config("fp8", FLASHINDEXER_TOPK_HEADS)
+        fp4 = _halops_config("mxfp4", 64)
+        # (layer, env on, HALOps serves the config, choice, config HALOps was asked)
+        cases = (
+            (_indexer(), False, True, None, None),
+            (_indexer(gated=True), False, True, None, None),
+            (_indexer(Fp4Indexer), False, True, None, None),
+            (_indexer(n_heads=32), True, True, LITE_TOPK, None),
+            (_indexer(n_heads=64), True, True, LITE_TOPK, None),
+            (_indexer(gated=True), True, True, HALOPS, flash),
+            (_indexer(Fp4Indexer), True, True, HALOPS, fp4),
+            (_indexer(gated=True), True, False, None, flash),
+        )
+        for indexer, env_on, halops_serves, expected, asked in cases:
+            halops = mock.Mock(return_value=halops_serves)
+            with (
+                self.subTest(layer=type(indexer).__name__, env_on=env_on),
+                mock.patch.multiple(
+                    dsa_indexer,
+                    _is_cuda=True,
+                    is_fp8_indexer_supported=lambda: True,
+                    warmup_halops_prefill_topk=halops,
+                ),
+                envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(env_on),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            ):
+                self.assertIs(indexer._choose_sampled_prefill_topk(), expected)
+                if asked is None:
+                    halops.assert_not_called()
+                else:
+                    self.assertEqual(halops.call_args.kwargs, asked)
+
+
+def _rank_rows(seq_lens, extend_lens, *, cp_size, cp_rank):
+    """(visible keys, seq_len, request) of each row this rank holds, in order."""
+    rows, q_offset = [], 0
+    for request, (seq_len, extend_len) in enumerate(zip(seq_lens, extend_lens)):
+        for i in range(extend_len):
+            if (q_offset + i) % cp_size == cp_rank:
+                rows.append((seq_len - extend_len + 1 + i, seq_len, request))
+        q_offset += extend_len
+    return rows
+
+
+class TestEstimateRaggedWork(CustomTestCase):
+    def test_closed_form_matches_row_by_row_count(self):
+        """Prefill CP deals rows round-robin and ShardQ scores a slice of them; the estimate counts only those."""
+        seq_lens, extend_lens = [9000, 40, 3000, 7], [5000, 40, 1, 7]
+        for cp_size in (1, 2, 3):
+            for cp_rank in range(cp_size):
+                rows = _rank_rows(
+                    seq_lens, extend_lens, cp_size=cp_size, cp_rank=cp_rank
+                )
+                n = len(rows)
+                for row_lo, row_hi in (
+                    (0, n),
+                    (0, n // 3),
+                    (n // 3, n - 20),
+                    (n - 1, n),
+                    (7, 7),
+                ):
+                    scored = rows[row_lo:row_hi]
+                    with self.subTest(cp=(cp_size, cp_rank), rows=(row_lo, row_hi)):
+                        self.assertEqual(
+                            _estimate_ragged_work(
+                                torch.tensor(seq_lens),
+                                extend_lens,
+                                n,
+                                cp_size=cp_size,
+                                cp_rank=cp_rank,
+                                row_lo=row_lo,
+                                row_hi=row_hi,
+                            ),
+                            (
+                                sum(keys for keys, _, _ in scored),
+                                sum(seq_len for _, seq_len, _ in scored),
+                                len({request for _, _, request in scored}),
+                            ),
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()

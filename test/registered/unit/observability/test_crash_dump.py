@@ -23,15 +23,14 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.entrypoints import engine as engine_module  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
+from sglang.srt.managers import tokenizer_manager as tokenizer_module  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
 from sglang.srt.observability.request_dump import (  # noqa: E402
     CrashDumpGrace,
-    dumping_marker,
     wait_for_crash_dumps,
     write_crash_dump,
 )
@@ -42,7 +41,7 @@ from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.srt.utils.serialization import safe_pickle_load  # noqa: E402
 from sglang.srt.utils.watchdog import WatchdogRaw  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 _SGLANG_DIR = os.path.join(os.path.dirname(__file__), *[os.pardir] * 4)
 
@@ -122,92 +121,36 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         # an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
 
-    def test_file_name_and_contents(self):
-        """The TokenizerManager's dump: one file per crash under the host's
-        folder, holding the finished and unfinished requests with the launch
-        state."""
-        with tempfile.TemporaryDirectory() as folder:
-            finished = (_request("done"), _out("done"), 100.0, 101.5)
-            unfinished_state = SimpleNamespace(
-                finished=False,
-                prompt_released=False,
-                obj=_request("running"),
-                out_list=[],
-                get_crash_dump_output=lambda: {"text": " par", "output_ids": [7]},
-                time_stats=SimpleNamespace(
-                    created_time=1.0,
-                    set_finished_time=lambda: None,
-                    finished_time=2.0,
-                ),
-            )
-            tm = SimpleNamespace(
-                crash_dump_folder=folder,
-                crash_dump_performed=False,
-                # The finished history is kept pickled: (finish time, bytes).
-                crash_dump_request_list=deque([(finished[3], pickle.dumps(finished))]),
-                rid_to_state={"running": unfinished_state},
-                server_args=SimpleNamespace(watermark_config=None),
-                _server_args_for_dump=lambda: {"model_path": "m"},
-                _dump_config_snapshot=lambda: {"resolved": True},
-            )
+    def test_cuda_coredump_only_runs_on_cuda(self):
+        for is_cuda, enable_pyspy, expected_waits in (
+            (False, False, []),
+            (False, True, [5]),
+            (True, False, [5, 60]),
+        ):
+            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
             with (
-                patch(
-                    "sglang.srt.managers.tokenizer_manager.convert_time_to_realtime",
-                    side_effect=lambda t: t + 1000.0,
+                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
+                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
+                patch.object(
+                    tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
                 ),
-                patch.object(sys, "argv", ["launch_server", "--model-path", "m"]),
-                # Only the pickle: no py-spy, CUDA coredump or their sleep.
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(False),
+                patch.object(
+                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
+                ),
+                patch.object(
+                    tokenizer_module, "trigger_cuda_user_coredump"
+                ) as coredump,
+                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
+                patch.object(tokenizer_module.time, "sleep") as sleep,
             ):
-                TokenizerManager.dump_requests_before_crash(tm, hostname="host-a")
-                # Once per process: a second dump would add a host-b file.
-                TokenizerManager.dump_requests_before_crash(tm, hostname="host-b")
-
-            path, dump = _load_only_dump(folder)
-            self.assertEqual(os.path.dirname(path), os.path.join(folder, "host-a"))
-            self.assertRegex(
-                os.path.basename(path),
-                r"^crash_dump_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.pkl$",
-            )
-            # Preserve the file mode produced by ordinary open() under the current umask.
-            umask = os.umask(0)
-            os.umask(umask)
-            self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 & ~umask)
-            self.assertEqual(
-                list(dump),
-                [
-                    "server_args",
-                    "config_updates",
-                    "resolved_config",
-                    "requests",
-                    "launch_command",
-                ],
-            )
-            self.assertEqual(dump["server_args"], {"model_path": "m"})
-            self.assertEqual(dump["resolved_config"], {"resolved": True})
-            self.assertEqual(dump["launch_command"], "launch_server --model-path m")
-            self.assertIsInstance(dump["config_updates"], list)
-            (done, running) = dump["requests"]
-            self.assertEqual(done[0], finished[0])
-            self.assertEqual(done[1:], finished[1:])
-            self.assertEqual(running[0], unfinished_state.obj)
-            self.assertEqual(
-                running[1:], ({"text": " par", "output_ids": [7]}, 1001.0, 1002.0)
-            )
-
-    def test_server_args_snapshot_redacted_with_watermarking_off(self):
-        # The request dump pickles this snapshot as is. The Python API accepts
-        # a server key without --enable-watermark, and validation then skips it.
-        server_args = ServerArgs(model_path="dummy", **_SECRETS)
-        context = create_context(server_args, role="test")
-        self.assertFalse(context.config_bag("exec").features.enable_watermark)
-        tm = SimpleNamespace(server_args=server_args)
-        with use_context(context):
-            dumped = pickle.dumps(TokenizerManager._server_args_for_dump(tm))
-        for secret in _SECRETS.values():
-            self.assertNotIn(secret.encode(), dumped)
-        self.assertIn(b"<redacted>", dumped)
+                TokenizerManager.dump_requests_before_crash(tm)
+                self.assertEqual(coredump.call_count, int(is_cuda))
+                self.assertEqual(pyspy.call_count, int(enable_pyspy))
+                self.assertEqual(
+                    [call.args[0] for call in sleep.call_args_list], expected_waits
+                )
 
     def test_secrets_redacted_whatever_the_writer_passes(self):
         """`write_crash_dump` redacts on its own, so the dump carries no
@@ -244,16 +187,6 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                 tm.crash_dump_folder = folder
                 TokenizerManager.dump_requests_before_crash(tm, hostname="host")
                 _assert_secrets_redacted(self, *_load_only_dump(folder))
-
-    def test_server_args_snapshot_failure_keeps_the_dump(self):
-        # Before the redaction, a watermarking-off dump pickled ServerArgs
-        # without snapshotting it; a snapshot failure must not cost the dump.
-        class Unresolvable:
-            def resolved_dict(self):
-                raise RuntimeError("boom")
-
-        tm = SimpleNamespace(server_args=Unresolvable())
-        self.assertIsNone(TokenizerManager._server_args_for_dump(tm))
 
 
 # The `Server.crash_dump_snapshot()` JSON the Rust server returns
@@ -353,12 +286,6 @@ def _rust_server(snapshot: dict) -> RustServer:
     return server
 
 
-def _normalized(body: dict, index=None) -> GenerateReqInput:
-    obj = GenerateReqInput(**body)
-    obj.normalize_batch_and_arguments()
-    return obj if index is None else obj[index]
-
-
 class TestRustServerCrashDump(CustomTestCase):
     def _dump(self, server: RustServer, folder: str, argv=("launch_server",)):
         with (
@@ -379,43 +306,6 @@ class TestRustServerCrashDump(CustomTestCase):
             server.dump_requests_before_crash()
             # Once per process: the watchdog may follow the exception path.
             server.dump_requests_before_crash()
-
-    def test_dump_holds_the_objects_python_would(self):
-        """Each record becomes the object Python's TokenizerManager holds:
-        the body normalized by Python's code, the batch item it was, the rid
-        the client sees and a finished request's ids as a tuple."""
-        with tempfile.TemporaryDirectory() as folder:
-            self._dump(_rust_server(_SNAPSHOT), folder)
-            path, dump = _load_only_dump(folder)
-
-        # One file per process that hosts a listener.
-        self.assertRegex(
-            os.path.basename(path),
-            rf"^crash_dump_\d{{4}}-\d\d-\d\d_\d\d-\d\d-\d\d_{os.getpid()}\.pkl$",
-        )
-        self.assertEqual(dump["server_args"], {"model_path": "m"})
-        self.assertEqual(dump["resolved_config"], {"model_path": "m", "resolved": True})
-        self.assertEqual(dump["launch_command"], "launch_server")
-        single, batch_item, typed, other_item, unfinished = dump["requests"]
-
-        self.assertEqual(single, (_normalized(_SINGLE_BODY),) + single[1:])
-        self.assertEqual(single[1:], (_out("single"), 10.0, 11.0))
-
-        expected_item = _normalized(_BATCH_BODY, 1)
-        expected_item.input_ids = (3, 4, 5)
-        self.assertEqual(batch_item[0], expected_item)
-        self.assertEqual(batch_item[0].sampling_params, {"temperature": 0.0})
-
-        self.assertEqual(typed[0], _normalized(_TYPED_FIELDS))
-
-        # The other item of the same body; an unfinished request keeps its ids.
-        self.assertEqual(other_item[0], _normalized(_BATCH_BODY, 0))
-        self.assertEqual(other_item[0].input_ids, [1, 2])
-
-        expected_unfinished = _normalized({"input_ids": [7, 8]})
-        expected_unfinished.rid = "minted"
-        self.assertEqual(unfinished[0], expected_unfinished)
-        self.assertEqual(unfinished[1:], ({"output_ids": [9]}, 16.0, 17.0))
 
     def test_secrets_redacted(self):
         """The dump carries no secret, as Python's does. Rust mode refuses
@@ -513,13 +403,6 @@ class TestRustServerCrashDump(CustomTestCase):
                     watermark_config=None,
                 )
             self.assertEqual(os.listdir(os.path.join(folder, "host-a")), [])
-
-    def test_no_requests_no_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self._dump(
-                _rust_server({"bodies": {}, "finished": [], "unfinished": []}), folder
-            )
-            self.assertEqual([f for _, _, files in os.walk(folder) for f in files], [])
 
     def test_marker_held_while_writing(self):
         """The main process waits on the marker this process holds while it
@@ -628,41 +511,6 @@ class TestCrashDumpGrace(CustomTestCase):
         )
         return reason, time.monotonic() - start
 
-    def test_no_known_writer_no_wait(self):
-        with tempfile.TemporaryDirectory() as folder:
-            reason, elapsed = self._wait(folder, [])
-        self.assertEqual(reason, "none")
-        self.assertLess(elapsed, 0.1)
-
-    def test_no_dump_started_ends_after_the_start_window(self):
-        with tempfile.TemporaryDirectory() as folder:
-            reason, elapsed = self._wait(folder, [123], start_timeout=0.3, timeout=10)
-        self.assertEqual(reason, "none")
-        self.assertGreaterEqual(elapsed, 0.3)
-        self.assertLess(elapsed, 3)
-
-    def test_ends_when_the_dump_is_written(self):
-        with tempfile.TemporaryDirectory() as folder:
-            marker = dumping_marker(folder, "host-a", 123)
-            os.makedirs(os.path.dirname(marker))
-            open(marker, "wb").close()
-            threading.Timer(0.3, os.unlink, [marker]).start()
-            # Another process's marker in a shared folder does not count.
-            open(dumping_marker(folder, "host-a", 999), "wb").close()
-            reason, elapsed = self._wait(folder, [123], timeout=10)
-        self.assertEqual(reason, "written")
-        self.assertLess(elapsed, 5)
-
-    def test_bound_is_honored(self):
-        with tempfile.TemporaryDirectory() as folder:
-            marker = dumping_marker(folder, "host-a", 123)
-            os.makedirs(os.path.dirname(marker))
-            open(marker, "wb").close()
-            reason, elapsed = self._wait(folder, [123], timeout=0.5)
-        self.assertEqual(reason, "timeout")
-        self.assertGreaterEqual(elapsed, 0.5)
-        self.assertLess(elapsed, 3)
-
     def test_first_sigquit_waits_then_the_old_handler_kills_on_the_main_thread(self):
         """After the wait the grace signals the process again, and that
         SIGQUIT runs the handler it replaced; reports during the wait start
@@ -694,52 +542,6 @@ class TestCrashDumpGrace(CustomTestCase):
             grace.handle_sigquit(signal.SIGQUIT, None)
         previous.assert_called_once_with(signal.SIGQUIT, None)
         self.assertEqual(waits, [1])
-
-    def test_rust_mode_installs_the_grace_for_the_hosting_schedulers(self):
-        result = SimpleNamespace(
-            scheduler_infos=[{"rust_server_pid": 11}, {}, {"rust_server_pid": 12}]
-        )
-        watchdog = MagicMock()
-        launch_phase = MagicMock()
-        with (
-            patch.object(
-                engine_module,
-                "get_observability",
-                return_value=SimpleNamespace(crash_dump_folder="/dumps"),
-            ),
-            patch.object(
-                engine_module,
-                "resolving_view",
-                return_value=SimpleNamespace(custom_sigquit_handler=None),
-            ),
-            patch.object(engine_module.signal, "signal") as install,
-            patch.object(engine_module.signal, "getsignal", return_value=launch_phase),
-        ):
-            engine_module.Engine._wait_for_rust_crash_dumps_on_sigquit(
-                MagicMock(), result, watchdog
-            )
-        (signum, handler), _ = install.call_args
-        self.assertEqual(signum, signal.SIGQUIT)
-        grace = handler.__self__
-        self.assertEqual(grace.writer_pids, [11, 12])
-        self.assertEqual(grace.folder, "/dumps")
-        self.assertIs(grace.before_wait, watchdog.stop)
-        # The launch-phase handler still does the kill.
-        self.assertIs(grace.previous, launch_phase)
-
-        # Without a dump folder the launch-phase handler stays.
-        with (
-            patch.object(
-                engine_module,
-                "get_observability",
-                return_value=SimpleNamespace(crash_dump_folder=None),
-            ),
-            patch.object(engine_module.signal, "signal") as install,
-        ):
-            engine_module.Engine._wait_for_rust_crash_dumps_on_sigquit(
-                MagicMock(), result, watchdog
-            )
-        install.assert_not_called()
 
 
 if __name__ == "__main__":

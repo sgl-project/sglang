@@ -1,6 +1,6 @@
 """Nightly performance benchmark for GLM-5 on MI30x.
 
-Tests GLM-5 with DSA attention backend using bench_one_batch on 8 GPUs.
+Tests GLM-5 with DSA attention backend using server_batch on 8 GPUs.
 
 Model paths can be configured via environment variables:
 - GLM5_MODEL_PATH: Path to GLM-5 model (default: zai-org/GLM-5-FP8)

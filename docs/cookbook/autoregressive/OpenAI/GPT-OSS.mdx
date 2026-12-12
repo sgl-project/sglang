@@ -2,6 +2,7 @@
 title: GPT-OSS
 metatags:
     description: "Deploy GPT-OSS (20B/120B) with SGLang - configurable reasoning, full chain-of-thought, MXFP4 quantization for single GPU deployment."
+modalities: [text]
 ---
 
 ## 1.Model Introduction
@@ -524,7 +525,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --num-prompt 100 \
   --max-concurrency 1
@@ -584,7 +585,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --num-prompt 1000 \
   --max-concurrency 100

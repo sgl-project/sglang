@@ -38,7 +38,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import unified_draft_pool
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -244,7 +245,7 @@ class TestDraftBindingDispatch(CustomTestCase):
             req_to_token_pool = RequestTable(
                 size=8,
                 pre_alloc_size=0,
-                max_context_len=64,
+                row_width=64,
                 state_sub_pool=None,
                 tracking=None,
                 device="cpu",
@@ -496,7 +497,7 @@ class TestSWARetainWindow(CustomTestCase):
 
     def _fixture(self, cache_cls, *, draft_swa_window, num_tokens=40, disable=False):
         req_to_token_pool = ReqToTokenPool(
-            size=4, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
         )
         kv_pool = SWAKVPool(
             size=64,

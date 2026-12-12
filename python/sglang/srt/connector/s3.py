@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import fnmatch
 import os
 from pathlib import Path
 from typing import Generator, Optional, Tuple
@@ -8,22 +7,7 @@ from typing import Generator, Optional, Tuple
 import torch
 
 from sglang.srt.connector import BaseFileConnector
-
-
-def _filter_allow(paths: list[str], patterns: list[str]) -> list[str]:
-    return [
-        path
-        for path in paths
-        if any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
-    ]
-
-
-def _filter_ignore(paths: list[str], patterns: list[str]) -> list[str]:
-    return [
-        path
-        for path in paths
-        if not any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
-    ]
+from sglang.srt.connector.utils import filter_allow, filter_ignore
 
 
 def list_files(
@@ -52,16 +36,25 @@ def list_files(
     parts = path.removeprefix("s3://").split("/")
     prefix = "/".join(parts[1:])
     bucket_name = parts[0]
+    # Match the prefix as a directory so that e.g. "model" does not also
+    # match sibling keys such as "model-other/...".
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
 
-    objects = s3.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
-    paths = [obj["Key"] for obj in objects.get("Contents", [])]
-
-    paths = _filter_ignore(paths, ["*/"])
-    if allow_pattern is not None:
-        paths = _filter_allow(paths, allow_pattern)
-
-    if ignore_pattern is not None:
-        paths = _filter_ignore(paths, ignore_pattern)
+    # list_objects_v2 returns at most 1000 keys per request; use the
+    # paginator so that larger listings are retrieved completely instead
+    # of being silently truncated. Patterns are applied per page so that
+    # non-matching keys are dropped before they accumulate in memory.
+    paginator = s3.get_paginator("list_objects_v2")
+    paths: list[str] = []
+    for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+        page_keys = [obj["Key"] for obj in page.get("Contents", [])]
+        page_keys = filter_ignore(page_keys, patterns=["*/"])
+        if allow_pattern is not None:
+            page_keys = filter_allow(page_keys, allow_pattern)
+        if ignore_pattern is not None:
+            page_keys = filter_ignore(page_keys, ignore_pattern)
+        paths.extend(page_keys)
 
     return bucket_name, prefix, paths
 
@@ -101,8 +94,17 @@ class S3Connector(BaseFileConnector):
 
         for file in files:
             destination_file = os.path.join(self.local_dir, file.removeprefix(base_dir))
-            local_dir = Path(destination_file).parent
-            os.makedirs(local_dir, exist_ok=True)
+            # S3 keys are arbitrary strings: refuse keys whose destination
+            # would resolve outside the local model directory (e.g. keys
+            # containing "..", or keys that become absolute paths once the
+            # prefix is stripped).
+            if not os.path.realpath(destination_file).startswith(
+                os.path.realpath(self.local_dir) + os.sep
+            ):
+                raise ValueError(
+                    f"S3 key {file!r} resolves outside the local model directory"
+                )
+            os.makedirs(Path(destination_file).parent, exist_ok=True)
             self.client.download_file(bucket_name, file, destination_file)
 
     def weight_iterator(
