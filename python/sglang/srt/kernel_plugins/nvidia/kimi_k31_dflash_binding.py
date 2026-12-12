@@ -441,14 +441,9 @@ class DFlashGuard:
         return [
             f"{key} is {actual[key]!r}, expected {expected!r}"
             for key, expected in self._expected.items()
-            if not _serves(expected, actual[key])
+            if actual[key]
+            not in (expected if isinstance(expected, frozenset) else (expected,))
         ]
-
-
-def _serves(expected: Any, actual: Any) -> bool:
-    if isinstance(expected, frozenset):
-        return actual in expected
-    return actual == expected
 
 
 def bind_dflash_runtime(
