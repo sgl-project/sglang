@@ -2216,6 +2216,7 @@ class ResponsesRequest(PDRoutingFields):
     top_k: Optional[int] = None
     min_p: Optional[float] = None
     repetition_penalty: Optional[float] = None
+    watermark: Optional[Dict[str, Any]] = None
 
     # Default sampling parameters
     _DEFAULT_SAMPLING_PARAMS = {
@@ -2414,6 +2415,8 @@ class ResponsesRequest(PDRoutingFields):
             params["min_p"] = self.min_p
         if self.repetition_penalty is not None:
             params["repetition_penalty"] = self.repetition_penalty
+        if self.watermark is not None:
+            params["watermark"] = self.watermark
 
         # Apply any additional default parameters
         for key, value in default_params.items():
