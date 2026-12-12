@@ -670,20 +670,25 @@ class TestRoutedDraftPool(CustomTestCase):
                             access.store_prefix(layer, loc, commit_lens, k, v)
                 self.assertTrue(torch.equal(arena.raw, expected))
 
-    def _draft_layers(self, values):
-        return [
-            SimpleNamespace(
+    def _draft_layers(self, values, v_scale=None):
+        def make_layer(i, k, v):
+            def kv_proj_only(hidden, k=k, v=v, scale=v_scale):
+                # DFlashAttention.kv_proj_only folds the layer's v_scale into V.
+                return k, v * scale if scale is not None else v
+
+            return SimpleNamespace(
                 self_attn=SimpleNamespace(
                     attn=SimpleNamespace(layer_id=i, k_scale=None, v_scale=None),
+                    v_scale=v_scale,
                     num_kv_heads=1,
                     head_dim=8,
-                    kv_proj_only=lambda hidden, k=k, v=v: (k, v),
+                    kv_proj_only=kv_proj_only,
                     apply_k_norm=lambda k: k,
                     apply_k_rope=lambda positions, k: k,
                 )
             )
-            for i, (k, v) in enumerate(values)
-        ]
+
+        return [make_layer(i, k, v) for i, (k, v) in enumerate(values)]
 
     def test_dflash_context_append_routes_normal_and_prefix_writes(self):
         """Both DFLASH materializers must retain SWA IDs through accepted-prefix commits."""
@@ -744,6 +749,154 @@ class TestRoutedDraftPool(CustomTestCase):
                         )
                     self.assertTrue(torch.equal(arena.raw, expected))
                     self.assertEqual(worker._use_fused_kv_materialize, fused)
+
+    def _dflash_worker(self, pool, layers):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        worker = object.__new__(DFlashWorkerV2)
+        worker.model_runner = SimpleNamespace(device=torch.device("cpu"))
+        worker.draft_model_runner = SimpleNamespace(token_to_kv_pool=pool)
+        worker.draft_parallel_layout = None
+        worker.lilicorr = None
+        worker.draft_model = SimpleNamespace(
+            layers=layers,
+            project_target_hidden=lambda hidden: hidden,
+            prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
+        )
+        return worker
+
+    def test_fused_and_sequential_apply_the_layer_v_scale(self):
+        """Fused raw V must get the layer v_scale that kv_proj_only applies sequentially.
+
+        `_append_target_hidden_sequential` has no commit mask, so for a
+        prefix-valid commit its reference is the sequential write of exactly the
+        rows that commit keeps.
+        """
+        from sglang.srt.speculative import dflash_worker_v2
+
+        for v_scale, lengths in product((None, 1.0, 0.612), (None, (2, 1), (3, 0))):
+            with self.subTest(v_scale=v_scale, commit_lens=lengths):
+                arena, pool, full, swa, values = self._write_fixture(symmetric=True)
+                commit_lens = (
+                    torch.tensor(lengths, dtype=torch.int32)
+                    if lengths is not None
+                    else None
+                )
+                keep = (
+                    torch.arange(6)
+                    if lengths is None
+                    else torch.tensor(
+                        [
+                            row * full.shape[1] + col
+                            for row, length in enumerate(lengths)
+                            for col in range(length)
+                        ]
+                    )
+                )
+                seq_values = [(k[keep], v[keep]) for k, v in values]
+                seq_locs = full.flatten()[keep]
+                seq_swa_locs = swa.flatten()[keep]
+                fused_values = values
+
+                class Materializer:
+                    def materialize(self, *, write_layer_kv, **kwargs):
+                        for layer_id, (k, v) in enumerate(fused_values):
+                            write_layer_kv(layer_id, k, v)
+
+                fused_worker = self._dflash_worker(
+                    pool, self._draft_layers(values, v_scale)
+                )
+                seq_worker = self._dflash_worker(
+                    pool, self._draft_layers(seq_values, v_scale)
+                )
+                fused_worker._use_fused_kv_materialize = True
+                fused_worker._fused_kv_helper = Materializer()
+                snapshots = {}
+                for fused in (True, False):
+                    arena.raw.zero_()
+                    with (
+                        patch.multiple(
+                            mem_pool,
+                            _is_cuda=False,
+                            _is_hip=False,
+                            _cpu_has_amx_support=False,
+                        ),
+                        patch.object(dflash_worker_v2, "_is_npu", False),
+                        patch.object(
+                            dflash_worker_v2,
+                            "draft_tp_context",
+                            return_value=nullcontext(),
+                        ),
+                    ):
+                        if fused:
+                            fused_worker._append_target_hidden_fused(
+                                ctx_hidden=torch.ones((6, 8), dtype=_DTYPE),
+                                ctx_positions=torch.arange(6),
+                                ctx_cache_loc=full.flatten(),
+                                ctx_cache_loc_2d=full if lengths is not None else None,
+                                commit_lens=commit_lens,
+                                ctx_swa_cache_loc=swa.flatten(),
+                            )
+                        else:
+                            seq_worker._append_target_hidden_sequential(
+                                ctx_hidden=torch.ones((6, 8), dtype=_DTYPE),
+                                ctx_positions=torch.arange(6),
+                                ctx_cache_loc=seq_locs,
+                                ctx_swa_cache_loc=seq_swa_locs,
+                            )
+                    snapshots[fused] = arena.raw.clone()
+                self.assertTrue(torch.equal(snapshots[True], snapshots[False]))
+
+    def test_fused_write_layer_kv_is_out_of_place_and_skips_unit_scale(self):
+        """V scaling must not mutate the helper workspace, and unit/None scales stay zero-copy."""
+        records = []
+
+        class Access:
+            def store_prefix(self, *args):
+                records.append(args[4])  # cache_v
+
+            def store(self, *args):
+                records.append(args[3])  # cache_v
+
+        pool = SimpleNamespace(
+            layer_router=SimpleNamespace(layer=lambda layer_id: Access())
+        )
+
+        for v_scale in (None, 1.0, 0.612):
+            with self.subTest(v_scale=v_scale):
+                records.clear()
+                _, _, full, _, values = self._write_fixture(symmetric=True)
+                worker = self._dflash_worker(pool, self._draft_layers(values, v_scale))
+                workspace = torch.randn((6, 1, 8)).to(_DTYPE)
+                before = workspace.clone()
+
+                class Materializer:
+                    def materialize(self, *, write_layer_kv, **kwargs):
+                        for layer_id in range(2):
+                            write_layer_kv(layer_id, workspace, workspace)
+
+                worker._fused_kv_helper = Materializer()
+                worker._append_target_hidden_fused(
+                    ctx_hidden=torch.ones((6, 8), dtype=_DTYPE),
+                    ctx_positions=torch.arange(6),
+                    ctx_cache_loc=full.flatten(),
+                    ctx_cache_loc_2d=full,
+                    commit_lens=torch.tensor([2, 1], dtype=torch.int32),
+                )
+                # The caller's workspace is never written through.
+                self.assertTrue(torch.equal(workspace, before))
+                self.assertEqual(len(records), 2)
+                if v_scale is None or v_scale == 1.0:
+                    # Unit scale skips the multiply: the very same tensor goes to the store.
+                    self.assertTrue(
+                        all(r.data_ptr() == workspace.data_ptr() for r in records)
+                    )
+                else:
+                    self.assertTrue(
+                        all(r.data_ptr() != workspace.data_ptr() for r in records)
+                    )
+                    self.assertTrue(torch.equal(records[0], before * v_scale))
+                    self.assertTrue(torch.equal(records[1], before * v_scale))
 
     def test_dspark_context_injector_uses_both_plan_id_spaces(self):
         """DSpark's projected context must commit into both routed hosts without touching rejected rows."""
