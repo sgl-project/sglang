@@ -17,6 +17,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -32,6 +33,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+# Byte hashing over every row the labels cover.
+_ALL = {"real_kv_hash_mode": RealKvHashMode.ALL}
 
 
 def _mha_pool(layout: str = "nhd", pool_class: type = MHATokenToKVPool) -> object:
@@ -66,6 +70,12 @@ def _fp4_pool() -> MHATokenToKVPoolFP4:
 
 def _bare(pool_class: type) -> object:
     return pool_class.__new__(pool_class)
+
+
+def _dsa_pool(index_kpool: int = 1) -> DSATokenToKVPool:
+    pool = _bare(DSATokenToKVPool)
+    pool.index_kpool = index_kpool
+    return pool
 
 
 def _window_pool(*, full: object, window: object) -> SWAKVPool:
@@ -150,6 +160,22 @@ class TestInstallGate(CustomTestCase):
                     chunked_prefill_size=-1,
                 ),
             ),
+            (_mha_pool("hnd"), CanaryGateConfig(fold_v_into_fingerprint=True, **_ALL)),
+            (_hybrid_linear_pool(_mha_pool("hnd")), CanaryGateConfig(**_ALL)),
+            (_mha_pool("vectorized_5d"), CanaryGateConfig(**_ALL)),
+            # No byte hashing: nothing of V is read.
+            (
+                _mha_pool("vectorized_5d"),
+                CanaryGateConfig(fold_v_into_fingerprint=True),
+            ),
+            (_dsa_pool(), CanaryGateConfig(**_ALL)),
+            (
+                _window_pool(full=_dsa_pool(), window=_bare(MLATokenToKVPool)),
+                CanaryGateConfig(**_ALL),
+            ),
+            (_hybrid_linear_pool(_dsa_pool()), CanaryGateConfig(**_ALL)),
+            # Identity labels need no index key bytes.
+            (_dsa_pool(index_kpool=4), CanaryGateConfig()),
         ):
             with self.subTest(pool=type(pool).__name__, config=config):
                 refuse_unsupported_at_install(pool=pool, config=config)
@@ -203,28 +229,27 @@ class TestInstallGate(CustomTestCase):
                 self.assertIn(name, self._refusal(pool=_mha_pool(), **config))
 
     def test_unsupported_pools_are_refused_by_name(self):
-        """A sub-pool whose rows the labels do not cover yet (DSA index keys, a
-        hybrid's HND rows) is named even inside a served window or hybrid pool."""
+        """A sub-pool whose rows the labels do not cover yet is named even
+        inside a served window or hybrid pool."""
         ring = _window_pool(full=_mha_pool(), window=_mha_pool())
         ring.swa_req_ring_size = 128
         cases = (
             (object(), {}, "the object KV pool"),
-            (_mha_pool("hnd"), {}, "the hnd KV cache layout"),
-            (_mha_pool("vectorized_5d"), {}, "the vectorized_5d KV cache layout"),
+            (_mha_pool("page_major"), {}, "the page_major KV cache layout"),
+            (
+                _hybrid_linear_pool(_mha_pool("page_major")),
+                {},
+                "the page_major KV cache layout",
+            ),
             (
                 _window_pool(
-                    full=_bare(DSATokenToKVPool), window=_bare(MLATokenToKVPool)
+                    full=_bare(HiSparseDSATokenToKVPool),
+                    window=_bare(MLATokenToKVPool),
                 ),
                 {},
-                "sliding-window attention over the DSATokenToKVPool pool",
+                "sliding-window attention over the HiSparseDSATokenToKVPool pool",
             ),
             (ring, {}, "a per-request sliding-window ring"),
-            (
-                _hybrid_linear_pool(_bare(DSATokenToKVPool)),
-                {},
-                "hybrid linear attention over the DSATokenToKVPool pool",
-            ),
-            (_hybrid_linear_pool(_mha_pool("hnd")), {}, "the hnd KV cache layout"),
             (
                 _hybrid_linear_pool(_mha_pool(), pool_class=QSATokenToKVPool),
                 {},
@@ -240,11 +265,35 @@ class TestInstallGate(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIn(name, self._refusal(pool=pool, **config))
 
+    def test_a_hash_mode_a_format_cannot_cover_is_refused_by_name(self):
+        """A vectorized_5d token's V elements are spread over 16-byte chunks of
+        several tokens, and a pooled DSA index key covers several tokens; with
+        byte hashing either would be fingerprinted wrong or not at all."""
+        cases = (
+            (
+                _mha_pool("vectorized_5d"),
+                dict(fold_v_into_fingerprint=True, **_ALL),
+                "SGLANG_KV_CANARY_ENABLE_MHA_V with the vectorized_5d KV cache layout",
+            ),
+            (
+                _hybrid_linear_pool(_dsa_pool(index_kpool=4)),
+                dict(real_kv_hash_mode=RealKvHashMode.PARTIAL),
+                "--kv-canary-real-data partial with DSA index keys pooled",
+            ),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
+
     def test_families_without_an_end_to_end_test_refuse_their_features(self):
-        """Window over MLA has unit coverage only; hybrid linear pools are not
-        run with pipeline stages or a draft (a stage may hold no KV layer);
-        multi-layer EAGLE is run on one server only."""
+        """Window over MLA and vectorized_5d have unit coverage only; hybrid
+        linear pools are not run with pipeline stages or a draft (a stage may
+        hold no KV layer); HND and DSA ran plain only, and multi-layer EAGLE on
+        one server only. An HND pool refuses PD itself. Each PD case is a
+        prefill's: on a decode a pool whose backup drops its labels is refused
+        for that alone."""
         hybrid = _hybrid_linear_pool(_mha_pool())
+        eagle = dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1)
         multi_layer = dict(
             speculative_algorithm="EAGLE",
             speculative_eagle_topk=1,
@@ -262,6 +311,39 @@ class TestInstallGate(CustomTestCase):
                 "multi-layer EAGLE with --pp-size > 1",
             ),
             (
+                _mha_pool("hnd"),
+                dict(pp_size=2),
+                "the hnd KV cache layout with --pp-size",
+            ),
+            (_mha_pool("hnd"), eagle, "the hnd KV cache layout with speculative"),
+            (
+                _mha_pool("vectorized_5d"),
+                dict(disaggregation_mode="prefill"),
+                "the vectorized_5d KV cache layout with PD disaggregation",
+            ),
+            (
+                _mha_pool("vectorized_5d"),
+                dict(pp_size=2),
+                "the vectorized_5d KV cache layout with --pp-size",
+            ),
+            (
+                _mha_pool("vectorized_5d"),
+                eagle,
+                "the vectorized_5d KV cache layout with speculative",
+            ),
+            (
+                _dsa_pool(),
+                dict(disaggregation_mode="prefill"),
+                "DSA with PD disaggregation",
+            ),
+            (
+                _hybrid_linear_pool(_dsa_pool()),
+                dict(disaggregation_mode="prefill"),
+                "DSA with PD disaggregation",
+            ),
+            (_dsa_pool(), dict(pp_size=2), "DSA with --pp-size > 1"),
+            (_dsa_pool(), eagle, "DSA with speculative decoding"),
+            (
                 _mla_window_pool(),
                 dict(disaggregation_mode="prefill"),
                 "sliding-window attention over MLA with PD disaggregation",
@@ -273,15 +355,11 @@ class TestInstallGate(CustomTestCase):
             ),
             (
                 _mla_window_pool(),
-                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                eagle,
                 "sliding-window attention over MLA with speculative decoding",
             ),
             (hybrid, dict(pp_size=2), "hybrid linear attention with --pp-size > 1"),
-            (
-                hybrid,
-                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
-                "hybrid linear attention with speculative decoding",
-            ),
+            (hybrid, eagle, "hybrid linear attention with speculative decoding"),
         )
         for pool, config, name in cases:
             with self.subTest(name=name):
@@ -331,8 +409,11 @@ class TestInstallGate(CustomTestCase):
         decode, with that one reason standing for PD, and kept on a prefill."""
         decode = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="decode")
         self.assertIn("its retraction backup does not carry its labels", decode)
-        prefill = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="prefill")
-        self.assertNotIn("retraction backup", prefill)
+        # A prefill backs nothing up: it takes the HND pool.
+        refuse_unsupported_at_install(
+            pool=_mha_pool("hnd"),
+            config=CanaryGateConfig(disaggregation_mode="prefill"),
+        )
         # Window over MLA is also untested with PD: on a decode the carriage
         # reason stands alone, on a prefill the untested one.
         decode = self._refusal(pool=_mla_window_pool(), disaggregation_mode="decode")
@@ -346,6 +427,18 @@ class TestInstallGate(CustomTestCase):
         self.assertIn(
             "sliding-window attention over MLA with PD disaggregation", prefill
         )
+        decode = self._refusal(
+            pool=_bare(DSATokenToKVPool), disaggregation_mode="decode"
+        )
+        self.assertIn(
+            "the DSATokenToKVPool KV pool on a PD decode: its retraction backup",
+            decode,
+        )
+        self.assertNotIn("DSA with PD disaggregation", decode)
+        prefill = self._refusal(
+            pool=_bare(DSATokenToKVPool), disaggregation_mode="prefill"
+        )
+        self.assertIn("DSA with PD disaggregation", prefill)
         # Its labels travel by no transfer: one PD reason, not a second one.
         v4 = self._refusal(pool=_deepseek_v4_pool(), disaggregation_mode="decode")
         self.assertEqual(v4.count("PD"), 1)
@@ -413,6 +506,15 @@ class TestRetractionCarriage(CustomTestCase):
                 _hybrid_linear_pool(_scaled_mha_pool(linear=False, native=True)),
                 False,
             ),
+            # A DSA pool's copy is a dict.
+            (_bare(DSATokenToKVPool), False),
+            (
+                _window_pool(
+                    full=_bare(DSATokenToKVPool), window=_bare(DSATokenToKVPool)
+                ),
+                False,
+            ),
+            (_hybrid_linear_pool(_bare(DSATokenToKVPool)), False),
         )
         for pool, retraction in cases:
             with self.subTest(pool=type(pool).__name__, retraction=retraction):

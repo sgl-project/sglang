@@ -62,28 +62,49 @@ def _clip_read_bytes_aligned(*, requested: int, num_bytes_per_token: int) -> int
     return requested
 
 
+def make_paged_source(
+    *,
+    buffer: torch.Tensor,
+    page_size: int,
+    num_bytes_per_token: int,
+    read_bytes: int,
+    num_segments: int = 1,
+    segment_stride_bytes: int = 0,
+) -> Tuple[RealKvSource, ...]:
+    """A source over ``buffer``, whose leading dim holds one page of
+    ``page_size`` slots each (see :class:`RealKvSource`); none when nothing is
+    read. ``read_bytes`` is clipped to a segment."""
+    num_pages = int(buffer.shape[0])
+    if num_pages == 0 or read_bytes == 0:
+        return ()
+    return (
+        RealKvSource(
+            # A view of the pool's bytes, never a copy.
+            tensor=buffer.view(torch.uint8).view(num_pages, -1),
+            page_size=page_size,
+            num_bytes_per_token=num_bytes_per_token,
+            read_bytes=_clip_read_bytes_aligned(
+                requested=read_bytes, num_bytes_per_token=num_bytes_per_token
+            ),
+            num_segments=num_segments,
+            segment_stride_bytes=segment_stride_bytes,
+        ),
+    )
+
+
 def make_row_source(
     *,
     layer_buffer: torch.Tensor,
     read_bytes: int,
 ) -> Tuple[RealKvSource, ...]:
-    num_slots = int(layer_buffer.shape[0])
-    if num_slots == 0 or read_bytes == 0:
+    """A source over a buffer with one row per slot."""
+    if int(layer_buffer.shape[0]) == 0:
         return ()
-    flat = layer_buffer.view(torch.uint8).view(num_slots, -1)
-    num_bytes_per_token = int(flat.shape[1])
-    clipped = _clip_read_bytes_aligned(
-        requested=read_bytes, num_bytes_per_token=num_bytes_per_token
-    )
-    if clipped == 0:
-        return ()
-    return (
-        RealKvSource(
-            tensor=flat,
-            page_size=1,
-            num_bytes_per_token=num_bytes_per_token,
-            read_bytes=clipped,
-        ),
+    return make_paged_source(
+        buffer=layer_buffer,
+        page_size=1,
+        num_bytes_per_token=layer_buffer[0].nbytes,
+        read_bytes=read_bytes,
     )
 
 
