@@ -4,10 +4,10 @@ import torch
 
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.runtime_context import get_disagg, get_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyExecutor
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_stack
 
 
 class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
@@ -51,8 +51,6 @@ class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
 
 class Inkling2MTPWorker(DSparkWorkerV2):
     def __init__(self, *args, **kwargs):
-        if get_disagg().disaggregation_mode != "null":
-            raise ValueError("Inkling2 MTP does not support disaggregated serving")
         super().__init__(*args, **kwargs)
         with draft_model_scope():
             self.draft_model.set_block_size(self.query_token_num)
@@ -94,4 +92,23 @@ class Inkling2MTPWorker(DSparkWorkerV2):
         )
         last_rows = target_hidden.index_select(0, last_row_ids - 1)
         with draft_model_scope():
-            self.draft_model.store_f_rnn(batch.req_pool_indices, last_rows)
+            features = self.draft_model.store_f_rnn(batch.req_pool_indices, last_rows)
+        return features if self._is_pd_prefill else None
+
+    def import_disagg_prebuilt_state(self, batch) -> None:
+        if not batch.reqs:
+            return
+        missing = [req.rid for req in batch.reqs if req.hidden_states_tensor is None]
+        if missing:
+            raise RuntimeError(
+                "Inkling2 MTP disaggregated decode missing transferred f_rnn "
+                f"state for requests {missing}"
+            )
+        f_rnn = async_h2d_stack(
+            [req.hidden_states_tensor for req in batch.reqs],
+            device=batch.device,
+        )
+        with draft_model_scope():
+            self.draft_model.load_f_rnn(batch.req_pool_indices, f_rnn)
+        for req in batch.reqs:
+            req.hidden_states_tensor = None

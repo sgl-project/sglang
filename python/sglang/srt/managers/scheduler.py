@@ -1853,7 +1853,7 @@ class Scheduler(
             corrector_context = getattr(self.draft_worker, "corrector_context", None)
             corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
-        if self.spec_algorithm.carries_draft_hidden_states():
+        if self.spec_algorithm.carries_draft_hidden_states(self.model_config.hf_config):
             # Derive the rank-uniform PD wire schema from config because only the
             # last prefill PP stage owns a draft runner.
             draft_model_config = ModelConfig.from_server_args(

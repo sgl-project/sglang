@@ -4419,6 +4419,10 @@ class SchedulerDisaggregationDecodeMixin:
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)
+        if self.draft_worker is not None and hasattr(
+            self.draft_worker, "import_disagg_prebuilt_state"
+        ):
+            self.draft_worker.import_disagg_prebuilt_state(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
