@@ -126,6 +126,7 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
         s.confidence_out = None
         s.acceptance_estimator = None
         s.sampling_params_table = SimpleNamespace(
+            values=torch.zeros(0),  # a CPU table keeps the eager resolve path
             temperatures=lambda slots: torch.ones(slots.shape[0]),
             top_ks=lambda slots: torch.ones(slots.shape[0], dtype=torch.int32),
         )
