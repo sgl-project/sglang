@@ -1,6 +1,7 @@
 """The warmup audit of verify writers on request-unit verify scratch catches a
 positional, a permuting, a missing and an out-of-bounds writer, and passes one
-that writes each request at its unit."""
+that writes each request at its unit. It touches only the arena's backed bytes,
+and skips backends whose in-graph metadata prep would discard its maps."""
 
 import sys
 import unittest
@@ -11,7 +12,14 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    MambaAttnBackendBase,
+)
 from sglang.srt.layers.attention.linear import verify_scratch_audit as audit
+from sglang.srt.layers.attention.linear.inkling_sconv_backend import (
+    InklingShortConvAttnBackend,
+)
 from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,7 +78,12 @@ class TestVerifyScratchAudit(CustomTestCase):
     def _audit(self, place):
         pool, backend = _pool(), _backend()
         audit.audit_request_scratch(
-            [backend], pool, _BS, _writer(pool, backend, place), pool._arena.sink_bytes
+            [backend],
+            pool,
+            _BS,
+            _writer(pool, backend, place),
+            pool._arena.sink_bytes,
+            pool._arena.accessible_bytes,
         )
         return pool, backend
 
@@ -100,7 +113,12 @@ class TestVerifyScratchAudit(CustomTestCase):
                     part[:, unit] = conv[:, slots[i]].flatten()[0] + i
 
         audit.audit_request_scratch(
-            [backend], pool, _BS, run_once, pool._arena.sink_bytes
+            [backend],
+            pool,
+            _BS,
+            run_once,
+            pool._arena.sink_bytes,
+            pool._arena.accessible_bytes,
         )
         self.assertEqual(state_slots.tolist(), [17, 18, 19])
 
@@ -158,6 +176,7 @@ class TestVerifyScratchAudit(CustomTestCase):
             _BS,
             _writer(pool, backend, _at_units),
             pool._arena.sink_bytes,
+            pool._arena.accessible_bytes,
         )
         missing = _backend()
         with self.assertRaisesRegex(RuntimeError, "not written for requests \\[2\\]"):
@@ -167,7 +186,74 @@ class TestVerifyScratchAudit(CustomTestCase):
                 _BS,
                 _writer(pool, missing, lambda rows: _at_units(rows)[:-1]),
                 pool._arena.sink_bytes,
+                pool._arena.accessible_bytes,
             )
+
+    def test_only_backed_bytes_are_touched(self):
+        """An arena backed after graph capture has only part of its reserved
+        bytes backed at warmup: the audit's units and slots stay inside them,
+        and it does not run when only the sink is backed."""
+        pool = _pool(full_tokens=8192)
+        arena = pool._arena
+        raw = arena.raw
+        backed = raw.numel() // 2
+        raw[backed:].fill_(0x55)
+        unbacked = raw[backed:].clone()
+        backend = _backend()
+        ran = []
+        writer = _writer(pool, backend, _at_units)
+
+        def run_once():
+            ran.append(True)
+            writer()
+
+        audit.audit_request_scratch(
+            [backend], pool, _BS, run_once, arena.sink_bytes, backed
+        )
+        self.assertEqual(len(ran), 2)
+        self.assertTrue(torch.equal(raw[backed:], unbacked))
+
+        audit.audit_request_scratch(
+            [backend],
+            pool,
+            _BS,
+            lambda: self.fail("audited past the backed sink"),
+            arena.sink_bytes,
+            arena.sink_bytes,
+        )
+        self.assertTrue(torch.equal(raw[backed:], unbacked))
+
+    def test_backends_whose_prep_refills_the_maps_are_skipped(self):
+        """Inkling's in-graph metadata prep refills its own request units,
+        scratch rows and state slots from the batch: an audit map set before it
+        would be discarded and a correct writer fail, so the audit skips it."""
+        self.assertTrue(MambaAttnBackendBase.audits_verify_scratch_maps)
+        self.assertFalse(InklingShortConvAttnBackend.audits_verify_scratch_maps)
+
+        pool = SimpleNamespace(
+            verify_scratch_by_request_unit=True,
+            enable_linear_replayssm_spec=False,
+            _arena=SimpleNamespace(sink_bytes=0, accessible_bytes=1 << 20),
+        )
+
+        def backend(cls):
+            b = object.__new__(cls)
+            b.__dict__.update(vars(_backend()), state_pool=pool, accept_count=None)
+            return b
+
+        for cls, audited in (
+            (MambaAttnBackendBase, True),
+            (InklingShortConvAttnBackend, False),
+        ):
+            with self.subTest(cls.__name__):
+                b = backend(cls)
+                with (
+                    envs.SGLANG_DEBUG_POISON_POOL.override(True),
+                    patch.object(audit, "linear_attn_backends", return_value=[b]),
+                    patch.object(audit, "audit_request_scratch") as run,
+                ):
+                    audit.audit_verify_scratch_writers(object(), _BS, lambda: None)
+                self.assertEqual(run.called, audited)
 
     def test_only_under_the_poison_pool(self):
         attn = SimpleNamespace()

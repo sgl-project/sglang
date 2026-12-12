@@ -14,7 +14,11 @@ audit checks that
 
 It covers only what warmup runs; the per-kernel strided tests are the primary
 guard. Pools whose verify runs through the ReplaySSM ring, and fused accept,
-are skipped: their scratch is read across rounds, not rewritten per step.
+are skipped: their scratch is read across rounds, not rewritten per step. So
+are backends whose in-graph metadata prep refills their own request units and
+state slots (``audits_verify_scratch_maps``), which would discard the audit's
+maps. The audit touches only the arena bytes backed at warmup: with the arena
+backed after capture, only the sink is, and the audit does not run.
 """
 
 from __future__ import annotations
@@ -70,7 +74,12 @@ def _written(t: torch.Tensor) -> torch.Tensor:
 
 
 def audit_request_scratch(
-    backends, state_pool, bs: int, run_once: Callable[[], object], sink_bytes: int
+    backends,
+    state_pool,
+    bs: int,
+    run_once: Callable[[], object],
+    sink_bytes: int,
+    backed_bytes: int,
 ) -> None:
     """Run ``run_once`` over two disjoint unit maps of ``bs`` requests and check
     the verify scratch writes (see the module docstring).
@@ -81,7 +90,9 @@ def audit_request_scratch(
     in place; the audit gives them their own zeroed slots instead, so each run
     is deterministic. The audited units sit mid-band between two guard runs of
     ``bs`` units each; a write past either map lands in a guard. The audited
-    units and slots, unowned during warmup, are poisoned again afterwards."""
+    units and slots, unowned during warmup, are poisoned again afterwards. All
+    of them lie in the arena's first ``backed_bytes``, past its first
+    ``sink_bytes``."""
     parts = _scratch_parts(state_pool)
     cache = state_pool.mamba_cache
     committed = [t for t in (cache.temporal, *cache.conv) if t.numel()]
@@ -89,8 +100,10 @@ def audit_request_scratch(
         return
     entries = _entries(parts[0])
     slot_entries = _entries(committed[0])
-    units, unit_bytes = entries.shape
+    unit_bytes = entries.shape[1]
     slot_bytes = slot_entries.shape[1]
+    # Only the backed prefix may be touched; the slots sit below the units.
+    units = min(entries.shape[0], backed_bytes // unit_bytes)
     lo = max(-(-sink_bytes // unit_bytes), units // 2 - 2 * bs)
     first_slot = -(-sink_bytes // slot_bytes)
     if (
@@ -98,7 +111,7 @@ def audit_request_scratch(
         or first_slot + bs > min(t.shape[1] for t in committed)
         or (first_slot + bs) * slot_bytes > lo * unit_bytes
     ):
-        return  # too small to place the audit apart from the sink
+        return  # too small to place the audit apart from the sink, in backed bytes
     device = entries.device
     maps = (
         torch.arange(lo + bs, lo + 2 * bs, dtype=torch.int32, device=device),
@@ -193,8 +206,12 @@ def audit_verify_scratch_writers(attn_backend, bs: int, run_once) -> None:
             or backend.accept_count is not None
             or not backend.request_units_list
             or not backend.verify_scratch_rows_list
+            or not type(backend).audits_verify_scratch_maps
         ):
             continue
         by_pool.setdefault(id(pool), (pool, []))[1].append(backend)
     for pool, backends in by_pool.values():
-        audit_request_scratch(backends, pool, bs, run_once, pool._arena.sink_bytes)
+        arena = pool._arena
+        audit_request_scratch(
+            backends, pool, bs, run_once, arena.sink_bytes, arena.accessible_bytes
+        )

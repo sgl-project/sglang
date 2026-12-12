@@ -98,6 +98,10 @@ class MambaAttnBackendBase(AttentionBackend):
     # Declarations are per class, but some kernel classes bind per-platform
     # kernels; this backend's XPU ones keep batch-position scratch.
     request_scratch_refused_on_xpu: bool = False
+    # Its verify writers read request_units_list / verify_scratch_rows_list and
+    # forward_metadata.mamba_cache_indices, which no in-graph metadata prep
+    # refills, so the debug verify scratch audit can set them per run.
+    audits_verify_scratch_maps: bool = True
 
     def request_scratch_verify_kernels(self) -> dict:
         """Verify kernels by role, each checked for request-scratch support."""
