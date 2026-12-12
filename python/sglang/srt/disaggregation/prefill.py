@@ -1392,40 +1392,39 @@ class SchedulerDisaggregationPrefillMixin:
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
-        has_finishing_req = any(req is not batch.chunked_req for req in batch.reqs)
-        output_topk_p = getattr(
-            getattr(self, "disagg_metadata_buffers", None), "output_topk_p", None
-        )
-        metadata_on_device = (
-            isinstance(output_topk_p, torch.Tensor)
-            and output_topk_p.device.type != "cpu"
-        )
-        draft_input = (
-            result.next_draft_input
-            if metadata_on_device
-            else (
-                getattr(result.next_draft_input, "disagg_cpu", None)
-                or result.next_draft_input
-            )
-        )
+        draft_input = None
         draft_hidden_states = None
         draft_dsa_topk_indices = None
-        if (
-            has_finishing_req
-            and self.spec_algorithm.is_eagle()
-            and draft_input is not None
-        ):
-            if metadata_on_device:
-                draft_hidden_states = draft_input.hidden_states
-                draft_dsa_topk_indices = draft_input.dsa_topk_indices
-            else:
-                draft_hidden_states = draft_input.hidden_states.to(
-                    "cpu", non_blocking=False
-                )
-                if draft_input.dsa_topk_indices is not None:
-                    draft_dsa_topk_indices = draft_input.dsa_topk_indices.to(
+        if self.spec_algorithm.is_eagle() and result.next_draft_input is not None:
+            output_topk_p = getattr(
+                getattr(self, "disagg_metadata_buffers", None), "output_topk_p", None
+            )
+            metadata_on_device = (
+                isinstance(output_topk_p, torch.Tensor)
+                and output_topk_p.device.type != "cpu"
+            )
+            disagg_cpu = (
+                None
+                if metadata_on_device
+                else getattr(result.next_draft_input, "disagg_cpu", None)
+            )
+            if disagg_cpu is not None:
+                draft_input = disagg_cpu
+                draft_hidden_states = disagg_cpu.hidden_states
+                draft_dsa_topk_indices = disagg_cpu.dsa_topk_indices
+            elif any(req is not batch.chunked_req for req in batch.reqs):
+                draft_input = result.next_draft_input
+                if metadata_on_device:
+                    draft_hidden_states = draft_input.hidden_states
+                    draft_dsa_topk_indices = draft_input.dsa_topk_indices
+                else:
+                    draft_hidden_states = draft_input.hidden_states.to(
                         "cpu", non_blocking=False
                     )
+                    if draft_input.dsa_topk_indices is not None:
+                        draft_dsa_topk_indices = draft_input.dsa_topk_indices.to(
+                            "cpu", non_blocking=False
+                        )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(

@@ -184,7 +184,16 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         ):
             self.assertEqual(getattr(req, attr).device.type, dev)
 
-        # 3. Host metadata buffers: prefer disagg_cpu mirror on CPU.
+        # 3. Host metadata buffers: prefer disagg_cpu mirror on CPU without re-scanning batch.reqs.
+        class _CountingReqs(list):
+            def __init__(self, items):
+                super().__init__(items)
+                self.iter_calls = 0
+
+            def __iter__(self):
+                self.iter_calls += 1
+                return super().__iter__()
+
         sched = _make_scheduler("cpu")
         req = _make_req()
         cpu_draft = EagleDraftInput(
@@ -199,8 +208,9 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             topk_index=torch.full((1, 2), 7, dtype=torch.int64),
             dsa_topk_indices=torch.full((1, 3), 9, dtype=torch.int32),
         )
+        reqs = _CountingReqs([req])
         batch = NS(
-            reqs=[req],
+            reqs=reqs,
             chunked_req=None,
             spec_info=cpu_draft,
             prefill_stats=None,
@@ -215,6 +225,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             patch(f"{pf.__name__}.move"),
         ):
             sched.process_batch_result_disagg_prefill(batch, result)
+        self.assertEqual(reqs.iter_calls, 1)
         self.assertTrue(torch.equal(req.hidden_states_tensor, torch.ones(4)))
         self.assertTrue(torch.equal(req.output_topk_p, torch.full((2,), 0.5)))
         self.assertTrue(
@@ -225,6 +236,36 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 req.output_dsa_topk_indices, torch.full((3,), 9, dtype=torch.int32)
             )
         )
+
+        # 4. Speculation off: skips both batch.reqs scan and metadata buffer lookup.
+        class _NoTouchBuffers:
+            def __getattr__(self, name):
+                raise AssertionError(f"unexpected metadata buffer lookup: {name}")
+
+        sched = _make_scheduler("cpu")
+        sched.spec_algorithm = SA.NONE
+        sched.disagg_metadata_buffers = _NoTouchBuffers()
+        req = _make_req()
+        reqs = _CountingReqs([req])
+        batch = NS(
+            reqs=reqs,
+            chunked_req=None,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            is_prefill_only=False,
+        )
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11]), next_draft_input=None
+        )
+        with (
+            get_context().override_server_args(),
+            patch(f"{pf.__name__}.move"),
+        ):
+            sched.process_batch_result_disagg_prefill(batch, result)
+        self.assertEqual(reqs.iter_calls, 1)
+        self.assertIsNone(req.hidden_states_tensor)
+        self.assertIsNone(req.output_dsa_topk_indices)
 
     def test_send_kv_dsa_and_mamba(self):
         st = pf.StateType
