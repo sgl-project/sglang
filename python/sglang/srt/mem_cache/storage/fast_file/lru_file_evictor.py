@@ -103,7 +103,7 @@ class LRUFileEvictor:
         config_suffix: str,
         *,
         tp_rank: int,
-        is_mla_model: bool,
+        is_rank_replicated: bool,
         extra_config: dict,
         on_evict: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -112,7 +112,7 @@ class LRUFileEvictor:
         self._tp_rank = tp_rank
         self._on_evict = on_evict
         # MLA ranks share one namespace, so rank 0 owns the bookkeeping.
-        self._is_storage_owner = (not is_mla_model) or tp_rank == 0
+        self._is_storage_owner = (not is_rank_replicated) or tp_rank == 0
 
         # suffixed_key -> file size in bytes; oldest at the front.
         self._lru: OrderedDict[str, int] = OrderedDict()

@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -609,7 +610,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
     def test_v2_partly_stored_multi_object_page_puts_only_missing_objects(self):
         """A page with some objects stored must put the rest with their own pointers."""
 
-        class RecordingKVDraftPool:
+        class RecordingKVDraftPool(MHATokenToKVPoolHost):
             page_size = 1
 
             def __init__(self):
