@@ -409,4 +409,79 @@ def triton_group_norm_silu(
     return _triton_group_norm_silu_cuda(x, weight, bias, num_groups, eps)
 
 
-__all__ = ["triton_group_norm_silu"]
+def triton_group_norm_silu_sharded(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    num_groups: int,
+    eps: float,
+    all_reduce,
+) -> torch.Tensor:
+    """GroupNorm + SiLU on one shard of the spatial axes. ``all_reduce`` sums a
+    small fp32 tensor over the shards, so the group statistics cover the full
+    tensor while each shard normalizes only its own elements."""
+    if not _can_use_triton_group_norm_silu(x, weight, bias, num_groups):
+        raise ValueError("unsupported input for sharded Triton GroupNorm + SiLU")
+    x_contiguous = x.contiguous()
+    batch_size, channels = x_contiguous.shape[:2]
+    spatial_size = math.prod(x_contiguous.shape[2:]) if x_contiguous.ndim > 2 else 1
+    channels_per_group = channels // num_groups
+    group_size = channels_per_group * spatial_size
+    rows = batch_size * num_groups
+    chunks_per_row = max(1, triton.cdiv(group_size, _CHUNK_SIZE))
+
+    x_flat = x_contiguous.reshape(-1)
+    y = torch.empty_like(x_contiguous)
+    with torch.cuda.device(x.device):
+        partial = torch.empty(
+            (2, rows, chunks_per_row), device=x.device, dtype=torch.float32
+        )
+        if group_size > 0:
+            _group_norm_stats_kernel[(rows, chunks_per_row)](
+                x_flat,
+                partial[0],
+                partial[1],
+                channels,
+                spatial_size,
+                num_groups,
+                channels_per_group,
+                group_size,
+                chunks_per_row,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+                num_warps=8,
+                num_stages=3,
+            )
+        else:
+            partial.zero_()
+        totals = torch.empty(2 * rows + 1, device=x.device, dtype=torch.float32)
+        torch.sum(partial, dim=2, out=totals[:-1].view(2, rows))
+        totals[-1] = float(group_size)
+        totals = all_reduce(totals)
+        count = totals[-1]
+        mean = totals[:rows] / count
+        var = (totals[rows:-1] / count - mean * mean).clamp_min_(0.0)
+        stats = torch.stack((mean, torch.rsqrt(var + eps)), dim=1).contiguous()
+        if group_size == 0:
+            return y
+        _group_norm_apply_kernel[(rows, chunks_per_row)](
+            x_flat,
+            weight,
+            bias,
+            y.reshape(-1),
+            stats,
+            channels,
+            spatial_size,
+            num_groups,
+            channels_per_group,
+            group_size,
+            chunks_per_row,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+            num_warps=8,
+            num_stages=3,
+        )
+    return y
+
+
+__all__ = ["triton_group_norm_silu", "triton_group_norm_silu_sharded"]
