@@ -28,13 +28,11 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -394,8 +392,6 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self._aiter_cos_sin = None
         if _use_aiter_rope_gfx1250 and not self._force_native:
             self._forward_method = self._forward_aiter_cached
-        elif _is_hip:
-            self._forward_method = self.forward_native
 
     def set_lerope_alpha(self, lerope_alpha: torch.Tensor) -> None:
         """Update in place so existing cache references see the LeRoPE frequencies."""
@@ -412,6 +408,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             )
             self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
+        self._cos_sin_cache_cast = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]
