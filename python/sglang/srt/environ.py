@@ -1162,6 +1162,7 @@ class Envs:
     # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
     # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
     # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
     SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
     SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
     # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert

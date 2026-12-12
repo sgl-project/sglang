@@ -32,10 +32,12 @@ class TlxAllReduce:
 
     @staticmethod
     def supported(world_size: int, device: torch.device) -> bool:
-        props = torch.cuda.get_device_properties(device)
+        """2, 4 or 8 ranks, and what the kernel's per-program barrier needs: gfx950, TLX, and a Triton that keeps its
+        volatile spin loop (``collectives_supported``). Identical on every rank of one installation.
+        """
         return (
             world_size in tlx_comm.ALL_REDUCE_WORLD_SIZES
-            and "gfx950" in props.gcnArchName
+            and tlx_comm.collectives_supported(device)
         )
 
     def should_all_reduce(self, inp: torch.Tensor) -> bool:
@@ -51,9 +53,14 @@ class TlxAllReduce:
 def maybe_create_tlx_all_reduce(
     group: ProcessGroup, device: torch.device, world_size: int
 ) -> Optional[TlxAllReduce]:
-    if not envs.SGLANG_USE_TLX_ALLREDUCE.get() or not TlxAllReduce.supported(
-        world_size, device
-    ):
+    if not envs.SGLANG_USE_TLX_ALLREDUCE.get():
+        return None
+    if not TlxAllReduce.supported(world_size, device):
+        if world_size in tlx_comm.ALL_REDUCE_WORLD_SIZES:
+            logger.warning(
+                "SGLANG_USE_TLX_ALLREDUCE needs gfx950 and TLX that keeps volatile spin loops "
+                "(uTLX 3.9.0.post8 or later, or fbtriton); using aiter"
+            )
         return None
     try:
         comm = TlxAllReduce(group)
