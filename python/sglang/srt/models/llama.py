@@ -71,6 +71,7 @@ from sglang.srt.model_loader.weight_utils import (
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.models.utils import unquantize_router_if_stored_so
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, is_xpu
@@ -726,6 +727,10 @@ class LlamaForCausalLM(nn.Module):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                # Llama 4: a router the checkpoint stores unquantized although the config quantizes it
+                unquantize_router_if_stored_so(
+                    self, name, loaded_weight, params_dict, (".feed_forward.router",)
+                )
                 # Skip loading extra bias for GPTQ models.
                 if name.endswith(".bias") and name not in params_dict:
                     continue
