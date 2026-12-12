@@ -147,6 +147,16 @@ class TestDirectCacheStore(CustomTestCase):
                     with self.subTest(page=page, rotary_dim=rotary_dim, commit=commit):
                         self._check(page=page, rotary_dim=rotary_dim, commit=commit)
 
+    def test_rejects_odd_rotary_dim(self):
+        with self.assertRaisesRegex(ValueError, "Invalid fused KV rotary"):
+            FusedKVMaterializeHelper(
+                layers=[],
+                rotary_emb=SimpleNamespace(rotary_dim=63, is_neox_style=True),
+                num_kv_heads=HEADS,
+                head_dim=HEAD_DIM,
+                device=DEVICE,
+            )
+
     def test_rejects_other_cache_dtype(self):
         helper = _helper(rotary_dim=HEAD_DIM, seed=0)
         caches = [c.to(torch.float8_e4m3fn) for c in _caches(1)]
@@ -235,8 +245,8 @@ class TestCapturedAppend(CustomTestCase):
 
         for buf in held:
             self.assertTrue(buf.eq(0x5A).all())
-        want = _caches(1)
         with torch.cuda.stream(stream):
+            want = _caches(1)
             helper.materialize(
                 hidden,
                 positions,

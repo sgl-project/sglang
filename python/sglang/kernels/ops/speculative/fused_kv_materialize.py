@@ -426,7 +426,7 @@ class FusedKVMaterializeHelper:
 
         if not self.is_neox_style:
             raise NotImplementedError("Only neox-style RoPE is supported.")
-        if self.rotary_dim <= 0 or self.rotary_dim > self.head_dim:
+        if not 0 < self.rotary_dim <= self.head_dim or self.rotary_dim % 2 != 0:
             raise ValueError(
                 "Invalid fused KV rotary/head dim pair: "
                 f"rotary_dim={self.rotary_dim}, head_dim={self.head_dim}."
@@ -655,6 +655,7 @@ class FusedKVMaterializeHelper:
             return None
         if any(
             buf.dtype != self.flat_kv_weight.dtype
+            or buf.device != self.flat_kv_weight.device
             or not buf.is_contiguous()
             or buf.shape != buffers[0].shape
             or tuple(buf.shape[1:]) != slot_shape
