@@ -375,6 +375,13 @@ def _read_video_frames(
     return pil_images
 
 
+_FFMPEG_PROTOCOL_WHITELIST = "file"
+# `file` alone still permits playlist demuxers to open secondary local paths;
+# `-format_whitelist` blocks playlist demuxers (e.g. hls/concat) while keeping
+# standard container formats allowed by video_api._VIDEO_EXTENSIONS.
+_FFMPEG_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,gif"
+
+
 def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarray]:
     import imageio
 
@@ -385,7 +392,19 @@ def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarr
             "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
         ) from None
 
-    with imageio.get_reader(video) as reader:
+    # Pass explicit "ffmpeg" format so imageio cannot fall back to its PyAV
+    # plugin on playlist extensions (e.g. .m3u8), and constrain FFmpeg input
+    # demuxers via protocol/format whitelists.
+    with imageio.get_reader(
+        video,
+        "ffmpeg",
+        input_params=[
+            "-protocol_whitelist",
+            _FFMPEG_PROTOCOL_WHITELIST,
+            "-format_whitelist",
+            _FFMPEG_FORMAT_WHITELIST,
+        ],
+    ) as reader:
         size = reader.get_meta_data().get("size")
         if size:
             check_decoded_bytes(size[0] * size[1] * 3)
