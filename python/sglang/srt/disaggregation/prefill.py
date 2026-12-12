@@ -128,6 +128,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.watermarking.runtime import pd_watermark_policy
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
@@ -453,6 +454,9 @@ class PrefillBootstrapQueue:
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        kv_args.watermark_policy = pd_watermark_policy(
+            self.scheduler.tp_worker.model_runner.watermark
+        )
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank

@@ -7,6 +7,8 @@ The only place that decides which algorithm runs: each entry point dispatches on
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import TYPE_CHECKING, Optional, Sequence
 
 import numpy as np
@@ -50,6 +52,29 @@ def make_watermark_engine(
         vocab_size=vocab_size,
         device=device,
     )
+
+
+def pd_watermark_policy(engine: Optional[WatermarkEngine]) -> Optional[str]:
+    if engine is None:
+        return None
+    features = get_exec().features
+    policy = [
+        features.watermark_algorithm,
+        features.watermark_default_enabled or features.watermark_enforce_all,
+        features.watermark_enforce_all,
+        engine.handoff_settings(features),
+    ]
+    return hashlib.blake2b(
+        json.dumps(policy, sort_keys=True).encode(),
+        person=b"sglang-pd-wm-v1",
+        digest_size=16,
+    ).hexdigest()
+
+
+def seed_pd_watermark(engine: WatermarkEngine, reqs: Sequence[Req]) -> None:
+    marked = [req for req in reqs if watermark_pool_values(req)[0]]
+    if marked:
+        engine.seed_disagg_decode(marked, get_exec().features)
 
 
 def num_watermark_fields() -> int:
