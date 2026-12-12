@@ -1814,6 +1814,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.draft_worker._draft_extend_for_decode(
                         batch, batch_output, iteration_ids=verify_input.iteration_ids
                     )
+                    if not batch.return_hidden_states:
+                        # The draft has consumed them; release the
+                        # [num_tokens, H] target hidden states so an overlap
+                        # result buffer does not pin them on the GPU.
+                        batch_output.logits_output.hidden_states = None
             if self._post_verify_graphs is not None:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()
@@ -1911,6 +1916,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
+            if not batch.return_hidden_states:
+                batch_output.logits_output.hidden_states = None
             return batch_output
 
     def _forward_dp_spec_prefill_coordination(
@@ -1982,6 +1989,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             spec_stage_span("draft_extend"),
         ):
             self.draft_worker._draft_extend_for_decode(batch, result)
+        if not batch.return_hidden_states:
+            result.logits_output.hidden_states = None
         if self._post_verify_graphs is not None:
             self._post_verify_graphs.join()
         return result
