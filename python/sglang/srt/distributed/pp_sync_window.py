@@ -6,7 +6,8 @@ from __future__ import annotations
 import queue
 import threading
 from collections import deque
-from typing import Any, Callable, Iterable, Protocol
+from datetime import timedelta
+from typing import Any, Callable, Iterable, Optional, Protocol
 
 import msgspec
 
@@ -51,6 +52,12 @@ class PPSyncSendWindow:
         return len(self._outstanding)
 
 
+# In effect no timeout (a gloo wait has no unbounded form). A sender that exits
+# fails the posted receive through its closed connection; one that is alive but
+# stuck is caught by ``pop``'s own timeout, not here.
+RECEIVE_AHEAD_IDLE_TIMEOUT = timedelta(days=365)
+
+
 class _ReceiveFailure(msgspec.Struct, frozen=True):
     exc: Exception
 
@@ -67,13 +74,26 @@ class PPReceiveAhead:
 
     A receive that raises fails that pop and every later one. ``close()`` ends the
     channel: no further receive is posted and later pops raise. A receive already
-    posted stays posted until the sender's next message, or until the group is
-    destroyed, which fails it and ends the thread.
+    posted stays posted until the sender's next message or its failure; destroying
+    the group does not end it, and a process that exits with one posted may abort.
+
+    A posted receive that waits longer than the group's timeout fails and closes
+    the group's connections: on a channel that can stay idle, ``recv_one`` must
+    wait with ``RECEIVE_AHEAD_IDLE_TIMEOUT``. ``pop`` is called only where a
+    message is due, like the blocking receive it stands for, so it waits no longer
+    than ``pop_timeout`` (the group's timeout) and then raises ``TimeoutError``.
     """
 
-    def __init__(self, recv_one: Callable[[], Any], depth: int, name: str) -> None:
+    def __init__(
+        self,
+        recv_one: Callable[[], Any],
+        depth: int,
+        name: str,
+        pop_timeout: Optional[timedelta] = None,
+    ) -> None:
         assert depth >= 1, depth
         self._recv_one = recv_one
+        self._pop_timeout = pop_timeout
         self._permits = threading.Semaphore(depth)
         self._closed = threading.Event()
         self._queue: queue.Queue = queue.Queue()
@@ -87,7 +107,16 @@ class PPReceiveAhead:
     def pop(self) -> Any:
         if self._closed.is_set():
             raise RuntimeError(f"PP receive channel {self._thread.name} is closed")
-        item = self._queue.get()
+        try:
+            item = self._queue.get(
+                timeout=self._pop_timeout and self._pop_timeout.total_seconds()
+            )
+        except queue.Empty:
+            raise TimeoutError(
+                f"PP receive channel {self._thread.name}: no message within the "
+                f"group's timeout ({self._pop_timeout}); the sending stage is alive "
+                "but not sending"
+            ) from None
         if isinstance(item, _ReceiveFailure):
             self._queue.put(item)
             raise RuntimeError(

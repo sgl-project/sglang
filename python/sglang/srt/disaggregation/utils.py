@@ -131,6 +131,13 @@ ABORT_REASON_DECODE = "Aborted by decode-side abort notification."
 # Reported by a rank that succeeded locally when the agreed outcome is an abort.
 ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
 _ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
+# SGLANG_ENABLE_PP_PD_LOCAL_RESULT leaves decode's aux to the last prefill PP stage.
+LOCAL_RESULT_NEEDS_NO_PP_DECODE = (
+    "SGLANG_ENABLE_PP_PD_LOCAL_RESULT needs every decode rank to pull the last "
+    "prefill PP stage, the only one that sends the first token. This request's "
+    "decode runs PP, or its registered KV layout does not show that it pulls that "
+    "stage."
+)
 
 
 def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:

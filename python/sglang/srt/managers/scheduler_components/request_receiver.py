@@ -63,6 +63,7 @@ from sglang.srt.utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.distributed.pp_sync_window import PPReceiveAhead
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -108,6 +109,8 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    # A PP stage's thread receiving the previous stage's relay ahead, if any.
+    get_pp_relay_receiver: Callable[[], Optional[PPReceiveAhead]] = lambda: None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -194,7 +197,10 @@ class SchedulerRequestReceiver:
             else:
                 recv_reqs = None
         else:
-            if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+            relay_receiver = self.get_pp_relay_receiver()
+            if relay_receiver is not None:
+                recv_reqs = relay_receiver.pop()
+            elif get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
                 dp_offset = (
                     get_parallel().attn_dp_rank
                     * get_parallel().attn_cp_size
