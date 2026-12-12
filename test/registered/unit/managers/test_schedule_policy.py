@@ -9,6 +9,7 @@ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmissio
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.common import request_token_ids
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
@@ -257,6 +258,29 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             self.planner, "_compute_prefix_matches", return_value=set(deprioritized)
         ):
             return [r.rid for r in self.planner.calc_priority(queue)]
+
+    def test_ranking_matches_a_request_without_output_on_its_prompt_array(self):
+        waiting = self.make_req("waiting", 64)
+        retracted = self.make_req("retracted", 64)
+        retracted.output_ids = array("q", [7, 8])
+        self.assertIs(request_token_ids(waiting), waiting.origin_input_ids)
+        self.assertEqual(
+            request_token_ids(retracted),
+            retracted.origin_input_ids + array("q", [7, 8]),
+        )
+
+        matched = {}
+        with patch(
+            "sglang.srt.managers.schedule_policies.planner.match_kv_cache",
+            side_effect=lambda req, tree_cache, token_ids, **_: matched.update(
+                {req.rid: token_ids}
+            ),
+        ):
+            self.planner._compute_prefix_matches([waiting, retracted])
+
+        self.assertIs(matched["waiting"], waiting.origin_input_ids)
+        self.assertEqual(len(matched["retracted"]), 66)
+        self.assertEqual(len(retracted.origin_input_ids), 64)
 
     def test_less_uncached_work_goes_first(self):
         with self.subTest("a cached prefix is not work"):
