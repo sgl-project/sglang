@@ -93,6 +93,8 @@ def test_rms_norm_gate_matches_native(
     ref = op.forward_native(x, gate)
     out = op(x, gate, backend=backend)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    out_ready = op(x, gate, gate_ready=True, backend=backend)
+    torch.testing.assert_close(out_ready, ref, rtol=2e-2, atol=2e-2)
 
 
 def _boundary(post_input_scale, hidden):
@@ -130,13 +132,20 @@ def test_norm_residual_matches_native(
     stream = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.float32)
     branch = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
     ref = op.forward_native(stream, branch, router_dtype=router_dtype)
-    out = op(stream, branch, router_dtype=router_dtype, backend=backend)
-    torch.testing.assert_close(out[0], ref[0], rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(out[1], ref[1], rtol=1e-2, atol=1e-2)
-    if router_dtype is None:
-        assert out[2] is None and ref[2] is None
-    else:
-        torch.testing.assert_close(out[2], ref[2], rtol=2e-2, atol=2e-2)
+    for stream_ready in (False, True):
+        out = op(
+            stream,
+            branch,
+            router_dtype=router_dtype,
+            stream_ready=stream_ready,
+            backend=backend,
+        )
+        torch.testing.assert_close(out[0], ref[0], rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out[1], ref[1], rtol=1e-2, atol=1e-2)
+        if router_dtype is None:
+            assert out[2] is None and ref[2] is None
+        else:
+            torch.testing.assert_close(out[2], ref[2], rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

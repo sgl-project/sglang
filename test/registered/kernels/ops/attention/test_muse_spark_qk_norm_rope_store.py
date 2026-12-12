@@ -48,16 +48,58 @@ def test_qk_norm_matches_native(num_tokens, rope, cache_dtype):
         cache_loc = torch.randperm(_SLOTS, device="cuda")[:num_tokens]
         return k_cache, v_cache, cache_loc
 
-    ref_store, store = kv_store(), kv_store()
+    ref_store = kv_store()
     ref_q, ref_k = op.forward_native(qkv, *args, kv_store=ref_store)
-    q, k = op(qkv, *args, kv_store=store, backend=KernelBackend.TRITON)
+    for indices_ready in (False, True):
+        store = kv_store()
+        q, k = op(
+            qkv,
+            *args,
+            kv_store=store,
+            indices_ready=indices_ready,
+            backend=KernelBackend.TRITON,
+        )
 
-    assert q.dtype == ref_q.dtype and k.dtype == ref_k.dtype
+        assert q.dtype == ref_q.dtype and k.dtype == ref_k.dtype
+        _assert_close(q, ref_q)
+        _assert_close(k, ref_k)
+        if cache_dtype is not None:
+            for out, ref in zip(store[:2], ref_store[:2]):
+                _assert_close(out, ref)
+
+
+def test_qk_norm_non_contiguous_cache_loc_with_indices_ready():
+    torch.manual_seed(0)
+    num_tokens = 17
+    op = FusedQKNorm(
+        head_dim=_HEAD_DIM, num_q_heads=_NUM_Q, num_kv_heads=_NUM_KV, eps=1e-6
+    )
+    width = (_NUM_Q + 2 * _NUM_KV) * _HEAD_DIM
+    qkv = torch.randn(num_tokens, width, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, _MAX_POS, (num_tokens,), device="cuda")
+    cos_sin = _cos_sin_cache()
+    shape = (_SLOTS, _NUM_KV * _HEAD_DIM)
+    base_k = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    base_v = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    # Non-contiguous slice forces .contiguous() inside _forward_triton.
+    cache_loc = torch.randperm(_SLOTS, device="cuda")[: num_tokens * 2 : 2]
+    assert not cache_loc.is_contiguous()
+
+    ref_store = (base_k.clone(), base_v.clone(), cache_loc.clone())
+    store = (base_k.clone(), base_v.clone(), cache_loc)
+    ref_q, ref_k = op.forward_native(qkv, positions, cos_sin, kv_store=ref_store)
+    q, k = op(
+        qkv,
+        positions,
+        cos_sin,
+        kv_store=store,
+        indices_ready=True,
+        backend=KernelBackend.TRITON,
+    )
     _assert_close(q, ref_q)
     _assert_close(k, ref_k)
-    if cache_dtype is not None:
-        for out, ref in zip(store[:2], ref_store[:2]):
-            _assert_close(out, ref)
+    for out, ref in zip(store[:2], ref_store[:2]):
+        _assert_close(out, ref)
 
 
 def _assert_close(out, ref):
