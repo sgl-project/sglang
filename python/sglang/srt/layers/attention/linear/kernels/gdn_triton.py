@@ -1,9 +1,16 @@
+import functools
 from typing import Optional
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
+)
+from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    gather_pool_states,
+    scatter_pool_states,
 )
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
 from sglang.srt.utils.custom_op import register_custom_op
@@ -91,6 +98,26 @@ class TritonGDNKernel(LinearAttnKernelBase):
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
+
+    # Per-instance pin for uses_state_checkpoints; None follows the flag. The base class
+    # declares a plain attribute that callers and tests assign or patch on an instance.
+    _uses_state_checkpoints_override: Optional[bool] = None
+
+    @property
+    def uses_state_checkpoints(self) -> bool:
+        # The gfx950 Gluon prefill writes prefix-cache states as packed checkpoints
+        # (maybe_build_flashinfer_checkpoint_plan) instead of per-chunk states.
+        if self._uses_state_checkpoints_override is not None:
+            return self._uses_state_checkpoints_override
+        return _gfx950_gdn_prefill_enabled() and not is_batch_invariant_mode_enabled()
+
+    @uses_state_checkpoints.setter
+    def uses_state_checkpoints(self, value: bool) -> None:
+        self._uses_state_checkpoints_override = value
+
+    @uses_state_checkpoints.deleter
+    def uses_state_checkpoints(self) -> None:
+        self._uses_state_checkpoints_override = None
 
     def packed_decode(
         self,
@@ -255,6 +282,35 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "track_state": kwargs.get("track_state"),
                 "track_chunk_idx": kwargs.get("track_chunk_idx"),
             }
+        num_state_checkpoints = kwargs.get("num_state_checkpoints") or 0
+        if (
+            inplace_update
+            and use_qk_l2norm_in_kernel
+            and out is None
+            and kwargs.get("chunk_indices") is None
+            and kwargs.get("track_state") is None
+            and (num_state_checkpoints or not kwargs.get("needs_track_state"))
+            and _gfx950_gdn_prefill_supported(q, v, ssm_states)
+        ):
+            return _gfx950_gdn_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                checkpoint_cu_starts=kwargs.get("state_checkpoint_cu_starts"),
+                num_checkpoints=num_state_checkpoints,
+                checkpoint_every_n_tokens=kwargs.get("state_checkpoint_every_n_tokens")
+                or 0,
+            )
+        if num_state_checkpoints:
+            raise NotImplementedError(
+                "packed GDN state checkpoints need the gfx950 Gluon prefill "
+                "(128-dim heads, no mapped output or prefill-graph tables)"
+            )
         # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
         graph_table_args = {}
         if kwargs.get("chunk_indices") is not None:
@@ -357,3 +413,89 @@ class TritonGDNKernel(LinearAttnKernelBase):
             retrieve_parent_token=retrieve_parent_token,
             **tuple_args,
         )
+
+
+@functools.lru_cache(maxsize=1)
+def _gfx950_gdn_prefill_enabled() -> bool:
+    if not envs.SGLANG_ROCM_GFX950_GDN_PREFILL.get() or torch.version.hip is None:
+        return False
+    from sglang.srt.utils import is_gfx95_supported
+
+    return is_gfx95_supported()
+
+
+def _gfx950_gdn_prefill_supported(q, v, ssm_states) -> bool:
+    return (
+        _gfx950_gdn_prefill_enabled()
+        and q.is_cuda
+        and q.ndim == 4
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+        and v.shape[2] % q.shape[2] == 0
+        and ssm_states.dim() == 4
+        and ssm_states.shape[-2:] == (128, 128)
+    )
+
+
+def _gfx950_chunk_indices(query_start_loc: torch.Tensor) -> torch.Tensor:
+    from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
+
+    return prepare_chunk_indices(query_start_loc, 64).to(torch.int32)
+
+
+if not is_cpu():
+    from sglang.kernels.ops.attention.fla.utils import tensor_cache
+
+    _gfx950_chunk_indices = tensor_cache(_gfx950_chunk_indices)
+
+
+def _gfx950_gdn_prefill(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    ssm_states,
+    cache_indices,
+    query_start_loc,
+    *,
+    checkpoint_cu_starts: Optional[torch.Tensor] = None,
+    num_checkpoints: int = 0,
+    checkpoint_every_n_tokens: int = 0,
+):
+    """GDN chunk prefill with the gfx950 Gluon kernel. Returns (output, None, h) like
+    chunk_gated_delta_rule, except that h holds only the packed FP32 state checkpoints
+    ([1, num_checkpoints, HV, V, K], same layout as FlashInfer) or None."""
+    from sglang.kernels.ops.attention.linear.gdn_prefill_gluon_gfx950 import (
+        launch_gluon_gdn_chunk_prefill_gfx950,
+    )
+
+    rows, live_rows, initial_state = gather_pool_states(ssm_states, cache_indices)
+    checkpoints = None
+    if num_checkpoints > 0:
+        checkpoints = torch.empty(
+            (num_checkpoints, *ssm_states.shape[1:]),
+            dtype=torch.float32,
+            device=ssm_states.device,
+        )
+    output, final_state = launch_gluon_gdn_chunk_prefill_gfx950(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=q.shape[-1] ** -0.5,
+        initial_state=initial_state,
+        cu_seqlens=query_start_loc.to(torch.int32),
+        chunk_indices=_gfx950_chunk_indices(query_start_loc),
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens
+        if checkpoints is not None
+        else 0,
+        checkpoint_states=checkpoints,
+        checkpoint_cu_starts=(
+            checkpoint_cu_starts.to(torch.int32) if checkpoints is not None else None
+        ),
+    )
+    scatter_pool_states(ssm_states, rows, live_rows, final_state)
+    return output, None, None if checkpoints is None else checkpoints.unsqueeze(0)
