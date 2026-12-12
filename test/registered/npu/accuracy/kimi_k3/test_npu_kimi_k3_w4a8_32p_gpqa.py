@@ -13,7 +13,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     KIMI_K3_DSPARK_MODEL_PATH,
     KIMI_K3_W4A8_MODEL_PATH,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -39,7 +39,10 @@ KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_DSPARK_FOLDED_PROPOSAL": "0",
     "SGLANG_DSPARK_STACKED_CTX_KV": "0",
     "SGLANG_DSPARK_EMBED_IN_GRAPH": "0",
-    "SGLANG_WARMUP_TIMEOUT": "1200",
+    # L3 MemFabric host-memory allocation (halMemCreate) can stall engine
+    # startup for many minutes on a degraded node; keep headroom above the
+    # warmup POST timeout the HTTP server uses before the engine is ready.
+    "SGLANG_WARMUP_TIMEOUT": "1800",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
@@ -220,7 +223,7 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
         # host pool cannot hold the 230k-token four-prefix set together with the
         # questions in flight, so evictions reach the L3 store, while 32 prompts
         # per group give each prefix several repeats (reuse).
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

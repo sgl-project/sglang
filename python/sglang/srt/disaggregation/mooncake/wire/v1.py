@@ -6,28 +6,18 @@ TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import msgspec
-import numpy as np
-import numpy.typing as npt
 
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
-    AbortAck,
-    AbortNotification,
-    Bootstrap,
     Inbound,
-    KvStatus,
     WireAuxData,
-    WireChunkReady,
     WireError,
     WireRegister,
-    WireStagingReq,
-    WireStagingRsp,
     WireTransfer,
-    WireWatermark,
-    int32_blob,
 )
 from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -39,17 +29,8 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 TRANSPORT_VER = 1
 
 BODIES = {
-    (MsgType.REGISTER, TRANSPORT_VER): WireRegister,
-    (MsgType.TRANSFER, TRANSPORT_VER): WireTransfer,
-    (MsgType.KV_STATUS, TRANSPORT_VER): KvStatus,
-    (MsgType.ABORT, TRANSPORT_VER): AbortNotification,
-    (MsgType.ABORT_ACK, TRANSPORT_VER): AbortAck,
-    (MsgType.CHUNK_READY, TRANSPORT_VER): WireChunkReady,
-    (MsgType.STAGING_REQ, TRANSPORT_VER): WireStagingReq,
-    (MsgType.STAGING_RSP, TRANSPORT_VER): WireStagingRsp,
-    (MsgType.WATERMARK, TRANSPORT_VER): WireWatermark,
+    **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
-    (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
 }
 
 
@@ -131,31 +112,11 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     match the WireRegister's counts."""
     register: WireRegister = inbound.body
     export = decode_export(inbound.blob(register.export))
-    counts = [
-        register.num_kv_buffers,
-        register.num_aux_buffers,
-        *register.num_state_buffers,
-    ]
-    if min(counts) < 0:
-        raise WireError(f"REGISTER has a negative buffer count: {counts}")
-    has_staging = register.staging_total_size > 0
-    expected = sum(counts) + has_staging
-    bases = export.bases
-    if len(bases) != expected:
-        raise WireError(
-            f"REGISTER exports {len(bases)} buffers, its counts say {expected}"
-        )
-    num_kv, num_aux = register.num_kv_buffers, register.num_aux_buffers
-    kv, aux, i = bases[:num_kv], bases[num_kv : num_kv + num_aux], num_kv + num_aux
-    state = []
-    for n in register.num_state_buffers:
-        state.append(bases[i : i + n])
-        i += n
-    staging_base_ptr = bases[i] if has_staging else 0
+    bases = common_v1.split_register_bases(register, export.bases)
     staging = None
-    if has_staging:
+    if register.staging_total_size > 0:
         staging = StagingRegisterInfo(
-            base_ptr=staging_base_ptr,
+            base_ptr=bases.staging,
             total_size=register.staging_total_size,
             slot_layer_ids=list(register.staging_slot_layer_ids),
         )
@@ -163,12 +124,12 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         endpoint=register.host,
         dst_port=register.port,
         mooncake_session_id=export.session_id,
-        dst_kv_ptrs=kv,
-        dst_aux_ptrs=aux,
+        dst_kv_ptrs=bases.kv,
+        dst_aux_ptrs=bases.aux,
         dst_aux_item_lens=(
             None if register.aux_item_lens is None else list(register.aux_item_lens)
         ),
-        dst_state_data_ptrs=state,
+        dst_state_data_ptrs=bases.state,
         dst_tp_rank=register.tp_rank,
         dst_attn_tp_size=register.attn_tp_size,
         dst_kv_item_len=register.kv_item_len,
@@ -176,7 +137,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_kv_layer_ids=list(register.kv_layer_ids),
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        staging_base_ptr=staging_base_ptr,
+        staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_dcp_size=register.dcp_size,
         dst_dcp_rank=register.dcp_rank,
@@ -191,90 +152,23 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
 # ======== TRANSFER ========
 
 
-def encode_transfer(
-    *,
-    room: int,
-    host: str,
-    port: int,
-    kv_indices: npt.NDArray[np.int32],
-    aux_index: Optional[int],
-    state_indices: Optional[List],
-    required_dst_info_num: int,
-    decode_prefix_len: Optional[int],
-    is_dummy: bool,
-    device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
-) -> Tuple[WireTransfer, List[bytes]]:
-    """The TRANSFER body and the blobs it references."""
-    prefix_len = decode_prefix_len or 0
-    if is_dummy:
-        return (
-            WireTransfer(
-                room=room,
-                host=host,
-                port=port,
-                required_dst_info_num=required_dst_info_num,
-                is_dummy=True,
-                decode_prefix_len=prefix_len,
-            ),
-            [],
-        )
-    blobs = [int32_blob(kv_indices)]
-    blobs.extend(int32_blob(indices) for indices in state_indices or [])
-    state_refs = list(range(1, len(blobs)))
-    device_ref = None
-    if device_kv_indices is not None:
-        device_ref = len(blobs)
-        blobs.append(int32_blob(device_kv_indices))
-    return (
-        WireTransfer(
-            room=room,
-            host=host,
-            port=port,
-            required_dst_info_num=required_dst_info_num,
-            is_dummy=False,
-            kv_indices=0,
-            aux_index=aux_index,
-            state_indices=state_refs,
-            decode_prefix_len=prefix_len,
-            device_kv_indices=device_ref,
-        ),
-        blobs,
-    )
-
-
 def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
     """``session_id`` is the one the sender registered under: a WireTransfer
     names its sender by (host, port) only."""
     transfer: WireTransfer = inbound.body
-    if transfer.is_dummy:
-        dst_kv_indices = np.array([], dtype=np.int32)
-        dst_state_indices = []
-    else:
-        if transfer.kv_indices is None or transfer.aux_index is None:
-            raise WireError(
-                f"TRANSFER for bootstrap_room {transfer.room} is not dummy "
-                "but has no KV indices or aux index"
-            )
-        dst_kv_indices = inbound.int32s(transfer.kv_indices)
-        dst_state_indices = [
-            inbound.int32s(ref).tolist() for ref in transfer.state_indices
-        ]
+    indices = common_v1.parse_transfer_indices(inbound)
     return TransferInfo(
         room=transfer.room,
         endpoint=transfer.host,
         dst_port=transfer.port,
         mooncake_session_id=session_id,
-        dst_kv_indices=dst_kv_indices,
-        dst_aux_index=None if transfer.is_dummy else transfer.aux_index,
-        dst_state_indices=dst_state_indices,
+        dst_kv_indices=indices.kv,
+        dst_aux_index=indices.aux,
+        dst_state_indices=indices.state,
         required_dst_info_num=transfer.required_dst_info_num,
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len,
-        dst_device_kv_indices=(
-            None
-            if transfer.device_kv_indices is None
-            else inbound.int32s(transfer.device_kv_indices)
-        ),
+        dst_device_kv_indices=indices.device_kv,
     )
 
 

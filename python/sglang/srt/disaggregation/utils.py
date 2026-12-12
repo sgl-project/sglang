@@ -309,16 +309,19 @@ def _describe_peer(peer) -> str:
     peer names a sender."""
     sender = peer[0] if isinstance(peer, tuple) and peer else peer
     room = getattr(sender, "bootstrap_room", None)
+    if room is None:  # a DecodeRequest
+        room = getattr(getattr(sender, "req", None), "bootstrap_room", None)
     return repr(peer) if room is None else f"room {room}"
 
 
 class NetworkTransferWaiter:
     """Waits on the host until the engine is done with every network transfer
-    a page move cannot avoid. Each round every rank contributes one done flag
-    and one in-deadline flag, MIN-reduced over ``groups``, so all ranks return
-    or raise in the same round whatever order they list the transfers in.
-    Between rounds it sleeps, releasing the GIL the engine's threads report
-    through. The default ``deadline`` lies past the protocol's own deadlines."""
+    a page move cannot avoid. Each round every rank contributes one done flag,
+    MIN-reduced over ``groups``, so all ranks return in the same round whatever
+    order they list the transfers in. ``done`` polls the transfer, so one that
+    fails at its protocol's timeout ends the wait like one that succeeds; the
+    wait itself only warns. Between rounds it sleeps, releasing the GIL the
+    engine's threads report through."""
 
     def __init__(
         self,
@@ -328,56 +331,35 @@ class NetworkTransferWaiter:
         heartbeat: Optional[Callable[[], None]] = None,
         interval: float = 0.0005,
         report_after: float = 10.0,
-        deadline: Optional[float] = None,
     ):
         self._done = done
         self._groups = [g for g in groups if g is not None]
         self._heartbeat = heartbeat
         self._interval = interval
         self._report_after = report_after
-        if deadline is None:
-            deadline = envs.SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT.get()
-        if deadline is None:
-            deadline = (
-                envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
-                + 60.0
-            )
-        self._deadline = deadline
 
     def __call__(self, transfers) -> None:
         start = time.monotonic()
         reported = start
         while True:
             local = [bool(self._done(t.peer)) for t in transfers]
-            # Whether this rank's wait is within its deadline: reduced with
-            # the done flag, so every rank decides to give up in one round.
-            in_time = time.monotonic() - start < self._deadline
-            flags = [int(all(local)), int(in_time)]
+            flags = [int(all(local))]
             for group in self._groups:
                 flags = all_reduce_flags(flags=flags, group=group, op=dist.ReduceOp.MIN)
             if flags[0]:
                 return
-            if not flags[1]:
-                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
-                raise RuntimeError(
-                    f"A KV page move waited {time.monotonic() - start:.1f} s, past "
-                    f"its {self._deadline:.0f} s deadline "
-                    "(SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT), for network "
-                    f"transfers that never ended; on this rank {len(stuck)} of "
-                    f"{len(local)} still run: {[_describe_peer(p) for p in stuck]}"
-                )
             if self._heartbeat is not None:
                 self._heartbeat()
             now = time.monotonic()
             if now - reported >= self._report_after:
+                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
                 logger.warning(
                     "A KV page move has waited %.1f s for network transfers to "
-                    "finish; %d of %d are still running on this rank.",
+                    "finish; %d of %d are still running on this rank: %s",
                     now - start,
-                    len(local) - sum(local),
+                    len(stuck),
                     len(local),
+                    [_describe_peer(p) for p in stuck[:8]],
                 )
                 reported = now
             time.sleep(self._interval)
@@ -572,9 +554,8 @@ def check_state_wire(
             raise RuntimeError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
-                f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
-                f"{role} server, or set it to 1 on both and align the flags the "
-                "ring needs."
+                f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
+                f"{role} server, or align the flags that turn the ring on."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -2058,6 +2039,7 @@ def setup_state_kv_args(
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2097,6 +2079,10 @@ def setup_state_kv_args(
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
+    if isinstance(storage, StaticKVStorage):
+        storage.reject_untransferred_kv_scales(
+            draft_token_to_kv_pool=draft_token_to_kv_pool
+        )
     if (
         StateType.DSA in kv_args.state_types
         and isinstance(owner_view, DSATokenToKVPool)
@@ -2137,9 +2123,9 @@ def setup_state_kv_args(
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
+    kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
-        kv_args.hidden_kv_layers = total_kv_layers
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
@@ -2254,7 +2240,7 @@ def is_unadmitted_reject(req: Req) -> bool:
 
     `req.is_retracted` catches the two re-entries that declare nothing:
     priority preemption and the pause/retract-all path both requeue through a
-    bare `_add_request_to_queue`. `release_req` always calls
+    bare `_add_request_to_queue`. `RequestRetirer.retract` always calls
     `reset_for_retract`, which sets it, and its clear sites all run downstream
     of these doors. The resource markers stay as a second line of defence --
     on their own they miss a `seqlen <= 1` preemption, whose KV is already

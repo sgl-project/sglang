@@ -19,10 +19,11 @@ defaults:
 
 | Key | Question | Values |
 |---|---|---|
-| `placement` | Where do the rows live? | `gpu` (default): device memory, including NPU HBM. `cpu`: host memory, read in place on CUDA or through the MemFabric acc_offload host pool on Ascend A3/A5. |
+| `placement` | Where do the rows live? | `gpu` (default): device memory, including NPU HBM. `cpu`: host memory, read in place on CUDA or through a MemFabric host pool on Ascend. On Ascend A2, `host_uva` also supports direct reads of INT8 shards. |
 | `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. `group_shards`: one table split across the GPUs of several servers (for example every prefill server of a disaggregated deployment), in their GPU or host memory (`placement`); each rank reads its tokens' rows in place. |
 | `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`; `group_shards` always reads in place. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. |
 | `pool` | Which NPU ranks share and contribute host memory? | Optional MemFabric pool object; see [Ascend host pools](#ascend-host-pools). |
+| `host_uva` | Should each Ascend A2 rank map its own INT8 table shard directly? | Boolean, default `false`. Enable with `--engram-config '{"placement":"cpu","host_uva":true}'` on a ModelSlim INT8 checkpoint. Use the default `replication="none"` and omit `pool`. |
 
 The configuration is logged at startup as `DeepSeek-V4.1 Engram tables: ...`, and the lookup
 `auto` resolves to, once the model is built, as `Engram lookup auto -> ...`.
@@ -41,7 +42,7 @@ sglang serve --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 4 \
 
 On Linux Ascend servers, install `memfabric-hybrid` with `Offload.join()` and
 `Offload.synchronize()` support and matching acc_offload kernels before enabling host
-offload. A3 uses mapped codes/scales with fused lookup and dequantization. A5 uses
+offload through a pool. A3 uses mapped codes/scales with fused lookup and dequantization. A5 uses
 `entry_gather` with device-resident scales: MTE by default within a node, or AICPU-driven
 URMA for a cross-node pool. The URMA path also requires MemFabric's `Executor.AICPU`
 and `Offload.register_memory()` support, with matching device kernels.
@@ -56,8 +57,9 @@ sglang serve --model-path "$MODEL_PATH" --device npu --tp-size 16 \
 The example uses 16 local NPU workers. Adjust TP to your deployment. Without an explicit
 `pool`, SGLang derives the local worker count from TP, node count and ordinary DP
 (`--dp-size`, distinct from attention DP). MemFabric assigns pool ranks and discovers the
-contributors. On NPU, the default `replication="none"` also uses a node-local pool when
-`pool` is omitted. Pipeline parallelism is not supported by this integration.
+contributors. With the default `host_uva=false`, `replication="none"` also uses a
+node-local pool when `pool` is omitted. Pipeline parallelism is not supported by
+the pool backend.
 
 To share one table across independent P/D instances, set `pool` in each instance's existing
 `--engram-config`. Keep `replication="none"` (the default) for an explicit pool topology.

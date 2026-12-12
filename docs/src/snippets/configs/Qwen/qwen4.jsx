@@ -13,6 +13,7 @@ export const config = {
     "dgx-spark", "rtxpro6000", "rtx5090", "gpu-16gb",
     "mi350x", "mi355x",
     "m890", "810e",
+    "a5", "a3",
   ],
 
   // Workstation / desktop GPUs and PPU devices the shared HARDWARE_CATALOG does not carry.
@@ -30,13 +31,30 @@ export const config = {
     { label: "NVIDIA",        items: ["b300", "gb300", "b200", "h200"] },
     { label: "AMD",           items: ["mi350x", "mi355x"] },
     { label: "PPU",           items: ["m890", "810e"] },
+    { label: "Ascend NPU",    items: ["a5", "a3"] },
   ],
 
   // The PPU recipes run inside a prepared SAIL container. Device passthrough
   // is platform-specific; do not generate the shared NVIDIA Docker wrapper.
   // NVFP4 and Zhenwu PPU recipes are Python-only (no published Docker image yet).
-  runModes: (s) => s.quant === "nvfp4" || ["m890", "810e"].includes(s.hw)
+  // Ascend NPU is also Python-only and points at the PR checkouts below.
+  runModes: (s) => s.quant === "nvfp4" || ["m890", "810e", "a5", "a3"].includes(s.hw)
     ? ["python"] : ["python", "docker"],
+
+  // Ascend NPU source checkouts: SGLang with PRs #55182 + #54155, and
+  // sgl-kernel-npu with PR #1134. The engine prefixes this to the Python command.
+  pythonSetupCommand: (s) => ["a5", "a3"].includes(s.hw)
+    ? 'export SGLANG_PYTHON_DIR={{NPU_SGLANG_PYTHON_DIR}} &&\n'
+      + 'export KERNEL_PYTHON_DIR={{NPU_KERNEL_PYTHON_DIR}} &&\n'
+      + 'export PYTHONPATH="$SGLANG_PYTHON_DIR:$KERNEL_PYTHON_DIR${PYTHONPATH:+:$PYTHONPATH}"'
+    : "",
+  pythonCommandNote: (s) => ["a5", "a3"].includes(s.hw)
+    ? {
+        text: "Ascend NPU source build:",
+        label: "see Install →",
+        href: "#install",
+      }
+    : null,
 
   // No Nodes row: every recipe is a single-node launch, so cells carry nnodes: 1.
   // The Strategy row picks speculative decoding: None, MTP (the in-checkpoint
@@ -71,6 +89,24 @@ export const config = {
     NODE0_IP:  { target: "command", label: "Head node IP",      default: "<node0-ip>"      },
     NODE_RANK: { target: "command", label: "This node rank",    default: "<node-rank>"     },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    NPU_SGLANG_PYTHON_DIR: {
+      target: "command",
+      label: "SGLang python dir (PRs 55182 + 54155)",
+      default: "/path/to/sglang/python",
+      showWhen: (s) => ["a5", "a3"].includes(s.hw),
+    },
+    NPU_KERNEL_PYTHON_DIR: {
+      target: "command",
+      label: "sgl_kernel_npu package dir (PR 1134)",
+      default: "/path/to/sgl-kernel-npu/python/sgl_kernel_npu",
+      showWhen: (s) => ["a5", "a3"].includes(s.hw),
+    },
+    NPU_MODEL_ROOT: {
+      target: "command",
+      label: "Qwen4 weights parent dir (base + -FP8)",
+      default: "/path/to/models",
+      showWhen: (s) => ["a5", "a3"].includes(s.hw),
+    },
     CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
     CURL_PORT: { target: "curl",    label: "Server port",       default: "30000"           },
   },
@@ -80,6 +116,7 @@ export const config = {
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
   // Day-0 images: NVIDIA, AMD gfx950 (MI350X / MI355X), and Zhenwu PPU (M890 / 810E) builds.
+  // Ascend NPU has no Day-0 image; its cells are Python-only.
   dockerImages: {
     h200:        "lmsysorg/sglang:qwen4",
     b200:        "lmsysorg/sglang:qwen4",
@@ -88,8 +125,8 @@ export const config = {
     "dgx-spark": "lmsysorg/sglang:qwen4",
     rtxpro6000:  "lmsysorg/sglang:qwen4",
     rtx5090:     "lmsysorg/sglang:qwen4",
-    mi350x:      "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-qwen4",
-    mi355x:      "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-qwen4",
+    mi350x:      "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-Qwen4",
+    mi355x:      "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-Qwen4",
     m890:        "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1",
     "810e":      "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1",
   },
@@ -1226,7 +1263,7 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--enable-paged-experts",
-        "--paged-experts-num-resident 30",
+        "--paged-experts-num-resident 32",
         "--paged-experts-host-memory-gb 24",
         "--ple-offload-embedding",
         "--disable-shared-experts-fusion",
@@ -1243,7 +1280,6 @@ export const config = {
         "--chunked-prefill-size 512",
         "--mem-fraction-static 0.85",
         "--cuda-graph-backend-prefill disabled",
-        "--cuda-graph-backend-decode disabled",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
@@ -1646,6 +1682,217 @@ export const config = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
         "--reasoning-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // ==== Ascend NPU (A5 / A3) ====
+    // No Day-0 image; Python-only, with the PR checkouts exported by the setup
+    // prefix. A5: FP8 MXFP8 TP1 or BF16 DP TP2. A3: BF16 TP4.
+    // The MTP cells use the in-checkpoint NEXTN head at 3/1/4; the None cells
+    // drop the speculative flags and run the plain NPU decode path.
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "fp8", strategy: "mtp" },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      warn: "Python-only (no Day-0 image). Uses Qwen4-35B-A3B-FP8; requires "
+        + "PRs #55182 + #54155 and sgl-kernel-npu #1134, one 950PR/DT "
+        + "device (TP=1).",
+      env: [
+        "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B-FP8\"",
+        "--tp-size 1",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "fp8", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "Python-only (no Day-0 image). Uses Qwen4-35B-A3B-FP8 without "
+        + "speculative decoding; requires PRs #55182 + #54155 and "
+        + "sgl-kernel-npu #1134, one 950PR/DT device (TP=1). Non-MTP is not "
+        + "yet validated on this recipe.",
+      env: [
+        "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B-FP8\"",
+        "--tp-size 1",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      warn: "Python-only (no Day-0 image). Uses the official BF16 Qwen4-35B-A3B; "
+        + "requires two 950PR/DT devices (TP=2 with DP attention) and "
+        + "PRs #55182 + #54155 plus kernel #1134.",
+      env: [
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "HCCL_SOCKET_IFNAME=lo",
+        "GLOO_SOCKET_IFNAME=lo",
+        "HCCL_BUFFSIZE=400",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 2",
+        "--attn-dp-size 2",
+        "--enable-dp-lm-head",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "bf16", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "Python-only (no Day-0 image). Uses the official BF16 Qwen4-35B-A3B "
+        + "without speculative decoding; requires two 950PR/DT devices (TP=2 "
+        + "with DP attention) and PRs #55182 + #54155 plus kernel #1134. "
+        + "Non-MTP is not yet validated on this recipe.",
+      env: [
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "HCCL_SOCKET_IFNAME=lo",
+        "GLOO_SOCKET_IFNAME=lo",
+        "HCCL_BUFFSIZE=400",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 2",
+        "--attn-dp-size 2",
+        "--enable-dp-lm-head",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // Validated on 910B3 hardware and published under A3: the docs no longer
+    // maintain A2, and the two are functionally aligned.
+    {
+      match: { hw: "a3", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "In progress. Uses the official BF16 Qwen4-35B-A3B; depends on TileLang "
+        + "GDN and kernel changes that are not upstream yet, staged in the fork "
+        + "branches listed in the "
+        + "[tracking issue](https://github.com/sgl-project/sglang/issues/55298). "
+        + "Requires four A3 devices (TP=4).",
+      env: [
+        "ASCEND_USE_FIA=1",
+        "TASK_QUEUE_ENABLE=1",
+        "CPU_AFFINITY_CONF=1",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "SGLANG_ENABLE_METADATA_GLUE_GRAPH=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 4",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a3", variant: "35b-a3b", quant: "bf16", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "In progress. Uses the official BF16 Qwen4-35B-A3B without speculative "
+        + "decoding; depends on TileLang GDN and kernel changes that are not "
+        + "upstream yet, staged in the fork branches listed in the "
+        + "[tracking issue](https://github.com/sgl-project/sglang/issues/55298). "
+        + "Requires four A3 devices (TP=4).",
+      env: [
+        "ASCEND_USE_FIA=1",
+        "TASK_QUEUE_ENABLE=1",
+        "CPU_AFFINITY_CONF=1",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "SGLANG_ENABLE_METADATA_GLUE_GRAPH=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 4",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

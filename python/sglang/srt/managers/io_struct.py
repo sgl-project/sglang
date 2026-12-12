@@ -158,6 +158,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
+    # A streaming session takes only a negative offset, which forks it: the
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.
@@ -166,6 +170,11 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    # Streaming sessions only: every turn, not just the first, puts the session's
+    # KV into the prefix cache. A turn under another cache namespace than the
+    # first (new media, another cache_salt) shares nothing. A hybrid model that
+    # cannot save its recurrent state at an exact depth aborts the request.
+    share_history: Optional[bool] = None
 
 
 # Type definitions for multimodal input data
@@ -357,6 +366,8 @@ class GenerateReqInput:
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     # Typed as Any to avoid Pydantic/FastAPI schema errors (PositionalEmbeds contains torch.Tensor).
     positional_embed_overrides: Any = None
+    # Nemotron Decision shared prefix length followed by question lengths.
+    decision_layout: Optional[Union[List[int], List[Optional[List[int]]]]] = None
 
     # For disaggregated inference
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
@@ -512,6 +523,18 @@ class GenerateReqInput:
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
+        if self.decision_layout is not None:
+            if self.parallel_sample_num != 1:
+                raise ValueError("decision_layout does not support parallel sampling")
+            if not self.is_single and (
+                not isinstance(self.decision_layout, list)
+                or len(self.decision_layout) != self.batch_size
+                or any(
+                    layout is not None and not isinstance(layout, list)
+                    for layout in self.decision_layout
+                )
+            ):
+                raise ValueError("batched decision_layout needs one layout per input")
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -1197,6 +1220,9 @@ class GenerateReqInput:
                 self.bidir_prefix_len[i] if self.bidir_prefix_len is not None else None
             ),
             positional_embed_overrides=self._get_positional_embed_overrides_item(i),
+            decision_layout=(
+                self.decision_layout[i] if self.decision_layout is not None else None
+            ),
             # If `__getitem__` is called, these bootstrap fields must be lists.
             bootstrap_host=(
                 self.bootstrap_host[i] if self.bootstrap_host is not None else None
@@ -1379,6 +1405,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: where the part of that boundary PP0 found in the
     # external store starts; None when the boundary lies on device.
     external_cache_store_start: Optional[int] = None
+    # Append fields to preserve positional IPC compatibility with the Rust frontend.
+    decision_layout: Optional[List[int]] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2163,6 +2191,58 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
 class FlushCacheReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str = ""
+
+
+class CheckpointReqType(Enum):
+    # Also reports whether PREPARE would be refused, changing nothing.
+    STATE = 1
+    # Release the KV cache once the paused scheduler drains.
+    PREPARE = 2
+    RESTORE = 3
+
+
+class CheckpointState(str, Enum):
+    """Process checkpoint state of a scheduler. It serves only while RUNNING
+    and may go through the cycle any number of times."""
+
+    RUNNING = "running"
+    PREPARING = "preparing"
+    # Safe to capture.
+    PREPARED = "prepared"
+    # Only across ranks, while some restored and others are still prepared.
+    RESTORING = "restoring"
+    FAILED = "failed"
+
+
+class CheckpointReqInput(BaseReq, kw_only=True):
+    req_type: CheckpointReqType = CheckpointReqType.STATE
+    # A step the first pipeline stage sends to every stage, not a caller's request.
+    pp_probe: bool = False
+
+
+class CheckpointReqOutput(BaseReq, kw_only=True):
+    # False when the request was refused, with nothing changed.
+    success: bool
+    # Why it was refused, or why preparing or restoring failed.
+    message: str = ""
+    state: CheckpointState
+
+    @staticmethod
+    def merge(outputs: List[CheckpointReqOutput]) -> CheckpointReqOutput:
+        """One output for several ranks, which may be mid-transition. Failed if
+        any failed, otherwise the state all share or the transition."""
+        states = {out.state for out in outputs}
+        if CheckpointState.FAILED in states:
+            state = CheckpointState.FAILED
+        elif len(states) == 1:
+            state = states.pop()
+        elif CheckpointState.PREPARING in states:
+            state = CheckpointState.PREPARING
+        else:
+            state = CheckpointState.RESTORING
+        refused = [out for out in outputs if not out.success]
+        message = next((out.message for out in refused or outputs if out.message), "")
+        return CheckpointReqOutput(success=not refused, message=message, state=state)
 
 
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
