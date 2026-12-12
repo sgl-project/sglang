@@ -14,6 +14,14 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, create_mask, flex_attention
 
+from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
+from sglang.kernels.ops.diffusion.common.magi2_cuda import can_use_magi2_refiner_cuda
+from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
+    try_magi2_residual_rmsnorm,
+)
+from sglang.kernels.ops.diffusion.rope.magi2_qk_norm_rope_jit import (
+    try_magi2_qk_norm_rope,
+)
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerArchConfig,
     Magi2RefinerConfig,
@@ -41,6 +49,21 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 MAGI2_REFINER_FORWARD_KWARGS = frozenset(
     {"video_latents", "audio_latents", "text_embeds", "layout", "coords", "timestep"}
 )
+
+
+def _add_and_norm(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    norm: Magi2ModalityRMSNorm,
+    modality_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fused = try_magi2_residual_rmsnorm(
+        x, delta, norm.weight, modality_ids if norm.num_modality > 1 else None, norm.eps
+    )
+    if fused is not None:
+        return fused
+    residual = x + delta
+    return residual, norm(residual, modality_ids)
 
 
 class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -131,8 +154,28 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             num_pad_tokens=num_bucket_pad + plan.num_pad,
         )
 
-        for block in self.blocks:
-            rows = block(rows, rope=rope, layout=local_layout, grid=grid)
+        if (
+            can_use_magi2_refiner_cuda(rows)
+            and rows.shape[0] >= 16
+            and rows.shape[-1] == 4096
+            and self.blocks[0]._compiled_call_impl is None
+        ):
+            # Defer the MLP residual to the next block, where its pre-norm weights
+            # are available after that block's layerwise offload hook.
+            delta = None
+            for block in self.blocks:
+                rows, delta = block(
+                    rows,
+                    rope=rope,
+                    layout=local_layout,
+                    grid=grid,
+                    residual_delta=delta,
+                    defer_mlp_residual=True,
+                )
+            rows = rows + delta
+        else:
+            for block in self.blocks:
+                rows = block(rows, rope=rope, layout=local_layout, grid=grid)
 
         projected = gather_packed_rows(self.post_adapter.project(rows), plan=plan)
         return self.post_adapter(
@@ -179,9 +222,10 @@ class Magi2RefinerAttention(nn.Module):
         rope: torch.Tensor,
         layout: Magi2SegmentLayout,
         grid: Magi2BlockGrid,
+        normalized: torch.Tensor | None = None,
     ) -> torch.Tensor:
         modality_ids = layout.modality_ids
-        normed = self.pre_norm(x, modality_ids)
+        normed = self.pre_norm(x, modality_ids) if normalized is None else normalized
         qkv = self.linear_qkv(normed, modality_ids)
         gate = self.linear_g(normed, modality_ids)
 
@@ -195,12 +239,25 @@ class Magi2RefinerAttention(nn.Module):
 
         # KNOWN DEVIATION: the reference carries q and k in fp32 from the norm through
         # the rotary. The norms still reduce in fp32 internally.
-        q = self.q_norm(q, modality_ids)
-        k = self.k_norm(k, modality_ids)
-
-        sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
+        fused_qk = None
+        if self.num_heads == 32 and self.num_kv_heads == 8 and self.head_dim == 128:
+            fused_qk = try_magi2_qk_norm_rope(
+                qkv,
+                rope,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                modality_ids if self.q_norm.num_modality > 1 else None,
+                self.q_norm.eps,
+                self.k_norm.eps,
+            )
+        if fused_qk is None:
+            q = self.q_norm(q, modality_ids)
+            k = self.k_norm(k, modality_ids)
+            sin, cos = rope.tensor_split(2, -1)
+            q = apply_partial_rope(q, cos, sin)
+            k = apply_partial_rope(k, cos, sin)
+        else:
+            q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
         out = out * torch.sigmoid(gate).unsqueeze(-1)
@@ -220,9 +277,19 @@ class Magi2RefinerMLP(nn.Module):
         )
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=num_modality)
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
-        h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        modality_ids: torch.Tensor,
+        normalized: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h = self.pre_norm(x, modality_ids) if normalized is None else normalized
+        up_gate = self.up_gate_proj(h, modality_ids)
+        h = try_magi2_swiglu7(up_gate)
+        if h is None:
+            h = swiglu7_interleaved(up_gate)
+        del up_gate
         return self.down_proj(h, modality_ids)
 
 
@@ -250,9 +317,27 @@ class Magi2RefinerBlock(nn.Module):
         rope: torch.Tensor,
         layout: Magi2SegmentLayout,
         grid: Magi2BlockGrid,
-    ) -> torch.Tensor:
-        x = x + self.attention(x, rope=rope, layout=layout, grid=grid)
-        return x + self.mlp(x, modality_ids=layout.modality_ids)
+        residual_delta: torch.Tensor | None = None,
+        defer_mlp_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        modalities = layout.modality_ids
+        normalized = None
+        if residual_delta is not None:
+            x, normalized = _add_and_norm(
+                x, residual_delta, self.attention.pre_norm, modalities
+            )
+        delta = self.attention(
+            x, rope=rope, layout=layout, grid=grid, normalized=normalized
+        )
+        del normalized
+
+        if defer_mlp_residual:
+            x, normalized = _add_and_norm(x, delta, self.mlp.pre_norm, modalities)
+            del delta
+            return x, self.mlp(x, modality_ids=modalities, normalized=normalized)
+        x = x + delta
+        del delta
+        return x + self.mlp(x, modality_ids=modalities)
 
 
 _TILE = 128
@@ -540,6 +625,13 @@ def _rows_to_blockmask_args(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 def cached_block_mask(*, grid: Magi2BlockGrid, device: torch.device) -> BlockMask:
     """Built sparsely because ``create_block_mask`` materializes a dense [seq_len, seq_len] bool first."""
     allow = _tile_occupancy(grid=grid, device=device)
+    first_padding_tile = (grid.num_valid_tokens + _TILE - 1) // _TILE
+    if 0 < first_padding_tile < grid.num_tiles:
+        # Drop all-padding K tiles. All-padding Q rows are discarded downstream,
+        # so only keep one valid K tile to avoid a fully masked softmax.
+        allow[:, first_padding_tile:] = False
+        allow[first_padding_tile:, :] = False
+        allow[first_padding_tile:, 0] = True
     full = _tile_full(grid=grid, device=device) & allow
     full_counts, full_indices = _rows_to_blockmask_args(full)
     # Only the ragged and pad-bearing pairs are left to mask elementwise.
