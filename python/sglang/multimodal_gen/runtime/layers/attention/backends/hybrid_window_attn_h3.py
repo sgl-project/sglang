@@ -8,9 +8,10 @@ outside every mask; a per-(token, head) sigmoid gate scales the output. The
 linear branch (``minimax_h3_vdn.py``) covers the window's complement. The
 metadata is request-static and installed once per request through
 ``set_forward_context``. The window runs as a union of dense varlen
-FlashAttention calls: the dense-query rows against all keys, then per-chunk
-gathered [globals | window | anchors] K/V; same math as a masked kernel up to
-bf16 reduction order.
+attention calls with their own query and key lengths: the dense-query rows
+against all keys, then per-chunk gathered [globals | window | anchors] K/V;
+same math as a masked kernel up to bf16 reduction order. CUDA runs those legs
+on FlashAttention varlen, NPU on the Ascend fused-infer TND path.
 """
 
 from __future__ import annotations
@@ -23,12 +24,8 @@ from typing import Any
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
     VDNHybridAttentionArchConfig,
-)
-from sglang.multimodal_gen.runtime.layers.attention.backends import (
-    flash_attn as _flash_attn_backend,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
@@ -37,9 +34,29 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadataBuilder,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 
 _DIT_BLOCK_PREFIX = re.compile(r"^blocks\.(\d+)\.")
+
+
+# The FlashAttention and Ascend kernels live behind their own platform's
+# packages, so both are imported on first use rather than at module import.
+@functools.lru_cache(maxsize=1)
+def _flash_attn():
+    from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+    return flash_attn_varlen_func, flash_attn
+
+
+@functools.lru_cache(maxsize=1)
+def _ascend_fa():
+    from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
+
+    return ascend_fa
 
 
 class HybridWindowAttentionH3Backend(AttentionBackend):
@@ -125,6 +142,19 @@ class _WindowPass(msgspec.Struct, frozen=True):
     cu_k: torch.Tensor
     max_q: int
     max_k: int
+    # the same cumulative lengths on the host: NPU takes python ints, and
+    # reading them back off the device would sync once per pass
+    cu_q_host: tuple[int, ...]
+    cu_k_host: tuple[int, ...]
+
+
+def _cumulative(lengths: list[int]) -> tuple[int, ...]:
+    total = 0
+    bounds = [0]
+    for length in lengths:
+        total += length
+        bounds.append(total)
+    return tuple(bounds)
 
 
 def _window_pass(
@@ -149,6 +179,8 @@ def _window_pass(
         cu_k=torch.cat([zero, torch.tensor(kv_lens).cumsum(0)]).to(device, torch.int32),
         max_q=max(query_lens),
         max_k=max(kv_lens),
+        cu_q_host=_cumulative(query_lens),
+        cu_k_host=_cumulative(kv_lens),
     )
 
 
@@ -179,7 +211,14 @@ class _DecomposedPlan:
     the dense-q rows against all ``used`` keys, then each chunk of frames
     against its gathered [globals | window | anchors] keys."""
 
-    __slots__ = ("dense_q", "dense_cu_q", "dense_cu_k", "passes")
+    __slots__ = (
+        "dense_q",
+        "dense_cu_q",
+        "dense_cu_k",
+        "dense_cu_q_host",
+        "dense_cu_k_host",
+        "passes",
+    )
 
     def __init__(
         self,
@@ -200,6 +239,8 @@ class _DecomposedPlan:
             [0, int(self.dense_q.numel())], dtype=torch.int32, device=device
         )
         self.dense_cu_k = torch.tensor([0, used], dtype=torch.int32, device=device)
+        self.dense_cu_q_host = (0, int(self.dense_q.numel()))
+        self.dense_cu_k_host = (0, used)
         groups = []
         for frames in _chunk_groups(hybrid.window_bounds(num_frames), dense_rows):
             lo, hi = bounds[frames[0]]
@@ -264,31 +305,50 @@ class HybridWindowAttentionH3MetadataBuilder(AttentionMetadataBuilder):
         )
 
 
-def _fa_varlen(
+def _attn_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     *,
     cu_q: torch.Tensor,
     cu_k: torch.Tensor,
+    cu_q_host: tuple[int, ...],
+    cu_k_host: tuple[int, ...],
     max_q: int,
     max_k: int,
     scale: float,
+    use_ascend: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    attn_out = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=cu_q,
-        cu_seqlens_k=cu_k,
-        max_seqlen_q=max_q,
-        max_seqlen_k=max_k,
-        softmax_scale=scale,
-        causal=False,
-        ver=_flash_attn_backend.fa_ver,
-        out=out,
-    )
+    """One leg of the window: non-causal varlen attention whose query and key
+    segment lengths differ, since each chunk's queries attend to a gathered
+    [globals | window | anchors] key set."""
+    if use_ascend:
+        attn_out = _ascend_fa().fused_infer_attention_varlen(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            cu_seqlens_q_host=cu_q_host,
+            cu_seqlens_k_host=cu_k_host,
+            softmax_scale=scale,
+        )
+    else:
+        flash_attn_varlen_func, flash_attn_backend = _flash_attn()
+        attn_out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            softmax_scale=scale,
+            causal=False,
+            ver=flash_attn_backend.fa_ver,
+            out=out,
+        )
     attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     if out is not None and attn_out.data_ptr() != out.data_ptr():
         out.copy_(attn_out)
@@ -313,8 +373,16 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         self.prefix = prefix
         match = _DIT_BLOCK_PREFIX.match(prefix)
         self.layer_idx = int(match.group(1)) if match else None
-        # non-DiT callers (the token refiner) resolve this backend too: dense FA
-        self._dense_fallback = _flash_attn_backend.FlashAttentionImpl(
+        # resolved here rather than per leg: is_npu() queries the device
+        self._use_ascend = current_platform.is_npu()
+        # non-DiT callers (the token refiner) resolve this backend too, and the
+        # window's full-cover case is plain dense attention: both run on the
+        # platform's own dense varlen impl, which shares this signature
+        if self._use_ascend:
+            dense_impl_cls = _ascend_fa().AscendFAImpl
+        else:
+            dense_impl_cls = _flash_attn()[1].FlashAttentionImpl
+        self._dense_fallback = dense_impl_cls(
             num_heads=num_heads,
             head_size=head_size,
             causal=causal,
@@ -433,15 +501,18 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         if not value_used.is_contiguous():
             value_used = value_used.contiguous()
         if plan.dense_q.numel():
-            out[plan.dense_q] = _fa_varlen(
+            out[plan.dense_q] = _attn_varlen(
                 torch.index_select(query, 0, plan.dense_q),
                 key_used,
                 value_used,
                 cu_q=plan.dense_cu_q,
                 cu_k=plan.dense_cu_k,
+                cu_q_host=plan.dense_cu_q_host,
+                cu_k_host=plan.dense_cu_k_host,
                 max_q=int(plan.dense_q.numel()),
                 max_k=used,
                 scale=self.softmax_scale,
+                use_ascend=self._use_ascend,
             )
         for window in plan.passes:
             # index_select on contiguous copies takes the vectorized gather kernel
@@ -449,27 +520,33 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
             values = torch.index_select(value_used, 0, window.kv_rows)
             if window.query_slice is not None:
                 start, stop = window.query_slice
-                _fa_varlen(
+                _attn_varlen(
                     query[start:stop],
                     keys,
                     values,
                     cu_q=window.cu_q,
                     cu_k=window.cu_k,
+                    cu_q_host=window.cu_q_host,
+                    cu_k_host=window.cu_k_host,
                     max_q=window.max_q,
                     max_k=window.max_k,
                     scale=self.softmax_scale,
+                    use_ascend=self._use_ascend,
                     out=out[start:stop],
                 )
             else:
-                out[window.query_rows] = _fa_varlen(
+                out[window.query_rows] = _attn_varlen(
                     torch.index_select(query, 0, window.query_rows),
                     keys,
                     values,
                     cu_q=window.cu_q,
                     cu_k=window.cu_k,
+                    cu_q_host=window.cu_q_host,
+                    cu_k_host=window.cu_k_host,
                     max_q=window.max_q,
                     max_k=window.max_k,
                     scale=self.softmax_scale,
+                    use_ascend=self._use_ascend,
                 )
             del keys, values
         return out
