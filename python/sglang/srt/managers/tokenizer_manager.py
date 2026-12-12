@@ -69,7 +69,11 @@ from sglang.srt.configs.model_config import (
     is_encoderless_language_only_model,
     is_minimax_sparse,
 )
-from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    nemotron_decision_packing_error,
+    validate_packed_decision_request,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -78,6 +82,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -821,6 +826,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        self.decision_packing_error = (
+            nemotron_decision_packing_error(
+                self.model_config.hf_config,
+                self.model_config.dtype,
+                get_device().device,
+            )
+            if self.is_single_token_read
+            else None
+        )
         self.single_read_max_input_tokens = (
             self.model_config.nemotron_decision_config["max_input_tokens"]
             if self.is_single_token_read
@@ -1854,6 +1868,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
+            validate_packed_decision_request(
+                obj,
+                input_ids,
+                self.model_config,
+                is_single_token_read=self.is_single_token_read,
+                packing_error=self.decision_packing_error,
+            )
         if self.is_single_token_read:
             if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
                 raise ValueError(
@@ -2411,6 +2433,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
+                decision_layout=obj.decision_layout,
                 session_id=obj.session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
@@ -3029,7 +3052,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Schedule at most one LoRA release per state, returning the new task if any."""
         if state.lora_released:
             return None
-        if not (self.enable_lora and state.obj.lora_path):
+        if not (self.enable_lora and state.obj.lora_path and state.obj.lora_id):
             return None
         state.lora_released = True
         task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
@@ -4046,7 +4069,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Non-streaming outputs are batched; use the scheduler's first-token time.
         if getattr(state.obj, "stream", False):
             return None
-        stamp = _scheduler_time_stats(request_stats).prefill_finished_time
+        time_stats = _scheduler_time_stats(request_stats)
+        # A PD decode server never stamps prefill_finished_time.
+        stamp = (
+            time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
+        )
         if stamp is None:
             return None
         ts = convert_realtime_to_time(stamp)
@@ -4478,7 +4505,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.last_completion_tokens = completion_tokens
                 self.metrics_collector.observe_time_to_first_token(
                     labels,
-                    state.time_stats.get_first_token_latency(),
+                    state.time_stats.since_prefill_received
+                    + state.time_stats.get_first_token_latency(),
                     stream=getattr(state.obj, "stream", False),
                 )
         else:
@@ -5245,6 +5273,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         created_time = obj.received_time
+        received_ts = (
+            prefill_received_ts(request.headers)
+            if request is not None and envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get()
+            else None
+        )
 
         external_trace_header = None
         if self.enable_trace:
@@ -5287,6 +5320,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.enable_trace:
                 time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
             time_stats.set_created_time(created_time)
+            if received_ts is not None:
+                # Never negative: a prefill clock ahead of this one must not make
+                # the TTFT shorter than this server's own.
+                time_stats.since_prefill_received = max(
+                    0.0, convert_time_to_realtime(time_stats.created_time) - received_ts
+                )
             new_states[rid] = state
 
         self.rid_to_state.update(new_states)

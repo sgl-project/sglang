@@ -33,6 +33,7 @@ from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
     get_platform,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.utils.common import parse_connector_type
 
@@ -684,6 +685,15 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-join-mode requires --elastic-ep-backend to be set."
         )
+        assert not (
+            cfg.ep_join_mode == "recover"
+            and cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=cfg.max_ep_size,
+                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
+                tp_size=cfg.tp_size,
+            )
+        ), "Elastic Mooncake EP Buffer does not support --elastic-ep-join-mode recover."
         if cfg.ep_join_mode == "scale":
             assert cfg.node_rank == 1, (
                 "Elastic EP scale-up requires one joining TP group at "
@@ -910,8 +920,8 @@ def handle_elastic_ep(server_args: Any):
             f"(got ep_size={resolved.ep_size}, tp_size={cfg.tp_size}); "
             "physical EP membership must coincide with the launch-time TP span."
         )
-        assert resolved.moe_a2a_backend == "nixl", (
-            "Elastic EP scale-up requires --moe-a2a-backend nixl "
+        assert resolved.moe_a2a_backend in ("nixl", "mooncake"), (
+            "Elastic EP scale-up requires --moe-a2a-backend nixl or mooncake "
             f"(got moe_a2a_backend={resolved.moe_a2a_backend})."
         )
 

@@ -183,6 +183,11 @@ class BaseKVManager(ABC):
         each decode rank receives only a slice of what the sender digested."""
         return True
 
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        """Whether a lookup that try_ensure_parallel_info left running has landed,
+        so the next call answers at once. A backend whose call waits has none."""
+        return False
+
     @abstractmethod
     def __init__(
         self,

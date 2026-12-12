@@ -23,6 +23,10 @@ from sglang_simulator.time_predictor.ml_features import (
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
 
+# Numeric SGLang ForwardMode values in collection files. The offline trainer
+# can run without SGLang installed.
+DECODE_MODES = (2, 5, 6)  # DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2
+
 MONOTONIC_FEATURES = {
     "batch_size",
     "sum_extend",
@@ -43,7 +47,6 @@ MONOTONIC_FEATURES = {
 _PP_RANK_FILENAME_RE = re.compile(r"-PP(\d+)(?:[-.]|$)")
 # SGLang ForwardMode IntEnum values: EXTEND=1, DECODE=2, MIXED=3.
 _FORWARD_MODE_EXTEND = 1
-_FORWARD_MODE_DECODE = 2
 
 
 def _pp_rank_from_filename(path: Path) -> int | None:
@@ -75,7 +78,7 @@ def _extract_row_features(
     elif mode == _FORWARD_MODE_EXTEND:
         prefill = True
         prefill_count = len(extend)
-    elif mode == _FORWARD_MODE_DECODE:
+    elif mode in DECODE_MODES:
         prefill = False
         prefill_count = 0
     else:
@@ -229,7 +232,15 @@ def load_rows(
             skipped["latency"] += 1
             continue
         lengths = [(r.extend, r.past) for r in ordered]
-        rows.append((case, extract_step_features(lengths), max(latencies)))
+        rows.append(
+            (
+                case,
+                extract_step_features(
+                    lengths, is_decode=all(mode in DECODE_MODES for mode in modes)
+                ),
+                max(latencies),
+            )
+        )
     return rows, dict(skipped)
 
 
