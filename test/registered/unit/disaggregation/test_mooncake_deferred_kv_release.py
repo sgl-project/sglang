@@ -247,6 +247,29 @@ class TestMooncakeAbortNotification(
                 self._dispatch_abort(manager)
                 self.assertEqual(manager._sent, [(ROOM, target)])
 
+    def test_pause_drain_requires_queued_and_active_sends_to_finish(self):
+        for rc in (0, -1):
+            with self.subTest(return_code=rc):
+                manager = _manager()
+                self._prepare_worker(manager)
+                manager._paused_send_rooms = {ROOM: float("inf")}
+                first, second = _chunk(), _chunk()
+                for chunk in (first, second):
+                    chunk.send_record = manager.send_record(ROOM)
+                    manager.note_send_enqueued(ROOM)
+
+                def send(*args, **kwargs):
+                    self.assertFalse(manager.pause_transfer_drained(ROOM))
+                    return rc
+
+                manager.send_kvcache.side_effect = send
+                queue = MagicMock()
+                queue.get.side_effect = [first, second, None]
+                self.assertFalse(manager.pause_transfer_drained(ROOM))
+                manager.transfer_worker(queue, MagicMock())
+                self.assertEqual(manager.send_counts(ROOM), (2, 2))
+                self.assertEqual(manager.pause_transfer_drained(ROOM), rc == 0)
+
     def test_abort_during_failed_state_send_never_acks(self):
         """A state send that fails after an ABORT marked the room Failed must
         still withhold the drained ACK."""

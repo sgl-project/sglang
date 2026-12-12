@@ -82,7 +82,8 @@ def handle_pd_role_switch(
         )
     # is_fully_idle skips them so a weight update can flush during a retract
     # pause, but the teardown would drop them unanswered.
-    if scheduler.request_lists().get(ListKind.PD_HELD):
+    lists = scheduler.request_lists()
+    if lists.get(ListKind.PD_HELD) or lists.get(ListKind.PD_PAUSE_HELD):
         return _fail(
             "a retract pause holds requests; resume generation and drain them "
             "before switching",

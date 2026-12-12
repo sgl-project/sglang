@@ -7,12 +7,14 @@ import os
 import threading
 import time
 from collections import defaultdict
+from queue import SimpleQueue
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
+import zmq
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
@@ -93,10 +95,16 @@ from sglang.srt.disaggregation.mooncake.utils import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
     AuxData,
     DecodeInbound,
     PrefillInbound,
+)
+from sglang.srt.disaggregation.mooncake.wire.v2 import (
+    PAUSE_VERSION,
+    PauseMessage,
+    PauseStep,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
@@ -125,6 +133,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_memory,
     get_observability,
     get_parallel,
@@ -253,6 +262,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
+    pause_protocol_enabled = False
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -272,6 +282,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        self.pause_protocol_enabled = (
+            envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get() != 0
+            and self._supports_retract_pause(args, disaggregation_mode)
+        )
+        if self.pause_protocol_enabled:
+            self.supported_versions = {0: (0, 0), 1: (1, 2)}
+            self.wire_bodies = mooncake_v2.BODIES
+        self.pause_messages: SimpleQueue[PauseMessage] = SimpleQueue()
+        # The scheduler fences the room before taking its send-count snapshot.
+        # The control thread may publish transfer info concurrently.
+        self._pause_fence_lock = threading.Lock()
+        self._paused_send_rooms: dict[int, float] = {}
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.transport = MooncakeTransport(engine=self.engine)
@@ -3266,6 +3288,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                             thread_finish_flag=True,
                         )
+                    self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
                     self._pop_staging_outstanding(kv_chunk.room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
@@ -3760,7 +3783,96 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
-    def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[PrefillInbound]:
+    @staticmethod
+    def _supports_retract_pause(args: KVArgs, mode: DisaggregationMode) -> bool:
+        if not envs.SGLANG_ENABLE_DISAGG_PREFILL_RETRACT_PAUSE.get():
+            return False
+        parallel, memory, disagg = get_parallel(), get_memory(), get_disagg()
+        return (
+            disagg.disaggregation_transfer_backend == "mooncake"
+            and parallel.attn_tp_size == parallel.attn_cp_size == parallel.pp_size == 1
+            and parallel.dp_size == parallel.attn_dp_size == 1
+            and parallel.attn_dcp_size == 1
+            and not get_schedule().launches_before_result
+            and not get_spec().speculative_algorithm
+            and not args.state_types
+            and not memory.enable_unified_memory
+            and not memory.enable_unified_cache_external_linker
+            and not memory.enable_hierarchical_cache
+            and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            and envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+            and disagg.disaggregation_decode_allocation_policy == "early"
+            and (
+                (mode == DisaggregationMode.PREFILL and memory.disable_radix_cache)
+                or (
+                    mode == DisaggregationMode.DECODE
+                    and not disagg.disaggregation_decode_enable_radix_cache
+                    and not disagg.disaggregation_decode_enable_offload_kvcache
+                    and disagg.disaggregation_decode_host_receive_threshold == 1
+                )
+            )
+        )
+
+    def fence_pause_transfer(self, room: int) -> Optional[Tuple[str, int]]:
+        with self._pause_fence_lock:
+            infos = self.transfer_infos.get(room, {})
+            if len(infos) != 1:
+                return None
+            info = next(iter(infos.values()))
+            target = (info.endpoint, info.dst_port)
+            if (
+                info.is_dummy
+                or self.peer_wire_version(*target) != PAUSE_VERSION
+                or self.request_status.get(room) != KVPoll.WaitingForInput
+            ):
+                return None
+            self._paused_send_rooms[room] = float("inf")
+            return target
+
+    def pause_transfer_drained(self, room: int) -> bool:
+        # Counting at enqueue covers both queued work and worker-owned events.
+        # A backend timeout can leave an unobservable write after completion.
+        queued, finished = self.send_counts(room)
+        return (
+            room in self._paused_send_rooms
+            and queued == finished
+            and room not in self._deferred_ack_poisoned_rooms
+        )
+
+    def retire_pause_fence(self, room: int) -> None:
+        with self._pause_fence_lock:
+            now = time.monotonic()
+            self._paused_send_rooms = {
+                key: expiry
+                for key, expiry in self._paused_send_rooms.items()
+                if expiry > now
+            }
+            self._paused_send_rooms[room] = now + self.bootstrap_timeout
+
+    def send_pause_message(
+        self,
+        target: Tuple[str, int],
+        step: PauseStep,
+        old_room: int,
+        new_room: int,
+    ) -> None:
+        addr = NetworkAddress(*target)
+        endpoint = addr.to_tcp()
+        frames = self.wire_codec.encode(
+            PauseMessage(step, old_room, new_room, self.local_ip, self.rank_port),
+            version=PAUSE_VERSION,
+        )
+        try:
+            sock = self._connect(endpoint, is_ipv6=addr.is_ipv6)
+            with self._socket_send_locks[endpoint]:
+                sock.send_multipart(frames, flags=zmq.NOBLOCK)
+        except zmq.ZMQError:
+            # The scheduler retries control transitions while ownership is held.
+            logger.debug("Could not send %s for bootstrap room %s", step.name, old_room)
+
+    def _parse_prefill_inbound(
+        self, msg: List[bytes]
+    ) -> Optional[Union[PrefillInbound, PauseMessage]]:
         """A message to this prefill rank, as the handlers take it; None or
         ValueError when it is to be dropped. Notes the
         version the sending decode rank speaks, which replies to it use."""
@@ -3782,7 +3894,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if body.decode_ip is not None and body.decode_port is not None:
                 self.note_peer_wire_version(body.decode_ip, body.decode_port, version)
 
-    def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
+    def _from_versioned_to_prefill(
+        self, inbound: Inbound
+    ) -> Optional[Union[PrefillInbound, PauseMessage]]:
         """An hv1 message to this prefill rank as its legacy parse would give
         it; a decode rank's address stands in for its legacy session key."""
         body = inbound.body
@@ -3800,7 +3914,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return common_v1.staging_to_prefill(body, peer_key=session_id)
         return body
 
-    def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
+    def _parse_decode_inbound(
+        self, msg: List[bytes]
+    ) -> Optional[Union[DecodeInbound, PauseMessage]]:
         """A message to this decode rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
         if has_wire_header(msg[0]):
@@ -3844,6 +3960,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
 
     def _on_transfer(self, info: TransferInfo) -> None:
+        if not self.pause_protocol_enabled:
+            self._publish_transfer_info(info)
+            return
+        with self._pause_fence_lock:
+            if self._paused_send_rooms.get(info.room, 0) > time.monotonic():
+                return
+            self._publish_transfer_info(info)
+
+    def _publish_transfer_info(self, info: TransferInfo) -> None:
         room = info.room
         mooncake_session_id = info.mooncake_session_id
         required_dst_info_num = info.required_dst_info_num
@@ -3859,8 +3984,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if len(self.transfer_infos[room]) == required_dst_info_num:
             self._on_transfer_info_ready(room)
 
-    def _on_prefill_inbound(self, body: PrefillInbound) -> None:
-        if isinstance(body, Watermark):
+    def _on_prefill_inbound(self, body: Union[PrefillInbound, PauseMessage]) -> None:
+        if isinstance(body, PauseMessage):
+            self.pause_messages.put(body)
+        elif isinstance(body, Watermark):
             # Staging: decode reports consumption watermark back to prefill
             handle_watermark_msg(self._staging_ctx, body)
         elif isinstance(body, StagingRsp):
@@ -3877,14 +4004,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "Dropping unexpected %s on a prefill rank", type(body).__name__
             )
 
-    def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
+    def _from_versioned_to_decode(
+        self, inbound: Inbound
+    ) -> Optional[Union[DecodeInbound, PauseMessage]]:
         """An hv1 message to this decode rank as its legacy parse would give it."""
+        if isinstance(inbound.body, PauseMessage):
+            return inbound.body
         if isinstance(inbound.body, WireAuxData):
             return mooncake_v1.parse_aux_data(inbound)
         return common_v1.staging_to_decode(inbound.body)
 
-    def _on_decode_inbound(self, body: DecodeInbound) -> None:
-        if isinstance(body, AuxData):
+    def _on_decode_inbound(self, body: Union[DecodeInbound, PauseMessage]) -> None:
+        if isinstance(body, PauseMessage):
+            self.pause_messages.put(body)
+        elif isinstance(body, AuxData):
             self._on_aux_data(body)
         elif isinstance(body, ChunkReady):
             # Staging: prefill notifies a chunk written to staging buffer
@@ -3986,6 +4119,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if (
             bootstrap_room not in self.request_status
             or self.check_status(bootstrap_room) == KVPoll.Failed
+            or (
+                self.pause_protocol_enabled
+                and self._paused_send_rooms.get(bootstrap_room, 0) > time.monotonic()
+            )
         ):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room
@@ -4017,8 +4154,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return
 
         kv_chunk.send_record = self.send_record(bootstrap_room)
-        self._queue_transfer_chunk(kv_chunk)
         self.note_send_enqueued(bootstrap_room)
+        self._queue_transfer_chunk(kv_chunk)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         # NOTE(shangming): sharding according to the dst_infos to make sure
@@ -4226,7 +4363,9 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    @property
+    def requires_proven_abort_drain(self) -> bool:
+        return self.wire_version == PAUSE_VERSION
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):

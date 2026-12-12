@@ -533,7 +533,10 @@ class SchedulerWeightUpdaterManager:
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
-                assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
+                assert_empty(
+                    scheduler.request_lists(),
+                    PD_KINDS - {ListKind.PD_HELD, ListKind.PD_PAUSE_HELD},
+                )
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
                     queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
                     if queue is not None:
