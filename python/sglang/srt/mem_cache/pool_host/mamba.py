@@ -7,6 +7,8 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
+from sglang.kernels.ops.kvcache.hicache import hicache_block_quota_from_env
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
@@ -36,6 +38,7 @@ if _is_cuda or _is_hip:
     from sglang.kernels.ops.mamba.transfer_mamba import (
         transfer_kv_mamba_lf_pf,
         transfer_kv_mamba_pf_lf,
+        warm_up_mamba_split_kernels,
     )
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -60,6 +63,8 @@ _XPU_STACK_CHUNK_BYTES = 256 << 20
 
 class MambaPoolHost(HostKVCache):
     mtp_draft_buffer_infos: tuple[MambaStateBufferInfo, ...] = ()
+    # CTA quota of the split state load (None: the stock kernel); set in __init__.
+    load_block_quota: int | None = None
 
     if _is_xpu:
         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
@@ -218,8 +223,19 @@ class MambaPoolHost(HostKVCache):
 
         self.kv_buffer = self.init_kv_buffer()
         self._init_write_back_staging_buffers()
+        self.load_block_quota = self._resolve_load_block_quota()
         self.lock = threading.RLock()
         self.clear()
+
+    def _resolve_load_block_quota(self) -> int | None:
+        """SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA for the state load of a page_first
+        pool on CUDA; anything else keeps the stock kernel."""
+        quota = hicache_block_quota_from_env(envs.SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA)
+        if quota is None or not _is_cuda or self.layout != "page_first":
+            return None
+        # Builds the split module here rather than at the first host hit.
+        warm_up_mamba_split_kernels()
+        return quota
 
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
@@ -438,6 +454,7 @@ class MambaPoolHost(HostKVCache):
         layer_id: int,
         num_layers: int,
         io_backend: str,
+        block_quota: int | None = None,
     ) -> None:
         if src_indices.numel() == 0:
             return
@@ -456,6 +473,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id,
                 num_layers,
                 io_backend,
+                block_quota,
             )
             dst.index_copy_(0, dst_indices.to(dst.device), staged)
             return
@@ -466,6 +484,8 @@ class MambaPoolHost(HostKVCache):
             # can_use_write_back_jit is True on the HostPoolGroup).
             if src_indices.device != dst_indices.device:
                 src_indices = src_indices.to(dst_indices.device, non_blocking=True)
+            # Only the CUDA op takes block_quota; it is None on other platforms.
+            quota = {} if block_quota is None else {"block_quota": block_quota}
             transfer_kv_mamba_pf_lf(
                 src=src,
                 dst=dst,
@@ -474,6 +494,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 item_size=item_size,
                 src_layout_dim=item_size * num_layers,
+                **quota,
             )
         elif io_backend == "direct":
             transfer_kv_per_layer_direct_pf_lf(
@@ -679,6 +700,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 num_layers=self.num_mamba_layers,
                 io_backend=io_backend,
+                block_quota=self.load_block_quota,
             )
         for conv_idx in range(len(self.conv_state_shapes)):
             self._copy_tensor_pf_lf(
@@ -689,6 +711,7 @@ class MambaPoolHost(HostKVCache):
                 layer_id=layer_id,
                 num_layers=self.num_mamba_layers,
                 io_backend=io_backend,
+                block_quota=self.load_block_quota,
             )
 
     def backup_from_device_all_layer(

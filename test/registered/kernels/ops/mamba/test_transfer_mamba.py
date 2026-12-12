@@ -436,5 +436,47 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         host.destroy()
 
 
+@pytest.mark.skipif(
+    torch.version.hip is not None, reason="the split load is disabled on HIP"
+)
+@pytest.mark.parametrize("block_quota", [1, 3, 8, 64])
+@pytest.mark.parametrize(
+    "item_size,num_items",
+    [(1024, 5), (40000, 3), (49152, 16), (1 << 20, 1), (1 << 20, 6)],
+)
+def test_split_mamba_load_matches_the_stock_kernel(item_size, num_items, block_quota):
+    """The split load (block_quota set) writes the same bytes as the stock kernel,
+    for chunks smaller than, equal to and unaligned to an item."""
+    from sglang.kernels.ops.mamba import transfer_mamba
+
+    num_slots, num_layers, layer_id = 24, 3, 1
+    src = torch.randint(
+        0, 256, (num_slots, num_layers * item_size), dtype=torch.uint8
+    ).pin_memory()
+    src_indices = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    dst_indices = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    outputs = []
+    for quota in (None, block_quota):
+        dst = torch.zeros(num_slots, item_size, dtype=torch.uint8, device=DEVICE)
+        transfer_mamba.transfer_kv_mamba_pf_lf(
+            src=src,
+            dst=dst,
+            src_indices=src_indices,
+            dst_indices=dst_indices,
+            layer_id=layer_id,
+            item_size=item_size,
+            src_layout_dim=num_layers * item_size,
+            block_quota=quota,
+        )
+        torch.cuda.synchronize()
+        outputs.append(dst)
+    stock, split = outputs
+    expected = src.view(num_slots, num_layers, item_size)[
+        src_indices.cpu(), layer_id
+    ].to(DEVICE)
+    assert torch.equal(stock[dst_indices], expected)
+    assert torch.equal(split, stock)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
