@@ -137,6 +137,17 @@ def _init_process_global_configs() -> None:
     initialize_fp4_gemm_config()
 
 
+def _should_profile_rank(profile: bool, profile_activities, tp_rank: int) -> bool:
+    """Return True if this TP rank should run start_profile/stop_profile."""
+    if not profile:
+        return False
+    if tp_rank == 0:
+        return True
+    from sglang.srt.observability.roctx_profiler import uses_roctx_profiler
+
+    return uses_roctx_profiler(profile_activities)
+
+
 def start_profile(
     profile_activities,
     profile_record_shapes=False,
@@ -156,13 +167,29 @@ def start_profile(
             rank_print(f"MLX Metal capture started directly to {mlx_trace_filename}")
         return "mlx"
 
-    if "CUDA_PROFILER" in profile_activities:
+    if "ROCPROF" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_resume
+
         try:
-            torch.cuda.cudart().cudaProfilerStart()
-            rank_print("CUDA Profiler started (nsys will begin capturing)")
+            roctx_profiler_resume(0)
+            rank_print(
+                "ROCPROF started (rocprofv3 --selected-regions will begin capturing)"
+            )
+            return "rocprof"
         except Exception as e:
-            rank_print(f"Failed to start CUDA profiler: {e}")
-        return None
+            logging.error(f"Failed to start ROCPROF: {e}")
+            return None
+
+    if "CUDA_PROFILER" in profile_activities:
+        from sglang.srt.observability.roctx_profiler import start_native_profiler
+
+        try:
+            start_native_profiler(first_rank_in_node=True)
+            rank_print("CUDA Profiler started (nsys/rocprofv3 will begin capturing)")
+            return "cuda_profiler"
+        except Exception as e:
+            logging.error(f"Failed to start CUDA profiler: {e}")
+            return None
     else:
         activities = []
         if "CPU" in profile_activities:
@@ -209,27 +236,41 @@ def stop_profile(
             rank_print(f"MLX Metal gputrace {stage_desc} saved to {mlx_trace_filename}")
         return
 
-    if "CUDA_PROFILER" in profile_activities:
+    native_stopped = False
+    if profiler == "rocprof":
+        from sglang.srt.observability.roctx_profiler import roctx_profiler_pause
+
         try:
-            torch.cuda.cudart().cudaProfilerStop()
-            rank_print("CUDA Profiler stopped (nsys should dump traces)")
+            roctx_profiler_pause(0)
+            native_stopped = True
+            rank_print("ROCPROF stopped (rocprofv3 --selected-regions paused)")
         except Exception as e:
-            rank_print(f"Failed to stop CUDA profiler: {e}")
+            logging.error(f"Failed to stop ROCPROF: {e}")
+    elif profiler == "cuda_profiler":
+        from sglang.srt.observability.roctx_profiler import stop_native_profiler
+
+        try:
+            stop_native_profiler(first_rank_in_node=True)
+            native_stopped = True
+            rank_print("CUDA Profiler stopped (nsys/rocprofv3 should dump traces)")
+        except Exception as e:
+            logging.error(f"Failed to stop CUDA profiler: {e}")
     elif profiler is not None:
         profiler.stop()
 
     if save_trace:
-        if profiler is not None:
-            if trace_filename:
-                _save_profile_trace_results(
-                    profiler, profile_activities, trace_filename
-                )
-                stage_desc = f"for {stage}" if stage else ""
-                rank_print(
-                    f"torch profiler chrome trace {stage_desc} saved to {trace_filename}"
-                )
-        if "CUDA_PROFILER" in profile_activities:
-            rank_print(f"CUDA profiler trace for {stage} completed")
+        if profiler == "rocprof":
+            if native_stopped:
+                rank_print(f"ROCPROF trace for {stage} completed")
+        elif profiler == "cuda_profiler":
+            if native_stopped:
+                rank_print(f"CUDA profiler trace for {stage} completed")
+        elif profiler is not None and trace_filename:
+            _save_profile_trace_results(profiler, profile_activities, trace_filename)
+            stage_desc = f"for {stage}" if stage else ""
+            rank_print(
+                f"torch profiler chrome trace {stage_desc} saved to {trace_filename}"
+            )
 
 
 @dataclasses.dataclass
@@ -271,7 +312,7 @@ class ModelBatchArgs(BatchRunArgs):
             nargs="+",
             default=list(cls.profile_activities),
             choices=list(PROFILE_ACTIVITIES),
-            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER, ROCPROF. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER/ROCPROF, use native profiler (nsys/rocprofv3).",
         )
         parser.add_argument(
             "--profile-stage",
@@ -887,6 +928,17 @@ def latency_test_run_once(
                 f"Decode {i}. Batch size: {batch_size}, latency: {latency:6.5f} s, throughput: {throughput:9.2f} token/s"
             )
 
+    if enable_profile_decode and profiler is not None:
+        stop_profile(
+            profiler,
+            profile_activities,
+            rank_print=rank_print,
+            save_trace=True,
+            trace_filename=trace_filename_decode,
+            stage="decode",
+        )
+        profiler = None
+
     # Record decode timing from 2nd output
     if output_len > 1:
         med_decode_latency = np.median(decode_latencies)
@@ -1011,7 +1063,9 @@ def latency_test(
             il,
             ol,
             bench_args.log_decode_step,
-            bench_args.profile if tp_rank == 0 else None,
+            _should_profile_rank(
+                bench_args.profile, bench_args.profile_activities, tp_rank
+            ),
             bench_args.profile_record_shapes if tp_rank == 0 else None,
             bench_args.profile_activities,
             bench_args.profile_prefix,

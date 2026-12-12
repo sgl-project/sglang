@@ -547,6 +547,31 @@ This method allows you to control exactly when profiling starts/stops via HTTP A
 
 The `--capture-range=cudaProfilerApi` option tells Nsight Systems to only capture data between `cudaProfilerStart()` and `cudaProfilerStop()` calls (triggered by `/start_profile` and `/stop_profile`), reducing overhead and file size. The `start_step` parameter skips the first 3 steps to avoid capturing warmup overhead.
 
+#### Using `rocprofv3 --selected-regions` with `/start_profile` on AMD ROCm
+
+On AMD ROCm GPUs, the equivalent workflow uses `rocprofv3 --selected-regions`, which records only between `roctxProfilerResume(0)` and `roctxProfilerPause(0)` calls (triggered by `/start_profile` and `/stop_profile` with `activities: ["ROCPROF"]` or `["CUDA_PROFILER"]`):
+
+```bash Command
+# Terminal 1: Launch SGLang under rocprofv3 --selected-regions
+export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
+rocprofv3 --selected-regions --kernel-trace --pmc SQ_WAVES --output-format json -d ./rocprof_out -- \
+  python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+
+# Terminal 2: Trigger collection for 5 steady-state steps after warmup
+export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
+curl -X POST http://127.0.0.1:30000/start_profile \
+  -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "start_step": 3,
+    "num_steps": 5,
+    "activities": ["ROCPROF"]
+  }'
+
+# Terminal 3: Send requests so the server advances through the selected steps
+python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 100
+```
+
 **Method 2: Simpler approach without `/start_profile` API**
 
 For simpler use cases where you don't need fine-grained control over profiling start/stop, you can profile with Nsight Systems capturing the entire workload:

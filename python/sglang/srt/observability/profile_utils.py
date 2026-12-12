@@ -18,9 +18,16 @@ from sglang.srt.model_executor.step_span_utils import (
     set_detailed_annotations_enabled,
 )
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
+from sglang.srt.observability.roctx_profiler import (
+    roctx_profiler_pause,
+    roctx_profiler_resume,
+    start_native_profiler,
+    stop_native_profiler,
+    validate_native_profiler_activities,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.common import is_mlu
 
 _is_mlu = is_mlu()
@@ -101,7 +108,6 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
     ):
-        self.detailed_annotations = detailed_annotations
         # not supported yet
         assert start_step is None
         assert profile_by_stage, (
@@ -114,6 +120,10 @@ class ProfileManager:
         if activities is None:
             activities = ["CPU", "GPU"]
 
+        if err := validate_native_profiler_activities(activities, self.cpu_group):
+            return ProfileReqOutput(success=False, message=err)
+
+        self.detailed_annotations = detailed_annotations
         self.profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
@@ -147,25 +157,32 @@ class ProfileManager:
         # Fold the per-phase c_/g_ aggregates into the step span while this
         # stage's profile is active (v2 auto-start path; reset in _do_stop).
         set_detailed_annotations_enabled(self.detailed_annotations)
-        self.profiler = _ProfilerBase.create(
+        profiler = _ProfilerBase.create(
             **self.profiler_kwargs,
             cpu_group=self.cpu_group,
             first_rank_in_node=self.first_rank_in_node,
             output_suffix=f"-{stage}" if stage else "",
         )
-        self.profiler.start()
+        try:
+            profiler.start()
+        except Exception:
+            set_detailed_annotations_enabled(False)
+            raise
+        self.profiler = profiler
 
     def _do_stop(self):
         logger.info("Stop profiling...")
-        self.profiler.stop()
+        try:
+            self.profiler.stop()
+        finally:
+            self.profiler = None
+            # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
+            # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
+            # this guarantees the flag resets on every stop path.
+            set_detailed_annotations_enabled(False)
         logger.info(
             f"Profiling done. Traces are saved to: {self.profiler_kwargs['output_dir']}"
         )
-        self.profiler = None
-        # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
-        # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
-        # this guarantees the flag resets on every stop path.
-        set_detailed_annotations_enabled(False)
 
 
 def _get_stage_from_forward_mode(forward_mode: ForwardMode):
@@ -242,6 +259,13 @@ class _ProfilerBase(ABC):
     @staticmethod
     def create(activities, with_stack, record_shapes, **kwargs):
         inners = []
+        # Start native hardware profilers first so a startup failure does not leave
+        # torch.profiler or memory history recording enabled, and pause them before
+        # exporting chrome traces / memory snapshots on stop.
+        if "ROCPROF" in activities:
+            inners.append(_ProfilerRocprof(**kwargs))
+        if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
+            inners.append(_ProfilerCudart(**kwargs))
         if current_platform.is_out_of_tree():
             if current_platform.get_torch_profiler_activity_str() in activities:
                 inners.append(
@@ -267,8 +291,6 @@ class _ProfilerBase(ABC):
             )
         if "MEM" in activities:
             inners.append(_ProfilerMemory(**kwargs))
-        if "CUDA_PROFILER" in activities:
-            inners.append(_ProfilerCudart(**kwargs))
         if "RPD" in activities:  # for ROCM
             inners.append(_ProfilerRPD(**kwargs))
 
@@ -290,8 +312,19 @@ class _ProfilerList(_ProfilerBase):
             inner.start()
 
     def stop(self):
+        first_error: Optional[Exception] = None
         for inner in self.inners:
-            inner.stop()
+            try:
+                inner.stop()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning(
+                        "Failed to stop %s", type(inner).__name__, exc_info=True
+                    )
+        if first_error is not None:
+            raise first_error
 
 
 class _ProfilerConcreteBase(_ProfilerBase):
@@ -414,14 +447,20 @@ class _ProfilerMemory(_ProfilerConcreteBase):
 
 class _ProfilerCudart(_ProfilerConcreteBase):
     def start(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStart")
-            torch.cuda.cudart().cudaProfilerStart()
+        start_native_profiler(first_rank_in_node=self.first_rank_in_node)
 
     def stop(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStop")
-            torch.cuda.cudart().cudaProfilerStop()
+        stop_native_profiler(first_rank_in_node=self.first_rank_in_node)
+
+
+class _ProfilerRocprof(_ProfilerConcreteBase):
+    def start(self):
+        logger.info("Call roctxProfilerResume(0)")
+        roctx_profiler_resume(0)
+
+    def stop(self):
+        logger.info("Call roctxProfilerPause(0)")
+        roctx_profiler_pause(0)
 
 
 class _ProfilerRPD(_ProfilerConcreteBase):
