@@ -6,6 +6,7 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
+    get_parallel,
     get_schedule,
     get_spec,
 )
@@ -20,7 +21,11 @@ from sglang.srt.speculative.base_spec_worker import (
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import check_draft_branch_tail_copy
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
+from sglang.srt.speculative.eagle_worker_v2 import (
+    EagleDraftWorker,
+    EAGLEWorkerV2,
+    resolve_bf16_draft_logits_processor,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -82,6 +87,12 @@ class StandaloneDraftWorker(EagleDraftWorker):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
+            self.draft_runner.model,
+            hidden_size=self.draft_runner.model_config.hidden_size,
+            vocab_size=self.draft_runner.model_config.vocab_size,
+            tp_size=get_parallel().tp_size,
+        )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
         # draft_forward reads this (set in EagleDraftWorker.__init__, skipped here).

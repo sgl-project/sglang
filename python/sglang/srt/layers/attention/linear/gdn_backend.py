@@ -65,6 +65,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_spec,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -650,6 +651,35 @@ class GDNKernelDispatcher:
         )
 
 
+# The CUDA verify conv is measured and prewarmed with this many draft tokens.
+_CUDA_VERIFY_CONV_DRAFT_TOKENS = 4
+
+
+def _uses_cuda_verify_conv(
+    *,
+    draft_token_num: Optional[int],
+    conv_dim: int,
+    temporal_shape: tuple[int, ...],
+    state_dtype: torch.dtype,
+    conv_dtype: torch.dtype,
+) -> bool:
+    """The CUDA draft-window conv, measured with 4 draft tokens and bf16 SSM and conv
+    states (the kernel takes only a bf16 conv state)."""
+    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+        is_measured_gdn_layout,
+    )
+
+    # temporal: [layers, slots, HV, V, K]; conv_dim = 2 * H * K + HV * V.
+    HV, V, K = temporal_shape[-3:]
+    H = (conv_dim - HV * V) // (2 * K)
+    return (
+        draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+        and state_dtype == torch.bfloat16
+        and conv_dtype == torch.bfloat16
+        and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
+    )
+
+
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
@@ -657,6 +687,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    _verify_conv_cuda: bool = False
+    _extend_wants_int64_query_start_loc: bool = False
     _replayssm_verify_cuda: bool = False
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
@@ -701,6 +733,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        self._extend_wants_int64_query_start_loc = (
+            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -712,6 +747,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
+        draft_token_num = get_spec().speculative_num_draft_tokens
+        self._verify_conv_cuda = _uses_cuda_verify_conv(
+            draft_token_num=draft_token_num,
+            conv_dim=self.conv_states_shape[-2],
+            temporal_shape=tuple(self.state_pool.mamba_cache.temporal.shape),
+            state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            conv_dtype=self.state_pool.mamba_cache.conv[0].dtype,
+        )
+        if self._verify_conv_cuda:
+            from sglang.kernels.ops.mamba.gdn_verify_conv import (
+                _jit_gdn_verify_conv_module,
+            )
+
+            _jit_gdn_verify_conv_module(draft_token_num)
         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
         self._replayssm_verify_cuda = (
             envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
@@ -935,6 +984,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             dst=forward_batch.mamba_track_indices,
         )
 
+    def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
+        if (
+            self._extend_wants_int64_query_start_loc
+            and forward_batch.logical_forward_mode.is_extend_without_speculative()
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -949,6 +1007,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        self._maybe_populate_query_start_loc_i64(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
@@ -1035,6 +1094,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         metadata.conv_block_table = torch.tensor(
             pairs, dtype=torch.int32, device="cpu", pin_memory=is_pin_memory_available()
         ).to(self.device, non_blocking=True)
+
+    @property
+    def use_strided_target_verify_qkv(self) -> bool:
+        """Whether this batch's target verify accepts the model's strided QKV views."""
+        return self._use_strided_target_verify_qkv
 
     def _init_target_verify_qkv_routing(self, forward_batch: ForwardBatch) -> None:
         # CUDA-graph metadata leaves mode and draft count at their defaults.
@@ -1596,23 +1660,42 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-            )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            verify_conv_out = None
+            # An adaptive worker can switch widths; other widths keep the Triton conv.
+            if (
+                self._verify_conv_cuda
+                and draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+            ):
+                verify_conv_out = self._verify_conv_cuda_or_none(
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    conv_states=conv_states,
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    conv_state_indices=cache_indices[:batch_size],
+                    window_indices=intermediate_state_indices[:batch_size],
+                    draft_token_num=draft_token_num,
+                    retrieve_next_token=retrieve_next_token,
+                )
+            if verify_conv_out is not None:
+                mixed_qkv = verify_conv_out
+            else:
+                mixed_qkv_reshaped = mixed_qkv.view(
+                    batch_size, draft_token_num, -1
+                ).transpose(1, 2)
+                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[
@@ -1775,6 +1858,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 output=kwargs.get("linear_attn_output"),
+                query_start_loc_i64=forward_metadata.query_start_loc_i64,
                 prefill_metadata=self.kernel_prefill_metadata,
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
@@ -1815,6 +1899,49 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
 
         return core_attn_out
+
+    def _verify_conv_cuda_or_none(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        conv_states: torch.Tensor,
+        intermediate_conv_window: torch.Tensor,
+        conv_state_indices: torch.Tensor,
+        window_indices: torch.Tensor,
+        draft_token_num: int,
+        retrieve_next_token: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """The target-verify conv by the CUDA kernel, or None where it does not apply."""
+        from sglang.kernels.ops.mamba.gdn_verify_conv import (
+            gdn_verify_conv,
+            gdn_verify_conv_supported,
+            gdn_verify_conv_window,
+        )
+
+        window = gdn_verify_conv_window(intermediate_conv_window)
+        if not gdn_verify_conv_supported(
+            mixed_qkv,
+            conv_states,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            window,
+            draft_token_num,
+            retrieve_next_token,
+            conv_state_indices,
+            window_indices,
+        ):
+            return None
+        return gdn_verify_conv(
+            mixed_qkv,
+            conv_states,
+            layer.conv_weights,
+            window,
+            conv_state_indices,
+            window_indices,
+            draft_token_num=draft_token_num,
+        )
 
     def _forward_extend_mis(
         self,

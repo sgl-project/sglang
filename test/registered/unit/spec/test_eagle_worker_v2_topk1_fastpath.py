@@ -8,14 +8,22 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
+from sglang.srt.speculative.eagle_worker_v2 import (
+    EagleDraftWorker,
+    EAGLEWorkerV2,
+    resolve_bf16_draft_logits_processor,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,6 +91,53 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
         override = get_context().override_server_args(max_running_requests=8)
         override.install()
         self.addCleanup(override.restore)
+
+    def test_draft_logits_track_adaptive_width(self):
+        """A worker switching width keeps BF16 logits only for four-token drafts."""
+        worker = _make_worker(num_steps=3, num_draft_tokens=4)
+        worker.device = "cpu"
+        worker.hot_token_id = None
+        worker.index_share_for_mtp_iteration = False
+        worker.seed_dsa_topk_from_draft_extend = False
+        processor = SimpleNamespace(keep_decode_logits_dtype=False)
+        worker._bf16_draft_logits_processor = processor
+        worker.draft_runner = Mock(canary_manager=None)
+        worker.draft_attn_backend = SimpleNamespace(attn_backends=[None])
+        token = torch.zeros(1, dtype=torch.long)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            input_ids=token,
+            req_pool_indices=token,
+            seq_lens=torch.ones_like(token),
+            seq_lens_sum=1,
+            out_cache_loc=token,
+            spec_info=EagleDraftInput(
+                topk_index=token[:, None], topk_p=torch.ones(1, 1)
+            ),
+        )
+
+        class FirstForward(Exception):
+            pass
+
+        for width, expected in ((4, True), (8, False)):
+            with (
+                self.subTest(width=width),
+                patch.object(eagle_worker_v2, "_is_cuda", True),
+            ):
+                worker.speculative_num_draft_tokens = width
+                worker.speculative_num_steps = width - 1
+                worker._rebuild_topk1_chain_buffers()
+                batch.out_cache_loc = torch.zeros(width - 1, dtype=torch.long)
+
+                def observe(_):
+                    self.assertEqual(processor.keep_decode_logits_dtype, expected)
+                    raise FirstForward
+
+                worker.draft_runner.forward.side_effect = observe
+                with self.assertRaises(FirstForward):
+                    worker.draft_forward(batch, greedy=True)
+                self.assertFalse(processor.keep_decode_logits_dtype)
 
     def test_fast_path_matches_slow_path(self):
         bs = 3
@@ -203,6 +258,73 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+
+class _OwnsProcessor(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.logits_processor = processor
+
+
+class _ForwardsProcessor(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.language_model = _OwnsProcessor(processor)
+
+    @property
+    def logits_processor(self):
+        return self.language_model.logits_processor
+
+
+class _InnerProcessorOnly(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.language_model = _OwnsProcessor(processor)
+
+
+class TestBf16DraftLogitsProcessor(CustomTestCase):
+    # The Qwen4-35B-A3B MTP draft at TP1: hidden 2048, vocab 248320.
+    MEASURED = dict(hidden_size=2048, vocab_size=248320, tp_size=1)
+
+    def test_resolves_only_a_draft_level_processor(self):
+        """BF16 draft logits need a draft-level processor (own or forwarded by property);
+        one only on language_model (standalone Gemma 3) keeps float32 without raising."""
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
+            for model_cls, expected in (
+                (_OwnsProcessor, processor),
+                (_ForwardsProcessor, processor),
+                (_InnerProcessorOnly, None),
+            ):
+                with self.subTest(model=model_cls.__name__):
+                    self.assertIs(
+                        resolve_bf16_draft_logits_processor(
+                            model_cls(processor), **self.MEASURED
+                        ),
+                        expected,
+                    )
+
+    def test_unmeasured_drafts_keep_float32_logits(self):
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        model = _OwnsProcessor(processor)
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
+            for name, change in (
+                ("other hidden size", dict(hidden_size=5120)),
+                ("other vocabulary", dict(vocab_size=151936)),
+                ("TP2", dict(tp_size=2)),
+            ):
+                with self.subTest(name):
+                    self.assertIsNone(
+                        resolve_bf16_draft_logits_processor(
+                            model, **{**self.MEASURED, **change}
+                        )
+                    )
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: False):
+            self.assertIsNone(
+                resolve_bf16_draft_logits_processor(model, **self.MEASURED)
+            )
 
 
 if __name__ == "__main__":

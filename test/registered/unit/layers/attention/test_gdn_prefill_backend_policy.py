@@ -3,12 +3,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
+import triton
 
+from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    _use_active_row_commit,
+    is_measured_gdn_layout,
+)
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
+    _uses_cuda_verify_conv,
     _validate_gdn_linear_attn_backends,
     validate_gdn_mis_backend,
 )
@@ -32,6 +39,9 @@ from sglang.srt.layers.attention.linear.selection import (
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    build_replay_fb_view,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -348,6 +358,75 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
 
+    def test_mixed_dp_relabeled_decode_skips_query_start_loc_i64(self):
+        backend = object.__new__(GDNAttnBackend)
+        backend._extend_wants_int64_query_start_loc = True
+        backend.forward_metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            query_start_loc_i64=None,
+        )
+        mixed_dp_decode = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.DECODE,
+        )
+        backend._maybe_populate_query_start_loc_i64(mixed_dp_decode)
+        self.assertIsNone(backend.forward_metadata.query_start_loc_i64)
+
+        real_extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.EXTEND,
+        )
+        backend._maybe_populate_query_start_loc_i64(real_extend)
+        self.assertEqual(
+            backend.forward_metadata.query_start_loc_i64.dtype, torch.int64
+        )
+
+    def test_out_graph_init_accepts_decode_replay_view(self):
+        """Out-of-graph metadata init must accept the decode-graph replay view,
+        which carries no logical_forward_mode."""
+        backend = object.__new__(GDNAttnBackend)
+        backend._extend_wants_int64_query_start_loc = True
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens_sum=5,
+            seq_lens_cpu=None,
+            max_seq_len_host=None,
+            out_cache_loc_virtual=None,
+            iteration_ids=None,
+            iteration_cols=None,
+            max_seq_len_override=None,
+            spec_info=None,
+            ragged_verify_layout=None,
+            lora_ids=None,
+            can_run_decode_cuda_graph=True,
+        )
+        buffers = SimpleNamespace(
+            input_ids=torch.zeros(1, dtype=torch.int64),
+            positions=torch.zeros(1, dtype=torch.int64),
+            req_pool_indices=torch.zeros(1, dtype=torch.int64),
+            seq_lens=torch.full((1,), 5, dtype=torch.int32),
+            mamba_track_indices=None,
+        )
+        view = build_replay_fb_view(
+            forward_batch=forward_batch,
+            buffers=buffers,
+            bs=1,
+            raw_bs=1,
+            num_tokens=1,
+            global_num_tokens_cpu=None,
+            seq_len_fill_value=1,
+            capture_forward_mode=ForwardMode.DECODE,
+            is_encoder_decoder=False,
+        )
+
+        def init_base(instance, _forward_batch, in_capture=False):
+            instance.forward_metadata = SimpleNamespace()
+
+        with patch.object(
+            MambaAttnBackendBase, "init_forward_metadata_out_graph", init_base
+        ):
+            backend.init_forward_metadata_out_graph(view)
+
     def test_flydsl_uses_the_fused_kernel_for_a_bf16_pool_on_a_capable_aiter(self):
         fused_ops = (sentinel.fused_fn, sentinel.fused_supported)
         cases = (
@@ -582,6 +661,91 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         triton_extend.assert_called_once()
         kernel._fused_fn.assert_not_called()
         kernel._prefill_fn.assert_not_called()
+
+
+# Qwen4-35B-A3B at TP1 (H, HV, K, V): the layout the SM100 verify fast paths were measured on.
+_MEASURED = (16, 32, 128, 128)
+_UNMEASURED = (
+    ("Qwen4 TP2", (8, 16, 128, 128)),
+    ("Qwen4 TP8", (2, 4, 128, 128)),
+    ("HV=6", (2, 6, 128, 128)),
+    ("Qwen3.8-27B TP1", (16, 48, 128, 128)),
+)
+
+
+def _layout(layout):
+    return dict(zip(("H", "HV", "K", "V"), layout))
+
+
+def _on_sm100(on=True):
+    return patch.object(gdn_replayssm_spec_decode, "is_sm100_supported", lambda: on)
+
+
+class TestGDNSM100VerifyFastPaths(CustomTestCase):
+    def test_only_the_measured_layout_on_sm100_takes_the_fast_paths(self):
+        with _on_sm100():
+            self.assertTrue(is_measured_gdn_layout(**_layout(_MEASURED)))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(is_measured_gdn_layout(**_layout(layout)))
+        with _on_sm100(False):
+            self.assertFalse(is_measured_gdn_layout(**_layout(_MEASURED)))
+
+    def test_cuda_verify_conv_needs_4_draft_tokens_and_bf16_states(self):
+        def uses(
+            draft_token_num=4,
+            layout=_MEASURED,
+            state_dtype=torch.bfloat16,
+            conv_dtype=torch.bfloat16,
+        ):
+            h, hv, k, v = layout
+            return _uses_cuda_verify_conv(
+                draft_token_num=draft_token_num,
+                conv_dim=2 * h * k + hv * v,
+                temporal_shape=(30, 129, hv, v, k),
+                state_dtype=state_dtype,
+                conv_dtype=conv_dtype,
+            )
+
+        with _on_sm100():
+            self.assertTrue(uses())
+            self.assertFalse(uses(draft_token_num=8))
+            self.assertFalse(uses(draft_token_num=None))
+            self.assertFalse(uses(state_dtype=torch.float32))
+            self.assertFalse(uses(conv_dtype=torch.float32))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(uses(layout=layout))
+
+    def test_active_row_commit_needs_the_measured_bf16_pool(self):
+        def pool(state_dtype=torch.bfloat16, cache_dtype=torch.bfloat16, ring=16):
+            # d_cache: [layers, slots, HV, ring, V].
+            return (
+                SimpleNamespace(dtype=state_dtype),
+                SimpleNamespace(dtype=cache_dtype, shape=(30, 129, 32, ring, 128)),
+                SimpleNamespace(dtype=cache_dtype),
+            )
+
+        def uses(tensors, layout=_MEASURED):
+            h, hv, k, v = layout
+            return _use_active_row_commit(*tensors, h, hv, v, k)
+
+        with _on_sm100(), triton.knobs.language.scope():
+            triton.knobs.language.default_fp_fusion = True
+            triton.knobs.language.force_disable_fp_fusion = False
+            self.assertTrue(uses(pool()))
+            self.assertFalse(uses(pool(torch.float16, torch.float16)))
+            self.assertFalse(uses(pool(state_dtype=torch.float32)))
+            self.assertFalse(uses(pool(cache_dtype=torch.float32)))
+            self.assertFalse(uses(pool(ring=32)))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(uses(pool(), layout))
+            triton.knobs.language.force_disable_fp_fusion = True
+            self.assertFalse(uses(pool()))
+            triton.knobs.language.force_disable_fp_fusion = False
+            triton.knobs.language.default_fp_fusion = False
+            self.assertFalse(uses(pool()))
 
 
 if __name__ == "__main__":
