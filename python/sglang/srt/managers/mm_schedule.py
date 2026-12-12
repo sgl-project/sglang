@@ -745,6 +745,7 @@ class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
     items: List[Any]
     split: List[bool]
     clip_runs: Dict[int, int]
+    dp_packs: bool
     temporal_patches_per_group: int
     chunk_start: int
     chunk_end: int
@@ -779,12 +780,29 @@ def _plan_frame_groups(
     run_start = 0
     has_split = False
     shards = None
-    run_grid = None
+    run_work = None
     for i, item in enumerate(items):
         grid = _groupable_video_grid(item)
         eligible = grid is not None
         long_clip = eligible and len(item.offsets) > 1
-        split.append(long_clip)
+        if shards is None and eligible and len(items) > 1:
+            if (
+                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
+            ):
+                shards = 0
+            else:
+                shards = (
+                    get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
+                )
+                clip_runs = {}
+        # A single patch can straddle several chunks too. Use the request's
+        # bounded tail for it without inserting cold rows into the shared LRU.
+        partial_patch = False
+        if eligible and not long_clip and owner_rid is not None:
+            start, end = item.offsets[0]
+            partial_patch = start < chunk_start <= end or start < chunk_end <= end
+        split.append(long_clip or partial_patch)
         has_split |= long_clip
         if len(items) == 1 or shards == 0:
             continue
@@ -795,24 +813,15 @@ def _plan_frame_groups(
         ):
             run_start = i + 1
             continue
-        if shards is None:
-            if (
-                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
-            ):
-                shards = 0
-                continue
-            shards = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
-            clip_runs = {}
         if shards > 1:
-            # Equal full clips fill all ranks in one call. Otherwise preserve
-            # the per-video frame sharding, including for a trailing clip.
+            # Balance by frames and rows per frame, independent of orientation.
             if not long_clip:
                 run_start = i + 1
                 continue
-            if i == run_start or grid != run_grid:
+            work = (grid[0], grid[1] * grid[2])
+            if i == run_start or work != run_work:
                 run_start = i
-                run_grid = grid
+                run_work = work
             if (i + 1 - run_start) % shards == 0:
                 clip_runs[run_start] = i + 1
         elif i > run_start:
@@ -828,6 +837,7 @@ def _plan_frame_groups(
         items=items,
         split=split,
         clip_runs=clip_runs or {},
+        dp_packs=shards is not None and shards > 1,
         temporal_patches_per_group=temporal_patches,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
@@ -950,6 +960,14 @@ def _encode_frame_groups(
     return encoded
 
 
+def _cached_single_patch(item: MultimodalDataItem) -> Optional[torch.Tensor]:
+    cached = embedding_cache.get_single(item.cache_key)
+    lo, hi = item.offsets[0]
+    if cached is not None and _embedding_token_count(cached.embedding) == hi - lo + 1:
+        return cached.embedding.reshape(-1, cached.embedding.shape[-1])
+    return None
+
+
 def _video_chunk_by_frame_group(
     data_embedding_func: DataEmbeddingFunc,
     item: MultimodalDataItem,
@@ -964,6 +982,10 @@ def _video_chunk_by_frame_group(
     first_span = bisect.bisect_left(spans, chunk_start, key=lambda span: span[1])
     if first_span == t or spans[first_span][0] >= chunk_end:
         return []
+    if t == 1 and embedding_cache.current_size:
+        rows = _cached_single_patch(item)
+        if rows is not None:
+            return [_slice_item_chunk(rows, item, chunk_start, chunk_end - chunk_start)]
     end_group = first_span // per_group
     while end_group * per_group < t and spans[end_group * per_group][0] < chunk_end:
         end_group += 1
@@ -1026,7 +1048,7 @@ def _encode_frame_group_request(
             clips = request.items[i:run_end]
             # A one-patch clip can already be in the shared per-item cache.
             # Keep hits in prompt order and encode only the remaining rows.
-            if not embedding_cache.current_size:
+            if request.dp_packs or not embedding_cache.current_size:
                 slices.append(
                     _encode_frame_group_pack(data_embedding_func, clips, device)
                 )
@@ -1034,15 +1056,9 @@ def _encode_frame_group_request(
             hits = {}
             for k, clip in enumerate(clips):
                 if len(clip.offsets) == 1:
-                    cached = embedding_cache.get_single(clip.cache_key)
-                    lo, hi = clip.offsets[0]
-                    if (
-                        cached is not None
-                        and _embedding_token_count(cached.embedding) == hi - lo + 1
-                    ):
-                        hits[k] = cached.embedding.reshape(
-                            -1, cached.embedding.shape[-1]
-                        )
+                    rows = _cached_single_patch(clip)
+                    if rows is not None:
+                        hits[k] = rows
             if not hits:
                 slices.append(
                     _encode_frame_group_pack(data_embedding_func, clips, device)

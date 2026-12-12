@@ -751,10 +751,15 @@ def test_complete_clip_pack_reuses_cached_single_patches(cached):
     _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
 
 
-def test_balanced_full_clips_share_one_dp_call():
-    mm_schedule.init_mm_embedding_cache(0)
+@pytest.mark.parametrize("spatial", [(4, 4), (2, 8)])
+def test_balanced_full_clips_share_one_dp_call(spatial):
+    mm_schedule.init_mm_embedding_cache(512)
+    hot = _make_video(seed=42, groups=2)
+    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
+    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
     model = _FrameGroupModel()
     videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(2)]
+    videos[1].model_specific_data["video_grid_thw"] = torch.tensor([[2, *spatial]])
     with (
         mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
         mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
@@ -765,6 +770,41 @@ def test_balanced_full_clips_share_one_dp_call():
         actual = _run_video_chunk(model.get_video_feature, videos, 0, 24)
     assert model.call_items == [2]
     _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 24)])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_partial_single_patch_reuses_rows_without_evicting_hot_entries(cached):
+    mm_schedule.init_mm_embedding_cache(881 * HIDDEN * 4)
+    hot = _make_video(seed=42, groups=1, rows=4)
+    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN))
+    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
+    videos = [
+        _make_video(groups=1, rows=3520),
+        _make_video(seed=9, start=900, groups=2),
+    ]
+    if cached:
+        rows = _expected_video_rows(videos[0], 0, 882)
+        assert mm_schedule.embedding_cache.set(
+            videos[0].cache_key, mm_schedule.EmbeddingResult(embedding=rows)
+        )
+    chunks = [(0, 256), (256, 256), (512, 256), (768, 114)]
+    model = _FrameGroupModel()
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        get_mm().override(mm_enable_dp_encoder=True),
+        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
+    ):
+        actual = _run_video_chunks(model.get_video_feature, videos, chunks)
+
+    _assert_chunks_equal(
+        actual, [_expected_request_rows(videos, p, n) for p, n in chunks]
+    )
+    assert model.call_rows == ([] if cached else [3520])
+    assert mm_schedule.embedding_cache.get_single(hot.cache_key) is not None
+    assert (
+        mm_schedule.embedding_cache.get_single(videos[0].cache_key) is not None
+    ) == cached
+    assert not mm_schedule._held_video_tails
 
 
 def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request():
