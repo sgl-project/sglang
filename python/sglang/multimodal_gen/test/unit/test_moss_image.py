@@ -1032,6 +1032,86 @@ def test_guidance_formula_window_branch_count_and_request_isolation(
         assert [branch.kwargs for branch in policy.branches] == initial_kwargs
 
 
+def test_extra_slg_path_invalidates_generic_cfg_delta(monkeypatch):
+    params = MOSSImageSamplingParams(
+        guidance_scale=3.0,
+        slg_layers=[22],
+        slg_scale=3.0,
+        slg_start=0.0,
+        slg_stop=1.0,
+    )
+    batch = Req(
+        sampling_params=params,
+        timesteps=torch.tensor([1000.0, 750.0]),
+    )
+    config = MOSSImagePipelineConfig()
+    pos = {"encoder_hidden_states": torch.ones(1, 1, 2)}
+    neg = {"encoder_hidden_states": -torch.ones(1, 1, 2)}
+    policy = CFGPolicy().build(batch, {}, pos, neg)
+    stage = object.__new__(MOSSImageDenoisingStage)
+    calls = []
+
+    def predict(**kwargs):
+        calls.append("neg" if batch.is_cfg_negative else "pos")
+        return torch.ones(1, 2, 1, 1)
+
+    monkeypatch.setattr(stage, "_predict_noise", predict)
+    state = {
+        "active": True,
+        "model_id": None,
+        "refresh_every": 0,
+        "gate_step": 0,
+        "delta": (torch.ones(1),),
+        "fresh_uncond": 0,
+        "reused": 0,
+        "refreshes": 0,
+        "invalidations": 2,
+    }
+
+    stage._predict_noise_with_cfg(
+        current_model=None,
+        latent_model_input=torch.zeros(1, 2, 1, 1),
+        timestep=batch.timesteps[0],
+        batch=batch,
+        timestep_index=0,
+        attn_metadata=None,
+        target_dtype=torch.float32,
+        current_guidance_scale=3.0,
+        cfg_policy=policy,
+        cfg_gate_state=state,
+        server_args=SimpleNamespace(pipeline_config=config, enable_cfg_parallel=False),
+        guidance=None,
+        latents=torch.zeros(1, 2, 1, 1),
+    )
+
+    assert state["delta"] is None
+    assert state["invalidations"] == 3
+    assert calls == ["pos", "neg", "pos"]
+
+    batch.sampling_params.slg_stop = 0.5
+    calls.clear()
+    stage._predict_noise_with_cfg(
+        current_model=None,
+        latent_model_input=torch.zeros(1, 2, 1, 1),
+        timestep=batch.timesteps[1],
+        batch=batch,
+        timestep_index=1,
+        attn_metadata=None,
+        target_dtype=torch.float32,
+        current_guidance_scale=3.0,
+        cfg_policy=policy,
+        cfg_gate_state=state,
+        server_args=SimpleNamespace(pipeline_config=config, enable_cfg_parallel=False),
+        guidance=None,
+        latents=torch.zeros(1, 2, 1, 1),
+    )
+
+    assert calls == ["pos", "neg"]
+    assert state["reused"] == 0
+    assert state["fresh_uncond"] == 1
+    assert state["delta"] is not None
+
+
 @pytest.mark.parametrize(
     "options,message",
     [
