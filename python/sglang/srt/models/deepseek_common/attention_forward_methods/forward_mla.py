@@ -319,11 +319,13 @@ class DeepseekMLAForwardMixin:
         """Whether this decode/verify call takes q_lat straight from the q_b GEMM with W_UK folded in
         (SGLANG_OPT_MLA_FOLD_UK_Q_B), skipping the W_UK BMM."""
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         return (
-            self.q_b_proj_folded is not None
-            and get_is_capture_mode()
+            get_is_capture_mode()
+            # A LoRA-wrapped q_b_proj may carry an adapter the folded weight does not include.
+            and not isinstance(self.q_b_proj, BaseLayerWithLoRA)
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
                 or forward_batch.forward_mode.is_target_verify()
@@ -569,7 +571,7 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
-        q_folded = self._q_b_folded_applies(
+        q_folded = self.q_b_proj_folded is not None and self._q_b_folded_applies(
             forward_batch,
             q_replicate_active=q_replicate_active,
             fuse_bmm_attention=fuse_bmm_attention,
