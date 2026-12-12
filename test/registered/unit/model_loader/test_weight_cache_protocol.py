@@ -55,12 +55,11 @@ from sglang.srt.weight_cache.protocol import (
     recv_msg,
     send_msg,
 )
-from sglang.srt.weight_cache.schema import LoadSpec
+from sglang.srt.weight_cache.schema import SNAPSHOT_REVISION, LoadSpec
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
-    weight_cache_quant_hash,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -107,7 +106,6 @@ def _make_load_spec(
     *,
     checkpoint_id="rev1",
     draft_model_idx=None,
-    transport=None,
     **context,
 ):
     with _runtime_context(**context):
@@ -116,7 +114,6 @@ def _make_load_spec(
             checkpoint_id=checkpoint_id,
             device=torch.device("cpu"),
             draft_model_idx=draft_model_idx,
-            transport=transport,
         )
 
 
@@ -211,7 +208,13 @@ class TestLoadSpec(CustomTestCase):
                 "weight_files",
                 # Parallel config: the layout.
                 *("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size"),
-                *("attn_dp_size", "attn_cp_size", "moe_cp_size", "moe_dense_tp_size"),
+                *(
+                    "attn_dp_size",
+                    "attn_cp_size",
+                    "attn_dcp_size",
+                    "moe_cp_size",
+                    "moe_dense_tp_size",
+                ),
                 *("enable_dp_lm_head", "pp_layer_partition"),
                 # Parallel config: this rank's shard.
                 *("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"),
@@ -221,10 +224,60 @@ class TestLoadSpec(CustomTestCase):
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
-                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head"),
+                *(
+                    "flashinfer_cutedsl_swap_ab",
+                    "enable_fp32_lm_head",
+                ),
                 # Environment.
-                *("device_capability", "torch_version"),
+                *(
+                    "platform",
+                    "device_capability",
+                    "torch_version",
+                    "code_versions",
+                    "snapshot_revision",
+                ),
+                # ROCm-specific preparation.
+                "rocm_moe_weight_layout",
             ),
+        )
+
+    def test_the_spec_records_the_platform_and_snapshot_revision(self):
+        from sglang.srt.platforms import current_platform
+
+        with mock.patch.object(current_platform, "device_name", "cuda"):
+            cuda_spec = _make_load_spec()
+        with mock.patch.object(current_platform, "device_name", "rocm"):
+            rocm_spec = _make_load_spec()
+        self.assertEqual((cuda_spec.platform, rocm_spec.platform), ("cuda", "rocm"))
+        self.assertEqual(cuda_spec.snapshot_revision, SNAPSHOT_REVISION)
+        rev_spec = msgspec.structs.replace(
+            cuda_spec, snapshot_revision=SNAPSHOT_REVISION + 1
+        )
+        for other in (rocm_spec, rev_spec):
+            for include_rank in (True, False):
+                self.assertNotEqual(
+                    cuda_spec.digest(include_rank=include_rank),
+                    other.digest(include_rank=include_rank),
+                )
+
+    def test_the_spec_records_the_code_that_post_processes_weights(self):
+        import importlib.metadata
+
+        from sglang.srt.weight_cache import protocol
+        from sglang.version import __version__
+
+        def version(name):
+            if name == "flashinfer-python":
+                return "1.2"
+            raise importlib.metadata.PackageNotFoundError(name)
+
+        protocol._code_versions.cache_clear()
+        self.addCleanup(protocol._code_versions.cache_clear)
+        with mock.patch.object(protocol.importlib.metadata, "version", version):
+            stamp = protocol.compute_env_stamp()
+        # A new release of sglang or of a kernel library starts cold.
+        self.assertEqual(
+            stamp["code_versions"], f"sglang={__version__};flashinfer-python=1.2"
         )
 
     def test_wire_schema_round_trips_and_rejects_unknown_fields(self):
@@ -630,7 +683,6 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ):
                 return _make_load_spec(
                     _model_config(dtype=torch.bfloat16),
-                    transport=VMM_FD_BACKEND,
                     moe_runner_backend=runner.value,
                 )
 
@@ -656,7 +708,11 @@ class TestDaemonProtocolVersion(CustomTestCase):
                             "config": msgspec.to_builtins(engine_config),
                         }
                     )
-                    self.assertNotEqual(
+                    self.assertEqual(
+                        daemon_config.rocm_moe_weight_layout, "aiter_16x16"
+                    )
+                    self.assertEqual(engine_config.rocm_moe_weight_layout, "row_major")
+                    self.assertEqual(
                         daemon_config.quant_config_hash, engine_config.quant_config_hash
                     )
                     self.assertEqual(response["status"], "mismatch")
@@ -669,7 +725,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         from sglang.srt.layers.quantization import unquant
         from sglang.srt.platforms import current_platform
 
-        hashes = set()
+        layouts = set()
         for runtime_flag in (MoeRunnerBackend.AUTO, MoeRunnerBackend.TRITON):
             with (
                 mock.patch.object(current_platform, "is_rocm", return_value=True),
@@ -680,12 +736,10 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     get_moe_runner_backend=mock.Mock(return_value=runtime_flag),
                 ),
             ):
-                hashes.add(
-                    _make_load_spec(
-                        transport=VMM_FD_BACKEND, moe_runner_backend="triton"
-                    ).quant_config_hash
+                layouts.add(
+                    _make_load_spec(moe_runner_backend="triton").rocm_moe_weight_layout
                 )
-        self.assertEqual(len(hashes), 1)
+        self.assertEqual(layouts, {"row_major"})
 
     def _loader_fetch(self, handle_request=None, error=None):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -736,7 +790,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
-    def test_loader_negotiates_hip_vmm_weight_fingerprint_before_mapping(self):
+    def test_loader_sends_rocm_weight_fingerprint_before_mapping(self):
         from sglang.srt.layers.quantization import unquant
         from sglang.srt.weight_cache import ipc_loader
 
@@ -762,15 +816,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     ) as choose_backend,
                     mock.patch.object(ipc_loader, "check_hip_vmm_support"),
                 ):
-                    expected_hash = hash_quant_config(None)
-                    if rocm and announced == VMM_FD_BACKEND:
-                        expected_hash = weight_cache_quant_hash(
-                            "",
-                            None,
-                            transport=VMM_FD_BACKEND,
-                            moe_runner_backend=self.daemon.config["moe_runner_backend"],
-                        )
-                        self.assertNotEqual(expected_hash, hash_quant_config(None))
+                    expected_layout = "row_major" if rocm else None
 
                     def handle_request(conn):
                         handshake = recv_msg(conn)
@@ -781,7 +827,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                         send_msg(conn, reply)
                         fetch = recv_msg(conn)
                         self.assertEqual(
-                            fetch["config"]["quant_config_hash"], expected_hash
+                            fetch["config"]["rocm_moe_weight_layout"], expected_layout
                         )
                         send_msg(conn, {"status": "ok", "transport_backend": served})
 
@@ -842,8 +888,12 @@ class TestLoadSpecMismatches(CustomTestCase):
             ("moe_a2a_backend", "mooncake"),
             ("moe_runner_backend", "flashinfer_trtllm_routed"),
             ("fp8_gemm_runner_backend", "cutlass"),
+            ("platform", "other_platform"),
             ("device_capability", "0.0"),
             ("torch_version", "0.0.0"),
+            ("code_versions", "sglang=0.0.0"),
+            ("snapshot_revision", SNAPSHOT_REVISION + 1),
+            ("rocm_moe_weight_layout", "aiter_16x16"),
         ):
             with self.subTest(field=field):
                 other = {**base, field: value}

@@ -580,7 +580,6 @@ class WeightCacheModelLoader(BaseModelLoader):
                 checkpoint_id=path_checkpoint_id(),
                 device=device_config.device,
                 draft_model_idx=self.load_config.draft_model_idx,
-                transport=announced_transport,
             )
 
             logger.info(

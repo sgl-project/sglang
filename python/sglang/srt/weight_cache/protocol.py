@@ -8,7 +8,9 @@ GPU ids, and the socket paths and messages.
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -257,16 +259,88 @@ def _recv_exact(sock, n: int) -> Optional[bytes]:
     return bytes(buf)
 
 
+# Distributions besides sglang whose code post-processes or repacks weights.
+_WEIGHT_CODE_DISTRIBUTIONS = (
+    "sglang-kernel",
+    "sgl-kernel",
+    "flashinfer-python",
+    "sgl-deep-gemm",
+    "amd-aiter",
+    "aiter",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _code_versions() -> str:
+    """The sglang version and those of the installed _WEIGHT_CODE_DISTRIBUTIONS,
+    as "name=version" pairs joined by ";"."""
+    versions = []
+    try:
+        from sglang.version import __version__
+
+        versions.append(f"sglang={__version__}")
+    except Exception:
+        pass
+    for name in _WEIGHT_CODE_DISTRIBUTIONS:
+        try:
+            versions.append(f"{name}={importlib.metadata.version(name)}")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return ";".join(versions)
+
+
+def weight_cache_incompatibility(
+    *,
+    speculative_algorithm: Optional[str] = None,
+    elastic_ep_backend: Optional[str] = None,
+    enable_eplb: bool = False,
+) -> Optional[str]:
+    """Reason a launch cannot use shared/cached weights, or None if compatible.
+
+    Shared by the launcher (``arg_groups/model_path_hook.py``), the weight
+    cache daemon, and ``snapshot_support()`` so these launch-level checks stay
+    in one place.
+    """
+    if speculative_algorithm is not None:
+        return (
+            "--weight-cache-mode is not supported together with speculative "
+            "decoding (--speculative-algorithm): the weight cache daemon does "
+            "not export the draft model's weights. Disable one of them "
+            "(--weight-cache-mode off) for this configuration."
+        )
+    if elastic_ep_backend is not None:
+        return (
+            "--weight-cache-mode is not supported together with elastic EP "
+            "(--elastic-ep-backend): a recovering or joining rank serves another "
+            "expert shard than the weight cache daemon of its GPU holds, and "
+            "elastic EP rebalancing would rewrite the weights the daemon shares. "
+            "Disable one of them (--weight-cache-mode off) for this configuration."
+        )
+    if enable_eplb:
+        return (
+            "--weight-cache-mode is not supported together with --enable-eplb: "
+            "EPLB rebalancing moves experts in place, which would rewrite the "
+            "expert weights the weight cache daemon shares. A static expert "
+            "layout (--init-expert-location, --ep-num-redundant-experts) needs no "
+            "--enable-eplb. Disable one of them (--weight-cache-mode off) for "
+            "this configuration."
+        )
+    return None
+
+
 def compute_env_stamp() -> Dict[str, str]:
     """Local environment fingerprint for the IPC weight cache.
 
-    Returns the device compute capability and torch version of the current
-    process. A daemon and a connecting client that differ on either may have run
-    different post-processing / kernel-selection branches, producing weights that
-    map cleanly over IPC yet serve garbage; stamping these into LoadSpec turns
-    that into a clean mismatch. Imported lazily so protocol.py stays cheap to
-    import and usable on CPU-only hosts (both fields degrade to "").
+    Returns the platform name, device compute capability, torch version and the
+    versions of the code that post-processes weights (sglang and its kernel
+    libraries) in the current process. A daemon and a connecting client that
+    differ on any may have run different post-processing / kernel-selection
+    branches, producing weights that map cleanly over IPC yet serve garbage;
+    stamping these into LoadSpec turns that into a clean mismatch, and a new
+    release starts cold. Imported lazily so protocol.py stays cheap to import
+    and usable on CPU-only hosts (unavailable fields degrade to "").
     """
+    platform = ""
     device_capability = ""
     torch_version = ""
     try:
@@ -278,12 +352,18 @@ def compute_env_stamp() -> Dict[str, str]:
     try:
         from sglang.srt.platforms import current_platform
 
+        platform = str(current_platform.device_name or "")
         cap = current_platform.get_device_capability()
         if cap is not None:
             device_capability = f"{cap.major}.{cap.minor}"
     except Exception:
         pass
-    return {"device_capability": device_capability, "torch_version": torch_version}
+    return {
+        "platform": platform,
+        "device_capability": device_capability,
+        "torch_version": torch_version,
+        "code_versions": _code_versions(),
+    }
 
 
 def compute_global_rank(tp_size: int, pp_rank: int, tp_rank: int) -> int:

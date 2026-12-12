@@ -1127,6 +1127,37 @@ class DefaultModelLoader(BaseModelLoader):
 
         return model
 
+    def construct_model(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Construct the model on ``device_config.device`` before loading weights."""
+        target_device = torch.device(device_config.device)
+        quant_config = self.model_quant_config(model_config)
+        with set_default_torch_dtype(model_config.dtype), target_device:
+            return _initialize_model(
+                model_config,
+                self.load_config,
+                quant_config,
+            )
+
+    def load_weights(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Load checkpoint weights into a constructed ``model`` and post-process."""
+        target_device = torch.device(device_config.device)
+        with set_default_torch_dtype(model_config.dtype):
+            self.load_weights_and_postprocess(
+                model, self._get_all_weights(model_config, model), target_device
+            )
+        return model.eval()
+
     def load_model(
         self,
         *,
@@ -1141,21 +1172,12 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
-        target_device = torch.device(device_config.device)
-        quant_config = self.model_quant_config(model_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
-
-        return model.eval()
+        model = self.construct_model(
+            model_config=model_config, device_config=device_config
+        )
+        return self.load_weights(
+            model=model, model_config=model_config, device_config=device_config
+        )
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):
