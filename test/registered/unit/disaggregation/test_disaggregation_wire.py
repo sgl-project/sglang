@@ -4000,5 +4000,198 @@ class TestStateTypeSendPaths(unittest.TestCase):
                 )
 
 
+class TestCanaryLabelPairing(CustomTestCase):
+    """The KV canary's label entries pair with a decode's pages by the rule of
+    the KV they label, on every transport. The full band's labels sit at the KV
+    suffix pages, which pair exactly; a window band's follow the window KV
+    entry, so a drift the KV tolerates is not refused only because the canary
+    is on."""
+
+    ITEM = 64
+
+    def _mooncake(self, state_types, sub_pools, src, dst):
+        n = len(state_types)
+        manager = object.__new__(MooncakeKVManager)
+        manager.request_status = {42: KVPoll.Transferring}
+        manager.attn_tp_size = manager.pp_size = 1
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.kv_args = SimpleNamespace(
+            engine_rank=0,
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_data_ptrs=[[1000 + i] for i in range(n)],
+            state_item_lens=[[self.ITEM]] * n,
+            state_dim_per_tensor=[[]] * n,
+            state_layer_ids=[[]] * n,
+        )
+        sent = []
+        manager._send_kvcache_generic = lambda **kw: sent.append(_pages(kw)) or 0
+        attach_mooncake_transport(
+            manager,
+            engine_writes(Mock(return_value=0)),
+            state=manager.kv_args.state_data_ptrs,
+            peer_state=[[2000 + i] for i in range(n)],
+        )
+        decode_info = SimpleNamespace(
+            dst_attn_tp_size=1,
+            dst_state_data_ptrs=[[2000 + i] for i in range(n)],
+            dst_state_item_lens=[[self.ITEM]] * n,
+            dst_state_dim_per_tensor=[[]] * n,
+            dst_state_layer_ids=[[]] * n,
+        )
+        req = SimpleNamespace(
+            room=42, mooncake_session_id="session", dst_state_indices=dst
+        )
+        with get_context().override_server_args(enable_unified_memory=False):
+            MooncakeKVManager.maybe_send_extra(
+                manager, req, src, None, target_rank_registration_info=decode_info
+            )
+        return sent
+
+    def _nixl(self, state_types, sub_pools, src, dst):
+        n = len(state_types)
+        manager = object.__new__(NixlKVManager)
+        manager.attn_tp_size = manager.pp_size = 1
+        manager.is_mla_backend = False
+        manager._prepared_state_plans = {}
+        manager._state_layout_rejections = {}
+        manager.kv_args = SimpleNamespace(
+            gpu_id=0,
+            prefill_start_layer=0,
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_data_ptrs=[[1000 + i] for i in range(n)],
+            state_item_lens=[[self.ITEM]] * n,
+            state_layer_ids=[[]] * n,
+        )
+        attach_nixl_transport(
+            manager,
+            _MemcpyNixlAgent(np.zeros(1, dtype=np.uint8)),
+            state=manager.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=[[2000 + i] for i in range(n)],
+        )
+        sent = []
+        manager._send_kvcache_generic = lambda **kw: sent.append(_pages(kw)) or []
+        list(
+            manager.maybe_send_extra(
+                "decode",
+                src,
+                [[2000 + i] for i in range(n)],
+                dst,
+                1,
+                dst_state_item_lens=[[self.ITEM]] * n,
+            )
+        )
+        return sent
+
+    def _mori(self, state_types, sub_pools, src, dst):
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        n = len(state_types)
+        manager = object.__new__(MoriKVManager)
+        manager.pp_size = manager.state_tp_size = manager.attn_tp_size = 1
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.kv_args = SimpleNamespace(
+            state_types=state_types,
+            state_sub_pools=sub_pools,
+            state_item_lens=[[self.ITEM]] * n,
+            state_dim_per_tensor=[[]] * n,
+            state_layer_ids=[[]] * n,
+        )
+        manager._local_keys = SimpleNamespace(
+            state=[[("prefill", i)] for i in range(n)]
+        )
+        manager._peers = {
+            "decode": SimpleNamespace(
+                remote=None,
+                keys=SimpleNamespace(state=[[("decode", i)] for i in range(n)]),
+            )
+        }
+        sent = {}
+
+        def write(*, remote, src, dst, plan):
+            # Rows of (prefill offset, decode offset, bytes): one per run of pages.
+            for begin, end, count in plan.tolist():
+                for page in range(count // self.ITEM):
+                    sent.setdefault(src[1], []).append(
+                        (begin // self.ITEM + page, end // self.ITEM + page)
+                    )
+            return []
+
+        manager._submit_batch_transfer_plan = write
+        manager.send_state(
+            SimpleNamespace(
+                engine_key="decode",
+                decode_tp_size=1,
+                dst_state_mem_descs=[None] * n,
+                dst_state_item_lens=[[self.ITEM]] * n,
+                dst_state_dim_per_tensor=[[]] * n,
+                dst_state_layer_ids=[[]] * n,
+            ),
+            [np.array(pages, dtype=np.int32) for pages in src],
+            [np.array(pages, dtype=np.int32) for pages in dst],
+        )
+        return [
+            (state_types[i], *map(list, zip(*sorted(sent[i]))))
+            for i in range(n)
+            if i in sent
+        ]
+
+    @staticmethod
+    def _send_outcome(send, state_type, src, dst):
+        try:
+            return [pages for _, *pages in send([state_type], [None], src, dst)]
+        except RuntimeError as error:
+            if "mismatch" not in str(error):
+                raise
+            return "refused"
+
+    def test_window_labels_take_the_pages_their_window_kv_takes(self):
+        """A static window band's labels go through each transport by the
+        window KV entry's own path: lists of equal length pair page for page,
+        and for a longer source, whatever the transport does with the window
+        KV it does with its labels."""
+        for send in (self._mooncake, self._nixl, self._mori):
+            for src, dst in (([[4, 1]], [[2, 0]]), ([[4, 1, 5]], [[2, 0]])):
+                with self.subTest(transport=send.__name__, src=src, dst=dst):
+                    labels = self._send_outcome(send, StateType.KV_CANARY_SWA, src, dst)
+                    self.assertEqual(
+                        labels, self._send_outcome(send, StateType.SWA, src, dst)
+                    )
+                    if len(src[0]) == len(dst[0]):
+                        self.assertNotEqual(labels, "refused")
+                        self.assertEqual(len(labels), 1)
+
+    def test_a_short_source_pairs_each_label_type_by_its_kv(self):
+        """One prefill page for two decode pages, per transport: the full
+        band's labels are refused everywhere, and a window band's labels as
+        the window KV entry is."""
+        src, dst = [[5]], [[2, 0]]
+        for send in (self._mooncake, self._nixl, self._mori):
+            with self.subTest(transport=send.__name__):
+                self.assertEqual(
+                    self._send_outcome(send, StateType.KV_CANARY_SWA, src, dst),
+                    self._send_outcome(send, StateType.SWA, src, dst),
+                )
+                self.assertEqual(
+                    self._send_outcome(send, StateType.KV_CANARY, src, dst), "refused"
+                )
+
+
+def _pages(kwargs) -> tuple:
+    return (
+        kwargs["state_type"],
+        kwargs["prefill_data_indices"].tolist(),
+        kwargs["dst_data_indices"].tolist(),
+    )
+
+
 if __name__ == "__main__":
     unittest.main()

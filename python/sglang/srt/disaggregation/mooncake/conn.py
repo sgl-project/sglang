@@ -2569,6 +2569,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
+            # The KV canary's full-band labels ride the KV suffix pages.
+            StateType.KV_CANARY,
         )
 
     def maybe_send_extra(
