@@ -464,6 +464,64 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
         assert staged == []
 
 
+@pytest.mark.skipif(
+    torch.version.cuda is None or not os.path.isdir("/dev/shm"),
+    reason="the shared backend is CUDA-only and maps a tmpfs",
+)
+def test_qwen4_ple_shared_backend_reader_maps_the_writers_table():
+    embedding_dim = 160
+
+    def shared_embedding(table_dir, table_name):
+        return Qwen4ExpPinnedHostEmbedding(
+            _make_source_embedding(
+                embedding_dim=embedding_dim,
+                dtype=torch.float8_e4m3fn,
+                vocab_start=4,
+                vocab_end=8,
+                org_vocab_size=8,
+                tp_size=2,
+            ),
+            backend="shared",
+            table_dir=table_dir,
+            table_name=table_name,
+        )
+
+    def gather(embedding, ids):
+        out = torch.empty(
+            (*ids.shape, embedding_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        return embedding.gather(ids, out=out)
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as table_dir:
+        writer = shared_embedding(table_dir, "layers.0.ngram_embedding")
+        assert writer.loads_table()
+        full = torch.randn(8, embedding_dim, device="cuda").to(torch.float8_e4m3fn)
+        _load_rows(writer, full)
+        writer.publish_shared_table()
+        with pytest.raises(RuntimeError, match="does not support updating"):
+            writer.weight.weight_loader(writer.weight, full)
+
+        reader = shared_embedding(table_dir, "layers.0.ngram_embedding")
+        assert not reader.loads_table()
+        _load_rows(reader, torch.zeros_like(full))  # skipped: the table is shared
+        assert reader.weight.data_ptr() != writer.weight.data_ptr()
+
+        ids = torch.randint(-2, 12, (4096,), device="cuda")
+        torch.testing.assert_close(
+            gather(reader, ids), gather(writer, ids), rtol=0, atol=0
+        )
+        inside = (ids >= 4) & (ids < 8)
+        expected = full.to(torch.bfloat16).index_select(0, ids.clamp(0, 7))
+        torch.testing.assert_close(
+            gather(reader, ids), expected * inside[:, None], rtol=0, atol=0
+        )
+
+        # Another PLE layer's table of the same shape gets its own shard file.
+        other = shared_embedding(table_dir, "layers.1.ngram_embedding")
+        assert other.loads_table()
+        other.publish_shared_table()
+
+
 if __name__ == "__main__":
     import sys
 
