@@ -169,7 +169,6 @@ class ServerBatchArgs(
     backend: Optional[str] = None
 
     client_stream_interval: int = 1
-    input_len_step_percentage: float = 0.0
     input_len_list: str = ""
     local_tokenizer_path: str = ""
     skip_warmup: bool = False
@@ -212,11 +211,6 @@ class ServerBatchArgs(
             "--client-stream-interval",
             type=int,
             default=cls.client_stream_interval,
-        )
-        parser.add_argument(
-            "--input-len-step-percentage",
-            type=float,
-            default=cls.input_len_step_percentage,
         )
         parser.add_argument(
             "--input-len-list",

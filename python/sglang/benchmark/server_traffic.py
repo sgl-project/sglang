@@ -60,7 +60,7 @@ from sglang.benchmark.traffic_requests import (
 from sglang.benchmark.utils import get_tokenizer, set_ulimit
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.environ import envs
-from sglang.srt.utils.network import resolve_base_url, resolve_host_port
+from sglang.srt.utils.network import resolve_base_url
 
 # Names this module defined before they moved; importing one from here warns
 # for one release.
@@ -69,7 +69,6 @@ _MOVED_NAMES = {
     "TERM_PLOTLIB_AVAILABLE": "sglang.benchmark.traffic_metrics",
     **dict.fromkeys(
         (
-            "async_request_gserver",
             "async_request_openai_chat_completions",
             "async_request_openai_completions",
             "async_request_openai_embeddings",
@@ -876,22 +875,16 @@ def run_benchmark(
             "vllm": 8000,
             "vllm-embedding": 8000,
             "trt": 8000,
-            "gserver": 9988,
             "truss": 8080,
         }.get(args.backend, 30000)
 
     # Base URL the client sends to: --base-url if given, else http://host:port
-    # (IPv6-correct). gserver uses the scheme-less host:port form instead.
+    # (IPv6-correct).
     base_url = resolve_base_url(args.base_url, args.host, args.port)
 
     model_url = f"{base_url}/v1/models"
 
-    if args.backend == "gserver":
-        # gRPC server takes a bare host:port, not an http URL.
-        api_url = resolve_host_port(args.base_url, args.host, args.port)
-        args.model = args.model or "default"
-    else:
-        api_url = f"{base_url}{BACKEND_API_PATHS[args.backend]}"
+    api_url = f"{base_url}{BACKEND_API_PATHS[args.backend]}"
 
     if args.backend == "trt" and args.model is None:
         print("Please provide a model using `--model` when using `trt` backend.")
@@ -899,7 +892,7 @@ def run_benchmark(
 
     # Wait for server to be ready
     if args.ready_check_timeout_sec > 0:
-        health_url = model_url if args.backend not in ("trt", "gserver") else base_url
+        health_url = model_url if args.backend != "trt" else base_url
         if not wait_for_endpoint(health_url, args.ready_check_timeout_sec):
             print(f"Server at {health_url} is not ready. Exiting.")
             sys.exit(1)
