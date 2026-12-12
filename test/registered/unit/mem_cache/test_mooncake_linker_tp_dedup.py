@@ -9,12 +9,15 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    DevicePoolEntry,
     _build_dsa_device_pool_group,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
+    _storage_suffix,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -122,6 +125,8 @@ class TestPackedMTPBroadcast(CustomTestCase):
             def pool(layers):
                 return SimpleNamespace(
                     page_size=2,
+                    start_layer=0,
+                    dtype=torch.float8_e4m3fn,
                     layer_num=layers,
                     kv_buffer=[
                         torch.zeros((8, 3), dtype=torch.uint8) for _ in range(layers)
@@ -249,6 +254,82 @@ class TestStorageSharing(CustomTestCase):
                 offload,
                 _REPLICATED | {PoolName.MAMBA} if rank < 8 else {PoolName.MAMBA},
             )
+
+    def test_sharded_keys_carry_the_tp_width(self):
+        """Rank-sharded keys written under one TP width must not be read under another."""
+        for tp_size in (4, 8):
+            self.assertEqual(
+                _storage_suffix(
+                    rank_replicated=False,
+                    tp_rank=1,
+                    tp_size=tp_size,
+                    attn_cp_rank=0,
+                    pp_rank=0,
+                ),
+                f"tp1of{tp_size}_cp0_pp0",
+            )
+            suffixes, _, _ = _sharing(tp_rank=1, tp_size=tp_size, dcp_size=2)
+            self.assertEqual(suffixes[PoolName.KV], "tpshared_v1_dcp2r1_cp0_pp0")
+
+    def test_direct_linker_keys_carry_the_page_layout(self):
+        """Mooncake direct-linker keys must change when the pool's page layout changes."""
+        entry = DevicePoolEntry(
+            name=PoolName.KV,
+            indices_from_pool=PoolName.KV,
+            device_pool=None,
+            components=[[torch.zeros((4, 8), dtype=torch.uint8)]],
+            layer_mapping={0: 0},
+            page_size=2,
+            rows_are_pages=True,
+        )
+        store = SimpleNamespace(
+            unified_suffixes=None,
+            registered_pools={PoolName.KV: entry},
+            pool_suffixes={},
+            mla_suffix="cp0_pp0",
+        )
+        keys, multiplier = MooncakeStore._get_hybrid_page_component_keys(
+            store, ["p0", "p1"], PoolTransfer(name=PoolName.KV, keys=["p0", "p1"])
+        )
+        self.assertEqual(multiplier, 1)
+        self.assertEqual(
+            keys, [f"p0_cp0_pp0_{entry.key_tag}_k", f"p1_cp0_pp0_{entry.key_tag}_k"]
+        )
+
+    def test_repartitioned_pp_stage_cannot_reuse_old_layer_objects(self):
+        """PP1 keeps four local layers when (4,4,4) changes to (3,4,5)."""
+        buffers = [torch.zeros((8, 3), dtype=torch.uint8) for _ in range(4)]
+        transfer = PoolTransfer(name=PoolName.KV)
+
+        def keys(first_layer):
+            pool = SimpleNamespace(
+                page_size=2,
+                layer_num=4,
+                start_layer=first_layer,
+                dtype=torch.float8_e4m3fn,
+                kv_buffer=buffers,
+                index_k_with_scale_buffer=buffers,
+            )
+            group = _build_dsa_device_pool_group(pool, 2)
+            store = SimpleNamespace(
+                unified_suffixes=None,
+                registered_pools=group.entry_map,
+                pool_suffixes={},
+                mla_suffix="cp0_pp1",
+            )
+            local, _ = MooncakeStore._get_hybrid_page_component_keys(
+                store, ["p"], transfer
+            )
+            stage_suffix = f"cp0_pp1_{group.entry_map[PoolName.KV].key_tag}"
+            probed, _ = MooncakeStore._get_hybrid_page_component_keys(
+                store, ["p"], transfer, stage_suffix
+            )
+            self.assertEqual(local, probed)
+            return local[0]
+
+        objects = {keys(4): "old PP1"}
+        objects.setdefault(keys(3), "new PP1")
+        self.assertEqual(objects[keys(3)], "new PP1")
 
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)

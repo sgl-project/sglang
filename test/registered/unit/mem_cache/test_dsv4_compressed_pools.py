@@ -235,6 +235,29 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertEqual(view.stride(1), bpt)
             self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
 
+    def test_direct_linker_keys_distinguish_interleaved_target_and_draft(self):
+        """Equal-sized V4.1 pages place their scales at different byte offsets."""
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_deepseek_v4_device_pool_group,
+        )
+
+        split, interleaved = (
+            self.make_pool([0], [], layout)
+            for layout in (KVLayout.V41, KVLayout.V41_NEW)
+        )
+
+        def swa(target, draft):
+            group = _build_deepseek_v4_device_pool_group(target, PAGE_SIZE, (draft,))
+            return group.entry_map[PoolName.SWA]
+
+        original = swa(split, split)
+        for changed in (swa(interleaved, split), swa(split, interleaved)):
+            self.assertEqual(
+                [b.shape for b in original.kv_buffer],
+                [b.shape for b in changed.kv_buffer],
+            )
+            self.assertNotEqual(original.key_tag, changed.key_tag)
+
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
             [128, 4, 0, 4, 128],

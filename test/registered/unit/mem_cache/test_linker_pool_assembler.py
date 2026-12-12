@@ -30,6 +30,35 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDevicePoolEntry(CustomTestCase):
+    def test_key_tag_follows_the_page_layout(self):
+        """Pools whose page bytes are laid out differently must not share a storage key tag."""
+
+        def entry(*components, packed=True):
+            return DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=components,
+                layer_mapping={0: 0},
+                page_size=2,
+                rows_are_pages=True,
+                packed=packed,
+            )
+
+        def buf(width, dtype=torch.uint8):
+            return torch.zeros((4, width), dtype=dtype)
+
+        tag = entry([buf(8)], [buf(4)]).key_tag
+        self.assertEqual(entry([buf(8)], [buf(4)]).key_tag, tag)
+        for other in (
+            entry([buf(8, torch.float8_e4m3fn)], [buf(4)]),
+            entry([buf(8), buf(8)], [buf(4), buf(4)]),
+            entry([buf(8)], [buf(4)], [buf(2)]),
+            entry([buf(16)], [buf(4)]),
+            entry([buf(8)], [buf(4)], packed=False),
+        ):
+            self.assertNotEqual(other.key_tag, tag)
+
     def test_sparse_multi_component_layer_ranges(self):
         k0 = torch.zeros((8, 3), dtype=torch.uint8)
         k2 = torch.zeros((8, 5), dtype=torch.uint8)
@@ -212,6 +241,35 @@ class TestDevicePoolEntry(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     pool.prepare_locations(indices)
 
+    def test_target_and_draft_fp8_encodings_get_distinct_keys(self):
+        """E4M3 and E5M2 pools both expose uint8 buffers to the linker."""
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        def pool(dtype):
+            return MHATokenToKVPool(
+                size=8,
+                page_size=2,
+                dtype=dtype,
+                head_num=1,
+                head_dim=16,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                enable_alt_stream=False,
+            )
+
+        e4m3, e5m2 = pool(torch.float8_e4m3fn), pool(torch.float8_e5m2)
+        for source in (e4m3, e5m2):
+            self.assertEqual(source.k_buffer[0].dtype, torch.uint8)
+
+        def tag(target, draft):
+            return _mha_device_pool_entry(
+                PoolName.KV, target, {0: 0}, 2, draft_pools=(draft,)
+            ).key_tag
+
+        self.assertNotEqual(tag(e4m3, e4m3), tag(e5m2, e4m3))
+        self.assertNotEqual(tag(e4m3, e4m3), tag(e4m3, e5m2))
+
     def test_mxfp8_pages_carry_their_scale_blocks(self):
         from sglang.srt.mem_cache.memory_pool import (
             MHATokenToKVPool,
@@ -219,6 +277,7 @@ class TestDevicePoolEntry(CustomTestCase):
         )
 
         pool = MHATokenToKVPoolMXFP8.__new__(MHATokenToKVPoolMXFP8)
+        pool.dtype = torch.float8_e4m3fn
         pool.k_buffer = [
             torch.zeros((8, 1, 3), dtype=torch.float8_e4m3fn) for _ in range(2)
         ]
@@ -371,6 +430,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         def dsa_pool(layers):
             pool = DSATokenToKVPool.__new__(DSATokenToKVPool)
             pool.page_size, pool.layer_num, pool.start_layer = 2, layers, 0
+            pool.dtype = torch.float8_e4m3fn
             pool.kv_buffer = [torch.zeros((8, 3), dtype=torch.uint8)] * layers
             pool.index_key_cache = SimpleNamespace(
                 buffer=[torch.zeros((4, 7), dtype=torch.uint8)] * layers
@@ -421,7 +481,8 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         kvcache.index_k_pool = page_rows(MiniMaxM3Nvfp4IndexKPool)
         kvcache.index_k_layer_id_mapping = {i: i for i in range(target_layers)}
         draft = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        draft.page_size, draft.layer_num = 2, draft_layers
+        draft.page_size, draft.layer_num, draft.start_layer = 2, draft_layers, 0
+        draft.dtype = torch.float8_e4m3fn
         draft.k_scale_buffer = draft.native_k_scale_buffer = None
         draft.k_buffer = [
             torch.zeros((8, 3), dtype=torch.uint8) for _ in range(draft_layers)
@@ -542,6 +603,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         ):
             cls = DSATokenToKVPool if is_dsa else MLATokenToKVPool
             pool = cls.__new__(cls)
+            pool.dtype = torch.float8_e4m3fn
             pool.page_size, pool.layer_num, pool.start_layer = page_size, layers, 0
             pool.kv_buffer = [
                 torch.zeros((8, 3), dtype=torch.uint8) for _ in range(layers)
