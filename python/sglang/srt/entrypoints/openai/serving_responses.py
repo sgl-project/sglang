@@ -946,12 +946,17 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
         self._prepare_reasoning_effort(chat_request)
+        if fn := getattr(self._encoding_adapter, "joined_assistant_indices", None):
+            chat_request._joined_assistant_indices = fn(messages)
         if native:
             self._prepare_native_responses_prompt(request, chat_request)
 
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        if (ea := self._encoding_adapter) is not None:
+            if err := ea.validate_request(chat_request):
+                raise _MediaInputValidationError(err)
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self._process_messages(
@@ -1321,7 +1326,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         encoding_output = self._encoding_output()
         if encoding_output is not None:
             required_json = self._uses_required_tool_json(request, chat_tools)
-            reasoning_content, content, calls = encoding_output.parse_responses_output(
+            parse_args = dict(
                 request=request,
                 require_reasoning=require_reasoning,
                 output_ids=output_ids or [],
@@ -1332,6 +1337,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                     and not required_json
                 ),
             )
+            seg_fn = getattr(encoding_output, "parse_responses_segments", None)
+            if not required_json and seg_fn is not None:
+                items = []
+                for kind, val, seg_lp in seg_fn(
+                    **parse_args, output_logprobs=output_logprobs
+                ):
+                    if kind == "tool_call":
+                        for it in items:
+                            if isinstance(it, ResponseOutputMessage):
+                                it.phase = "commentary"
+                    r = val if kind == "reasoning" else None
+                    c = val if kind == "content" else None
+                    cs = [val] if kind == "tool_call" else []
+                    items.extend(self._output_items(request, r, c, cs, set(), seg_lp))
+                return items
+            out_fn = encoding_output.parse_responses_output
+            reasoning_content, content, calls = out_fn(**parse_args)
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
@@ -2291,7 +2313,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         # One Responses-API assistant turn maps to multiple input items
         # (message + function_call(s)); collapse them into one chat message
         # so chat templates render a single assistant block per turn.
-        messages = self._merge_consecutive_assistant_messages(messages)
+        if getattr(self, "chat_encoding_spec", None) != "ergo":
+            messages = self._merge_consecutive_assistant_messages(messages)
 
         # Preserve the history prefix when a later instruction is appended.
         if self.supports_inline_system:
@@ -3182,6 +3205,22 @@ class OpenAIServingResponses(OpenAIServingChat):
             state["done"] = True
             return events
 
+        is_arr = isinstance(tool_parser, JsonArrayParser)
+        step_segments = None if is_arr else getattr(token_stream, "step_segments", None)
+        seg: Any = None
+
+        async def _iter_segments(src):
+            nonlocal seg
+            async for raw in src:
+                c = raw if isinstance(raw, dict) else getattr(raw, "last_output", None)
+                if not isinstance(c, dict):
+                    continue
+                fr = (c.get("meta_info") or {}).get("finish_reason") or finish_reason
+                for i, seg in enumerate(step_segments(c, fr) or (None,)):
+                    yield c if i == 0 else {}
+
+        if step_segments is not None:
+            result_generator = _iter_segments(result_generator)
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -3201,7 +3240,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 finish_reason = meta.get("finish_reason") or finish_reason
 
                 token_calls: list[ToolCallItem] = []
-                if token_stream is not None:
+                if step_segments is not None:
+                    if seg is None:
+                        continue
+                    kind, val = seg
+                    reasoning_chunk = val if kind == "reasoning" else None
+                    delta = val if kind == "content" else ""
+                    token_calls = [val] if kind == "tool_call" else []
+                    flush = False
+                elif token_stream is not None:
                     reasoning_chunk, delta, token_calls = token_stream.step(
                         chunk, finish_reason
                     )
@@ -3251,10 +3298,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         reasoning_chunk = None
 
                 if reasoning_chunk:
-                    if message_state["open"]:
-                        for ev in _close_message_item():
-                            yield ev
                     if not reasoning_state["open"]:
+                        if message_state["open"]:
+                            for ev in _close_message_item():
+                                yield ev
+                        for tool_index in list(tool_call_states):
+                            for ev in _close_tool_call_state(tool_index):
+                                yield ev
                         item_id = _open_reasoning_item()
                         yield _send_event(
                             openai_responses_types.ResponseOutputItemAddedEvent(

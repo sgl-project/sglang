@@ -1,17 +1,16 @@
-"""Unit tests for the per-request prompt length bench_serving records."""
+"""Unit tests for the per-request prompt length server_traffic records."""
 
 import asyncio
 import json
 import threading
 import unittest
-from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import wrap_multi_turn_request_func
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
     async_request_openai_chat_completions,
-    set_global_args,
-    wrap_multi_turn_request_func,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -54,7 +53,7 @@ class _ChatHandler(BaseHTTPRequestHandler):
         pass
 
 
-class TestBenchServingPromptLen(CustomTestCase):
+class TestServerTrafficPromptLen(CustomTestCase):
     def setUp(self):
         self.server = HTTPServer(("127.0.0.1", 0), _ChatHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -64,16 +63,6 @@ class TestBenchServingPromptLen(CustomTestCase):
     def _run(self, request_func, prompt, prompt_tokens, stream=True, extra=None):
         self.server.bodies = []
         self.server.prompt_tokens = prompt_tokens
-        set_global_args(
-            Namespace(
-                disable_stream=not stream,
-                disable_ignore_eos=True,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-                cache_report=False,
-            )
-        )
         request = RequestFuncInput(
             prompt=prompt,
             api_url=f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
@@ -83,6 +72,7 @@ class TestBenchServingPromptLen(CustomTestCase):
             lora_name="",
             image_data=None,
             extra_request_body=extra or {},
+            args=TrafficArgs(disable_stream=not stream, disable_ignore_eos=True),
         )
         out = asyncio.run(request_func(request))
         outputs = out if isinstance(out, list) else [out]

@@ -505,6 +505,9 @@ class Inkling2Attention(nn.Module):
                 if verify
                 else None
             ),
+            verify_window_rows=(
+                self.k_sconv.verify_scratch_rows(forward_batch) if verify else None
+            ),
             kv_pool=kv_pool,
         )
 
