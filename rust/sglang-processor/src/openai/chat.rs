@@ -469,6 +469,8 @@ pub fn lower_chat_with_prompt(
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
+    let tool_call_parser = settings.tool_call_parser.as_deref();
+    let is_beam_tools = tool_call_parser == Some("beam");
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
@@ -476,8 +478,11 @@ pub fn lower_chat_with_prompt(
             .get("messages")
             .and_then(Value::as_array)
             .is_some_and(|m| {
-                m.iter()
-                    .any(|m| has_tools_or_media(m) || has_reasoning_alias(m))
+                m.iter().any(|m| {
+                    has_media(m)
+                        || has_reasoning_alias(m)
+                        || (has_message_tools(m) && !(is_beam_tools && is_tool_host_role(m)))
+                })
             })
     {
         return Err(Unsupported("unsupported_chat_feature"));
@@ -487,11 +492,25 @@ pub fn lower_chat_with_prompt(
         return Err(Unsupported("sglext_output"));
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
-    let tool_call_parser = settings.tool_call_parser.as_deref();
-    let (beam_tool_choice, tools, has_tools) = if tool_call_parser == Some("beam") {
+    let (beam_tool_choice, tool_definitions, tools, has_tools) = if is_beam_tools {
         let beam_tool_choice = beam::parse_tool_choice(raw.get("tool_choice"))?;
-        let has_tools = beam::request_tools(&raw, &beam_tool_choice)?;
-        (beam_tool_choice, None, has_tools)
+        let (mut tool_definitions, has_message_tools) = effective_tool_definitions(&raw, true)?;
+        if let Some(definitions) = tool_definitions.as_mut() {
+            for tool in definitions.iter_mut() {
+                if let Some(params) = tool.pointer_mut("/function/parameters") {
+                    crate::schema_types::prepare_tool_schema(params);
+                }
+            }
+        }
+        let has_tools = request_tools(
+            &raw,
+            tool_definitions.as_deref(),
+            has_message_tools,
+            true,
+            &beam_tool_choice,
+        )?
+        .is_some();
+        (beam_tool_choice, tool_definitions, None, has_tools)
     } else {
         let tools = RequestTools::parse(&raw)?;
         if let Some(tools) = &tools
@@ -501,7 +520,13 @@ pub fn lower_chat_with_prompt(
             return Err(Unsupported("tool_choice"));
         }
         let has_tools = tools.is_some();
-        (beam::BeamToolChoice::Auto, tools, has_tools)
+        let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+        (
+            beam::BeamToolChoice::Auto,
+            tool_definitions,
+            tools,
+            has_tools,
+        )
     };
     // recipe parses DeepSeek output from its token ids in place of both parsers.
     let deepseek = deepseek::parsing(model, settings, &original, has_tools)?;
@@ -522,7 +547,6 @@ pub fn lower_chat_with_prompt(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
@@ -739,6 +763,156 @@ pub fn lower_chat_with_prompt(
     Ok((lowered, responder))
 }
 
+fn is_tool_host_role(message: &Value) -> bool {
+    message["role"].as_str().is_some_and(|role| {
+        role.eq_ignore_ascii_case("root")
+            || role.eq_ignore_ascii_case("system")
+            || role.eq_ignore_ascii_case("developer")
+    })
+}
+
+fn effective_tool_definitions(
+    raw: &Map<String, Value>,
+    include_message_tools: bool,
+) -> Result<(Option<Vec<Value>>, bool), Unsupported> {
+    let mut definitions = match raw.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(tools)) => Some(tools.clone()),
+        Some(_) => return Err(Unsupported("invalid_request")),
+    };
+    let mut has_message_tools = false;
+    if include_message_tools && let Some(messages) = raw.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if !is_tool_host_role(message) {
+                continue;
+            }
+            match message.get("tools") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(tools)) if !tools.is_empty() => {
+                    has_message_tools = true;
+                    definitions
+                        .get_or_insert_with(Vec::new)
+                        .extend(tools.iter().cloned());
+                }
+                Some(Value::Array(_)) => {}
+                Some(_) => return Err(Unsupported("invalid_request")),
+            }
+        }
+    }
+    Ok((definitions, has_message_tools))
+}
+
+fn validate_tool_defs(
+    tools: &[Value],
+    has_message_tools: bool,
+    is_beam: bool,
+    allow_defer_loading: bool,
+) -> Result<Vec<String>, &'static str> {
+    let mut names = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let Some(function) = tool.get("function").and_then(Value::as_object) else {
+            return Err("invalid tool definition");
+        };
+        let defer_ok = |v: Option<&Value>| {
+            v.is_none_or(|d| d.is_null() || (allow_defer_loading && d.is_boolean()))
+        };
+        let strict_ok = if is_beam {
+            function
+                .get("strict")
+                .is_none_or(|s| s.is_boolean() || s.is_null())
+        } else {
+            function.get("strict").is_none_or(|s| s == false)
+        };
+        let params = function.get("parameters");
+        let params_ok = params.is_none_or(Value::is_null)
+            || params.is_some_and(|p| {
+                (is_beam && p.is_object() && crate::schema_types::is_valid_tool_schema(p))
+                    || (!allow_defer_loading && schema_is_standard(p))
+            });
+        let well_formed = tool.get("type").is_none_or(Value::is_string)
+            && defer_ok(tool.get("defer_loading"))
+            && defer_ok(function.get("defer_loading"))
+            && strict_ok
+            && function
+                .get("description")
+                .is_none_or(|d| d.is_string() || d.is_null())
+            && params_ok;
+        let (true, Some(name)) = (well_formed, function.get("name").and_then(Value::as_str)) else {
+            return Err("invalid tool definition");
+        };
+        names.push(name.to_owned());
+    }
+    if has_message_tools {
+        let unique: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        if unique.len() != names.len() {
+            return Err("Tool names must be unique across request and message tools.");
+        }
+    }
+    Ok(names)
+}
+
+/// Validate `tool_choice` and tool definitions on a Beam `/v1/tokenize`
+/// chat request, matching `_validate_request` (`serving_chat.py`).
+pub fn validate_beam_tokenize_request(body: &Value) -> Result<(), String> {
+    let Some(raw) = body.as_object() else {
+        return Err("request body must be an object".into());
+    };
+    if raw
+        .get("parallel_tool_calls")
+        .is_some_and(|p| !p.is_boolean() && !p.is_null())
+    {
+        return Err("parallel_tool_calls must be a boolean".into());
+    }
+    let beam_choice =
+        beam::parse_tool_choice(raw.get("tool_choice")).map_err(|_| "invalid tool_choice")?;
+    let (mut definitions, has_message_tools) = effective_tool_definitions(raw, true)
+        .map_err(|_| "tools must be a list of tool definitions")?;
+    let Some(definitions) = definitions.as_mut() else {
+        return beam::validate_tool_choice(&beam_choice, None)
+            .map_err(|_| "invalid tool_choice".to_owned());
+    };
+    for tool in definitions.iter_mut() {
+        if let Some(params) = tool.pointer_mut("/function/parameters")
+            && !params.is_null()
+        {
+            crate::schema_types::prepare_tool_schema(params);
+        }
+    }
+    let names = validate_tool_defs(definitions, has_message_tools, true, true)?;
+    beam::validate_tool_choice(&beam_choice, Some(&names))
+        .map_err(|_| "invalid tool_choice".to_owned())
+}
+
+fn request_tools(
+    raw: &Map<String, Value>,
+    tool_definitions: Option<&[Value]>,
+    has_message_tools: bool,
+    is_beam: bool,
+    beam_choice: &beam::BeamToolChoice,
+) -> Result<Option<Vec<String>>, Unsupported> {
+    let choice = raw.get("tool_choice").filter(|c| !c.is_null());
+    if (!is_beam && choice.is_some_and(|c| c != "auto" && c != "none"))
+        || raw
+            .get("parallel_tool_calls")
+            .is_some_and(|p| !p.is_boolean())
+    {
+        return Err(Unsupported("tool_choice"));
+    }
+    let Some(tools) = tool_definitions else {
+        if is_beam {
+            beam::validate_tool_choice(beam_choice, None)?;
+        }
+        return Ok(None);
+    };
+    let names = validate_tool_defs(tools, has_message_tools, is_beam, false)
+        .map_err(|_| Unsupported("tool_definition"))?;
+    if is_beam {
+        beam::validate_tool_choice(beam_choice, Some(&names))?;
+    }
+    let parse = !tools.is_empty() && !matches!(choice, Some(Value::String(s)) if s == "none");
+    Ok(parse.then_some(names))
+}
+
 const SCHEMA_TYPES: &[&str] = &[
     "string", "number", "integer", "boolean", "object", "array", "null",
 ];
@@ -810,17 +984,20 @@ fn truthy(value: &Value) -> bool {
         && value.as_array().is_none_or(|items| !items.is_empty())
 }
 
-fn has_tools_or_media(message: &Value) -> bool {
+fn has_message_tools(message: &Value) -> bool {
+    message.get("tools").is_some_and(truthy)
+}
+
+fn has_media(message: &Value) -> bool {
     let media = |part: &Value| {
         matches!(
             part["type"].as_str(),
             Some("image_url" | "video_url" | "audio_url" | "input_audio")
         )
     };
-    message.get("tools").is_some_and(truthy)
-        || message["content"]
-            .as_array()
-            .is_some_and(|parts| parts.iter().any(media))
+    message["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(media))
 }
 
 /// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
@@ -927,7 +1104,12 @@ fn validate(
     if limits.into_iter().flatten().any(|limit| limit < 0) {
         return invalid;
     }
-    if !request.messages.iter().all(valid_message) {
+    let allow_message_tools = settings.tool_call_parser.as_deref() == Some("beam");
+    if !request
+        .messages
+        .iter()
+        .all(|m| valid_message_inner(m, allow_message_tools))
+    {
         return invalid;
     }
     if request
@@ -959,10 +1141,6 @@ pub fn valid_chat_message(message: &Value) -> bool {
 /// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
 /// text-only content. The renderer drops content parts it does not know, so
 /// any other message goes to the engine, which validates it as Python does.
-fn valid_message(message: &Value) -> bool {
-    valid_message_inner(message, false)
-}
-
 fn valid_message_inner(message: &Value, allow_message_tools: bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;

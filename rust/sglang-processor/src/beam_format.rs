@@ -14,7 +14,6 @@ pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 pub(crate) const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
-#[cfg(feature = "openai")]
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];
@@ -1013,16 +1012,125 @@ fn string_format_regex(format: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_regex_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
+}
+
+fn decode_regex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<Result<char, char>> {
+    let esc = chars.next()?;
+    match esc {
+        'n' => Some(Ok('\n')),
+        'r' => Some(Ok('\r')),
+        't' => Some(Ok('\t')),
+        'f' => Some(Ok('\x0c')),
+        'v' => Some(Ok('\x0b')),
+        'a' => Some(Ok('\x07')),
+        'b' => Some(Ok('\x08')),
+        'x' => parse_regex_hex_escape(chars, 2).map(Ok),
+        'u' => parse_regex_hex_escape(chars, 4).map(Ok),
+        'U' => parse_regex_hex_escape(chars, 8).map(Ok),
+        's' | 'S' | 'd' | 'D' | 'w' | 'W' => Some(Err(esc)),
+        other => Some(Ok(other)),
+    }
+}
+
 fn regex_may_write_beam_exclude(pattern: &str) -> bool {
-    pattern.contains('<')
-        || pattern.contains('\n')
-        || pattern.contains('.')
-        || pattern.contains("[^")
-        || pattern.contains("\\n")
-        || pattern.contains("\\s")
-        || pattern.contains("\\S")
-        || pattern.contains("\\D")
-        || pattern.contains("\\W")
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' | '\n' | '.' => return true,
+            '\\' => match decode_regex_escape(&mut chars) {
+                Some(Ok('<' | '\n')) => return true,
+                Some(Err('s' | 'S' | 'D' | 'W')) => return true,
+                Some(Ok(_) | Err(_)) => {}
+                None => return true,
+            },
+            '[' => {
+                let negated = chars.next_if_eq(&'^').is_some();
+                let mut has_lt = false;
+                let mut has_nl = false;
+                let mut first = true;
+                let mut prev: Option<char> = None;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    if c == '-' && prev.is_some() && chars.peek().is_some_and(|&next| next != ']') {
+                        let start = prev.take().unwrap();
+                        let end = match chars.next() {
+                            Some('\\') => match decode_regex_escape(&mut chars) {
+                                Some(Ok(e)) => e,
+                                _ => return true,
+                            },
+                            Some(e) => e,
+                            None => return true,
+                        };
+                        if (start..=end).contains(&'<') {
+                            has_lt = true;
+                        }
+                        if (start..=end).contains(&'\n') {
+                            has_nl = true;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '\\' => match decode_regex_escape(&mut chars) {
+                            Some(Ok(decoded)) => {
+                                has_lt |= decoded == '<';
+                                has_nl |= decoded == '\n';
+                                prev = Some(decoded);
+                            }
+                            Some(Err('s')) => {
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err('S')) => {
+                                has_lt = true;
+                                prev = None;
+                            }
+                            Some(Err('D' | 'W')) => {
+                                has_lt = true;
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err(_)) => prev = None,
+                            None => return true,
+                        },
+                        other => {
+                            has_lt |= other == '<';
+                            has_nl |= other == '\n';
+                            prev = Some(other);
+                        }
+                    }
+                }
+                if !closed {
+                    return true;
+                }
+                if negated {
+                    if !(has_lt && has_nl) {
+                        return true;
+                    }
+                } else if has_lt || has_nl {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn strict_string_regex(map: &Map<String, Value>, types: &[String]) -> Option<Value> {
@@ -1300,6 +1408,136 @@ pub(crate) fn strict_xml_arguments(parameters: &Value) -> Result<Option<Value>, 
     )))
 }
 
+fn closes_match(value: Option<&Value>, allowed: &[&str], required: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let strings: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => return false,
+    };
+    !strings.is_empty()
+        && strings.iter().all(|s| allowed.contains(s))
+        && required.is_none_or(|req| strings.contains(&req))
+}
+
+/// Verify that any checkpoint-defined `response_template` in `tokenizer_config.json`
+/// uses Beam's Harmony delimiters. Returns `Err` when the checkpoint declares custom
+/// delimiters (e.g. `<think>` / `<answer>`) that the Rust Beam parser does not support.
+pub fn validate_beam_response_template(
+    tokenizer_path: &str,
+    revision: Option<&str>,
+) -> Result<(), String> {
+    let Some(path) =
+        crate::model_files::resolve_model_file(tokenizer_path, revision, "tokenizer_config.json")
+    else {
+        return Ok(());
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(());
+    };
+    let Some(template) = config.get("response_template").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(anchor) = template.get("start_anchor_pattern").and_then(Value::as_str)
+        && anchor != r"<\|start\|>assistant"
+    {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    let Some(fields) = template.get("fields").and_then(Value::as_object) else {
+        return Err(
+            "checkpoint response_template is missing fields required by the Rust Beam parser"
+                .into(),
+        );
+    };
+    let thinking_ok = fields
+        .get("thinking")
+        .and_then(Value::as_object)
+        .is_some_and(|t| {
+            t.get("open").and_then(Value::as_str) == Some(THINK_OPEN)
+                && closes_match(t.get("close"), THINK_CLOSES, Some(THINK_END))
+        });
+    let content_ok = fields
+        .get("content")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.get("open").and_then(Value::as_str) == Some(CONTENT_OPEN)
+                && closes_match(c.get("close"), CONTENT_CLOSES, None)
+        });
+    let tool_calls_ok = fields
+        .get("tool_calls")
+        .map(|tc| {
+            const BEAM_TAG_PATTERN: &str = concat!(
+                r#"<rfl:parameter name="(?P<key>[^"]+)">\n"#,
+                r#"(?P<value>.*?)\n"#,
+                r#"(?:</rfl:parameter>|(?=<rfl:parameter name="))"#,
+            );
+            tc.as_object().is_some_and(|tc| {
+                let open_ok = tc
+                    .get("open_pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| {
+                        p.contains(TOOL_OPEN_PREFIX)
+                            && p.contains(r"<\|channel\|>analysis <\|constrain\|>xml<\|message\|>")
+                    });
+                let close_ok = closes_match(tc.get("close"), TOOL_CLOSES, None);
+                let content_ok = tc.get("content").and_then(Value::as_str) == Some("xml-inline");
+                let args_ok = tc
+                    .get("content_args")
+                    .and_then(Value::as_object)
+                    .is_some_and(|a| {
+                        let tag_ok =
+                            a.get("tag_pattern").and_then(Value::as_str) == Some(BEAM_TAG_PATTERN);
+                        let vp_ok = a.get("value_parser").is_none_or(|vp| {
+                            vp.as_object().is_some_and(|vp| {
+                                vp.get("name").and_then(Value::as_str) == Some("text")
+                                    && vp
+                                        .get("args")
+                                        .and_then(|va| va.get("strip"))
+                                        .and_then(Value::as_bool)
+                                        != Some(true)
+                            })
+                        });
+                        tag_ok && vp_ok
+                    });
+                let transform_ok = tc.get("transform").is_none_or(|t| {
+                    t.get("type").and_then(Value::as_str) == Some("function")
+                        && t.pointer("/function/name").and_then(Value::as_str) == Some("{name}")
+                        && t.pointer("/function/arguments").and_then(Value::as_str)
+                            == Some("{content}")
+                });
+                open_ok && close_ok && content_ok && args_ok && transform_ok
+            })
+        })
+        .unwrap_or(true);
+    if !thinking_ok || !content_ok || !tool_calls_ok {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Prepend Beam's answer opener when continuing at an assistant message start
+/// (`entrypoints/openai/serving_chat.py:_append_assistant_prefix_to_prompt_ids`,
+/// `parser/response_template.py:ResponseTemplateReasoningDetector.answer_opener`).
 fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
     if !continuation.is_empty() && prompt.ends_with(START_ANCHOR) {
         continuation.insert_str(0, CONTENT_OPEN);

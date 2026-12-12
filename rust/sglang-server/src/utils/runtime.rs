@@ -394,6 +394,16 @@ fn notify_drained(name: &str) {
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
+    if !cfg.server_args.skip_tokenizer_init
+        && !cfg.server_args.tokenizer_path.is_empty()
+        && (cfg.server_args.reasoning_parser.as_deref() == Some("beam")
+            || cfg.server_args.tool_call_parser.as_deref() == Some("beam"))
+    {
+        sglang_processor::validate_beam_response_template(
+            &cfg.server_args.tokenizer_path,
+            cfg.server_args.revision.as_deref(),
+        )?;
+    }
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
     let mut threads = Vec::new();

@@ -217,6 +217,9 @@ fn render_raw_chat_prompt(
     {
         return Err((INVALID_BODY, "invalid chat message".into()));
     }
+    if let Err(message) = sglang_processor::openai::validate_beam_tokenize_request(&body) {
+        return Err((BAD_REQUEST, message));
+    }
     let (prompt, mut continuation) = formatter
         .render_request_with_generation_prompt(
             body,

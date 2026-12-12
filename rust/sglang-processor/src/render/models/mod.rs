@@ -8,9 +8,10 @@ mod kimi_k3;
 mod minimax_m3;
 mod pydantic_dump;
 mod qwen38;
-mod schema_types;
 mod step3p5;
 mod template_context;
+
+use crate::schema_types;
 
 pub(super) use self::beam::{is_beam, render as render_beam};
 pub use self::deepseek_v4::DeepSeekTokenizer;
