@@ -119,6 +119,8 @@ _EMBEDDING_WEIGHT_NAMES = (
 
 
 class Qwen3_5ForCausalLMMTP(nn.Module):
+    prefill_graph_body_input_embeds = True
+
     @staticmethod
     def is_unused_checkpoint_weight(name: str) -> bool:
         if name in _EMBEDDING_WEIGHT_NAMES:

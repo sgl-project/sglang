@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import torch
 
+import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as prefill
 from sglang.srt.layers.attention.graph_utils import _zero_padded_tokens
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -265,6 +266,131 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
 
         self.assertIs(output, live_embeds)
+
+    def test_mtp_prefill_graph_uses_projected_body_input(self):
+        """The draft body must receive the current MTP projection on replay."""
+
+        class DraftBody:
+            def forward(self, input_ids, positions, batch, inputs_embeds=None):
+                return (
+                    input_ids[:, None].float()
+                    if inputs_embeds is None
+                    else inputs_embeds
+                )
+
+        body = DraftBody()
+
+        class DraftModel:
+            prefill_graph_body_input_embeds = True
+
+            def forward(self, input_ids, positions, batch):
+                projected = input_ids[:, None].float() + batch.spec_info.hidden_states
+                return body.forward(input_ids, positions, batch, projected)
+
+        model = DraftModel()
+        spec = SimpleNamespace(is_eagle=lambda: True, is_eagle3=lambda: False)
+        model_runner = SimpleNamespace(
+            model=model,
+            model_config=SimpleNamespace(
+                is_multimodal=False,
+                hf_config=SimpleNamespace(model_type="qwen3_next"),
+                hidden_size=2,
+            ),
+            attn_backend=SimpleNamespace(dllm_attention=None),
+            lora_manager=None,
+            is_generation=True,
+            is_draft_worker=True,
+            spec_algorithm=spec,
+            req_to_token_pool=SimpleNamespace(size=4, row_width=16),
+            dtype=torch.float32,
+            pp_group=SimpleNamespace(is_first_rank=True),
+            get_pp_proxy_topk_size=lambda: None,
+            get_pp_proxy_residual_num_blocks=lambda: None,
+            get_pp_proxy_dspark_hidden_size=lambda: 0,
+            attn_tp_sequence_sharded=lambda _: False,
+        )
+        prefill_config = SimpleNamespace(
+            backend=prefill.Backend.BREAKABLE,
+            bs=[4],
+            max_context_size=None,
+            max_seq_len=16,
+        )
+        graph_config = SimpleNamespace(prefill=prefill_config)
+        exec_config = SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=graph_config)
+        )
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+
+        def init_base(self, model_runner):
+            self.model_runner = model_runner
+            self.device = torch.device("cpu")
+            self.pp_size = 1
+
+        class RegistryReady(Exception):
+            pass
+
+        def init_registry(**kwargs):
+            kwargs["share_pool"] = False
+            runner.buffer_registry = build_prefill_registry(**kwargs)
+            raise RegistryReady
+
+        with (
+            patch.object(prefill.BaseCudaGraphRunner, "__init__", init_base),
+            patch.object(
+                prefill,
+                "get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=False),
+            ),
+            patch.object(prefill, "get_exec", return_value=exec_config),
+            patch.object(
+                prefill,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False),
+            ),
+            patch.object(prefill, "is_qwen4_exp", return_value=False),
+            patch.object(
+                prefill, "get_prefill_num_tokens_to_capture", side_effect=lambda x: x
+            ),
+            patch.object(prefill, "_resolve_deepstack_replay_width", return_value=0),
+            patch.object(
+                PrefillCudaGraphRunner, "_is_mamba_track_enabled", return_value=False
+            ),
+            patch.object(prefill.PrefillInputBuffers, "share_buffers"),
+            patch.object(prefill, "enable_num_token_non_padded", return_value=False),
+            patch.object(prefill, "require_gathered_buffer", return_value=False),
+            patch.object(prefill, "is_dsa_enable_prefill_cp", return_value=False),
+            patch.object(prefill, "is_mla_cp_enabled", return_value=False),
+            patch.object(prefill, "build_prefill_registry", side_effect=init_registry),
+            self.assertRaises(RegistryReady),
+        ):
+            runner.__init__(model_runner)
+
+        self.assertTrue(runner.buffer_registry.has_slot("input_embeds"))
+        static_input = runner.buffer_registry.get_slot("input_embeds").slice_for(1, 4)
+        capture_batch = SimpleNamespace(input_embeds=static_input)
+        capture_kwargs = prefill._build_layer_model_forward_kwargs(
+            body, capture_batch, None
+        )
+        self.assertIs(capture_kwargs["inputs_embeds"], static_input)
+
+        runner.layer_model = body
+        runner._input_embeds_arg_idx = 3
+        runner._is_full_backend = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner.backend = SimpleNamespace(
+            replay=lambda *_args, **_kwargs: static_input.clone()
+        )
+        runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
+        for value in (3.0, 7.0):
+            batch = SimpleNamespace(
+                input_ids=torch.tensor([1, 2, 3, 4]),
+                positions=None,
+                mm_input_embeds=None,
+                spec_info=SimpleNamespace(hidden_states=torch.full((4, 2), value)),
+            )
+            expected = model.forward(batch.input_ids, batch.positions, batch)
+            actual = runner._execute_body_capture(batch, batch, 4, 4, object())
+            torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":
