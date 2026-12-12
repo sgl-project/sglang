@@ -6,6 +6,13 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.ops.speculative.draft_topk import (
+    DRAFT_TOPK_MAX_K,
+    draft_topk_finalize,
+    draft_topk_partials,
+    draft_topk_postprocess,
+)
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -99,6 +106,7 @@ from sglang.srt.speculative.eagle_utils import (
     split_prefill_draft_extend,
 )
 from sglang.srt.speculative.eagle_worker_common import (
+    TreeRowsAsRequests,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     check_draft_branch_tail_copy,
@@ -111,6 +119,8 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
+    draft_tree_children,
+    draft_tree_root_proposal,
     get_plan_stream,
     load_token_map,
     renorm_draft_probs,
@@ -188,6 +198,11 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     return 0
 
 
+# Draft models whose tree draft (topk > 1) takes its top-k on the LM head's vocab
+# shards: exact class names, validated on gfx950.
+_SHARDED_DRAFT_TOPK_MODEL_CLASSES = frozenset({"Glm5NextForConditionalGenerationNextN"})
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -212,8 +227,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Args for easy access
         self.device = get_device().device
         self.topk = get_spec().speculative_eagle_topk
+        # ROCm tree draft (topk > 1): one scan of the logits yields the top-k tokens
+        # and their probabilities; softmax + torch.topk take 214 us for 64 rows of
+        # a 154,880-token vocabulary on gfx950, the scan 15 us.
+        self._fused_draft_topk = _is_hip and 2 <= (self.topk or 1) <= DRAFT_TOPK_MAX_K
         if get_spec().speculative_use_rejection_sampling:
-            assert self.topk == 1, "Chain speculative sampling supports only topk=1"
+            assert self.topk == 1 or _is_hip, (
+                "Rejection sampling verifies a draft tree (topk > 1) on ROCm only"
+            )
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -296,6 +317,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
+        self._init_sharded_draft_topk()
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
@@ -377,23 +399,69 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Populate DSA index-share fields from the draft runner's hf_config.
         # Reused by the attention unit-test harnesses, which skip __init__.
         hf_config = self.draft_runner.model_config.hf_config
-        # Reuse the first draft step's DSA indexer topk across the rest;
-        # topk == 1 only (select_top_k_tokens reorders rows, desyncing indices).
-        self.index_share_for_mtp_iteration = (
-            getattr(hf_config, "index_share_for_mtp_iteration", False)
-            and self.topk == 1
-        )
+        index_share = getattr(hf_config, "index_share_for_mtp_iteration", False)
         # GLM-5.2 MTP IndexShare: seed reused indexer top-k from draft-extend
         # (last verified token), not draft-decode step 0.
         self.dsa_index_topk = getattr(hf_config, "index_topk", None)
         self.dsa_seed_topk_width = (
             get_dsa_mtp_topk_width(hf_config)
-            if self.index_share_for_mtp_iteration and self.dsa_index_topk is not None
+            if index_share and self.dsa_index_topk is not None
             else None
+        )
+        # Reuse one DSA indexer topk across the draft steps. A chain (topk == 1) may
+        # carry step 0's; a tree reorders rows between steps (select_top_k_tokens),
+        # so it shares only the draft-extend seed, which is per request and so the
+        # same for every tree row of the request.
+        self.index_share_for_mtp_iteration = index_share and (
+            self.topk == 1 or self.dsa_seed_topk_width is not None
         )
         self.seed_dsa_topk_from_draft_extend = (
             self.index_share_for_mtp_iteration and self.dsa_seed_topk_width is not None
         )
+
+    def _init_sharded_draft_topk(self) -> None:
+        """Under TP a tree draft step needs k tokens a row, not ``[rows, vocab]``
+        logits on every rank: each rank scans its own LM-head shard and the ranks
+        exchange the partials. MI355X, GLM-5.3-Flash TP4, 64 rows: the gather and
+        fp32 cast take 0.21 ms a step, the exchange 0.04 ms."""
+        self._sharded_draft_topk = False
+        self._draft_tp_group = None
+        model = getattr(self.draft_runner, "model", None)
+        if (
+            not self._fused_draft_topk
+            or model is None
+            or type(model).__name__ not in _SHARDED_DRAFT_TOPK_MODEL_CLASSES
+            or self.hot_token_id is not None
+            # the draft distribution of a sampled proposal needs every logit
+            or get_spec().speculative_use_rejection_sampling
+        ):
+            return
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        processors = [m for m in model.modules() if isinstance(m, LogitsProcessor)]
+        if len(processors) == 1 and processors[0].enable_sharded_draft_topk():
+            self._sharded_draft_topk = True
+            self._draft_tp_group = get_tp_group()
+            logger.info("EAGLE tree draft: top-k on the LM head's vocab shards.")
+
+    def _draft_topk_from_shards(self, logits, shard, positions):
+        """Top-k of a draft step whose logits are this rank's vocab shard."""
+        partials = draft_topk_partials(
+            logits,
+            self.topk,
+            start=shard.start,
+            valid=shard.valid,
+            vocab_size=shard.vocab_size,
+        )
+        group = self._draft_tp_group
+        gathered = torch.empty(
+            (group.world_size,) + tuple(partials.shape),
+            dtype=partials.dtype,
+            device=partials.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1), partials.view(-1))
+        return draft_topk_finalize(gathered, self.topk, positions)
 
     def init_token_map(self):
         # Load hot token ids
@@ -850,6 +918,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def _draft_tree_rows(self, forward_batch: ForwardBatch) -> TreeRowsAsRequests:
+        return TreeRowsAsRequests(
+            forward_batch,
+            self.topk,
+            getattr(self.draft_attn_backend, "tree_rows_are_requests", False),
+        )
+
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -885,6 +960,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         draft_probs_list: Optional[List[torch.Tensor]] = None
         if needs_draft_probs:
             draft_probs_list = [spec_info.draft_probs]
+        # A tree under rejection sampling: the children of every row are sampled
+        # (stochastic beam search) and the rows' distributions go to the verify.
+        sampled_tree = needs_draft_probs and self.topk > 1
+        row_u = child_u = row_greedy = None
+        if sampled_tree:
+            row_greedy = forward_batch.sampling_info.top_ks.view(-1) <= 1
+            topk_p, topk_index, child_u = draft_tree_children(
+                spec_info.draft_probs,
+                torch.zeros_like(spec_info.draft_probs[:, 0]),
+                self.topk,
+                row_greedy,
+            )
+            row_greedy = row_greedy.repeat_interleave(self.topk)
 
         topk1_chain_fits = (
             self.topk == 1
@@ -930,9 +1018,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
+        tree_rows = self._draft_tree_rows(forward_batch)
+        index_share = self.index_share_for_mtp_iteration
+        if self.topk > 1:
+            # every tree row of a request reuses its request's draft-extend seed;
+            # without a seed each step runs the indexer for its own rows
+            seed = spec_info.dsa_topk_indices
+            index_share = index_share and seed is not None
+            if index_share:
+                spec_info.dsa_topk_indices = seed.repeat_interleave(self.topk, dim=0)
         with IndexTopKShareState.mtp_iteration(
             forward_batch,
-            enabled=self.index_share_for_mtp_iteration,
+            enabled=index_share,
             keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
         ):
             for i in range(self.speculative_num_steps):
@@ -945,6 +1042,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     score_list.append(tree_info[0])
                     token_list.append(tree_info[1])
                     parents_list.append(tree_info[2])
+                    if sampled_tree:
+                        # u of the rows this step forwards
+                        if i == 0:
+                            row_u = child_u.flatten()
+                        else:
+                            kept = tree_info[2] - (
+                                self.topk * self.topk * (i - 1) + self.topk
+                            )
+                            row_u = (
+                                child_u.view(-1, self.topk * self.topk)
+                                .gather(1, kept)
+                                .flatten()
+                            )
 
                 if i == self.speculative_num_steps - 1:
                     break
@@ -966,6 +1076,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         forward_batch=forward_batch,
                     ),
                     canary_index_ctx,
+                    tree_rows,
                 ):
                     logits_output = self.draft_runner.forward(
                         forward_batch
@@ -976,7 +1087,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if sampled_tree:
+                    probs = sampling_softmax(
+                        logits_output.next_token_logits,
+                        temperatures=forward_batch.sampling_info.temperatures.repeat_interleave(
+                            self.topk, dim=0
+                        ),
+                    )
+                    topk_p, topk_index, child_u = draft_tree_children(
+                        probs, row_u, self.topk, row_greedy
+                    )
+                    draft_probs_list.append(probs.view(-1, self.topk, probs.shape[-1]))
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1010,6 +1133,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         )
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
+                elif logits_output.next_token_logits_vocab_shard is not None:
+                    # this rank's shard of the LM head: the ranks exchange partials
+                    topk_p, topk_index = self._draft_topk_from_shards(
+                        logits_output.next_token_logits,
+                        logits_output.next_token_logits_vocab_shard,
+                        forward_batch.positions,
+                    )
+                elif self._fused_draft_topk:
+                    # top-k and its probabilities in one scan of the logits; the
+                    # finalize kernel also advances the positions
+                    topk_p, topk_index = draft_topk_postprocess(
+                        logits_output.next_token_logits,
+                        self.topk,
+                        forward_batch.positions,
+                    )
                 else:
                     probs = renorm_draft_probs(
                         logits_output.next_token_logits,
@@ -1020,11 +1158,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                draft_vocab_size = (
+                    logits_output.next_token_logits.shape[-1]
+                    if logits_output.next_token_logits_vocab_shard is None
+                    else logits_output.next_token_logits_vocab_shard.vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    draft_vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={draft_vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1058,9 +1201,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         Row i holds the distribution for chain slot i + 1; the verify kernel reads
         row ``step - 1`` for slot ``step``. None means the proposal distribution
         was not collected: rejection sampling is off, or the batch is all-greedy.
+
+        A tree (topk > 1) stacks one distribution per forwarded draft row:
+        [bs, 1 + (steps - 1) * topk, vocab], the root's first.
         """
         if draft_probs_list is None:
             return None
+        if len(draft_probs_list) > 1 and draft_probs_list[1].dim() == 3:
+            return torch.cat(
+                [draft_probs_list[0].unsqueeze(1), *draft_probs_list[1:]], dim=1
+            )
         draft_probs = torch.stack(draft_probs_list, dim=1)
         if not self.draft_probs_need_vocab_scatter:
             return draft_probs
@@ -1333,7 +1483,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        if use_rejection_sampling and self.topk > 1:
+            probs, topk_p, topk_index = draft_tree_root_proposal(
+                logits_output.next_token_logits,
+                batch.sampling_info.temperatures,
+                self.topk,
+            )
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1342,6 +1498,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 sampling_seeds=batch.sampling_info.sampling_seeds,
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
+            )
+        elif self._fused_draft_topk:
+            probs = None
+            topk_p, topk_index = draft_topk_postprocess(
+                logits_output.next_token_logits, self.topk
             )
         else:
             probs = renorm_draft_probs(
@@ -1522,6 +1683,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if get_spec().speculative_use_rejection_sampling and self.topk > 1:
+                return draft_tree_root_proposal(
+                    draft_logits_output.next_token_logits,
+                    batch.sampling_info.temperatures,
+                    self.topk,
+                )
             if get_spec().speculative_use_rejection_sampling:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
@@ -1546,6 +1713,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 else:
                     ret_topk_index = torch.argmax(logits, dim=-1, keepdim=True)
                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+            elif (
+                self._fused_draft_topk
+                and not get_spec().speculative_use_rejection_sampling
+            ):
+                ret_topk_p, ret_topk_index = draft_topk_postprocess(
+                    draft_logits_output.next_token_logits, self.topk
+                )
             else:
                 probs = renorm_draft_probs(
                     draft_logits_output.next_token_logits,

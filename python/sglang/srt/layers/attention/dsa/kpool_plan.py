@@ -113,6 +113,34 @@ class KPoolWritePlan:
     pool_context_lens_per_req: Optional[torch.Tensor] = None
 
 
+# The write plan of the last tree verify (topk > 1), refreshed outside any graph
+# before every verify forward: its accepted path is written after acceptance.
+_LAST_TREE_VERIFY_PLAN: Optional[KPoolWritePlan] = None
+
+
+def last_tree_verify_plan() -> Optional[KPoolWritePlan]:
+    return _LAST_TREE_VERIFY_PLAN
+
+
+def refresh_tree_verify_plan(metadata: DSAMetadata, *, index_page_size: int) -> None:
+    """Tree verify, after the rows' token and pool lengths were set to their nodes'
+    (``prepare_tree_verify``): refresh what the plan derives from them."""
+    global _LAST_TREE_VERIFY_PLAN
+    plan = metadata.kpool_write_plan
+    assert plan is not None and plan.seqlens_per_q is not None
+    if plan.pool_schedule_metadata is not None:
+        new_schedule = _compute_pool_schedule_metadata(
+            plan.pool_seqlens_per_q, index_page_size=index_page_size
+        )
+        if new_schedule is not None:
+            plan.pool_schedule_metadata.copy_(new_schedule)
+    if plan.pool_topk_v2_plan is not None:
+        refresh_kpool_topk_v2_plan(
+            plan=plan.pool_topk_v2_plan, pool_lens=plan.pool_seqlens_per_q
+        )
+    _LAST_TREE_VERIFY_PLAN = plan
+
+
 def _is_kpool_layout_enabled(kpool: int, physical_page_size: int) -> bool:
     return (
         kpool > 1
@@ -839,7 +867,10 @@ def update_kpool_write_plan(
     forward_mode: ForwardMode,
     index_page_size: int,
     effective_n_per_batch: Optional[torch.Tensor] = None,
+    tree_verify: bool = False,
 ) -> None:
+    """``tree_verify``: the verify rows are the nodes of a draft tree (EAGLE
+    topk > 1); their lengths are set by ``refresh_tree_verify_plan`` instead."""
     if not _is_kpool_layout_enabled(kpool, physical_page_size) or not (
         is_cuda() or is_hip() or is_npu()
     ):
@@ -887,6 +918,10 @@ def update_kpool_write_plan(
             effective_n_per_batch.to(torch.int32)
         )
 
+    if is_verify and tree_verify:
+        # the rows' lengths are still the chain's: refresh_tree_verify_plan follows
+        return
+
     if plan.pool_schedule_metadata is not None:
         new_schedule = _compute_pool_schedule_metadata(
             plan.pool_seqlens_per_q,
@@ -913,6 +948,7 @@ def init_kpool_write_plan(
     index_page_size: int,
     effective_n_per_batch: Optional[torch.Tensor] = None,
     build_schedule_metadata: bool = True,
+    tree_verify: bool = False,
 ) -> DSAMetadata:
     forward_mode = forward_batch.forward_mode
     is_verify = forward_mode.is_target_verify()
@@ -952,5 +988,6 @@ def init_kpool_write_plan(
         forward_mode=forward_mode,
         index_page_size=index_page_size,
         effective_n_per_batch=effective_n_per_batch,
+        tree_verify=tree_verify,
     )
     return metadata

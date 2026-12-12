@@ -476,9 +476,13 @@ def fused_kda_conv_gating_verify(
     replayssm_g: Optional[torch.Tensor] = None,
     replayssm_beta: Optional[torch.Tensor] = None,
     ring_indices: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    tree_schedule: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
     """Chain-verify fast path. Returns ``o`` of shape [1, seq_len, HV, V],
-    matching the unfused ``target_verify`` output layout."""
+    matching the unfused ``target_verify`` output layout.
+
+    ``tree_schedule`` (``KdaTreeSchedule``): the draft tokens are the nodes of a
+    draft tree. Only the gfx950 kernel verifies one; returns None if it cannot run."""
     H, HV, K, V = num_q_heads, num_v_heads, head_k_dim, head_v_dim
     seq_len, dim = mixed_qkv.shape
     B = seq_len // T
@@ -634,9 +638,12 @@ def fused_kda_conv_gating_verify(
             replayssm_beta=replayssm_beta,
             ring_indices=ring_indices,
             block_v=KDA_VERIFY_GFX950_BLOCK_V,
+            tree_schedule=tree_schedule,
         )
         if o_gfx950 is not None:
             return o_gfx950.view(1, seq_len, HV, V)
+    if tree_schedule is not None:
+        return None
 
     grid = (NV, B * HV)
     # PDL (sm90+): chain behind the producer qkv-projection GEMM and signal the
