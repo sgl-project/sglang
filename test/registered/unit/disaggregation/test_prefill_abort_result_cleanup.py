@@ -45,6 +45,8 @@ class _Req(FakeReq):
     def __init__(self, *, allocated: bool = True):
         self.rid = "aborted-prefill"
         self.cache_request_handle = CacheRequestHandle(self.rid, 0)
+        self.mm_embedding_abort_pending = False
+        self.mm_embedding_validation_count = 0
         self.kv = ReqKvInfo(
             req_pool_idx=1 if allocated else None,
             kv_allocated_len=1 if allocated else 0,

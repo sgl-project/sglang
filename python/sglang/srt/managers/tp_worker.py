@@ -46,9 +46,12 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.utils import (
+    MM_EMBEDDING_ERRORS_KEY,
     GenerationBatchResult,
     compute_num_reserved_tokens,
     get_request_length_limits,
+    merge_mm_embedding_error_tensors,
+    synchronize_mm_embedding_errors,
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
@@ -86,6 +89,20 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
+
+
+def _mm_embedding_validation_indices(
+    batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
+) -> List[int]:
+    if batch is not None:
+        return batch.mm_embedding_validation_indices()
+    if not forward_batch.forward_mode.is_extend_without_speculative():
+        return []
+    return [
+        i
+        for i, mm_input in enumerate(forward_batch.mm_inputs or [])
+        if mm_input is not None
+    ]
 
 
 class BaseTpWorker(ABC):
@@ -290,8 +307,20 @@ class BaseTpWorker(ABC):
             self.model_runner,
             return_hidden_states_before_norm=False,
         )
+        validated_indices = batch.mm_embedding_validation_indices()
         output = self.model_runner.forward(forward_batch)
-        return output.logits_output, output.can_run_graph
+        if validated_indices:
+            output.mm_embedding_errors = synchronize_mm_embedding_errors(
+                output.mm_embedding_errors,
+                len(batch.reqs),
+                torch.device(self.device),
+                validated_indices,
+            )
+        return (
+            output.logits_output,
+            output.can_run_graph,
+            output.mm_embedding_errors,
+        )
 
 
 class TpModelWorker(BaseTpWorker):
@@ -736,6 +765,9 @@ class TpModelWorker(BaseTpWorker):
         if self.is_dllm():
             return self._forward_batch_generation_dllm(forward_batch, batch)
 
+        batch_size = len(batch.reqs) if batch is not None else forward_batch.batch_size
+        validated_indices = _mm_embedding_validation_indices(batch, forward_batch)
+        has_mm_inputs = bool(validated_indices)
         # Taken out before the forward: the model and its CUDA graphs only
         # handle the proxy keys they allocate buffers for.
         relayed_routed_experts = (
@@ -743,11 +775,27 @@ class TpModelWorker(BaseTpWorker):
             if pp_proxy_tensors is None
             else pp_proxy_tensors.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
         )
+        pp_embedding_errors = (
+            None
+            if pp_proxy_tensors is None
+            else pp_proxy_tensors.tensors.pop(MM_EMBEDDING_ERRORS_KEY, None)
+        )
 
         if self.pp_group.is_last_rank:
             out = self.model_runner.forward(
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,
+            )
+            local_mm_embedding_errors = None
+            if has_mm_inputs:
+                local_mm_embedding_errors = synchronize_mm_embedding_errors(
+                    out.mm_embedding_errors,
+                    batch_size,
+                    torch.device(self.device),
+                    validated_indices,
+                )
+            mm_embedding_errors = merge_mm_embedding_error_tensors(
+                pp_embedding_errors, local_mm_embedding_errors
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
@@ -773,6 +821,7 @@ class TpModelWorker(BaseTpWorker):
                     output=out.routed_experts_output, relayed=relayed_routed_experts
                 ),
                 indexer_topk_output=out.indexer_topk_output,
+                mm_embedding_errors=mm_embedding_errors,
                 iteration_ids=(
                     None
                     if not return_iteration_ids
@@ -850,6 +899,19 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             pp_proxy_tensors, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            local_mm_embedding_errors = None
+            if has_mm_inputs:
+                local_mm_embedding_errors = synchronize_mm_embedding_errors(
+                    out.mm_embedding_errors,
+                    batch_size,
+                    torch.device(self.device),
+                    validated_indices,
+                )
+            mm_embedding_errors = merge_mm_embedding_error_tensors(
+                pp_embedding_errors, local_mm_embedding_errors
+            )
+            if mm_embedding_errors is not None:
+                pp_proxy_tensors.tensors[MM_EMBEDDING_ERRORS_KEY] = mm_embedding_errors
             routed_experts_output = merge_relayed_routed_experts(
                 output=out.routed_experts_output, relayed=relayed_routed_experts
             )
@@ -859,5 +921,6 @@ class TpModelWorker(BaseTpWorker):
                 pp_hidden_states_proxy_tensors=pp_proxy_tensors,
                 can_run_cuda_graph=can_run_cuda_graph,
                 expert_distribution_metrics=out.expert_distribution_metrics,
+                mm_embedding_errors=mm_embedding_errors,
                 routed_experts_output=routed_experts_output,
             )

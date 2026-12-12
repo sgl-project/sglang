@@ -98,6 +98,10 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     stream_then_release,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.utils import (
+    complete_mm_embedding_validations,
+    decode_mm_embedding_errors,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     window_sub_pool_of,
@@ -1372,6 +1376,12 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        mm_embedding_error_tensor = result.mm_embedding_errors
+        if mm_embedding_error_tensor is not None:
+            complete_mm_embedding_validations(batch.reqs, mm_embedding_error_tensor)
+        decoded_mm_embedding_errors = decode_mm_embedding_errors(
+            mm_embedding_error_tensor
+        )
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )
@@ -1392,7 +1402,9 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
-        assert batch.spec_info is result.next_draft_input
+        assert batch.spec_info is result.next_draft_input or (
+            result.next_draft_input is None and decoded_mm_embedding_errors
+        )
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
@@ -1424,9 +1436,25 @@ class SchedulerDisaggregationPrefillMixin:
             if extend_logprob_start_len < extend_input_len:
                 logprob_pt += extend_input_len - extend_logprob_start_len
 
+        mm_embedding_errors = {
+            req_idx: (expected, actual)
+            for req_idx, expected, actual in decoded_mm_embedding_errors
+        }
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            mm_embedding_error = mm_embedding_errors.get(i)
+            if mm_embedding_error is not None:
+                self.defer_mm_embedding_abort(req, *mm_embedding_error)
+            if mm_embedding_error is not None or req.mm_embedding_abort_pending:
+                advance_logprob_pt(i, req)
+                if req is batch.chunked_req:
+                    req.time_stats.set_last_chunked_prefill_finish_time()
+                if req.inflight_steps <= 1 and req.mm_embedding_validation_count == 0:
+                    self.finish_disagg_mm_embedding_abort(req)
+                    aborted_reqs.append(req)
+                continue
+
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
 
@@ -1629,6 +1657,18 @@ class SchedulerDisaggregationPrefillMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
         self.maybe_send_health_check_signal()
+
+    def finish_disagg_mm_embedding_abort(self: Scheduler, req: Req) -> None:
+        if not req.mm_embedding_abort_pending:
+            return
+        if req.disagg_kv_sender is not None:
+            try:
+                req.disagg_kv_sender.clear()
+            except Exception:
+                logger.exception("Failed to clear KV sender for request %s", req.rid)
+        # defer_mm_embedding_abort has already notified the decode peer.
+        self.release_prefill_sender(req, abort_sender=False)
+        self.batch_result_processor._finish_deferred_mm_embedding_abort(req)
 
     def _abort_prefill_transfer(self: Scheduler, recv_req: AbortReq) -> None:
         for req in self.disagg_prefill_transfer_queue:
@@ -2076,7 +2116,7 @@ class SchedulerDisaggregationPrefillMixin:
                         req.extend_end,
                         len(req.origin_input_ids),
                     )
-                elif computed:
+                elif computed and req.mm_embedding_validation_count == 0:
                     if get_parallel().pp_size > 1:
                         # The loop processes this chunk's microbatch result later,
                         # so its forward may still be writing the KV: the transfer
@@ -2113,7 +2153,12 @@ class SchedulerDisaggregationPrefillMixin:
         # allow_send=False: a HiCache load-back from this build may still be writing
         # pages matched as device prefix; the post-forward send covers them (#44070).
         # A held chunk's KV may still be failed by its PP linker load verdict.
-        if req.pending_bootstrap or not allow_send or req.pp_linker_verdict_pending:
+        if (
+            req.pending_bootstrap
+            or not allow_send
+            or req.pp_linker_verdict_pending
+            or req.mm_embedding_validation_count
+        ):
             return
 
         # Device-resident prefix only; page-aligned so start_send_idx stays exact.

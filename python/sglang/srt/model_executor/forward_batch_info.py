@@ -776,6 +776,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For multimodal
     mm_input_embeds: Optional[torch.Tensor] = None
+    mm_embedding_errors: Optional[List[Tuple[int, int, int]]] = None
 
     # spec.BuiltMegakernel's draft_step_fold for this EAGLE draft round
     draft_step_fold: Optional[Any] = None

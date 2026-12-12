@@ -176,6 +176,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         to_finish=None,
         finished_reason=None,
         discard_output_reason=None,
+        mm_embedding_abort_pending=False,
         pending_bootstrap=False,
         bootstrap_host=bootstrap_host,
         sampling_params=SimpleNamespace(max_new_tokens=1),

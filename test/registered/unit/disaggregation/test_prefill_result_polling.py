@@ -1016,6 +1016,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
 class _Request(SimpleNamespace):
     # Requests are tracked by identity.
     __hash__ = object.__hash__
+    mm_embedding_validation_count = 0
 
 
 class TestCachedPrefixEarlySend(CustomTestCase):
@@ -1036,6 +1037,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 reqs=[req],
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                mm_embedding_validation_indices=lambda: [],
                 pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(

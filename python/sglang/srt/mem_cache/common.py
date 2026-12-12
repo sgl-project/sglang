@@ -293,7 +293,7 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
-    if not req.skip_radix_cache_insert:
+    if not req.skip_radix_cache_insert and req.mm_embedding_validation_count == 0:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
@@ -470,7 +470,11 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
-    checkpoint = checkpoint and not req.skip_radix_cache_insert
+    checkpoint = (
+        checkpoint
+        and not req.skip_radix_cache_insert
+        and req.mm_embedding_validation_count == 0
+    )
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
         # finished, or the insert forks the state and the slot leaks.

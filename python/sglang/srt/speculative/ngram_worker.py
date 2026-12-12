@@ -514,7 +514,7 @@ class NGRAMWorker(BaseSpecWorker):
                 num_correct_drafts_per_req,
                 self.token_to_kv_pool_allocator,
             )
-            if on_publish is not None:
+            if on_publish is not None and batch_result.mm_embedding_errors is None:
                 on_publish(new_seq_lens)
 
             self._update_ngram_corpus(batch)
@@ -549,7 +549,7 @@ class NGRAMWorker(BaseSpecWorker):
             accept_tokens = accept_tokens.flatten()
             next_token_ids = predict
 
-            if on_publish is not None:
+            if on_publish is not None and batch_result.mm_embedding_errors is None:
                 on_publish(new_seq_lens)
 
         # Construct the next draft input
@@ -570,4 +570,5 @@ class NGRAMWorker(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            mm_embedding_errors=batch_result.mm_embedding_errors,
         )

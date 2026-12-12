@@ -779,6 +779,7 @@ class InklingCausalLLM(nn.Module):
             return embed_norm(embeds) if embed_norm is not None else embeds
 
         embed.num_embeddings = self.config.vocab_size
+        embed.embedding_dim = embed_tokens.embedding_dim
         return embed
 
     def forward(

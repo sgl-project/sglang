@@ -36,6 +36,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
+    MM_EMBEDDING_ERRORS_KEY,
     GenerationBatchResult,
     allocate_distinct_stream,
     get_logprob_dict_from_result,
@@ -131,7 +132,19 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and not batch.pp_linker_load
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
+        and not batch.mm_embedding_validation_indices()
     )
+
+
+def _pp_filter_failed_rows(
+    indices: torch.Tensor,
+    payload: RelayPayload,
+    mm_embedding_errors: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, RelayPayload]:
+    if mm_embedding_errors is None:
+        return indices, payload
+    keep = mm_embedding_errors[: indices.shape[0], 1].to(indices.device) == 0
+    return indices[keep], payload.select_rows(keep)
 
 
 def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
@@ -1282,6 +1295,8 @@ class SchedulerPPMixin:
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
+        if result.mm_embedding_errors is not None:
+            tensor_dict[MM_EMBEDDING_ERRORS_KEY] = result.mm_embedding_errors
         if result.pp_failed_load_rids:
             tensor_dict[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
 
@@ -1611,6 +1626,7 @@ class SchedulerPPMixin:
             return output_result
 
         next_token_ids = pp_outputs["next_token_ids"].to(torch.int64)
+        mm_embedding_errors = pp_outputs.tensors.get(MM_EMBEDDING_ERRORS_KEY)
 
         # Rebind the last stage's ring proposal as batch.spec_info so the PD result
         # processor sees the same object on every rank.
@@ -1664,11 +1680,19 @@ class SchedulerPPMixin:
                     if mb_metadata.fwd_batch is not None
                     else batch
                 )
+                # Keep one relay row per request until the result processor retires
+                # invalid MM requests. Never seed a tree with their sampled token.
+                relay_tokens = next_token_ids
+                if mm_embedding_errors is not None:
+                    failed = mm_embedding_errors[: next_token_ids.shape[0], 1] != 0
+                    relay_tokens = next_token_ids.masked_fill(
+                        failed.to(next_token_ids.device), 0
+                    )
                 self._pp_spec_set_relay(
                     batch,
                     PPSpecRelayInput.degenerate(
                         rids=[req.rid for req in fwd_batch.reqs],
-                        bonus_tokens=next_token_ids,
+                        bonus_tokens=relay_tokens,
                         num_draft_tokens=get_spec().speculative_num_draft_tokens,
                     ),
                 )
@@ -1676,25 +1700,20 @@ class SchedulerPPMixin:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
             # of mixed-chunk batches (which gather via mix_running_indices).
-            self.future_map.stash(
-                batch.req_pool_indices,
-                RelayPayload(
-                    bonus_tokens=next_token_ids,
-                    topk_p=(
-                        None if next_draft_input is None else next_draft_input.topk_p
-                    ),
-                    topk_index=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.topk_index
-                    ),
-                    hidden_states=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.hidden_states
-                    ),
+            payload = RelayPayload(
+                bonus_tokens=next_token_ids,
+                topk_p=None if next_draft_input is None else next_draft_input.topk_p,
+                topk_index=(
+                    None if next_draft_input is None else next_draft_input.topk_index
+                ),
+                hidden_states=(
+                    None if next_draft_input is None else next_draft_input.hidden_states
                 ),
             )
+            stash_indices, payload = _pp_filter_failed_rows(
+                batch.req_pool_indices, payload, mm_embedding_errors
+            )
+            self.future_map.stash(stash_indices, payload)
         batch.input_ids = None
         output_result = GenerationBatchResult(
             logits_output=logits_output,
@@ -1704,6 +1723,7 @@ class SchedulerPPMixin:
             extend_input_len_per_req=extend_input_len_per_req,
             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
             can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
+            mm_embedding_errors=mm_embedding_errors,
             fpm_timing=mb_metadata.fpm_timing,
             routed_experts_output=returned_routed_experts_output(
                 rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
@@ -1711,6 +1731,7 @@ class SchedulerPPMixin:
             forward_launch=mb_metadata.forward_launch,
             unified_forward_done=mb_metadata.unified_forward_done,
         )
+        output_result.copy_mm_embedding_errors_to_cpu()
         output_result.copy_auxiliary_output_to_cpu()
         return output_result
 

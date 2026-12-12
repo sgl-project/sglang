@@ -502,6 +502,8 @@ class Req(ReqDllmMixin):
         # Check finish
         self.tokenizer = None
         self.finished_reason: Optional[BaseFinishReason] = None
+        self.mm_embedding_abort_pending = False
+        self.mm_embedding_validation_count = 0
         # finished position (in output_ids), used when checking stop conditions with speculative decoding
         self.finished_len = None
         # With ignore_eos: the finished_len its first stop token would have set. Reported, never trimmed.

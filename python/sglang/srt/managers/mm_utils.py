@@ -475,7 +475,7 @@ def embed_mm_inputs(
             # TODO(esarafian): when EVS prunes tokens this returns a new
             # input_ids, so forward_batch.input_ids keeps the pad values there
             # and per-layer embeddings still differ from HF.
-            embedding, mask, input_ids = get_embedding_and_mask(
+            embedding, mask, input_ids, embedding_errors = get_embedding_and_mask(
                 data_embedding_func=embedder,
                 embedding_items=items,
                 placeholder_tensor=placeholder_tensor,
@@ -484,6 +484,12 @@ def embed_mm_inputs(
                 prefix_length=extend_prefix_lens,
                 extend_length=extend_seq_lens,
                 items_offset_list=items_offsets,
+                embedding_dim=input_embedding.embedding_dim
+                * (
+                    1 + len(multimodal_model.deepstack_visual_indexes)
+                    if use_deepstack.get(modality, False)
+                    else 1
+                ),
             )
 
             if use_deepstack.get(modality, None) and embedding is not None:
@@ -496,6 +502,7 @@ def embed_mm_inputs(
             modalities += [modality]
             embeddings += [embedding]
             masks += [mask]
+            other_info.setdefault("mm_embedding_errors", []).extend(embedding_errors)
 
     # 3. Get input embeddings
     # Models may read input_ids after this routine (e.g. per-layer N-gram
@@ -650,6 +657,11 @@ def _embed_mm_inputs_with_split(
                 ][offset : offset + req_len]
             offset += req_len
 
+        for req_idx, expected, actual in sub_info.get("mm_embedding_errors", []):
+            other_info.setdefault("mm_embedding_errors", []).append(
+                (group_req_indices[req_idx], expected, actual)
+            )
+
     return input_embeds, other_info
 
 
@@ -784,6 +796,17 @@ def prepare_mm_inputs(
                     if mm_schedule.host_offload_event is None:
                         mm_schedule.host_offload_event = torch.cuda.Event()
                     mm_schedule.host_offload_event.record(stream)
+            mm_batch_indices = [
+                i
+                for i, mm_input in enumerate(forward_batch.mm_inputs)
+                if mm_input is not None
+            ]
+            forward_batch.mm_embedding_errors = [
+                (mm_batch_indices[req_idx], expected, actual)
+                for req_idx, expected, actual in other_info.get(
+                    "mm_embedding_errors", []
+                )
+            ]
             forward_batch.mm_inputs = None
             forward_batch.mm_input_embeds = (
                 input_embeds.clone()

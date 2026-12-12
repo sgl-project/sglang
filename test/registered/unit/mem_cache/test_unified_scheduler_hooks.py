@@ -135,11 +135,13 @@ class TestEmbeddingForwardRecords(_Bands):
             forward_batch_embedding=lambda batch: (
                 SimpleNamespace(embeddings=torch.zeros(1), pooled_hidden_states=None),
                 False,
+                None,
             )
         )
         scheduler._maybe_report_active_ranks = mock.Mock()
         self.scheduler = scheduler
         self.batch = SimpleNamespace(
+            mm_embedding_validation_indices=lambda: [],
             forward_mode=SimpleNamespace(
                 is_prebuilt=lambda: False, is_extend=lambda: True
             ),

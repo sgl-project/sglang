@@ -125,6 +125,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    abort_kv_transfer,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
@@ -3457,7 +3458,7 @@ class Scheduler(
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             request_retirer=self.request_retirer,
-            abort_request=self.abort_request,
+            abort_request=self.defer_mm_embedding_abort,
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
@@ -4880,6 +4881,27 @@ class Scheduler(
         if req is None or req.pp_linker_verdict_pending:
             # A held chunk still owns the forward rows its verdict reports on.
             return
+        if req.mm_embedding_abort_pending:
+            # A launched step can still read the KV. Give the chunked slot
+            # back without dropping ownership while validation drains.
+            if req.inflight_steps or req.mm_embedding_validation_count:
+                if self.chunked_req is req:
+                    move([req], self.prefill_launched_reqs)
+                return
+            reason = req.finished_reason or req.to_finish
+            assert reason is not None
+            req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.finish_disagg_mm_embedding_abort(req)
+            else:
+                self.batch_result_processor._finish_deferred_mm_embedding_abort(req)
+            self.send_abort_output(
+                make_abort_req(req, finished_reason=reason.to_json()), req
+            )
+            self._pending_chunked_abort_reason = None
+            self._pending_chunked_abort_req = None
+            return
+
         abort_reason = self._pending_chunked_abort_reason
         self._pending_chunked_abort_reason = None
         if self.chunked_req is not req:
@@ -4914,6 +4936,35 @@ class Scheduler(
 
         self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
+
+    def defer_mm_embedding_abort(
+        self, req: Req, expected_tokens: int, actual_tokens: int
+    ) -> None:
+        req.skip_radix_cache_insert = True
+        if req.mm_embedding_abort_pending:
+            return
+        req.mm_embedding_abort_pending = True
+        if not req.finished() and req.to_finish is None:
+            req.request_finish(
+                FINISH_ABORT(
+                    message=(
+                        "Invalid multimodal embedding: "
+                        + (
+                            "encoder returned an invalid per-item embedding shape or count. "
+                            if actual_tokens < 0
+                            else f"expected {expected_tokens} tokens, got {actual_tokens}. "
+                        )
+                        + "This is an internal error."
+                    ),
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+            )
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            abort_kv_transfer(req)
+        if self.chunked_req is req:
+            self._pending_chunked_abort_req = req
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -5310,6 +5361,12 @@ class Scheduler(
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
+
+        if (
+            self.chunked_req is not None
+            and self.chunked_req.mm_embedding_validation_count > 0
+        ):
+            return None, running_batch
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -6179,6 +6236,10 @@ class Scheduler(
                 ret.forward_launch = launch
             return ret
 
+        if batch.forward_mode.is_extend():
+            for req_idx in batch.mm_embedding_validation_indices():
+                batch.reqs[req_idx].mm_embedding_validation_count += 1
+
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # A load-back submitted in this build may still be writing pages that a
@@ -6237,8 +6298,29 @@ class Scheduler(
                             batch, **fwd_kwargs
                         )
                         # Deferred decode graph I/O owns this step's relay.
-                        if batch.spec_algorithm.is_none() and not input_ids_from_graph:
-                            self.future_map.publish(future_indices, batch.seq_lens + 1)
+                        if not input_ids_from_graph:
+                            if batch.spec_algorithm.is_none():
+                                publish_indices = future_indices
+                                publish_seq_lens = batch.seq_lens + 1
+                                if batch_result.mm_embedding_errors is not None:
+                                    keep = self._mm_embedding_success_mask(
+                                        batch_result,
+                                        len(batch.reqs),
+                                        future_indices.device,
+                                    )
+                                    publish_indices = publish_indices[keep]
+                                    publish_seq_lens = publish_seq_lens[keep]
+                                self.future_map.publish(
+                                    publish_indices, publish_seq_lens
+                                )
+                            elif batch_result.mm_embedding_errors is not None:
+                                keep = self._mm_embedding_success_mask(
+                                    batch_result, len(batch.reqs), future_indices.device
+                                )
+                                self.future_map.publish(
+                                    future_indices[keep],
+                                    batch_result.new_seq_lens[keep],
+                                )
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
                         # ring slot as the SB attr snapshot).
@@ -6443,13 +6525,14 @@ class Scheduler(
                 with self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
                     self.resolve_forward_inputs(batch, self.future_map)
-                    pooler_output, can_run_cuda_graph = (
+                    pooler_output, can_run_cuda_graph, mm_embedding_errors = (
                         self.tp_worker.forward_batch_embedding(batch)
                     )
                     ret = EmbeddingBatchResult(
                         embeddings=pooler_output.embeddings,
                         pooled_hidden_states=pooler_output.pooled_hidden_states,
                         can_run_cuda_graph=can_run_cuda_graph,
+                        mm_embedding_errors=mm_embedding_errors,
                     )
                     if self.enable_unified_memory:
                         # Before copy_to_cpu, so the event covers only the forward.
@@ -6461,13 +6544,14 @@ class Scheduler(
                     ret.copy_to_cpu()
             else:
                 self.resolve_forward_inputs(batch, self.future_map)
-                pooler_output, can_run_cuda_graph = (
+                pooler_output, can_run_cuda_graph, mm_embedding_errors = (
                     self.tp_worker.forward_batch_embedding(batch)
                 )
                 ret = EmbeddingBatchResult(
                     embeddings=pooler_output.embeddings,
                     pooled_hidden_states=pooler_output.pooled_hidden_states,
                     can_run_cuda_graph=can_run_cuda_graph,
+                    mm_embedding_errors=mm_embedding_errors,
                 )
 
         if self.enable_unified_cache_external_linker:
@@ -6529,15 +6613,31 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
+        keep = None
+        beam_skip_rows = None
+        if batch.beam_tail is not None:
+            future_indices = future_indices[: batch.beam_tail.num_base_rows]
+        if batch_result.mm_embedding_errors is not None:
+            keep = Scheduler._mm_embedding_success_mask(
+                batch_result, len(batch.reqs), future_indices.device
+            )
+            future_indices = future_indices[keep]
+            if any(req.beam_group is not None for req in batch.reqs):
+                beam_skip_rows = set(torch.nonzero(~keep).flatten().cpu().tolist())
         if self.spec_algorithm.is_ngram():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
+                if keep is not None:
+                    payload = payload.select_rows(keep)
                 self.future_map.stash(future_indices, payload)
             return
         if is_beam_only_batch(batch):
             # Nothing was sampled; the coordinator relays every row.
             self.beam_coordinator.maybe_select_and_relay(
-                batch, batch_result, chunked_req=self.chunked_req
+                batch,
+                batch_result,
+                chunked_req=self.chunked_req,
+                skip_rows=beam_skip_rows,
             )
             return
         if batch_result.next_draft_input is not None:
@@ -6546,23 +6646,31 @@ class Scheduler(
             payload = RelayPayload(bonus_tokens=batch_result.next_token_ids)
         else:
             return
-        if batch.beam_tail is not None:
-            # The worker sliced the tail off before sampling, so sampled tokens
-            # cover only the reqs-aligned rows; the coordinator relays the rest.
-            future_indices = future_indices[: batch.beam_tail.num_base_rows]
+        if keep is not None:
+            payload = payload.select_rows(keep)
         if self.uocr_runtime is not None:
-            # The decode graph reads its relay; a step it did not publish seeds it.
-            self.uocr_runtime.relay_result(batch, batch_result, future_indices)
+            self.uocr_runtime.relay_result(
+                batch, batch_result, future_indices, row_mask=keep
+            )
         self.future_map.relay(
             future_indices,
             payload,
             draft_input=batch_result.next_draft_input,
             accepted_lengths=batch_result.accept_lens,
-            allow_defer=batch.beam_tail is None,
+            allow_defer=batch.beam_tail is None and keep is None,
         )
         self.beam_coordinator.maybe_select_and_relay(
-            batch, batch_result, chunked_req=self.chunked_req
+            batch,
+            batch_result,
+            chunked_req=self.chunked_req,
+            skip_rows=beam_skip_rows,
         )
+
+    @staticmethod
+    def _mm_embedding_success_mask(
+        result: GenerationBatchResult, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
+        return result.mm_embedding_errors[:batch_size, 1].to(device=device) == 0
 
     def _copy_auxiliary_output_to_cpu(
         self,

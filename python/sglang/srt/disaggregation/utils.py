@@ -69,6 +69,15 @@ logger = logging.getLogger(__name__)
 #########################
 
 
+def abort_kv_transfer(req: Req) -> None:
+    """notify the sender without letting transport errors bypass local teardown"""
+    if req.disagg_kv_sender is not None:
+        try:
+            req.disagg_kv_sender.abort()
+        except Exception:
+            logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+
+
 def pp_sync_polls(
     polls: Optional[list],
     pp_group: GroupCoordinator,

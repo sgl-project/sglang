@@ -56,7 +56,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -1131,6 +1131,7 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertIsNone(cache.get([y]))
 
     def test_scheduler_same_batch_and_a_b_a(self):
+        self.enterContext(published_topology(tp_size=1))
         a, b = _item(torch.tensor([17.0])), _item(torch.tensor([23.0]))
         a.set_identity(b"samehead" + b"A" * 24)
         b.set_identity(b"samehead" + b"B" * 24)
@@ -1140,18 +1141,21 @@ class TestFeatureIdentity(CustomTestCase):
 
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             for item in (a, b, a, b):
-                output = mm_schedule._get_chunked_embedding_by_item(
-                    encode, [item], 0, 1, torch.device("cpu")
-                )[0]
+                chunks, error = mm_schedule._get_chunked_embedding_by_item(
+                    encode, [item], 0, 1, torch.device("cpu"), embedding_dim=1
+                )
+                self.assertIsNone(error)
+                (output,) = chunks
                 self.assertTrue(torch.equal(output, item.feature.reshape(1, 1)))
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             reqs = [
                 mm_schedule.PerImageRequestInfo(i, [item], [(0, 0)], 0, 1)
                 for i, item in enumerate((a, b, a))
             ]
-            result = mm_schedule._batch_encode_per_image_misses(
-                encode, reqs, torch.device("cpu")
+            result, errors = mm_schedule._batch_encode_per_image_misses(
+                encode, reqs, torch.device("cpu"), embedding_dim=1
             )
+            self.assertFalse(errors)
             self.assertTrue(
                 torch.equal(result[(b.cache_key, 1)], b.feature.reshape(1, 1))
             )

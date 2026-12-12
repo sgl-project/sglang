@@ -61,6 +61,7 @@ class _FakeReq(FakeReq):
             holds_kv=True, holds_mamba=False, retraction_backup=None
         )
         self.to_finish = None
+        self.mm_embedding_abort_pending = False
         self._finished = False
         self.discard_output_reason = None
         self.pp_linker_verdict_pending = False

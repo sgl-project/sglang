@@ -486,6 +486,7 @@ class Inkling2CausalLLM(nn.Module):
 
         embed.weight = self.embed_tokens.weight
         embed.num_embeddings = self.embed_tokens.num_embeddings
+        embed.embedding_dim = self.embed_tokens.embedding_dim
         return embed
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):

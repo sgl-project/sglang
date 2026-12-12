@@ -1,6 +1,7 @@
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
+from http import HTTPStatus
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskOutput,
     SamplingMaskStatus,
 )
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -45,7 +46,7 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     metrics_reporter.forward_ct_decode = 0
     # A tree that leases no state slots ahead of the checkpoints.
     tree_cache = SimpleNamespace(
-        lease_checkpoint_state_slots=lambda reqs: nullcontext()
+        lease_checkpoint_state_slots=lambda reqs: nullcontext(), finish=Mock()
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,
@@ -78,6 +79,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
         reqs = [
             FakeReq(
                 encoding_format=encoding_format,
+                mm_embedding_abort_pending=False,
                 discard_output_reason=discard_reason,
                 is_retracted=False,
                 embedding=None,
@@ -108,6 +110,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
         )
         result = SimpleNamespace(
             copy_done=None,
+            mm_embedding_errors=None,
             embeddings=torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
             pooled_hidden_states=torch.tensor([[7.0], [8.0], [9.0]]),
             can_run_cuda_graph=False,
@@ -187,12 +190,21 @@ class _PrefillReq(FakeReq):
         self.beam_group = None
         self.discard_output_reason = None
         self.finished_reason = None
+        self.to_finish = None
+        self.mm_embedding_abort_pending = False
+        self.mm_embedding_validation_count = 0
+        self.inflight_steps = 1
+        self.kv = ReqKvInfo(req_pool_idx=0)
+        self.multimodal_inputs = None
+        self.session = None
 
     def finished(self):
-        return False
+        return self.finished_reason is not None
 
     def update_finish_state(self):
-        return None
+        if self.to_finish is not None:
+            self.finished_reason = self.to_finish
+            self.to_finish = None
 
 
 class _DecodeReq(FakeReq):
@@ -222,7 +234,143 @@ class _DecodeReq(FakeReq):
             self.finished_len = 5
 
 
+def _failed_embedding_row(return_hidden_states):
+    req = Req(
+        "failed",
+        "",
+        [1, 2],
+        SamplingParams(),
+        return_hidden_states=return_hidden_states,
+    )
+    req.kv.req_pool_idx = 0
+    req.inflight_steps = 1
+    req.mm_embedding_abort_pending = True
+    req.mm_embedding_validation_count = 1
+    req.to_finish = FINISH_ABORT("bad embedding", HTTPStatus.INTERNAL_SERVER_ERROR)
+    return req
+
+
 class TestPrefillHiddenStateOffsets(CustomTestCase):
+    def test_failed_row_advances_logprob_cursor_for_following_request(self):
+        failed = _failed_embedding_row(return_hidden_states=False)
+        failed.return_logprob = True
+        good = _PrefillReq(rid="good", return_hidden_states=False)
+        good.return_logprob = True
+        batch = SimpleNamespace(
+            reqs=[failed, good],
+            chunked_req=None,
+            decoding_reqs=[],
+            return_logprob=True,
+            return_hidden_states=False,
+            return_hidden_states_mode=CaptureHiddenMode.NULL,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+        )
+        logits_output = LogitsProcessorOutput(next_token_logits=None)
+        result = SimpleNamespace(
+            copy_done=None,
+            auxiliary_host_output=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            logits_output=logits_output,
+            next_token_ids=torch.tensor([0, 1]),
+            extend_input_len_per_req=[2, 2],
+            extend_logprob_start_len_per_req=[0, 0],
+            kv_weight_version_record=None,
+            mm_embedding_errors=torch.tensor([[1, 1, 2, 1], [0, 0, 0, 0]]),
+            grammar_advanced=False,
+            can_run_cuda_graph=False,
+            skipped_output_comm=False,
+        )
+        processor = _make_processor(self)
+        object.__setattr__(processor, "logprob_result_processor", Mock())
+        processor.logprob_result_processor.calculate_num_input_logprobs.return_value = 2
+
+        with (
+            patch.object(SchedulerBatchResultProcessor, "move_logprobs_to_cpu"),
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "request_retirer.release_kv_cache"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "batch_result_processor.checkpoint_kv_cache"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "batch_result_processor.get_memory",
+                return_value=SimpleNamespace(enable_hisparse=False),
+            ),
+        ):
+            processor.process_batch_result_prefill(batch, result)
+
+        add_call = (
+            processor.logprob_result_processor.add_logprob_return_values.call_args
+        )
+        self.assertEqual(add_call.args[1], good)
+        self.assertEqual(add_call.args[2], 2)
+
+    def test_failed_row_advances_hidden_cursor_without_storing_hidden_state(self):
+        failed = _failed_embedding_row(return_hidden_states=True)
+        good = _PrefillReq(rid="good", return_hidden_states="last")
+        batch = SimpleNamespace(
+            reqs=[failed, good],
+            chunked_req=None,
+            decoding_reqs=[],
+            return_logprob=False,
+            return_hidden_states=True,
+            return_hidden_states_mode=CaptureHiddenMode.FULL,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+        )
+        result = SimpleNamespace(
+            copy_done=None,
+            auxiliary_host_output=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=torch.tensor([[10.0], [11.0], [20.0], [21.0]]),
+            ),
+            next_token_ids=torch.tensor([0, 1]),
+            extend_input_len_per_req=[2, 2],
+            extend_logprob_start_len_per_req=None,
+            kv_weight_version_record=None,
+            mm_embedding_errors=torch.tensor([[1, 1, 2, 1], [0, 0, 0, 0]]),
+            grammar_advanced=False,
+            can_run_cuda_graph=False,
+            skipped_output_comm=False,
+        )
+        processor = _make_processor(self)
+
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "request_retirer.release_kv_cache"
+            ) as release_kv_cache,
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "batch_result_processor.checkpoint_kv_cache"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components."
+                "batch_result_processor.get_memory",
+                return_value=SimpleNamespace(enable_hisparse=False),
+            ),
+        ):
+            processor.process_batch_result_prefill(batch, result)
+
+        self.assertEqual(failed.hidden_states, [])
+        self.assertEqual(good.hidden_states, [[21.0]])
+        self.assertEqual(
+            failed.finished_reason.status_code, HTTPStatus.INTERNAL_SERVER_ERROR
+        )
+        release_kv_cache.assert_called_once_with(
+            failed, processor.tree_cache, checkpoint=False
+        )
+
     def test_active_middle_chunk_advances_before_new_last_request(self):
         cases = (
             (
@@ -254,6 +402,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                 )
                 result = SimpleNamespace(
                     copy_done=None,
+                    mm_embedding_errors=None,
                     auxiliary_host_output=None,
                     routed_experts_output=None,
                     indexer_topk_output=None,
@@ -324,6 +473,7 @@ class TestRowsStillInBatch(CustomTestCase):
                 )
                 result = SimpleNamespace(
                     copy_done=None,
+                    mm_embedding_errors=None,
                     auxiliary_host_output=None,
                     routed_experts_output=None,
                     indexer_topk_output=None,

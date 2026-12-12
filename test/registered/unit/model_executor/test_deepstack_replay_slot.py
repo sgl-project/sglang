@@ -273,7 +273,12 @@ class TestDeepStackReplaySlotWiring(CustomTestCase):
             pp_group=SimpleNamespace(is_first_rank=True),
             model=SimpleNamespace(forward=model_forward),
         )
-        batch = SimpleNamespace(input_ids=None, positions=None, mm_input_embeds=None)
+        batch = SimpleNamespace(
+            input_ids=None,
+            positions=None,
+            mm_input_embeds=None,
+            mm_embedding_errors=None,
+        )
         return runner._execute_body_capture(
             batch,
             batch,

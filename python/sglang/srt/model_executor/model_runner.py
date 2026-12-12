@@ -337,6 +337,7 @@ class ModelRunnerOutput:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    mm_embedding_errors: Optional[list[tuple[int, int, int]]] = None
 
 
 def resolve_draft_attention_backend(
@@ -2210,6 +2211,7 @@ class ModelRunner:
         ):
             self.maybe_join_ep_ranks()
 
+        output.mm_embedding_errors = forward_batch.mm_embedding_errors
         return output
 
     def _reset_new_request_rows(self) -> None:

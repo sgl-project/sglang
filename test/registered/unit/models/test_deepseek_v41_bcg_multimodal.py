@@ -63,6 +63,7 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     input_ids=static_ids,
                     positions=torch.arange(4),
                     mm_input_embeds=None,
+                    mm_embedding_errors=None,
                     mm_inputs=None,
                     forward_mode=ForwardMode.EXTEND,
                 )

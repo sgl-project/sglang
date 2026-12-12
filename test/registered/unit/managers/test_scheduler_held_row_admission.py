@@ -34,6 +34,7 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
+    mm_embedding_validation_count = 0
 
     def __init__(
         self,
