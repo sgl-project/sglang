@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import is_hip, is_npu, is_sail, is_xpu
 
 _is_hip = is_hip()
@@ -268,6 +269,11 @@ class HashTopK(nn.Module):
         routed_ids = (
             topk_ids[:, :-num_shared_topk_slots] if num_shared_topk_slots else topk_ids
         )
+        # Replay consumes logical routed experts, before placement or padding.
+        if not self.is_draft and (cap := get_global_experts_capturer()) is not None:
+            if self.layer_id is None:
+                raise RuntimeError("HashTopK routed-expert capture requires layer_id.")
+            cap.capture(layer_id=self.layer_id, topk_indices=routed_ids)
         log2phy_prob = None
         if (
             expert_location_dispatch_info is not None
