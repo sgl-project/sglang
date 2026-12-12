@@ -8,8 +8,14 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEArchConfig,
     Magi2TurboVAEConfig,
 )
+from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_group_coordinator,
+)
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
-from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.models.vaes.common import (
+    ParallelTiledVAE,
+    has_decode_parallel_world,
+)
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanUpsample, unpatchify
 
 # Hardcoded inside every resnet norm; resnet_norm_eps only reaches the shortcut norm.
@@ -362,27 +368,86 @@ class Magi2TurboVAE(ParallelTiledVAE):
             z = torch.cat([z, z[:, :, -1:].repeat(1, 1, num_padding, 1, 1)], dim=2)
         return z, num_padding
 
-    def _decode_windows(self, z: torch.Tensor) -> torch.Tensor:
-        num_frames = z.shape[2]
+    def _window_slices(self, num_frames: int) -> list[tuple[slice, slice]]:
+        """Plan the native input context and output crop for each window."""
         first = self.first_chunk_size
         step = self.step_size
-        # One latent frame of context on each side costs this many pixel frames.
         overlap = self.temporal_compression_ratio
-
         if num_frames == first:
-            return self.decoder(z, is_first_chunk=True)
+            return [(slice(None), slice(None))]
 
-        chunks = [
-            self.decoder(z[:, :, : first + 1], is_first_chunk=True)[:, :, :-overlap]
-        ]
+        windows = [(slice(0, first + 1), slice(None, -overlap))]
         for start in range(first, num_frames, step):
             is_last = start + step == num_frames
-            stop = start + step if is_last else start + step + 1
-            out = self.decoder(z[:, :, start - 1 : stop], is_first_chunk=False)
-            chunks.append(
-                out[:, :, overlap:] if is_last else out[:, :, overlap:-overlap]
+            stop = start + step + (not is_last)
+            windows.append(
+                (slice(start - 1, stop), slice(overlap, None if is_last else -overlap))
             )
-        return torch.cat(chunks, dim=2)
+        return windows
+
+    def _decode_window(
+        self, z: torch.Tensor, window: tuple[slice, slice], *, is_first: bool
+    ) -> torch.Tensor:
+        input_slice, crop = window
+        return self.decoder(z[:, :, input_slice], is_first_chunk=is_first)[:, :, crop]
+
+    def _decode_windows(self, z: torch.Tensor) -> torch.Tensor:
+        windows = self._window_slices(z.shape[2])
+        if len(windows) == 1:
+            return self.decoder(z, is_first_chunk=True)
+
+        if (
+            self.use_parallel_decode
+            and not self.use_tiling
+            and has_decode_parallel_world()
+        ):
+            group = get_decode_parallel_group_coordinator()
+            if len(windows) >= group.world_size:
+                return self._decode_windows_parallel(z, windows, group)
+
+        return torch.cat(
+            [self._decode_window(z, w, is_first=i == 0) for i, w in enumerate(windows)],
+            dim=2,
+        )
+
+    @torch.compiler.disable
+    def _decode_windows_parallel(self, z, windows, group) -> torch.Tensor:
+        # A window is self-contained because its context comes from the latent.
+        # Pack time first so all_gather can concatenate the ranks' buffers directly.
+        world = group.world_size
+        rank = group.rank_in_group
+        ratio = self.temporal_compression_ratio
+        frame_counts = [self.step_size * ratio] * len(windows)
+        frame_counts[0] = (self.first_chunk_size - 1) * ratio + 1
+        capacity = max(sum(frame_counts[owner::world]) for owner in range(world))
+        batch, _, _, height, width = z.shape
+        spatial_ratio = self.spatial_compression_ratio
+        packed = z.new_empty(
+            (
+                capacity,
+                batch,
+                self.config.arch_config.out_channels,
+                height * spatial_ratio,
+                width * spatial_ratio,
+            )
+        )
+        offset = 0
+        for index in range(rank, len(windows), world):
+            output = self._decode_window(z, windows[index], is_first=index == 0)
+            end = offset + frame_counts[index]
+            packed[offset:end].copy_(output.movedim(2, 0))
+            offset = end
+        packed[offset:].zero_()
+
+        gathered = group.all_gather(packed, separate_tensors=True)
+        offsets = [0] * world
+        ordered = []
+        for index, count in enumerate(frame_counts):
+            owner = index % world
+            start = offsets[owner]
+            ordered.append(gathered[owner][start : start + count].movedim(0, 2))
+            offsets[owner] += count
+        return torch.cat(ordered, dim=2)
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor:
         z, num_padding = self._pad_to_window_grid(z)
