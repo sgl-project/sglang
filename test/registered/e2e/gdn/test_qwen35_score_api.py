@@ -2,13 +2,17 @@
 
 import gc
 import unittest
+from pathlib import Path
 
 import requests
 import torch
+from filelock import FileLock
+from huggingface_hub import constants, snapshot_download
 from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.entrypoints.engine import Engine
+from sglang.srt.model_loader.ci_weight_validation import _get_lock_file_path
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -56,8 +60,19 @@ class Qwen35ScoreAPIMixin:
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cache_dir = constants.HF_HUB_CACHE
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        # CI loaders can remove incomplete blobs unless the writer shares their lock.
+        with FileLock(_get_lock_file_path(cls.model, cache_dir), mode=0o666):
+            snapshot = snapshot_download(
+                cls.model,
+                revision=cls.revision,
+                cache_dir=cache_dir,
+                local_files_only=constants.HF_HUB_OFFLINE,
+                max_workers=1,
+            )
         cls.tokenizer = AutoTokenizer.from_pretrained(
-            cls.model, revision=cls.revision, trust_remote_code=False
+            snapshot, local_files_only=True, trust_remote_code=False
         )
         cls.labels = []
         for label in (" yes", " no", " maybe"):
@@ -120,8 +135,8 @@ class Qwen35ScoreAPIMixin:
         # Match serving precision, but keep the eager HF forward unpacked and
         # compute reference log-probabilities in FP32.
         hf, loading = Qwen3_5ForConditionalGeneration.from_pretrained(
-            cls.model,
-            revision=cls.revision,
+            snapshot,
+            local_files_only=True,
             dtype=torch.bfloat16,
             attn_implementation="eager",
             trust_remote_code=False,
