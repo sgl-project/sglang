@@ -87,13 +87,62 @@ def test_vdn_h3_sampling_defaults_and_rejections() -> None:
         target={"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0},
     )
     assert fl2va.task == "fl2va"
-    with pytest.raises(ValueError, match="ref2va was not trained"):
+    target = {"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0}
+    ref2va = VDNH3SamplingParams(
+        prompt="<Picture 1> walks into <Picture 2>.",
+        task="ref2va",
+        conditions=[
+            {"type": "image", "uri": "a.png", "role": "reference"},
+            {"type": "image", "uri": "b.png", "role": "reference"},
+        ],
+        target=target,
+    )
+    assert ref2va.task == "ref2va"
+    assert ref2va.reference_resize_mode == "canvas"
+    with pytest.raises(ValueError, match="image references only"):
         VDNH3SamplingParams(
             prompt="p",
             task="ref2va",
-            conditions=[{"type": "image", "uri": "x.png", "role": "reference"}],
-            target={"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0},
+            conditions=[{"type": "audio", "uri": "x.wav", "role": "reference"}],
+            target=target,
         )
+    with pytest.raises(ValueError, match="image references only"):
+        VDNH3SamplingParams(
+            prompt="p",
+            task="ref2va",
+            conditions=[
+                {"type": "image", "uri": "x.png", "role": "reference"},
+                {"type": "image", "uri": "k.png", "role": "keyframe", "frame_index": 0},
+            ],
+            target=target,
+        )
+
+
+def test_vdn_h3_serves_ref2va_like_on_the_fl2va_partition() -> None:
+    from dataclasses import replace
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
+        MiniMaxH3ReleaseMetadata,
+    )
+
+    assert VDNH3PipelineConfig().zero_shot_tasks(_server_args()) == ("ref2va",)
+    assert MiniMaxH3PipelineConfig().zero_shot_tasks(_server_args()) == ()
+    fl2va = MiniMaxH3ReleaseMetadata.from_model_index(
+        {
+            "_minimax_h3": {
+                "schema_version": 1,
+                "partition": "fl2va",
+                "tasks": ["t2va", "fl2va"],
+                "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="not served"):
+        fl2va.canonical_task("ref2va")
+    # what the pipeline builds from VDNH3PipelineConfig.zero_shot_tasks
+    widened = replace(fl2va, partition="hybrid", tasks=fl2va.tasks + ("ref2va",))
+    assert widened.canonical_task("ref2va") == "ref2va"
+    assert widened.canonical_task("fl2va") == "fl2va"
 
 
 def _server_args(**overrides) -> SimpleNamespace:

@@ -143,6 +143,11 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         # the Ref2VA DiT of a fl2va+ref2va server
         return ("transformer_2",) if variant == MINIMAX_H3_DUAL_VARIANT else ()
 
+    def zero_shot_tasks(self, server_args) -> tuple[str, ...]:
+        """Tasks the loaded partition's transformer also serves beyond the
+        ones its release declares, without a separate checkpoint."""
+        return ()
+
     @staticmethod
     def _server_arg_value(value):
         return getattr(value, "value", value)

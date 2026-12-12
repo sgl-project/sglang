@@ -182,6 +182,23 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 partition="hybrid",
                 tasks=tuple(MINIMAX_H3_TASK_PARTITIONS),
             )
+        pipeline_config = getattr(self.server_args, "pipeline_config", None)
+        zero_shot = tuple(
+            task
+            for task in (
+                pipeline_config.zero_shot_tasks(self.server_args)
+                if pipeline_config is not None
+                else ()
+            )
+            if task not in self.release_metadata.tasks
+        )
+        if zero_shot:
+            # one transformer serves tasks across partitions, as with hybrid
+            self.release_metadata = replace(
+                self.release_metadata,
+                partition="hybrid",
+                tasks=self.release_metadata.tasks + zero_shot,
+            )
         if (
             model_variant is not None
             and model_variant.strip().lower() == MINIMAX_H3_DUAL_VARIANT

@@ -86,10 +86,16 @@ MINIMAX_H3_HIGH_QUALITY_CACHE_DIT_PHASES: tuple[tuple[int, int, int], ...] = (
 #   upscaling smaller inputs:
 #       scale = 2048 / reference_short_edge
 #
+# - ``canvas`` scales the reference short edge to the target canvas short edge,
+#   including by upscaling:
+#       scale = min(canvas_width, canvas_height) / reference_short_edge
+#   VDN-H3's Ref2VA-like mode encodes its references this way (768 px short
+#   edge on its default 768x1344 canvas).
+#
 # See the following references for the policy definitions and training guidance:
 # - https://docs.comfy.org/tutorials/video/minimax/minimax-h3#prompting-tips-3
 # - https://github.com/ModelTC/Minimax-H3-Turbo#note-on-reference-image-resizing
 MINIMAX_H3_REFERENCE_RESIZE_MODES: frozenset[str] = frozenset(
-    {"match", "max", "diffusers"}
+    {"match", "max", "diffusers", "canvas"}
 )
 MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE = "max"
