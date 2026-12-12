@@ -15,7 +15,10 @@ os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 import torch  # noqa: E402
 
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
-from sglang.srt.live_update.cuda_graph.probe import verify_region_swap  # noqa: E402
+from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
+    verify_region_swap,
+    verify_schedule_swap,
+)
 from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     get_registry,
@@ -118,6 +121,80 @@ class TestRegionSwap(unittest.TestCase):
             self.assertEqual(len(e.sites[0].nodes), 3)
             g.replay()
             self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+    def test_wait_only_swap_requires_the_original_launches_and_edges(self):
+        alt = torch.cuda.Stream()
+
+        def fork(x, parallel=False):
+            a = x.neg()
+            main = torch.cuda.current_stream()
+            alt.wait_stream(main)
+            with torch.cuda.stream(alt):
+                b = a.abs()
+            if parallel:
+                c = a.neg()
+            main.wait_stream(alt)
+            return a, b, b + c if parallel else b.neg()
+
+        def inline(x, use_input=False):
+            a = x.neg()
+            b = (x if use_input else a).abs()
+            return a, b, b.neg()
+
+        def verify(old, new):
+            return verify_schedule_swap(
+                RegionSwap(region="wait"), old, new, [(self.x,)]
+            )
+
+        fork(self.x, True)
+        inline(self.x)
+        swap = verify(fork, inline)
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        # abs(x) == abs(-x): even byte-identical results cannot justify a rebound input.
+        self.assertTrue(verify(fork, lambda x: inline(x, True)).mismatches)
+        self.assertTrue(verify(fork, fork).mismatches)
+        self.assertIn(
+            "unique kernel order",
+            str(verify(lambda x: fork(x, True), inline).mismatches),
+        )
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "single rank"):
+                verify(fork, inline)
+
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            a, b, y = self.reg.record_schedule("wait", fork, self.x)
+            z = y.neg()
+        e = next(entry for entry in self.reg.entries() if entry.graph() is g)
+        gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        with self.assertRaises(GraphUpdateRefused):
+            self.step.rebuild(op_impls={"wait": inline})
+        receipt = self.step.rebuild()
+        self.assertEqual((receipt.nodes, receipt.removed_waits), (0, 1))
+        try:
+            self.x.normal_()
+            g.replay()
+            self.assertTrue(torch.equal(z, self.x.abs()))
+            with self.assertRaisesRegex(GraphUpdateRefused, "stale schedule"):
+                self.step.rebuild()
+        finally:
+            self.step.undo()
+        self.assertEqual(len(driver.edges(e.template)), 4)
+        # A new dependency from the middle is never considered a shortcut.
+        _, middle, last = e.sites[0].nodes
+        succ = next(t for f, t, _ in driver.edges(e.template) if int(f) == int(last))
+        driver.add_edge(e.template, middle, succ)
+        with self.assertRaisesRegex(GraphUpdateRefused, "interior"):
+            self.step.rebuild()
+        self.assertIs(
+            self.step.decide(plan=PLAN, region_swaps=[swap]).action,
+            GraphAction.RECAPTURE,
+        )
+        self.assertEqual(e.installed, 0)
 
     def test_bad_canaries(self):
         def pair(x):

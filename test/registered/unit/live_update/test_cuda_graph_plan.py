@@ -126,6 +126,37 @@ class TestCudaGraphPlan(CustomTestCase):
         )
         self.assertEqual(gp.region_swaps, (swap,))
 
+    def test_wait_elision_needs_its_own_trace_and_cannot_cover_kernels(self):
+        inv = GraphInventory(region_signatures={"route": ("schedule:old",)})
+        swap = RegionSwap(
+            region="route",
+            schedule_only=True,
+            verified={"schedule:old": "schedule:new"},
+            covered_functions=("f.py::f",),
+        )
+
+        def decide(s):
+            return plan_graph_update(
+                plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[s]
+            )
+
+        gp = decide(swap)
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        for change in (
+            dict(schedule_only=False),
+            dict(verified={"schedule:other": "schedule:new"}),
+            dict(verified={"schedule:old": "fn"}),
+            dict(covered_kernel_paths=("mega.cuh",)),
+            dict(preserve_internal_pdl=True),
+        ):
+            with self.subTest(change=change):
+                gp = decide(msgspec.structs.replace(swap, **change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.region_swaps)
+
     def test_regions_fail_closed(self):
         inv = GraphInventory(region_signatures={"rk": ("a", "b")})
         swap = RegionSwap(

@@ -195,6 +195,14 @@ class OwnedArgs:
                     matches.append((i, j, slots[value]))
         return tuple(matches)
 
+    def normalized(self, slots: dict[int, int]) -> tuple:
+        """Keep scalar and opaque argument bytes, masking only known tensor addresses."""
+        bindings = self.bindings(slots)
+        raw = [bytearray(b.raw) for b in self._bufs]
+        for i, offset, _ in bindings:
+            raw[i][offset : offset + 8] = bytes(8)
+        return bindings, tuple(bytes(b) for b in raw)
+
 
 def swap_incompatibilities(
     old_func: int,
@@ -401,6 +409,52 @@ def add_memset_node(graph, deps: list, params):
 
 def destroy_node(node) -> None:
     ok(cu.cuGraphDestroyNode(node), "cuGraphDestroyNode")
+
+
+def ordered_schedule(graph, subset) -> tuple:
+    """Return a unique kernel order, the consecutive edges and any extra waits.
+
+    An extra edge is NOT assumed redundant (particularly with PDL). Only a
+    separately verified new capture can authorize its removal on a clone.
+    """
+    by_id = {int(n): n for n in subset}
+    if not by_id or any(not is_kernel_node(n) for n in by_id.values()):
+        raise ValueError("schedule requires a nonempty kernel region")
+    incoming = dict.fromkeys(by_id, 0)
+    outgoing = {i: [] for i in by_id}
+    ext_in, ext_out = set(), set()
+    internal = {}
+    for f, t, d in edges(graph):
+        a, b = int(f), int(t)
+        if a in by_id and b in by_id:
+            if (a, b) in internal:
+                raise ValueError("parallel schedule edges")
+            if is_programmatic(d):
+                pdl_signature(d)
+            elif d.from_port or d.to_port:
+                raise ValueError("unsupported schedule ports")
+            internal[a, b] = (f, t, d)
+            incoming[b] += 1
+            outgoing[a].append(b)
+        elif a in by_id:
+            ext_out.add(a)
+        elif b in by_id:
+            ext_in.add(b)
+    ready = [i for i, degree in incoming.items() if not degree]
+    order = []
+    while len(ready) == 1:
+        current = ready.pop()
+        order.append(current)
+        for nxt in outgoing[current]:
+            incoming[nxt] -= 1
+            if not incoming[nxt]:
+                ready.append(nxt)
+    if len(order) != len(by_id):
+        raise ValueError("schedule has no unique kernel order")
+    if ext_in - {order[0]} or ext_out - {order[-1]}:
+        raise ValueError("external edge at schedule interior")
+    chain = [internal.pop(pair) for pair in zip(order, order[1:])]
+    return tuple(by_id[i] for i in order), chain, list(internal.values())
 
 
 def ordered_subgraph_nodes(graph, subset) -> list:

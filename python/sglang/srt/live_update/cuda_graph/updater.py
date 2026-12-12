@@ -36,6 +36,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     get_registry,
     region_nodes,
+    schedule_trace,
     stage_inventory,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -90,6 +91,7 @@ class GraphReceipt:
     installed: int = 0
     scan_ms: float = 0.0
     apply_ms: float = 0.0
+    removed_waits: int = 0
     retired: bool = False  # made permanent: what only its undo needed is freed, and it cannot be undone
     _patched: list = field(default_factory=list, repr=False)
     _installs: list = field(default_factory=list, repr=False)
@@ -105,6 +107,7 @@ class GraphReceipt:
             installed=self.installed,
             scan_ms=round(self.scan_ms, 1),
             apply_ms=round(self.apply_ms, 1),
+            **({"removed_waits": self.removed_waits} if self.removed_waits else {}),
         )
 
 
@@ -195,18 +198,43 @@ class CudaGraphUpdater:
             region = isinstance(swap, RegionSwap)
             stage = not region and swap.stage_launches is not None
             name = swap.region if region else swap.op
-            if name not in impls:
-                raise GraphUpdateRefused(f"op {name}: missing callable in op_impls")
             pairs = [
                 (e, s)
                 for e in entries
                 for s in e.sites
                 if s.op == name and bool(s.region_signature) == region
             ]
+            if region and swap.schedule_only:
+                if name in impls or any(name in e.record_errors for e in entries):
+                    raise GraphUpdateRefused(
+                        f"schedule {name}: unexpected launcher or invalid site"
+                    )
+                try:
+                    sources = []
+                    for entry, site in pairs:
+                        if not site.schedule_only:
+                            raise ValueError("expected a recorded schedule")
+                        source, target, extra = schedule_trace(entry.template, site)
+                        if not extra or swap.verified.get(source) != target:
+                            raise ValueError("stale schedule or changed launch")
+                        sources.append(source)
+                        per_entry.setdefault(id(entry), []).append((site, [], False))
+                    reason = swap.refusal(sources)
+                    if reason:
+                        raise ValueError(reason)
+                except (ValueError, RuntimeError) as exc:
+                    raise GraphUpdateRefused(f"schedule {name}: {exc}") from exc
+                continue
+            if name not in impls:
+                raise GraphUpdateRefused(f"op {name}: missing callable in op_impls")
             if region:
                 # Recheck the live templates before any host relaunch: the plan may be stale.
                 reason = swap.refusal([s.region_signature for _, s in pairs])
-                if reason or any(name in e.record_errors for e in entries):
+                if (
+                    reason
+                    or any(s.schedule_only for _, s in pairs)
+                    or any(name in e.record_errors for e in entries)
+                ):
                     raise GraphUpdateRefused(
                         f"region {name}: {reason or 'invalid site'}"
                     )
@@ -367,6 +395,28 @@ class CudaGraphUpdater:
                     try:
                         receipt.nodes += self._edit(work, gp, None, receipt._keep)
                         for site, chain, pdl_safe in op_edits:
+                            if site.schedule_only:
+                                # Remove edges only on the private clone. Never relaunch or
+                                # replace a kernel in this region, even on a failed install.
+                                mapped = replace(
+                                    site,
+                                    nodes=tuple(
+                                        driver.find_in_clone(n, work)
+                                        for n in site.nodes
+                                    ),
+                                )
+                                source, target, waits = schedule_trace(work, mapped)
+                                swap = next(
+                                    s for s in gp.region_swaps if s.region == site.op
+                                )
+                                if not waits or swap.verified.get(source) != target:
+                                    raise GraphUpdateRefused(
+                                        "schedule changed before install"
+                                    )
+                                for edge in waits:
+                                    driver.remove_edge(work, *edge)
+                                receipt.removed_waits += len(waits)
+                                continue
                             for spec in chain:
                                 if spec.args_buf is not None:
                                     receipt._keep.append(spec.args_buf)
