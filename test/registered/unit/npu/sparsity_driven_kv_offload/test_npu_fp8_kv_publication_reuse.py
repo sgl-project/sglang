@@ -1,0 +1,326 @@
+"""CPU tests for FP8 KV publication and mixed-prefill metadata reuse."""
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
+    fp8_prefill_attention,
+)
+from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import plan_dsa_token_shard
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
+
+PACKED_ROW_BYTES = 656
+
+
+def _load_fused_attention():
+    module_path = (
+        Path(__file__).parents[5]
+        / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
+        / "fused_attention.py"
+    )
+    stubs = {
+        name: ModuleType(name)
+        for name in (
+            "torch_npu",
+            "sglang",
+            "sglang.srt",
+            "sglang.srt.layers",
+            "sglang.srt.layers.attention",
+            "sglang.srt.layers.attention.dsa",
+            "sglang.srt.model_executor",
+            "sglang.srt.model_executor.forward_mode",
+        )
+    }
+    stubs["sglang.srt.layers.attention.dsa.utils"] = Mock()
+    stubs["sglang.srt.model_executor.forward_mode"].ForwardMode = object
+    spec = importlib.util.spec_from_file_location(
+        "fp8_fused_attention_test", module_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
+def test_publication_rows_are_built_once_per_target_forward():
+    module = _load_fused_attention()
+    publication_rows = tuple(torch.empty(2) for _ in range(4))
+    plan = SimpleNamespace(query_width=1)
+    metadata = SimpleNamespace(sparse_kv_lim_plan=plan, sparse_kv_offload_rows=None)
+    manager = SimpleNamespace(
+        start_layer=0,
+        layer_num=2,
+        lim_adapter=Mock(),
+        prepare_offload_rows=Mock(return_value=publication_rows),
+        offload_v2=Mock(
+            return_value=(
+                torch.empty(2, PACKED_ROW_BYTES, dtype=torch.int8),
+                torch.arange(2),
+                torch.ones(2, dtype=torch.bool),
+            )
+        ),
+        copy_sfa_attention=Mock(return_value=torch.empty(2, 512)),
+    )
+    backend = SimpleNamespace(
+        sparse_kv_manager=manager,
+        forward_metadata=metadata,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    forward_batch = SimpleNamespace(
+        batch_size=2,
+        forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: False),
+    )
+    tensors = {
+        "q": torch.empty(2, 1, 512),
+        "k": torch.empty(2, 1, 512),
+        "v": torch.empty(2, 1, 512),
+        "q_rope": torch.empty(2, 1, 64),
+        "k_rope": torch.empty(2, 1, 64),
+    }
+
+    for layer_id in (0, 1):
+        module.forward_fused_sparse_kv_offload(
+            backend,
+            layer=SimpleNamespace(layer_id=layer_id, tp_k_head_num=1),
+            forward_batch=forward_batch,
+            **tensors,
+        )
+
+    manager.prepare_offload_rows.assert_called_once_with(2, forward_batch)
+    manager.lim_adapter.commit_forward.assert_called_once_with(2)
+    assert metadata.sparse_kv_offload_rows is None
+    assert metadata.sparse_kv_lim_plan is None
+    assert manager.offload_v2.call_count == 2
+    for call in manager.offload_v2.call_args_list:
+        assert call.kwargs["offload_rows"] is publication_rows
+
+    metadata.sparse_kv_lim_plan = plan
+    module.forward_fused_sparse_kv_offload(
+        backend,
+        layer=SimpleNamespace(layer_id=0, tp_k_head_num=1),
+        forward_batch=forward_batch,
+        **tensors,
+    )
+    assert manager.prepare_offload_rows.call_count == 2
+    manager.lim_adapter.commit_forward.assert_called_once()
+
+
+@pytest.fixture(scope="module")
+def fp8_manager_module():
+    with patch.dict(
+        sys.modules,
+        {
+            "sgl_kernel_npu.sparsity_driven_kv_offload": SimpleNamespace(
+                unidex_copy_inplace=Mock()
+            )
+        },
+    ):
+        yield importlib.import_module(
+            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager"
+        )
+
+
+@pytest.fixture
+def fp8_prefill(monkeypatch, fp8_manager_module):
+    def copy_fp8_kv_rows_impl(
+        source, destination, source_rows, destination_rows, valid
+    ):
+        source = source.reshape(-1, PACKED_ROW_BYTES)
+        destination = destination.reshape(-1, PACKED_ROW_BYTES)
+        valid = valid.bool()
+        destination[destination_rows[valid]] = source[source_rows[valid]]
+
+    copy_fp8_kv_rows = Mock(side_effect=copy_fp8_kv_rows_impl)
+    monkeypatch.setattr(fp8_manager_module, "copy_fp8_kv_rows", copy_fp8_kv_rows)
+
+    host_rows = 6 * 128
+    layer_0 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
+    layer_1 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
+    row_ids = torch.arange(host_rows, dtype=torch.int64)
+    layer_0[:, 0] = (row_ids % 100).to(torch.int8)
+    layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
+    manager = object.__new__(fp8_manager_module.FP8SparseKVCacheManager)
+    manager.device = torch.device("cpu")
+    manager.page_size = 128
+    manager.budget = SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES)
+    manager.start_layer = 0
+    manager.sparse_topk = 3
+    manager.host_kv_buffer = [layer_0, layer_1]
+    backend = SimpleNamespace(
+        graph_mode=False,
+        sparse_kv_manager=manager,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        forward_metadata=SimpleNamespace(
+            actual_seq_lengths_q=torch.tensor([1, 2, 999]),
+            block_tables=torch.tensor([[5, -1], [3, 1]], dtype=torch.int32),
+            sparse_kv_fused_prefill_plan=None,
+        ),
+        _forward_fp8_sparse=Mock(side_effect=lambda q_nope, *_args, **_kwargs: q_nope),
+    )
+    return backend, copy_fp8_kv_rows
+
+
+@pytest.mark.parametrize("heads", [4, 8, 48])
+def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
+    fp8_prefill, heads
+):
+    backend, copy_fp8_kv_rows = fp8_prefill
+    batch = SimpleNamespace(
+        batch_size=2,
+        req_pool_indices=torch.tensor([1, 2, -1]),
+        seq_lens=torch.tensor([1, 129, 0]),
+        seq_lens_cpu=torch.tensor([1, 129, 0]),
+        extend_seq_lens=torch.tensor([1, 1, 0]),
+        forward_mode=ForwardMode.EXTEND,
+        npu_dsa_token_shard_plan=None,
+    )
+    q = torch.randn((2, heads, 512))
+    q_rope = torch.randn((2, heads, 64))
+    result = fp8_prefill_attention.forward_fp8_prefill_attention(
+        backend,
+        q,
+        q_rope,
+        SimpleNamespace(layer_id=0, tp_q_head_num=heads, scaling=0.1),
+        batch,
+        torch.zeros((2, 3), dtype=torch.int32),
+    )
+
+    copy_fp8_kv_rows.assert_called_once()
+    backend._forward_fp8_sparse.assert_called_once()
+    args, kwargs = backend._forward_fp8_sparse.call_args
+    torch.testing.assert_close(args[0], q)
+    torch.testing.assert_close(args[1], q_rope)
+    assert args[2].shape == (3, 128, 1, PACKED_ROW_BYTES)
+    assert result is args[0]
+    assert args[5].tolist() == [1, 2]
+    assert args[6].tolist() == [1, 129]
+    plan = backend.forward_metadata.sparse_kv_fused_prefill_plan
+    assert kwargs["block_table"] is plan.block_table
+    assert plan.block_table.tolist() == [[0, 0], [1, 2]]
+    assert kwargs["block_table"] is not backend.forward_metadata.block_tables
+    assert backend.forward_metadata.block_tables.tolist() == [[5, -1], [3, 1]]
+    assert kwargs["tile_size"] == 128
+
+
+def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
+    fp8_prefill,
+):
+    backend, _ = fp8_prefill
+    # Rank 6 of TP8 owns token 6 of an eight-token prefill and all its heads.
+    batch = SimpleNamespace(
+        batch_size=1,
+        req_pool_indices=torch.tensor([0]),
+        seq_lens=torch.tensor([8]),
+        seq_lens_cpu=torch.tensor([8]),
+        forward_mode=ForwardMode.EXTEND,
+        npu_dsa_token_shard_plan=plan_dsa_token_shard([8], [8], tp_size=8, tp_rank=6),
+    )
+    backend.forward_metadata.actual_seq_lengths_q = torch.tensor([8])
+    indices = torch.tensor([[6, 5, 4]], dtype=torch.int32)
+    fp8_prefill_attention.forward_fp8_prefill_attention(
+        backend,
+        torch.zeros((1, 64, 512)),
+        torch.zeros((1, 64, 64)),
+        SimpleNamespace(layer_id=0, tp_q_head_num=64, scaling=0.1),
+        batch,
+        indices,
+    )
+    q_nope, q_pe, _, sparse_indices, _, query_lens, kv_lens = (
+        backend._forward_fp8_sparse.call_args.args
+    )
+    assert q_nope.shape == (1, 64, 512)
+    assert q_pe.shape == (1, 64, 64)
+    torch.testing.assert_close(sparse_indices, indices[:, None])
+    assert query_lens.tolist() == [1]
+    assert kv_lens.tolist() == [7]
+
+
+@pytest.mark.parametrize(
+    ("graph_mode", "mode", "workspace_pages", "reuse"),
+    [
+        (False, ForwardMode.EXTEND, 3, True),
+        (False, ForwardMode.EXTEND, 2, True),
+        (True, ForwardMode.EXTEND, 3, False),
+        (False, ForwardMode.MIXED, 3, False),
+    ],
+)
+def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
+    fp8_prefill, graph_mode, mode, workspace_pages, reuse, monkeypatch
+):
+    backend, copy_fp8_kv_rows = fp8_prefill
+    backend.graph_mode = graph_mode
+    manager = backend.sparse_kv_manager
+    workspace = torch.full(
+        (workspace_pages, 128, 1, PACKED_ROW_BYTES), 42, dtype=torch.int8
+    )
+    manager.prefill_packed = workspace
+    q = torch.zeros((2, 1, 512))
+    q_rope = torch.zeros((2, 1, 64))
+    indices = torch.zeros((2, 3), dtype=torch.int32)
+    make_plan = Mock(wraps=fp8_prefill_attention.make_fp8_prefill_plan)
+    monkeypatch.setattr(fp8_prefill_attention, "make_fp8_prefill_plan", make_plan)
+    # Host pages are noncontiguous. Each expected pair is (host page, valid rows).
+    cases = [
+        ([1, 129], [[5, -1], [3, 1]], [[0, 0], [1, 2]], [(5, 1), (3, 128), (1, 1)]),
+        ([129, 1], [[4, 2], [5, -1]], [[0, 1], [2, 0]], [(4, 128), (2, 1), (5, 1)]),
+    ]
+
+    for forward_count, case in enumerate(cases, start=1):
+        lengths, host_table, expected_table, expected_pages = case
+        backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_q=torch.tensor([1, 2]),
+            block_tables=torch.tensor(host_table, dtype=torch.int32),
+            sparse_kv_fused_prefill_plan=None,
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor(lengths),
+            seq_lens_cpu=torch.tensor(lengths),
+            extend_seq_lens=torch.tensor([1, 1]),
+            forward_mode=mode,
+            npu_dsa_token_shard_plan=None,
+        )
+        for layer_id in (0, 1):
+            fp8_prefill_attention.forward_fp8_prefill_attention(
+                backend,
+                q,
+                q_rope,
+                SimpleNamespace(layer_id=layer_id, tp_q_head_num=1, scaling=0.1),
+                batch,
+                indices,
+            )
+            # Check each layer before the next one can overwrite the workspace.
+            packed = backend._forward_fp8_sparse.call_args.args[2]
+            assert packed.dtype == torch.float8_e4m3fn
+            assert (packed.data_ptr() == workspace.data_ptr()) == (
+                reuse and workspace_pages >= len(expected_pages)
+            )
+            host = manager.host_kv_buffer[layer_id].view(-1, 128, PACKED_ROW_BYTES)
+            expected = torch.zeros((3, 128, PACKED_ROW_BYTES), dtype=torch.int8)
+            for page, (host_page, rows) in enumerate(expected_pages):
+                expected[page, :rows] = host[host_page, :rows]
+            torch.testing.assert_close(packed.view(torch.int8).squeeze(2), expected)
+        builds_per_forward = 1 if reuse else 2
+        assert make_plan.call_count == forward_count * builds_per_forward
+        copies = copy_fp8_kv_rows.call_args_list[-2:]
+        calls = backend._forward_fp8_sparse.call_args_list[-2:]
+        assert (copies[0].args[2] is copies[1].args[2]) == reuse
+        table = calls[0].kwargs["block_table"]
+        assert (table is calls[1].kwargs["block_table"]) == reuse
+        assert table.dtype == torch.int32
+        assert table.tolist() == expected_table
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

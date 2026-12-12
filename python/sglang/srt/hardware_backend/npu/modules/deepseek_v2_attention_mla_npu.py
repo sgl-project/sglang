@@ -462,8 +462,6 @@ def forward_dsa_prepare_npu(
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
                     q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
-                    # record q to ensure memory space will not be released
-                    q.record_stream(m.alt_stream)
                     q_event = m.alt_stream.record_event()
             else:
                 q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
@@ -472,9 +470,11 @@ def forward_dsa_prepare_npu(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
             k_nope = m.kv_a_layernorm(k_nope)
-            # main stream waits for the completion of the event on the alt stream to ensure data dependency is complete
             if q_event is not None:
-                torch.npu.current_stream().wait_event(q_event)
+                forward_stream = torch.npu.current_stream()
+                forward_stream.wait_event(q_event)
+                # The split and projection below read the auxiliary-stream query.
+                q.record_stream(forward_stream)
         else:
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535
@@ -899,15 +899,7 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            forward_stream = torch.npu.current_stream()
-            forward_stream.wait_stream(m.alt_stream)
-            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-            if getattr(backend, "use_fused_sparse_kv", False) and (
-                not forward_batch.forward_mode.is_extend_without_speculative()
-            ):
-                # Keep the original query storage alive through forward-stream reads.
-                q_nope_out.record_stream(forward_stream)
-                q_pe.record_stream(forward_stream)
+            torch.npu.current_stream().wait_stream(m.alt_stream)
         else:
             (
                 q_pe,

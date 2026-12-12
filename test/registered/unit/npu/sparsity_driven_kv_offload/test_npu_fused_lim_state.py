@@ -18,10 +18,10 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 class TestLIMState(CustomTestCase):
@@ -146,6 +146,28 @@ class TestLIMState(CustomTestCase):
         for width in (0, 15):
             with self.assertRaisesRegex(ValueError, "query"):
                 resolve_sparse_kv_budget(**self.options(max_query_width=width))
+
+    def test_fp8_prefill_workspace_uses_one_packed_buffer_across_layers(self):
+        options = self.options(prefill_workspace_tokens=384)
+        options.update(kv_dtype=torch.float8_e4m3fn, kv_bytes_per_token=656)
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
+        copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
+        with patch.dict(sys.modules, {copy_sfa_module: copy_sfa}):
+            plan = resolve_sparse_kv_budget(**options)
+
+        packed = plan.manager_buffers["prefill_packed"]
+        self.assertEqual(packed.shape, (3, 128, 1, 656))
+        self.assertEqual(packed.dtype, torch.int8)
+        self.assertEqual(plan.prefill_workspace_bytes, 384 * 656)
+        fallback = plan.without_prefill_workspace()
+        self.assertNotIn("prefill_packed", fallback.manager_buffers)
+        self.assertEqual(fallback.prefill_workspace_tokens, 0)
+        self.assertEqual(
+            plan.managed_hbm_bytes - fallback.managed_hbm_bytes, packed.nbytes
+        )
 
     def test_pool_sizing_reserves_token_capacity_before_workspace(self):
         from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
@@ -678,13 +700,13 @@ class TestLIMState(CustomTestCase):
                 (kwargs["request_state"][0].item(), kwargs["seq_lens"][0].item())
             )
 
-        args = dict(
-            query=torch.zeros((1, 1)),
-            weights=torch.zeros((1, 1)),
-            key=None,
-            block_table=None,
-            forward_batch=batch,
-        )
+        args = {
+            "query": torch.zeros((1, 1)),
+            "weights": torch.zeros((1, 1)),
+            "key": None,
+            "block_table": None,
+            "forward_batch": batch,
+        }
         module = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim"
         with patch(module + ".fused_lightning_indexer_manage", side_effect=native):
             for old, length in ((-1, 12), (12, 13), (13, 9)):

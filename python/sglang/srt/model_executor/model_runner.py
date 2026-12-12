@@ -1277,14 +1277,24 @@ class ModelRunner:
             return None
 
         if self.fused_sparse_kv_manager is None:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
-                FusedSparseKVCacheManager,
-            )
+            pool = self.token_to_kv_pool
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+                    FP8SparseKVCacheManager,
+                )
 
-            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
-                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+                manager_type = FP8SparseKVCacheManager
+            else:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                    FusedSparseKVCacheManager,
+                )
+
+                manager_type = FusedSparseKVCacheManager
+            manager = manager_type(
+                self.req_to_token_pool, sparse_topk, index_k_pool=pool
             )
-            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+            pool.pd_host_pool = manager.host_pool
+            self.fused_sparse_kv_manager = manager
         return self.fused_sparse_kv_manager
 
     @_in_model_scope

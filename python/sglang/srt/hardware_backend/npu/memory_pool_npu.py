@@ -44,6 +44,32 @@ if is_npu():
     from sgl_kernel_npu.operators.quant import dynamic_quant
 
 
+def pack_dsa_quant_kv_cache(
+    cache_k, cache_v, *, kv_lora_rank, qk_rope_head_dim, quant_block_size, dtype
+):
+    latent = cache_k.reshape(-1, kv_lora_rank)
+    quantized, scale = dynamic_quant(
+        latent.reshape(-1, quant_block_size), dst_type=dtype
+    )
+    rows = latent.shape[0]
+    # Opaque record: quantized latent | rope BF16 bytes | per-tile FP32 scales.
+    packed = torch.cat(
+        (
+            quantized.reshape(rows, kv_lora_rank).view(torch.uint8),
+            cache_v.to(torch.bfloat16)
+            .reshape(rows, qk_rope_head_dim)
+            .contiguous()
+            .view(torch.uint8),
+            scale.to(torch.float32)
+            .reshape(rows, kv_lora_rank // quant_block_size)
+            .contiguous()
+            .view(torch.uint8),
+        ),
+        dim=-1,
+    )
+    return packed.view(dtype)
+
+
 def _mla_fia_nz_scatter_indices(
     loc: torch.Tensor, head_dim: int, page_size: int, tile_size: int = 16
 ) -> torch.Tensor:
@@ -824,13 +850,25 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if disaggregation_mode == "decode":
             if modelslim_cache_layout is not None or self.use_fia_nz:
                 raise ValueError("Ascend PD split KV requires row-major MLA caches.")
-            from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
-                validate_pd_split_copy_sfa_layout,
-            )
+            if dtype == torch.float8_e4m3fn:
+                from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
+                    validate_fused_fp8_kv_layout,
+                )
 
-            validate_pd_split_copy_sfa_layout(
-                kv_lora_rank, qk_rope_head_dim, page_size, dtype
-            )
+                validate_fused_fp8_kv_layout(
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    index_head_dim=index_head_dim,
+                    page_size=page_size,
+                )
+            else:
+                from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
+                    validate_pd_split_copy_sfa_layout,
+                )
+
+                validate_pd_split_copy_sfa_layout(
+                    kv_lora_rank, qk_rope_head_dim, page_size, dtype
+                )
         if self.enable_sparsity_driven_kv_offload and self.index_head_dim is None:
             raise ValueError("Sparsity-driven KV offload requires an index KV cache.")
         if index_head_dim is None:
@@ -1412,27 +1450,14 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
 
     def _pack_dsa_quant_kv_cache(self, cache_k, cache_v):
-        latent = cache_k.reshape(-1, self.kv_lora_rank)
-        quantized, scale = dynamic_quant(
-            latent.reshape(-1, self.quant_block_size), dst_type=self.dtype
+        return pack_dsa_quant_kv_cache(
+            cache_k,
+            cache_v,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            quant_block_size=self.quant_block_size,
+            dtype=self.dtype,
         )
-        rows = latent.shape[0]
-        # Opaque record: quantized latent | rope BF16 bytes | per-tile FP32 scales.
-        packed = torch.cat(
-            (
-                quantized.reshape(rows, self.kv_lora_rank).view(torch.uint8),
-                cache_v.to(torch.bfloat16)
-                .reshape(rows, self.qk_rope_head_dim)
-                .contiguous()
-                .view(torch.uint8),
-                scale.to(torch.float32)
-                .reshape(rows, self.kv_lora_rank // self.quant_block_size)
-                .contiguous()
-                .view(torch.uint8),
-            ),
-            dim=-1,
-        )
-        return packed.view(self.dtype)
 
     def set_kv_buffer(
         self,

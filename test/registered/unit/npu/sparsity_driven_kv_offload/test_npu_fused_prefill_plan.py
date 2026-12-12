@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 PATH = (
-    Path(__file__).resolve().parents[4]
+    Path(__file__).resolve().parents[5]
     / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload/prefill_kv_plan.py"
 )
 spec = importlib.util.spec_from_file_location("prefill_test_kv_plan", PATH)
@@ -28,7 +28,7 @@ class PrefillReferenceTest(CustomTestCase):
     def setUp(self):
         # Exercise framework planning on CPU; device kernel parity is tested by
         # test_sparse_kv_row_metadata.py and the companion NPU kernel tests.
-        adapter = ModuleType("row_metadata_test_adapter")
+        adapter = ModuleType("sgl_kernel_npu.operators.mem_cache.prefill_plan")
 
         def prefill_plan(
             request_ids,
@@ -88,12 +88,7 @@ class PrefillReferenceTest(CustomTestCase):
             )
 
         adapter.prefill_plan = prefill_plan
-        self.enterContext(
-            patch.dict(
-                sys.modules,
-                {"sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata": adapter},
-            )
-        )
+        self.enterContext(patch.dict(sys.modules, {adapter.__name__: adapter}))
 
 
 class TestLogicalPrefillPlan(PrefillReferenceTest):
