@@ -70,7 +70,10 @@ jobs:
             main_package:
               - ".github/workflows/pr-test-musa.yml"
               - "python/pyproject_other.toml"
-              - "python/sglang/!(multimodal_gen)/**"
+              # python/sglang/cli/_commands/ is generated from the Cookbook; only a CPU test reads it.
+              - "python/sglang/!(multimodal_gen|cli)/**"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/srt/hardware_backend/musa/**"
               - "scripts/ci/musa/**"
               - "scripts/ci/utils/*"
