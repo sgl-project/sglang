@@ -1175,7 +1175,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler._on_step_launch = lambda batch: None
         scheduler._set_sampling_launch_state = lambda batch: None
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         scheduler.future_map = SimpleNamespace(
             takes_deferred_relay=lambda batch: False, flush_deferred_relay=lambda: None
         )

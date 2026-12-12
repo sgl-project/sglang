@@ -249,6 +249,17 @@ def normalize_assistant_tool_call_arguments(
                     raise
 
 
+def _inject_supernode_peer_hint(
+    raw_request: Optional[Request], sampling_params: dict[str, Any]
+) -> None:
+    peer_hint = raw_request.headers.get("x-sgl-supernode-peer") if raw_request else None
+    if peer_hint and len(peer_hint) <= 256:
+        sampling_params["custom_params"] = {
+            **(sampling_params.get("custom_params") or {}),
+            "supernode_peer": peer_hint,
+        }
+
+
 def _extract_max_dynamic_patch(request: ChatCompletionRequest):
     img_vals = []
     vid_vals = []
@@ -1403,6 +1414,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Extract custom labels from raw request headers
         custom_labels = self.extract_custom_labels(raw_request)
+        _inject_supernode_peer_hint(raw_request, sampling_params)
 
         # Extract routed_dp_rank from header (has higher priority than body)
         effective_routed_dp_rank = self.extract_routed_dp_rank_from_header(
@@ -1922,6 +1934,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     request.tool_choice,
                     parallel_tool_calls=request.parallel_tool_calls,
                     thinking_mode=xgrammar_reasoning,
+                    allow_auto_structural_tag=(
+                        self.tokenizer_manager.config_value("grammar_backend")
+                        == "xgrammar"
+                    ),
                 )
                 if (
                     tool_call_constraint is not None
@@ -3846,6 +3862,15 @@ class OpenAIServingChat(OpenAIServingBase):
         NOTE: This is predefined based on model's chat template
         """
         if not self.reasoning_parser:
+            return False
+
+        if (
+            self.chat_encoding_spec == "ergo"
+            and chat_encoding.continues_final_assistant(
+                last_role=request.messages[-1].role if request.messages else None,
+                continue_final_message=request.continue_final_message,
+            )
+        ):
             return False
 
         if self.reasoning_parser == "iquest_q1":
