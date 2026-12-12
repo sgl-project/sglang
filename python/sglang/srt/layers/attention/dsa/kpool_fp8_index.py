@@ -700,6 +700,10 @@ def _kpool_topk_v2(
     topk_v2_plan: torch.Tensor,
 ) -> torch.Tensor:
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_v2
+    from sglang.srt.layers.attention.graph_variants import KPOOL_TOPK_SPLIT
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_capture_attention_variant,
+    )
 
     rows = logits.shape[0]
     group_lengths = group_lengths.to(torch.int32)
@@ -716,6 +720,8 @@ def _kpool_topk_v2(
         token_seq_lens=None if seq_lens is None else seq_lens.to(torch.int32),
         page_table=page_table,
         out_offsets=topk_offsets,
+        # The label is set only while the long-context verify graph is captured.
+        split_long_rows=get_capture_attention_variant() == KPOOL_TOPK_SPLIT,
     )
     return full
 

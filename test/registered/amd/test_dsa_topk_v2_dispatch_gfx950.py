@@ -4,17 +4,32 @@ A k-pool model's HIP default turns SGLANG_OPT_USE_TOPK_V2 on, so besides the
 k-pool top-k its short-sequence path takes the generic v2 PAGED (decode and
 verify) and RAGGED (extend) branches. page_table_1 is None here, which the
 legacy branches assert on, so a pass means v2 served the call.
+
+The k-pool top-k itself goes through topk_from_pooled_history_logits; its
+planned kernel takes the split entry only under the kpool_topk_split capture.
 """
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4 import topk as topk_ops
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
+)
+from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+    topk_from_pooled_history_logits,
+)
+from sglang.srt.layers.attention.graph_variants import (
+    KPOOL_TOPK_ONE_BLOCK,
+    KPOOL_TOPK_SPLIT,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    _set_capture_attention_variant,
 )
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
@@ -52,6 +67,18 @@ def _transform(scores, lens, method, attn_metadata, **kwargs):
             attn_metadata=attn_metadata,
             **kwargs,
         )
+
+
+class _EntrySpy:
+    """The top-k v2 JIT module, recording the entry points it hands out."""
+
+    def __init__(self, module):
+        self._module = module
+        self.entries = []
+
+    def __getattr__(self, name):
+        self.entries.append(name)
+        return getattr(self._module, name)
 
 
 @unittest.skipUnless(
@@ -150,6 +177,73 @@ class TestDsaTopkV2DispatchGfx950(CustomTestCase):
         self._assert_rows(
             out, [list(range(r * TOPK, r * TOPK + n)) for r, n in enumerate(lens)]
         )
+
+    @torch.no_grad()
+    def test_kpool_split_only_under_its_capture_label(self):
+        """Only the long-context verify graph's capture may launch the split
+        k-pool top-k, and only on the planned kernel; every other capture, eager
+        runs and the ragged kernel keep one block per row."""
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+        kpool, groups, width = 4, TOPK // 4, 262144
+        # One request's six verify rows at 600K tokens, padded to eight.
+        seq = [600001 + j for j in range(6)]
+        pools = [s // kpool for s in seq]
+        scores = torch.stack(
+            [torch.randperm(width, device="cuda") for _ in seq]
+        ).float()
+        pool_lens = torch.tensor(pools, dtype=torch.int32, device="cuda")
+        seq_lens = torch.tensor(seq, dtype=torch.int32, device="cuda")
+        plan = plan_topk_v2(pool_lens)
+        torch.cuda.synchronize()
+        spy = _EntrySpy(topk_ops._jit_topk_v2_module())
+
+        split, one_block, ragged = (
+            "topk_transform_kpool_split",
+            "topk_transform_kpool",
+            "topk_transform_kpool_ragged",
+        )
+        for label, planned, entry in (
+            (KPOOL_TOPK_SPLIT, True, split),
+            (KPOOL_TOPK_ONE_BLOCK, True, one_block),
+            (None, True, one_block),
+            (KPOOL_TOPK_SPLIT, False, ragged),
+        ):
+            with self.subTest(label=label, planned=planned):
+                spy.entries.clear()
+                _set_capture_attention_variant(label)
+                try:
+                    with (
+                        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+                        patch.object(topk_ops, "_jit_topk_v2_module", return_value=spy),
+                    ):
+                        out = topk_from_pooled_history_logits(
+                            logits=scores.clone(),
+                            group_lengths=pool_lens,
+                            kpool=kpool,
+                            topk=TOPK,
+                            seq_lens=seq_lens,
+                            out_rows=8,
+                            topk_v2_plan=plan if planned else None,
+                        )
+                        torch.cuda.synchronize()
+                finally:
+                    _set_capture_attention_variant(None)
+                self.assertEqual(spy.entries, [entry])
+                out = out.cpu()
+                self.assertEqual(out.shape, (8, TOPK + kpool - 1))
+                self.assertTrue((out[6:] == -1).all())
+                for row, (n, s) in enumerate(zip(pools, seq)):
+                    want = torch.topk(scores[row, :n], groups).indices.cpu()
+                    want = (want[:, None] * kpool + torch.arange(kpool)).flatten()
+                    self.assertEqual(
+                        sorted(out[row, :TOPK].tolist()),
+                        sorted(want.tolist()),
+                        f"row {row}",
+                    )
+                    tail = list(range(n * kpool, s))
+                    tail += [-1] * (kpool - 1 - len(tail))
+                    self.assertEqual(out[row, TOPK:].tolist(), tail, f"row {row}")
 
 
 if __name__ == "__main__":
