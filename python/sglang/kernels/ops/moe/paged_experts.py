@@ -2,6 +2,11 @@
 
 Used by ``sglang.srt.layers.moe.paged_experts`` so a decode step pages experts without a host
 sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU.
+
+Two implementations of decide and gather: the JIT CUDA kernels (``moe/paged_experts.cuh``, CUDA
+and ROCm), and Triton ports (``paged_experts_triton``) for devices without a CUDA build, which are
+the only path on Intel XPU. The pre-copy plan and the disk tier's kernels (rows_to_slots,
+tiered_plan, await_rows) exist for CUDA only: pre-copy and the tier are off or refused elsewhere.
 """
 
 from __future__ import annotations
@@ -14,6 +19,11 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+
+def _on_cuda(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is on a device the JIT CUDA kernels serve (CUDA, or ROCm's ``cuda``)."""
+    return tensor.device.type == "cuda"
 
 
 @cache_once
@@ -59,6 +69,23 @@ def paged_experts_decide(
     float32, its weight from ``topk_weights`` ``[T]`` float32; padding entries (id outside
     ``[0, E)``) get slot 0 and weight 0.
     """
+    if not _on_cuda(topk):
+        from sglang.kernels.ops.moe import paged_experts_triton
+
+        paged_experts_triton.paged_experts_decide(
+            topk,
+            topk_weights,
+            step,
+            slot_expert,
+            expert_slot,
+            slot_lastuse,
+            src,
+            dst,
+            count,
+            run_ids,
+            run_w,
+        )
+        return
     _jit_module().paged_experts_decide(
         topk,
         topk_weights,
@@ -91,6 +118,13 @@ def paged_experts_gather(
     their size allows, else in 4- or 2-byte loads, by ``blocks`` blocks of 256 threads (fewer leave
     the SMs to a kernel running beside the copy).
     """
+    if not _on_cuda(src):
+        from sglang.kernels.ops.moe import paged_experts_triton
+
+        paged_experts_triton.paged_experts_gather(
+            hosts, gpus, row_bytes, src, dst, count, blocks=int(blocks)
+        )
+        return
     _jit_module().paged_experts_gather(
         hosts, gpus, row_bytes, src, dst, count, int(blocks)
     )
@@ -221,4 +255,12 @@ def paged_experts_await_rows(
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
     """The address under which the GPU reads the pinned host tensor ``pinned``."""
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is not None and accelerator.type == "xpu":
+        # torch's pinned memory is a USM host allocation, which the device reads at its host
+        # address. Other non-CUDA devices get the JIT module's error, not an address they may
+        # not map.
+        if not pinned.is_pinned():
+            raise ValueError("paged_experts_host_device_pointer needs pinned memory")
+        return pinned.data_ptr()
     return int(_jit_module().paged_experts_host_device_pointer(pinned))
