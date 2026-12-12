@@ -46,6 +46,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.local_experts import other_rank_experts
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -440,7 +441,11 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
+    allowed_keys = {"enable_multithread_load", "num_threads", "load_only_local_experts"}
+    if not isinstance(extra_config.get("load_only_local_experts", True), bool):
+        raise ValueError(
+            "load_only_local_experts in --model-loader-extra-config must be a boolean"
+        )
     if load_format in (
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,
@@ -724,6 +729,7 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        defer_read: Optional[Callable[[str], bool]] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -832,6 +838,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    defer_read=defer_read,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -845,6 +852,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    defer_read=defer_read,
                 )
 
         else:
@@ -870,6 +878,18 @@ class DefaultModelLoader(BaseModelLoader):
 
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+
+    def _other_rank_experts(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> Optional[Callable[[str], bool]]:
+        """Selects the tensors of routed experts other ranks store, which the
+        safetensors iterators then hand over unread. Draft models read all."""
+        extra_config = self.load_config.model_loader_extra_config
+        if model_config.is_draft_model or not extra_config.get(
+            "load_only_local_experts", True
+        ):
+            return None
+        return other_rank_experts(model)
 
     @classmethod
     def _filter_mtp_weights(
@@ -898,13 +918,18 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(
+            primary_weights,
+            defer_read=self._other_rank_experts(model, model_config),
+        )
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(
+                source, defer_read=self._other_rank_experts(model, model_config)
+            )
 
     def resolve_model_weights(
         self,
@@ -1034,6 +1059,7 @@ class DefaultModelLoader(BaseModelLoader):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
+                    defer_read=self._other_rank_experts(model, model_config),
                 )
 
         with set_default_torch_dtype(model_config.dtype):
