@@ -44,6 +44,11 @@ from sglang.kernels.ops.diffusion import (
     xpu_gated_resnorm,
     xpu_layernorm_modulate,
 )
+from sglang.kernels.ops.diffusion.norm.gated_residual_layernorm_modulate_triton import (
+    can_use_gated_residual_layernorm_modulate,
+    gated_residual_layernorm_modulate,
+    layernorm_modulate,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
@@ -92,7 +97,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    get_qkv_projections,
+    rocm_gated_residual_operands_ok,
+    rocm_lossless,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -241,11 +250,19 @@ def _materialize_gated_residual(pending: PendingGatedResidual) -> torch.Tensor:
 def _defer_gated_residual(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor | PendingGatedResidual:
-    if can_defer_flux2_gated_residual(residual, update, gate) or _can_defer_xpu(
-        residual, update, gate
+    if (
+        can_defer_flux2_gated_residual(residual, update, gate)
+        or _can_defer_xpu(residual, update, gate)
+        or _can_defer_rocm(residual, update, gate)
     ):
         return residual, update, gate
     return residual_gate_add(residual, update, gate)
+
+
+def _can_defer_rocm(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+) -> bool:
+    return rocm_lossless() and rocm_gated_residual_operands_ok(residual, update, gate)
 
 
 def _can_defer_xpu(
@@ -301,6 +318,15 @@ def _flux2_gated_resnorm(
         fused = _xpu_gated_resnorm(norm, residual, update, gate, scale, shift)
         if fused is not None:
             return fused
+    if (
+        rocm_lossless()
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and rocm_gated_residual_operands_ok(residual, update, gate, scale, shift)
+    ):
+        residual, out = gated_residual_layernorm_modulate(
+            residual, update, gate, scale, norm.eps, shift=shift
+        )
+        return out, residual
 
     residual = residual_gate_add(residual, update, gate)
     return _flux2_norm_modulate(norm, residual, scale, shift), residual
@@ -394,6 +420,12 @@ def _flux2_norm_modulate(
     # Triton dispatch is intentionally an eager fast path.
     if torch.compiler.is_compiling():
         return norm(x) * (1 + scale) + shift
+    if (
+        rocm_lossless()
+        and is_plain_layer_norm(norm, x.shape[-1])
+        and can_use_gated_residual_layernorm_modulate(x, scale, shift)
+    ):
+        return layernorm_modulate(x, scale, norm.eps, shift=shift)
 
     scale_row = scale.squeeze(1) if scale.dim() == 3 and scale.shape[1] == 1 else scale
     shift_row = shift.squeeze(1) if shift.dim() == 3 and shift.shape[1] == 1 else shift
