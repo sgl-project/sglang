@@ -6,6 +6,7 @@
 //! behavior is not reproduced here come back as [`Unsupported`], and the host
 //! sends them to the engine's own OpenAI route.
 
+mod beam_tag;
 mod chat;
 mod completions;
 mod kimi_k3_tag;
@@ -99,6 +100,8 @@ pub struct OpenAiSettings {
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
+    pub enable_response_template_turn_grammar: Option<bool>,
+    pub grammar_backend: Option<String>,
     pub incremental_streaming_output: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,

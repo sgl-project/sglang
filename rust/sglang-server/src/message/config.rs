@@ -175,6 +175,11 @@ pub struct ServerArgs {
     /// When set, chat completions strip the model's reasoning markers out of
     /// `content` into `reasoning_content` — both unary and streaming.
     pub reasoning_parser: Option<String>,
+    /// Grammar backend selected by `--grammar-backend` (e.g. `xgrammar`).
+    pub grammar_backend: Option<String>,
+    /// `SGLANG_ENABLE_RESPONSE_TEMPLATE_TURN_GRAMMAR`: enforce response-template
+    /// per-turn structural tags when `grammar_backend == "xgrammar"`.
+    pub enable_response_template_turn_grammar: bool,
     /// Python's global default for whether an SSE stream ends with a usage chunk.
     pub stream_response_default_include_usage: bool,
     /// `--enable-cache-report`: OpenAI responses report the prompt's cached
@@ -323,6 +328,8 @@ impl ServerArgs {
         default_chat_template_kwargs,
         tool_call_parser,
         reasoning_parser,
+        grammar_backend = None,
+        enable_response_template_turn_grammar = false,
         stream_response_default_include_usage,
         enable_cache_report,
         tokenizer_worker_num,
@@ -396,6 +403,8 @@ impl ServerArgs {
         default_chat_template_kwargs: String,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
+        grammar_backend: Option<String>,
+        enable_response_template_turn_grammar: bool,
         stream_response_default_include_usage: bool,
         enable_cache_report: bool,
         tokenizer_worker_num: usize,
@@ -471,6 +480,8 @@ impl ServerArgs {
                 .expect("default_chat_template_kwargs is a JSON object"),
             tool_call_parser,
             reasoning_parser,
+            grammar_backend,
+            enable_response_template_turn_grammar,
             stream_response_default_include_usage,
             enable_cache_report,
             tokenizer_worker_num,
@@ -558,6 +569,8 @@ impl Default for ServerArgs {
             default_chat_template_kwargs: HashMap::new(),
             tool_call_parser: None,
             reasoning_parser: None,
+            grammar_backend: None,
+            enable_response_template_turn_grammar: true,
             stream_response_default_include_usage: false,
             enable_cache_report: false,
             tokenizer_worker_num: 1,

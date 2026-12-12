@@ -1,8 +1,12 @@
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::SamplingParams;
 
-use super::Unsupported;
-use crate::beam_format::{CONTENT_OPEN, START_ANCHOR};
+use super::super::beam_tag::{
+    REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag_for_prefix,
+    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag,
+};
+use super::{OpenAiSettings, Unsupported};
+use crate::beam_format::{CONTENT_OPEN, START_ANCHOR, beam_starts_message};
 
 pub(super) enum BeamToolChoice {
     Auto,
@@ -88,17 +92,20 @@ fn validate_tool_choice(
 }
 
 pub(super) struct BeamLowerContext<'a> {
+    pub(super) settings: &'a OpenAiSettings,
     pub(super) reasoning_parser: Option<&'a str>,
     pub(super) tool_call_parser: Option<&'a str>,
     pub(super) has_tools: bool,
     pub(super) tool_choice: &'a BeamToolChoice,
     pub(super) tool_definitions: Option<&'a [Value]>,
     pub(super) parallel_tool_calls: bool,
+    pub(super) thinking: bool,
     pub(super) continuation_message: Option<&'a Value>,
     pub(super) rendered_prompt: Option<String>,
 }
 
 pub(super) struct BeamLowering {
+    pub(super) clear_require_reasoning: bool,
     pub(super) prompt_prefix: String,
 }
 
@@ -114,26 +121,164 @@ fn flatten_text_content(content: &Value) -> String {
     }
 }
 
-fn has_strict_tool(definitions: Option<&[Value]>) -> bool {
-    definitions.is_some_and(|defs| {
-        defs.iter()
-            .any(|def| def["function"]["strict"].as_bool() == Some(true))
-    })
+fn set_reasoning_in_grammar(sampling: &mut SamplingParams) {
+    let mut params = sampling
+        .custom_params
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+        .unwrap_or_default();
+    params.insert(REASONING_IN_GRAMMAR_KEY.to_owned(), Value::Bool(true));
+    sampling.custom_params = Some(serde_json::to_string(&params).expect("JSON object"));
 }
 
-fn resolve_prompt_prefix(
-    rendered_prompt: Option<String>,
-    continuation_message: Option<&Value>,
-    reasoning_parser: Option<&str>,
-) -> String {
-    let fallback_prev = continuation_message.map(|last| flatten_text_content(&last["content"]));
-    rendered_prompt.unwrap_or_else(|| match fallback_prev.as_deref() {
-        Some(prev) if !prev.is_empty() && reasoning_parser == Some("beam") => {
-            format!("{START_ANCHOR}{CONTENT_OPEN}{prev}")
-        }
-        Some(prev) if !prev.is_empty() => format!("{START_ANCHOR}{prev}"),
-        _ => START_ANCHOR.to_owned(),
-    })
+fn extract_beam_tools<'a>(ctx: &BeamLowerContext<'a>) -> Vec<(&'a str, Option<&'a Value>, bool)> {
+    ctx.tool_definitions
+        .filter(|_| ctx.has_tools && ctx.tool_call_parser == Some("beam"))
+        .map(|defs| {
+            defs.iter()
+                .filter_map(|def| {
+                    let func = def.get("function")?;
+                    let name = func.get("name")?.as_str()?;
+                    let params = func.get("parameters").filter(|v| !v.is_null());
+                    let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                    Some((name, params, strict))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_prompt_prefix(ctx: &BeamLowerContext<'_>) -> String {
+    let fallback_prev = ctx
+        .continuation_message
+        .map(|last| flatten_text_content(&last["content"]));
+    ctx.rendered_prompt
+        .clone()
+        .unwrap_or_else(|| match fallback_prev.as_deref() {
+            Some(prev) if !prev.is_empty() && ctx.reasoning_parser == Some("beam") => {
+                format!("{START_ANCHOR}{CONTENT_OPEN}{prev}")
+            }
+            Some(prev) if !prev.is_empty() => format!("{START_ANCHOR}{prev}"),
+            _ => START_ANCHOR.to_owned(),
+        })
+}
+
+fn has_no_output_constraint(sampling: &SamplingParams) -> bool {
+    [
+        &sampling.regex,
+        &sampling.ebnf,
+        &sampling.json_schema,
+        &sampling.structural_tag,
+    ]
+    .iter()
+    .all(|value| value.as_deref().is_none_or(str::is_empty))
+}
+
+fn apply_forced_tool_grammar(
+    ctx: &BeamLowerContext<'_>,
+    starts_message: bool,
+    sampling: &mut SamplingParams,
+) -> Result<(), Unsupported> {
+    if !has_no_output_constraint(sampling) {
+        return Err(Unsupported("tool_choice"));
+    }
+    let all_tools = extract_beam_tools(ctx);
+    let (selected, parallel): (Vec<_>, bool) = match ctx.tool_choice {
+        BeamToolChoice::Named(name) => (
+            all_tools
+                .into_iter()
+                .filter(|(tname, _, _)| *tname == name.as_str())
+                .collect(),
+            false,
+        ),
+        _ => (all_tools, ctx.parallel_tool_calls),
+    };
+    let include_thinking = ctx.thinking && ctx.reasoning_parser == Some("beam") && starts_message;
+    let tag = beam_tool_choice_structural_tag_opt(&selected, parallel, include_thinking)
+        .map_err(|_| Unsupported("invalid_request"))?
+        .ok_or(Unsupported("tool_choice"))?;
+    sampling.structural_tag = Some(tag);
+    if include_thinking {
+        set_reasoning_in_grammar(sampling);
+    }
+    Ok(())
+}
+
+fn apply_turn_grammar(
+    ctx: &BeamLowerContext<'_>,
+    prompt_prefix: &str,
+    starts_message: bool,
+    sampling: &mut SamplingParams,
+) -> Result<bool, Unsupported> {
+    if let Some(rest_tag) = beam_answer_rest_structural_tag_for_prefix(prompt_prefix) {
+        sampling.structural_tag = Some(rest_tag);
+        return Ok(true);
+    }
+    let beam_tools = extract_beam_tools(ctx);
+    let include_thinking = ctx.thinking && ctx.reasoning_parser == Some("beam") && starts_message;
+    let tag = beam_turn_structural_tag(&beam_tools, ctx.parallel_tool_calls, include_thinking)
+        .map_err(|_| Unsupported("invalid_request"))?;
+    sampling.structural_tag = Some(tag);
+    if include_thinking {
+        set_reasoning_in_grammar(sampling);
+    }
+    Ok(false)
+}
+
+struct GrammarOutcome {
+    clear_require_reasoning: bool,
+}
+
+fn has_non_schema_constraint(sampling: &SamplingParams) -> bool {
+    [&sampling.regex, &sampling.ebnf, &sampling.structural_tag]
+        .iter()
+        .any(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+}
+
+fn turn_grammar_enabled(ctx: &BeamLowerContext<'_>, explicit_non_parallel: bool) -> bool {
+    explicit_non_parallel
+        || (ctx.settings.grammar_backend.as_deref() == Some("xgrammar")
+            && ctx.settings.enable_response_template_turn_grammar != Some(false))
+}
+
+fn apply_beam_grammar(
+    ctx: &BeamLowerContext<'_>,
+    prompt_prefix: &str,
+    sampling: &mut SamplingParams,
+) -> Result<GrammarOutcome, Unsupported> {
+    let starts_message = beam_starts_message(prompt_prefix);
+    let explicit_non_parallel =
+        ctx.tool_call_parser == Some("beam") && ctx.has_tools && !ctx.parallel_tool_calls;
+    if explicit_non_parallel && has_non_schema_constraint(sampling) {
+        return Err(Unsupported("tool_choice"));
+    }
+    let mut outcome = GrammarOutcome {
+        clear_require_reasoning: false,
+    };
+    let is_forced_tool = ctx.tool_call_parser == Some("beam")
+        && matches!(
+            ctx.tool_choice,
+            BeamToolChoice::Required | BeamToolChoice::Named(_)
+        );
+    let has_json_schema = sampling
+        .json_schema
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    if is_forced_tool {
+        apply_forced_tool_grammar(ctx, starts_message, sampling)?;
+    } else if ctx.reasoning_parser == Some("beam")
+        && sampling.structural_tag.is_none()
+        && has_json_schema
+    {
+        return Err(Unsupported("response_format"));
+    } else if ctx.tool_call_parser == Some("beam")
+        && has_no_output_constraint(sampling)
+        && turn_grammar_enabled(ctx, explicit_non_parallel)
+    {
+        outcome.clear_require_reasoning =
+            apply_turn_grammar(ctx, prompt_prefix, starts_message, sampling)?;
+    }
+    Ok(outcome)
 }
 
 pub(super) fn lower(
@@ -145,30 +290,10 @@ pub(super) fn lower(
     if is_beam {
         sampling.spaces_between_special_tokens = Some(false);
     }
-    if ctx.tool_call_parser == Some("beam") {
-        let forced = matches!(
-            ctx.tool_choice,
-            BeamToolChoice::Required | BeamToolChoice::Named(_)
-        );
-        let strict = ctx.has_tools && has_strict_tool(ctx.tool_definitions);
-        let non_parallel = ctx.has_tools && !ctx.parallel_tool_calls;
-        if forced || strict || non_parallel {
-            return Err(Unsupported("tool_choice"));
-        }
-    }
-    if ctx.reasoning_parser == Some("beam")
-        && sampling.structural_tag.is_none()
-        && sampling
-            .json_schema
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-    {
-        return Err(Unsupported("response_format"));
-    }
-    let prompt_prefix = resolve_prompt_prefix(
-        ctx.rendered_prompt,
-        ctx.continuation_message,
-        ctx.reasoning_parser,
-    );
-    Ok(BeamLowering { prompt_prefix })
+    let prompt_prefix = resolve_prompt_prefix(&ctx);
+    let outcome = apply_beam_grammar(&ctx, &prompt_prefix, sampling)?;
+    Ok(BeamLowering {
+        clear_require_reasoning: outcome.clear_require_reasoning,
+        prompt_prefix,
+    })
 }

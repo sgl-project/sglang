@@ -104,6 +104,10 @@ impl OpenAiChat {
                         .collect(),
                 ),
                 enable_cache_report: server_args.enable_cache_report,
+                enable_response_template_turn_grammar: Some(
+                    server_args.enable_response_template_turn_grammar,
+                ),
+                grammar_backend: server_args.grammar_backend.clone(),
                 incremental_streaming_output: server_args.incremental_streaming_output,
                 reasoning_parser: server_args.reasoning_parser.clone(),
                 served_model_name: Some(server_args.served_model_name.clone()),
