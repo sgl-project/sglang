@@ -2877,6 +2877,90 @@ class ServingChatTestCase(CustomTestCase):
             tool_calls = payload["choices"][0]["delta"]["tool_calls"]
             self.assertEqual(tool_calls[0]["id"], "functions.get_weather:1")
 
+    def test_unstreamed_tool_args_skip_a_dropped_parallel_call(self):
+        """With parallel_tool_calls=False, a stream cut off inside a second call
+        (max_tokens) must not leak that call through the end-of-stream flush of
+        unstreamed arguments as {"index": 1, "arguments": "{}"}."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            )
+        ]
+        parser = FunctionCallParser(tools, "qwen", parallel_tool_calls=False)
+        text = (
+            '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Hanoi"}}\n'
+            '</tool_call>\n<tool_call>\n{"name": "get_weather", "arguments": {"ci'
+        )
+        calls = []
+        for i in range(0, len(text), 5):
+            for _, segment_calls in parser.parse_stream_segments(
+                text[i : i + 5], finished=i + 5 >= len(text)
+            ):
+                calls += segment_calls
+        self.assertEqual({c.tool_index for c in calls}, {0})
+
+        result = self.chat._check_for_unstreamed_tool_args(
+            parser=parser,
+            content={"meta_info": {"id": "chatcmpl-test"}},
+            request=ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Weather?"}],
+                tools=[{"type": "function", "function": {"name": "get_weather"}}],
+                parallel_tool_calls=False,
+            ),
+            index=0,
+            created=0,
+        )
+        self.assertIsNone(result)
+
+    def test_parallel_tool_calls_false_reaches_tool_call_parser(self):
+        """parallel_tool_calls=False must reach the FunctionCallParser built for
+        auto tool choice, else a second tool call in the same turn is returned."""
+        self.chat.tool_call_parser = "hermes"
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "weather in Hanoi and Tokyo?"}],
+            tools=tools,
+            parallel_tool_calls=False,
+            stream=True,
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+        ) as ParserMock:
+            ParserMock.return_value.has_tool_call.return_value = False
+            self.chat._process_tool_calls(
+                text="hi",
+                tools=tools,
+                finish_reason={"type": "stop", "matched": None},
+                parallel_tool_calls=False,
+            )
+            self.assertIs(ParserMock.call_args.kwargs["parallel_tool_calls"], False)
+
+            ParserMock.return_value.parse_stream_segments.return_value = []
+
+            async def drain():
+                async for _ in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta="x",
+                    parser_dict={},
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=req,
+                    has_tool_calls={},
+                    created=0,
+                ):
+                    pass
+
+            get_or_create_event_loop().run_until_complete(drain())
+            self.assertIs(ParserMock.call_args.kwargs["parallel_tool_calls"], False)
+
     def test_tool_call_stream_keeps_generation_order_within_a_delta(self):
         """Text after a call in the same delta is sent after that call."""
         self.chat.tool_call_parser = "glm47"
