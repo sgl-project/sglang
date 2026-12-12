@@ -68,8 +68,9 @@ RUN apt-get update && apt-get install -y \
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
+# No toolchain yet: the sglang step below makes rust/rust-toolchain.toml's pin the default.
 RUN curl --proto '=https' --retry 3 --retry-delay 2 --tlsv1.2 -sSf https://sh.rustup.rs \
-| sh -s -- -y --no-modify-path --profile minimal && rustc --version && cargo --version
+| sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
 ENV VIRTUAL_ENV="/opt/venv"
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv venv --python ${PYTHON_VERSION} --seed ${VIRTUAL_ENV}
@@ -84,7 +85,12 @@ RUN uv pip install --no-cache torch==2.14.0+xpu torchvision==0.29.0+xpu torchaud
 RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
     git clone --branch ${SG_LANG_BRANCH} --single-branch ${SG_LANG_REPO} sglang && \
     git -C sglang fetch --tags --force origin && \
-    cd sglang && cd python && \
+    cd sglang && \
+    # As in CI's install_rustup.sh: setuptools-rust runs cargo from python/, outside
+    # the pin's cwd scope, so only the default makes it match rust/ and sgl-router/.
+    rustup default "$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust/rust-toolchain.toml)" && \
+    rustc --version && cargo --version && \
+    cd python && \
     if [ "${SG_LANG_KERNEL_SOURCE}" = "source" ]; then \
         echo "Building sgl-kernel-xpu ${SG_LANG_KERNEL_BRANCH} from ${SG_LANG_KERNEL_REPO}" && \
         sed -i -E \
@@ -98,8 +104,29 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
         echo "Invalid SG_LANG_KERNEL_SOURCE=${SG_LANG_KERNEL_SOURCE} (expected wheel or source)" && exit 1; \
     fi && \
     cp pyproject_xpu.toml pyproject.toml && \
-    uv pip install --no-cache ".[dev,diffusion]" && \
+    # Editable, as in the CUDA image: the Rust extension loader expects the rust/
+    # workspace next to the package. The cargo target dir (~2.4 GB) stays out of the tree.
+    CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion]" && \
+    rm -rf /tmp/sglang-cargo-target && \
     uv pip install --no-cache --no-deps xgrammar==0.1.33
+
+# Load the Rust extensions built in-tree above; under auto, a source checkout
+# rebuilds every extension with cargo on first import.
+ENV SGLANG_RUST_BUILD_MODE=never
+
+# Test-only assets for the Rust extension tests: the TreeCore inspection build of the
+# radix-tree extension (rust-ext-build supplies it to the CPU lane), and the gitignored
+# goldens that rust/sglang-mm/tests/test_golden.py reads, which no CI job generates.
+RUN cd /sgl-workspace/sglang && \
+    SGLANG_CACHE_DIR=/tmp/sglang-rust-cache python3 -c "\
+import shutil, sysconfig; from pathlib import Path; \
+from sglang.srt.environ import envs; \
+from sglang.srt.mem_cache.rust_tree_core import extension; \
+envs.SGLANG_RUST_BUILD_MODE.set('auto'); \
+built = extension.load_tree_core_extension(inspection=True); \
+shutil.copy2(built.__file__, Path(extension.__file__).with_name('mem_cache_inspection' + sysconfig.get_config_var('EXT_SUFFIX')))" && \
+    rm -rf /tmp/sglang-rust-cache && \
+    python3 rust/sglang-mm/tests/generate_golden.py
 
 # Install torch_memory_saver for release/resume_memory_occupation ("memory saver").
 # XPU ships no prebuilt wheel: it is built from source against the local oneAPI +
