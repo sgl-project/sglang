@@ -34,6 +34,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     Dict,
     Iterable,
     List,
@@ -230,6 +231,7 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
 
 @dataclass
 class GenerateReqInput:
+    _stream_text_delta: ClassVar[bool] = False
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
     rid: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)

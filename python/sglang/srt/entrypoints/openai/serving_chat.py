@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -167,6 +169,71 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+_TOOL_SCHEMA_CACHE_MAX_SIZE = 4096
+_TOOL_SCHEMA_CACHE_MISS = object()
+_TOOL_SCHEMA_VALIDATION_CACHE: OrderedDict[bytes, Optional[str]] = OrderedDict()
+_TOOL_SCHEMA_CACHE_LOCK = threading.Lock()
+
+
+def _check_tool_parameters_schema(parameters: dict[str, Any]) -> Optional[str]:
+    cleaned = without_schema_identifiers(parameters)
+    cache_key: Optional[bytes] = None
+    try:
+        cache_key = orjson.dumps(cleaned, option=orjson.OPT_SORT_KEYS)
+    except (TypeError, ValueError):
+        cache_key = None
+
+    if cache_key is not None:
+        with _TOOL_SCHEMA_CACHE_LOCK:
+            cached = _TOOL_SCHEMA_VALIDATION_CACHE.get(
+                cache_key, _TOOL_SCHEMA_CACHE_MISS
+            )
+            if cached is not _TOOL_SCHEMA_CACHE_MISS:
+                _TOOL_SCHEMA_VALIDATION_CACHE.move_to_end(cache_key)
+                return cached
+
+    error_msg: Optional[str] = None
+    try:
+        Draft202012Validator.check_schema(cleaned)
+    except SchemaError as e:
+        error_msg = str(e)
+
+    if cache_key is not None:
+        with _TOOL_SCHEMA_CACHE_LOCK:
+            _TOOL_SCHEMA_VALIDATION_CACHE[cache_key] = error_msg
+            _TOOL_SCHEMA_VALIDATION_CACHE.move_to_end(cache_key)
+            if len(_TOOL_SCHEMA_VALIDATION_CACHE) > _TOOL_SCHEMA_CACHE_MAX_SIZE:
+                _TOOL_SCHEMA_VALIDATION_CACHE.popitem(last=False)
+    return error_msg
+
+
+class _PrependedAsyncStream:
+    """Async iterable that yields a prefetched first chunk before its inner generator."""
+
+    __slots__ = ("_first", "_has_first", "_gen")
+
+    def __init__(
+        self,
+        first_chunk: str | bytes,
+        gen: AsyncGenerator[str | bytes, None],
+    ) -> None:
+        self._first = first_chunk
+        self._has_first = True
+        self._gen = gen
+
+    def __aiter__(self):
+        return self
+
+    def __anext__(self):
+        if self._has_first:
+            self._has_first = False
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(self._first)
+            return fut
+        return self._gen.__anext__()
+
+    async def aclose(self) -> None:
+        await self._gen.aclose()
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -179,7 +246,47 @@ class _ClosingStreamingResponse(StreamingResponse):
 
     async def stream_response(self, send) -> None:
         try:
-            await super().stream_response(send)
+            body_iter = self.body_iterator
+            if isinstance(body_iter, _PrependedAsyncStream):
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": self.status_code,
+                        "headers": self.raw_headers,
+                    }
+                )
+                if body_iter._has_first:
+                    body_iter._has_first = False
+                    first = body_iter._first
+                    if not isinstance(first, (bytes, memoryview)):
+                        first = first.encode(self.charset)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": first,
+                            "more_body": True,
+                        }
+                    )
+                charset = self.charset
+                async for chunk in body_iter._gen:
+                    if not isinstance(chunk, (bytes, memoryview)):
+                        chunk = chunk.encode(charset)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": chunk,
+                            "more_body": True,
+                        }
+                    )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"",
+                        "more_body": False,
+                    }
+                )
+            else:
+                await super().stream_response(send)
         finally:
             await self.body_iterator.aclose()
 
@@ -889,6 +996,218 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return canonical
 
+    def _iter_stream_content(
+        self,
+        content: dict[str, Any],
+        index: int,
+        request: ChatCompletionRequest,
+        created: int,
+        stream_offsets: dict[int, int],
+        reasoning_parser_dict: dict,
+        parser_dict: dict,
+        has_tool_calls: dict[int, bool],
+        choice_logprobs: dict | None,
+        finish_reason_type: str | None,
+        continuous_usage_stats: bool,
+        prompt_tokens: dict[int, int],
+        reasoning_tokens: dict[int, int],
+        completion_tokens: dict[int, int],
+        wire: chat_encoding_adapters.ChatWireResponse = (
+            chat_encoding_adapters.OPENAI_CHAT_WIRE
+        ),
+        *,
+        encoding_output: Optional[
+            chat_encoding_adapters.ChatEncodingOutputAdapter
+        ] = None,
+        incremental_streaming_output: Optional[bool] = None,
+        enable_cache_report: Optional[bool] = None,
+        tool_call_parsing_active: Optional[bool] = None,
+        effective_tools: Optional[list[Tool]] = None,
+        return_bytes: bool = False,
+    ):
+        if encoding_output is None:
+            encoding_output = self._encoding_output()
+        if enable_cache_report is None:
+            enable_cache_report = get_serving().enable_cache_report
+        if encoding_output is not None:
+            usage = None
+            if continuous_usage_stats:
+                cached_details = (
+                    PromptTokensDetails(
+                        cached_tokens=content["meta_info"].get("cached_tokens", 0)
+                    )
+                    if enable_cache_report
+                    else None
+                )
+                usage = UsageProcessor.calculate_token_usage_dict(
+                    prompt_tokens=self._reported_prompt_tokens(content["meta_info"]),
+                    reasoning_tokens=content["meta_info"].get("reasoning_tokens", 0),
+                    completion_tokens=content["meta_info"].get("completion_tokens", 0),
+                    cached_tokens=cached_details,
+                )
+            for chunk in encoding_output.stream_chat_chunks(
+                content=content,
+                index=index,
+                request=request,
+                created=created,
+                parser_dict=parser_dict,
+                has_tool_calls=has_tool_calls,
+                choice_logprobs=choice_logprobs,
+                finish_reason_type=finish_reason_type,
+                usage=usage,
+            ):
+                yield chunk
+            return
+
+        if incremental_streaming_output is None:
+            incremental_streaming_output = get_serving().incremental_streaming_output
+        if incremental_streaming_output:
+            delta = content["text"]
+        elif "text_delta" in content:
+            delta = content["text_delta"]
+            stream_offsets[index] = stream_offsets.get(index, 0) + len(delta)
+        else:
+            offset = stream_offsets.get(index, 0)
+            text = content["text"]
+            delta = text[offset:]
+            stream_offsets[index] = len(text)
+
+        # Attach logprobs to the first chunk emitted this step (reasoning,
+        # tool-call, or content) so they are neither dropped nor duplicated.
+        remaining_logprobs = choice_logprobs
+        meta_info = content["meta_info"]
+        chunk_id = wire.response_id(meta_info["id"])
+        omit_null_reasoning = wire.omit_null_delta
+        model_name = request.model
+
+        def _usage_dict():
+            if not continuous_usage_stats:
+                return None
+            cached_details = (
+                PromptTokensDetails(cached_tokens=meta_info.get("cached_tokens", 0))
+                if enable_cache_report
+                else None
+            )
+            return UsageProcessor.calculate_token_usage_dict(
+                prompt_tokens=prompt_tokens.get(index, 0),
+                reasoning_tokens=reasoning_tokens.get(index, 0),
+                completion_tokens=completion_tokens.get(index, 0),
+                cached_tokens=cached_details,
+            )
+
+        finishing = finish_reason_type is not None and finish_reason_type != "abort"
+        # Handle reasoning content
+        if self.reasoning_parser and request.separate_reasoning:
+            reasoning_text, delta = self._process_reasoning_stream(
+                index,
+                delta,
+                reasoning_parser_dict,
+                content,
+                request,
+                finish_reason_type,
+            )
+            if reasoning_text:
+                yield build_sse_content(
+                    omit_null_reasoning=omit_null_reasoning,
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=model_name,
+                    index=index,
+                    reasoning_content=reasoning_text,
+                    logprobs=remaining_logprobs,
+                    usage=_usage_dict(),
+                    internal_content=wire.internal_content(
+                        index, reasoning_text, kind="reasoning"
+                    ),
+                    return_bytes=return_bytes,
+                )
+                remaining_logprobs = None
+
+            reasoning_parser = reasoning_parser_dict.get(index)
+            if reasoning_parser is not None and wire.ends_reasoning(
+                index,
+                reasoning_parser.detector,
+                reasoning_text,
+                finishing=finishing,
+            ):
+                yield build_sse_content(
+                    omit_null_reasoning=omit_null_reasoning,
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=model_name,
+                    index=index,
+                    reasoning_content="",
+                    return_bytes=return_bytes,
+                )
+
+        # Handle tool calls
+        if tool_call_parsing_active is None:
+            tool_call_parsing_active = self._tool_call_parsing_active(request)
+        if tool_call_parsing_active and not self._answer_started(
+            reasoning_parser_dict.get(index)
+        ):
+            if delta or finishing:
+                for chunk in self._iter_tool_call_stream(
+                    index,
+                    delta,
+                    parser_dict,
+                    content,
+                    request,
+                    has_tool_calls,
+                    created=created,
+                    continuous_usage_stats=continuous_usage_stats,
+                    flush=finishing,
+                    wire=wire,
+                    effective_tools=effective_tools,
+                    enable_cache_report=enable_cache_report,
+                    return_bytes=return_bytes,
+                ):
+                    if chunk:
+                        yield chunk
+
+            # Send any remaining tool call arguments when generation finishes
+            if finish_reason_type is not None and index in parser_dict:
+                parser = parser_dict[index]
+                remaining_chunk = self._check_for_unstreamed_tool_args(
+                    parser, content, request, index, created=created, wire=wire
+                )
+                if remaining_chunk:
+                    yield remaining_chunk
+
+        else:
+            # Regular content
+            if delta:
+                yield build_sse_content(
+                    omit_null_reasoning=omit_null_reasoning,
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=model_name,
+                    index=index,
+                    content=delta,
+                    logprobs=remaining_logprobs,
+                    usage=_usage_dict(),
+                    internal_content=wire.internal_content(
+                        index, delta, kind="content"
+                    ),
+                    return_bytes=return_bytes,
+                )
+                remaining_logprobs = None
+
+        # Flush logprobs still unattached this step when a parser is active.
+        if remaining_logprobs is not None and (
+            self.reasoning_parser or self.tool_call_parser
+        ):
+            yield build_sse_content(
+                omit_null_reasoning=omit_null_reasoning,
+                chunk_id=chunk_id,
+                created=created,
+                model=model_name,
+                index=index,
+                logprobs=remaining_logprobs,
+                usage=_usage_dict(),
+                return_bytes=return_bytes,
+            )
+
     async def _generate_stream_content(
         self,
         content: dict[str, Any],
@@ -909,176 +1228,24 @@ class OpenAIServingChat(OpenAIServingBase):
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
     ) -> AsyncGenerator[str, None]:
-        """Generate SSE chunks for streaming content."""
-        encoding_output = self._encoding_output()
-        if encoding_output is not None:
-            usage = None
-            if continuous_usage_stats:
-                usage = UsageProcessor.calculate_token_usage(
-                    prompt_tokens=self._reported_prompt_tokens(content["meta_info"]),
-                    reasoning_tokens=content["meta_info"].get("reasoning_tokens", 0),
-                    completion_tokens=content["meta_info"].get("completion_tokens", 0),
-                    cached_tokens=self._continuous_usage_cached_details(content),
-                ).model_dump()
-            for chunk in encoding_output.stream_chat_chunks(
-                content=content,
-                index=index,
-                request=request,
-                created=created,
-                parser_dict=parser_dict,
-                has_tool_calls=has_tool_calls,
-                choice_logprobs=choice_logprobs,
-                finish_reason_type=finish_reason_type,
-                usage=usage,
-            ):
-                yield chunk
-            return
-
-        offset = stream_offsets.get(index, 0)
-        if get_serving().incremental_streaming_output:
-            delta = content["text"]
-        else:
-            delta = content["text"][offset:]
-            stream_offsets[index] = len(content["text"])
-
-        # Attach logprobs to the first chunk emitted this step (reasoning,
-        # tool-call, or content) so they aren't dropped when a parser is active
-        # nor duplicated across chunks; flush any leftover at the end.
-        remaining_logprobs = choice_logprobs
-
-        finishing = finish_reason_type is not None and finish_reason_type != "abort"
-        # Handle reasoning content
-        if self.reasoning_parser and request.separate_reasoning:
-            reasoning_text, delta = self._process_reasoning_stream(
-                index,
-                delta,
-                reasoning_parser_dict,
-                content,
-                request,
-                finish_reason_type,
-            )
-            if reasoning_text:
-                usage = None
-                if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
-                        prompt_tokens=prompt_tokens.get(index, 0),
-                        reasoning_tokens=reasoning_tokens.get(index, 0),
-                        completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
-                    ).model_dump()
-
-                yield build_sse_content(
-                    omit_null_reasoning=wire.omit_null_delta,
-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
-                    created=created,
-                    model=request.model,
-                    index=index,
-                    reasoning_content=reasoning_text,
-                    logprobs=remaining_logprobs,
-                    usage=usage,
-                    internal_content=wire.internal_content(
-                        index, reasoning_text, kind="reasoning"
-                    ),
-                )
-                remaining_logprobs = None
-
-            reasoning_parser = reasoning_parser_dict.get(index)
-            if reasoning_parser is not None and wire.ends_reasoning(
-                index,
-                reasoning_parser.detector,
-                reasoning_text,
-                finishing=finishing,
-            ):
-                yield build_sse_content(
-                    omit_null_reasoning=wire.omit_null_delta,
-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
-                    created=created,
-                    model=request.model,
-                    index=index,
-                    reasoning_content="",
-                )
-
-        # Handle tool calls
-        if self._tool_call_parsing_active(request) and not self._answer_started(
-            reasoning_parser_dict.get(index)
+        for chunk in self._iter_stream_content(
+            content=content,
+            index=index,
+            request=request,
+            created=created,
+            stream_offsets=stream_offsets,
+            reasoning_parser_dict=reasoning_parser_dict,
+            parser_dict=parser_dict,
+            has_tool_calls=has_tool_calls,
+            choice_logprobs=choice_logprobs,
+            finish_reason_type=finish_reason_type,
+            continuous_usage_stats=continuous_usage_stats,
+            prompt_tokens=prompt_tokens,
+            reasoning_tokens=reasoning_tokens,
+            completion_tokens=completion_tokens,
+            wire=wire,
         ):
-            async for chunk in self._process_tool_call_stream(
-                index,
-                delta,
-                parser_dict,
-                content,
-                request,
-                has_tool_calls,
-                created=created,
-                continuous_usage_stats=continuous_usage_stats,
-                flush=finishing,
-                wire=wire,
-            ):
-                if chunk:
-                    yield chunk
-
-            # Send any remaining tool call arguments when generation finishes
-            if finish_reason_type is not None and index in parser_dict:
-                parser = parser_dict[index]
-                remaining_chunk = self._check_for_unstreamed_tool_args(
-                    parser, content, request, index, created=created, wire=wire
-                )
-                if remaining_chunk:
-                    yield remaining_chunk
-
-        else:
-            # Regular content
-            if delta:
-                usage = None
-                if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
-                        prompt_tokens=prompt_tokens.get(index, 0),
-                        reasoning_tokens=reasoning_tokens.get(index, 0),
-                        completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
-                    ).model_dump()
-
-                yield build_sse_content(
-                    omit_null_reasoning=wire.omit_null_delta,
-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
-                    created=created,
-                    model=request.model,
-                    index=index,
-                    content=delta,
-                    logprobs=remaining_logprobs,
-                    usage=usage,
-                    internal_content=wire.internal_content(
-                        index, delta, kind="content"
-                    ),
-                )
-                remaining_logprobs = None
-
-        # Flush logprobs still unattached this step — only when a parser is
-        # active, since _process_tool_call_stream may consume the delta and emit
-        # no content chunk. On the plain path an empty-delta step has no chunk
-        # to attach to either way, and a standalone empty-delta logprobs chunk
-        # is not a shape clients expect.
-        if remaining_logprobs is not None and (
-            self.reasoning_parser or self.tool_call_parser
-        ):
-            usage = None
-            if continuous_usage_stats:
-                usage = UsageProcessor.calculate_token_usage(
-                    prompt_tokens=prompt_tokens.get(index, 0),
-                    reasoning_tokens=reasoning_tokens.get(index, 0),
-                    completion_tokens=completion_tokens.get(index, 0),
-                    cached_tokens=self._continuous_usage_cached_details(content),
-                ).model_dump()
-
-            yield build_sse_content(
-                omit_null_reasoning=wire.omit_null_delta,
-                chunk_id=wire.response_id(content["meta_info"]["id"]),
-                created=created,
-                model=request.model,
-                index=index,
-                logprobs=remaining_logprobs,
-                usage=usage,
-            )
+            yield chunk
 
     def _tool_call_parsing_active(self, request: ChatCompletionRequest) -> bool:
         """Whether this request's output runs through the tool-call parser.
@@ -1193,11 +1360,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
                 hoist_json_schema_defs(tool.function.parameters)
-                Draft202012Validator.check_schema(
-                    without_schema_identifiers(tool.function.parameters)
-                )
-            except SchemaError as e:
-                return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
+                schema_err = _check_tool_parameters_schema(tool.function.parameters)
+                if schema_err is not None:
+                    return (
+                        f"Tool {i} function has invalid 'parameters' schema: "
+                        f"{schema_err}"
+                    )
             except RecursionError:
                 return (
                     f"Tool {i} function 'parameters' schema is too deeply nested "
@@ -2187,13 +2355,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     message, strict=history_tool_call_arguments == "strict"
                 )
 
-        prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
-            request,
-            thinking_mode,
-            tools=tools,
-            image_data=image_data,
-        )
+        if (
+            self._encoding_adapter is not None
+            or type(self)._encode_messages is not OpenAIServingChat._encode_messages
+        ):
+            prompt_ids = self._encode_messages(
+                copy.deepcopy(messages),
+                request,
+                thinking_mode,
+                tools=tools,
+                image_data=image_data,
+            )
+        else:
+            prompt_ids = None
 
         if prompt_ids is not None:
             if image_data and not is_multimodal:
@@ -2273,7 +2447,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=sort_text_runs
                 )
-            for msg_dict in copy.deepcopy(messages):
+            for msg_dict in messages:
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
@@ -2606,7 +2780,11 @@ class OpenAIServingChat(OpenAIServingBase):
             request._is_anthropic_messages = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
-            adapted_request, request, raw_request, wire=wire_response
+            adapted_request,
+            request,
+            raw_request,
+            wire=wire_response,
+            return_bytes=True,
         )
 
         # Kick-start the generator to trigger validation before HTTP 200 is sent.
@@ -2617,16 +2795,8 @@ class OpenAIServingChat(OpenAIServingBase):
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        async def prepend_first_chunk():
-            try:
-                yield first_chunk
-                async for chunk in generator:
-                    yield chunk
-            finally:
-                await generator.aclose()
-
         return _ClosingStreamingResponse(
-            prepend_first_chunk(),
+            _PrependedAsyncStream(first_chunk, generator),
             media_type="text/event-stream",
             # The first chunk is out, so the wire has seen the first engine event.
             headers=wire_response.headers() or None,
@@ -2641,7 +2811,9 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
-    ) -> AsyncGenerator[str, None]:
+        *,
+        return_bytes: bool = False,
+    ) -> AsyncGenerator[str | bytes, None]:
         """Generate streaming chat completion response"""
         created = int(time.time())
 
@@ -2676,6 +2848,38 @@ class OpenAIServingChat(OpenAIServingBase):
         error_aborted = False
         interrupted = False
         ended_choices: set[int] = set()
+
+        serving_cfg = get_serving()
+        incremental_streaming_output = serving_cfg.incremental_streaming_output
+        enable_cache_report = serving_cfg.enable_cache_report
+        encoding_output = self._encoding_output()
+        uncounted_prompt_tokens = self._uncounted_prompt_tokens()
+        needs_response_stop_settle = (
+            request._response_parser_grammar_start is not None
+            or request._response_parser_tool_grammar
+        )
+        tool_call_parsing_active = self._tool_call_parsing_active(request)
+        effective_tools = (
+            self._effective_tools(request) if tool_call_parsing_active else None
+        )
+        use_sync_stream_content = (
+            type(self)._generate_stream_content
+            is OpenAIServingChat._generate_stream_content
+            and type(self)._process_tool_call_stream
+            is OpenAIServingChat._process_tool_call_stream
+            and "_generate_stream_content" not in self.__dict__
+            and "_process_tool_call_stream" not in self.__dict__
+        )
+        if (
+            encoding_output is None
+            and not incremental_streaming_output
+            and not needs_response_stop_settle
+            and use_sync_stream_content
+        ):
+            try:
+                adapted_request._stream_text_delta = True
+            except AttributeError:
+                pass
 
         def end_frames(close_open_choices: bool):
             finishes = dict(finish_reasons)
@@ -2712,13 +2916,14 @@ class OpenAIServingChat(OpenAIServingBase):
                         reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
                         cached_tokens=cached_tokens.get(idx, 0) or 0,
                     ),
+                    return_bytes=return_bytes,
                 )
 
         stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
         try:
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
-                get_serving().stream_response_default_include_usage,
+                serving_cfg.stream_response_default_include_usage,
             )
             kimi_messages = (
                 request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
@@ -2727,6 +2932,15 @@ class OpenAIServingChat(OpenAIServingBase):
 
             return_input_ids = self._should_return_input_ids(request)
             return_output_ids = self._should_return_output_ids(request)
+            return_spec_tokens_details = request.return_spec_tokens_details
+            request_logprobs = request.logprobs
+            model_name = request.model
+            omit_null_reasoning = wire.omit_null_delta
+            k2_empty_reasoning = (
+                ""
+                if self.reasoning_parser == "k2_horizon" and request.separate_reasoning
+                else None
+            )
 
             ids_framed = (
                 raw_request is not None
@@ -2735,31 +2949,32 @@ class OpenAIServingChat(OpenAIServingBase):
 
             async for content in stream:
                 index = content.get("index", 0)
+                meta_info = content["meta_info"]
 
-                prompt_tokens[index] = self._reported_prompt_tokens(
-                    content["meta_info"]
+                prompt_tokens[index] = (
+                    chat_encoding_adapters.reported_prompt_tokens(
+                        meta_info, uncounted_prompt_tokens
+                    )
+                    if uncounted_prompt_tokens
+                    else meta_info.get("prompt_tokens", 0)
                 )
-                completion_tokens[index] = content["meta_info"].get(
-                    "completion_tokens", 0
-                )
-                reasoning_tokens[index] = content["meta_info"].get(
-                    "reasoning_tokens", 0
-                )
-                cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
-                hidden_states[index] = content["meta_info"].get("hidden_states", None)
-                routed_experts[index] = content["meta_info"].get("routed_experts", None)
-                cached_tokens_details[index] = content["meta_info"].get(
+                completion_tokens[index] = meta_info.get("completion_tokens", 0)
+                reasoning_tokens[index] = meta_info.get("reasoning_tokens", 0)
+                cached_tokens[index] = meta_info.get("cached_tokens", 0)
+                hidden_states[index] = meta_info.get("hidden_states", None)
+                routed_experts[index] = meta_info.get("routed_experts", None)
+                cached_tokens_details[index] = meta_info.get(
                     "cached_tokens_details", None
                 )
-                if request.return_spec_tokens_details:
+                if return_spec_tokens_details:
                     spec_tokens_details[index] = spec_tokens_details_from_meta_info(
-                        content["meta_info"]
+                        meta_info
                     )
-                image_tokens[index] = content["meta_info"].get("image_tokens", 0)
-                audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
-                video_tokens[index] = content["meta_info"].get("video_tokens", 0)
+                image_tokens[index] = meta_info.get("image_tokens", 0)
+                audio_tokens[index] = meta_info.get("audio_tokens", 0)
+                video_tokens[index] = meta_info.get("video_tokens", 0)
 
-                finish_reason = content["meta_info"].get("finish_reason", None)
+                finish_reason = meta_info.get("finish_reason", None)
                 finish_reason_type = finish_reason["type"] if finish_reason else None
 
                 if return_input_ids and input_ids is None:
@@ -2772,7 +2987,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if return_output_ids:
                     chunk_output_ids = content.get("output_ids")
                     if chunk_output_ids is not None:
-                        if get_serving().incremental_streaming_output:
+                        if incremental_streaming_output:
                             accumulated = output_ids.setdefault(index, [])
                             if finish_reason_type == "abort":
                                 # The abort chunk re-sends the last token plus any coalesced deltas;
@@ -2787,11 +3002,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Handle logprobs
                 choice_logprobs = None
-                if request.logprobs:
+                if request_logprobs:
                     n_prev_token = n_prev_tokens.get(index, 0)
-                    total_output_logprobs = content["meta_info"][
-                        "output_token_logprobs_length"
-                    ]
+                    total_output_logprobs = meta_info["output_token_logprobs_length"]
                     if n_prev_token < total_output_logprobs:
                         choice_logprobs = self._process_streaming_logprobs(
                             content, n_prev_token, total_output_logprobs
@@ -2832,10 +3045,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     is_firsts[index] = False
                     # K2 templates require preserved thinking, including empty reasoning.
                     yield build_sse_content(
-                        omit_null_reasoning=wire.omit_null_delta,
-                        chunk_id=wire.response_id(content["meta_info"]["id"]),
+                        omit_null_reasoning=omit_null_reasoning,
+                        chunk_id=wire.response_id(meta_info["id"]),
                         created=created,
-                        model=request.model,
+                        model=model_name,
                         index=index,
                         role="assistant",
                         content="",
@@ -2852,28 +3065,20 @@ class OpenAIServingChat(OpenAIServingBase):
                             if kimi_messages
                             else None
                         ),
-                        reasoning_content=(
-                            ""
-                            if self.reasoning_parser == "k2_horizon"
-                            and request.separate_reasoning
-                            else None
-                        ),
+                        reasoning_content=k2_empty_reasoning,
+                        return_bytes=return_bytes,
                     )
                     stream_started = True
 
                 # Settle the stop token here, where the whole generated text is
                 # known even when chunks carry only increments.
-                if (
-                    request._response_parser_grammar_start is not None
-                    or request._response_parser_tool_grammar
-                ):
-                    incremental = get_serving().incremental_streaming_output
-                    if incremental:
+                if needs_response_stop_settle:
+                    if incremental_streaming_output:
                         generated_parts.setdefault(index, []).append(content["text"])
                     if finish_reason_type is not None:
                         output = (
                             "".join(generated_parts[index])
-                            if incremental
+                            if incremental_streaming_output
                             else content["text"]
                         )
                         text = self._settle_response_template_stop(
@@ -2882,24 +3087,50 @@ class OpenAIServingChat(OpenAIServingBase):
                         content = {**content, "text": text}
 
                 # Generate streaming content (override in subclass for custom behavior)
-                async for chunk in self._generate_stream_content(
-                    content=content,
-                    index=index,
-                    request=request,
-                    created=created,
-                    stream_offsets=stream_offsets,
-                    reasoning_parser_dict=reasoning_parser_dict,
-                    parser_dict=parser_dict,
-                    has_tool_calls=has_tool_calls,
-                    choice_logprobs=choice_logprobs,
-                    finish_reason_type=finish_reason_type,
-                    continuous_usage_stats=continuous_usage_stats,
-                    prompt_tokens=prompt_tokens,
-                    reasoning_tokens=reasoning_tokens,
-                    completion_tokens=completion_tokens,
-                    wire=wire,
-                ):
-                    yield chunk
+                if use_sync_stream_content:
+                    for chunk in self._iter_stream_content(
+                        content=content,
+                        index=index,
+                        request=request,
+                        created=created,
+                        stream_offsets=stream_offsets,
+                        reasoning_parser_dict=reasoning_parser_dict,
+                        parser_dict=parser_dict,
+                        has_tool_calls=has_tool_calls,
+                        choice_logprobs=choice_logprobs,
+                        finish_reason_type=finish_reason_type,
+                        continuous_usage_stats=continuous_usage_stats,
+                        prompt_tokens=prompt_tokens,
+                        reasoning_tokens=reasoning_tokens,
+                        completion_tokens=completion_tokens,
+                        wire=wire,
+                        encoding_output=encoding_output,
+                        incremental_streaming_output=incremental_streaming_output,
+                        enable_cache_report=enable_cache_report,
+                        tool_call_parsing_active=tool_call_parsing_active,
+                        effective_tools=effective_tools,
+                        return_bytes=return_bytes,
+                    ):
+                        yield chunk
+                else:
+                    async for chunk in self._generate_stream_content(
+                        content=content,
+                        index=index,
+                        request=request,
+                        created=created,
+                        stream_offsets=stream_offsets,
+                        reasoning_parser_dict=reasoning_parser_dict,
+                        parser_dict=parser_dict,
+                        has_tool_calls=has_tool_calls,
+                        choice_logprobs=choice_logprobs,
+                        finish_reason_type=finish_reason_type,
+                        continuous_usage_stats=continuous_usage_stats,
+                        prompt_tokens=prompt_tokens,
+                        reasoning_tokens=reasoning_tokens,
+                        completion_tokens=completion_tokens,
+                        wire=wire,
+                    ):
+                        yield chunk
 
             # Send finish_reason chunks for each index that completed
             for chunk in end_frames(close_open_choices=interrupted):
@@ -3951,7 +4182,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and request.chat_template_kwargs.get(config.toggle_param) is True
         )
 
-    async def _process_tool_call_stream(
+    def _iter_tool_call_stream(
         self,
         index: int,
         delta: str,
@@ -3965,13 +4196,15 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
+        *,
+        effective_tools: Optional[list[Tool]] = None,
+        enable_cache_report: Optional[bool] = None,
+        return_bytes: bool = False,
     ):
-        """Process tool calls in streaming response.
-
-        With flush=True (the terminal delta), the parser also drains text it
-        held back waiting for a marker that can no longer arrive.
-        """
-        effective_tools = self._effective_tools(request)
+        if effective_tools is None:
+            effective_tools = self._effective_tools(request)
+        if enable_cache_report is None:
+            enable_cache_report = get_serving().enable_cache_report
         if index not in parser_dict:
             is_required = request.tool_choice == "required" or isinstance(
                 request.tool_choice, ToolChoice
@@ -3981,10 +4214,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 request._response_parser_grammar_start,
             )
             # For required/named tool choice: use JsonArrayParser when the
-            # constrained output is plain JSON (detector doesn't support
+            # constrained output is plain JSON (detector does not support
             # structural_tag or no parser configured). Use FunctionCallParser
-            # only when the detector supports structural_tag and will produce
-            # native format output.
+            # when the detector supports structural_tag and produces native output.
             if is_required:
                 use_native_parser = False
                 if self.tool_call_parser:
@@ -4013,7 +4245,7 @@ class OpenAIServingChat(OpenAIServingBase):
         parser = parser_dict[index]
 
         # Handle both FunctionCallParser and JsonArrayParser. Each segment is
-        # sent text first, then calls; segments are in generation order.
+        # sent text first, then calls, preserving generation order.
         if isinstance(parser, JsonArrayParser):
             results = parser.parse_streaming_segments(delta, effective_tools)
             if flush:
@@ -4022,38 +4254,43 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             segments = parser.parse_stream_segments(delta, finished=flush)
 
-        history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+        history_tool_calls_cnt: int | None = None
+        meta_info = content["meta_info"]
+        chunk_id = wire.response_id(meta_info["id"])
         for normal_text, calls in segments:
             # Yield normal text
             if normal_text:
-                choice_data = ChatCompletionResponseStreamChoice(
-                    index=index,
-                    delta=DeltaMessage(content=normal_text),
-                    internal_content=wire.internal_content(
-                        index, normal_text, kind="content"
-                    ),
-                    finish_reason=None,
-                )
-                chunk = ChatCompletionStreamResponse(
-                    id=wire.response_id(content["meta_info"]["id"]),
-                    created=created,
-                    choices=[choice_data],
-                    model=request.model,
-                )
-
-                # Add usage stats if continuous_usage_stats is enabled
+                usage = None
                 if continuous_usage_stats:
-                    prompt_tokens = self._reported_prompt_tokens(content["meta_info"])
-                    completion_tokens = content["meta_info"].get("completion_tokens", 0)
-                    reasoning_tokens = content["meta_info"].get("reasoning_tokens", 0)
-                    chunk.usage = UsageProcessor.calculate_token_usage(
+                    prompt_tokens = self._reported_prompt_tokens(meta_info)
+                    completion_tokens = meta_info.get("completion_tokens", 0)
+                    reasoning_tokens = meta_info.get("reasoning_tokens", 0)
+                    cached_details = (
+                        PromptTokensDetails(
+                            cached_tokens=meta_info.get("cached_tokens", 0)
+                        )
+                        if enable_cache_report
+                        else None
+                    )
+                    usage = UsageProcessor.calculate_token_usage_dict(
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         reasoning_tokens=reasoning_tokens,
-                        cached_tokens=self._continuous_usage_cached_details(content),
+                        cached_tokens=cached_details,
                     )
-
-                yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+                yield build_sse_content(
+                    omit_null_reasoning=wire.omit_null_delta,
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=request.model,
+                    index=index,
+                    content=normal_text,
+                    usage=usage,
+                    internal_content=wire.internal_content(
+                        index, normal_text, kind="content"
+                    ),
+                    return_bytes=return_bytes,
+                )
 
             # Yield tool calls
             for call_item in calls:
@@ -4066,6 +4303,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Tool call ID should be generated only once per tool call
                 if call_item.name:
+                    if history_tool_calls_cnt is None:
+                        history_tool_calls_cnt = self._get_history_tool_calls_cnt(
+                            request
+                        )
                     # First chunk: include ID and function name
                     tool_call_id = self._process_tool_call_id(
                         call_item, history_tool_calls_cnt
@@ -4112,7 +4353,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason=None,
                     )
                     chunk = ChatCompletionStreamResponse(
-                        id=wire.response_id(content["meta_info"]["id"]),
+                        id=chunk_id,
                         created=created,
                         choices=[choice_data],
                         model=request.model,
@@ -4120,25 +4361,53 @@ class OpenAIServingChat(OpenAIServingBase):
 
                     # Add usage stats if continuous_usage_stats is enabled
                     if continuous_usage_stats:
-                        prompt_tokens = self._reported_prompt_tokens(
-                            content["meta_info"]
-                        )
-                        completion_tokens = content["meta_info"].get(
-                            "completion_tokens", 0
-                        )
-                        reasoning_tokens = content["meta_info"].get(
-                            "reasoning_tokens", 0
+                        prompt_tokens = self._reported_prompt_tokens(meta_info)
+                        completion_tokens = meta_info.get("completion_tokens", 0)
+                        reasoning_tokens = meta_info.get("reasoning_tokens", 0)
+                        cached_details = (
+                            PromptTokensDetails(
+                                cached_tokens=meta_info.get("cached_tokens", 0)
+                            )
+                            if enable_cache_report
+                            else None
                         )
                         chunk.usage = UsageProcessor.calculate_token_usage(
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             reasoning_tokens=reasoning_tokens,
-                            cached_tokens=self._continuous_usage_cached_details(
-                                content
-                            ),
+                            cached_tokens=cached_details,
                         )
 
                     yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+
+    async def _process_tool_call_stream(
+        self,
+        index: int,
+        delta: str,
+        parser_dict: dict[int, FunctionCallParser],
+        content: dict[str, Any],
+        request: ChatCompletionRequest,
+        has_tool_calls: dict[int, bool],
+        created: int,
+        continuous_usage_stats: bool = False,
+        flush: bool = False,
+        wire: chat_encoding_adapters.ChatWireResponse = (
+            chat_encoding_adapters.OPENAI_CHAT_WIRE
+        ),
+    ):
+        for chunk in self._iter_tool_call_stream(
+            index,
+            delta,
+            parser_dict,
+            content,
+            request,
+            has_tool_calls,
+            created=created,
+            continuous_usage_stats=continuous_usage_stats,
+            flush=flush,
+            wire=wire,
+        ):
+            yield chunk
 
     def _check_for_unstreamed_tool_args(
         self,

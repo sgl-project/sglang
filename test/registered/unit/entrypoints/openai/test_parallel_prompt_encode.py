@@ -455,6 +455,34 @@ class TestPromptSegments(_EncodeCase):
         self.assertEqual(encoder.cached_tokens, sum(map(len, encoder.cache.values())))
         self.assertNotIn("hello world " * 30, encoder.cache)
 
+    def test_trie_alternation_matches_leftmost_longest_with_metachars(self):
+        import re
+
+        tokens = [
+            "a",
+            "ab",
+            "abc",
+            "<unused1>",
+            "<unused10>",
+            "<unused100>",
+            "[a-z]",
+            "^",
+            "\\",
+            "]",
+            "-",
+        ] + [f"<unused{i}>" for i in range(200)]
+        flat = re.compile(
+            "|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True))
+        )
+        trie = ppe._alternation(tokens)
+        sample = (
+            "x abc ab a <unused100><unused10><unused1> [a-z] ^ \\ ] - <unused199> y"
+        )
+        self.assertEqual(
+            [m.span() for m in trie.finditer(sample)],
+            [m.span() for m in flat.finditer(sample)],
+        )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

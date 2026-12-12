@@ -501,6 +501,9 @@ class Req(ReqDllmMixin):
 
         # Check finish
         self.tokenizer = None
+        self._cached_tok = None
+        self._cached_tok_eos_id = None
+        self._cached_tok_additional_stop_ids = None
         self.finished_reason: Optional[BaseFinishReason] = None
         # finished position (in output_ids), used when checking stop conditions with speculative decoding
         self.finished_len = None
@@ -1312,18 +1315,32 @@ class Req(ReqDllmMixin):
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
-        # Check stop token ids
-        matched_eos = False
+        # Cache tokenizer stop attributes per tokenizer instance to avoid HF
+        # __getattr__ and convert_tokens_to_ids lookups on every generated token.
+        stop_token_ids = self.sampling_params.stop_token_ids
+        eos_token_ids = self.eos_token_ids
+        tok = self.tokenizer
+        if tok is not None:
+            if self._cached_tok is not tok:
+                self._cached_tok = tok
+                self._cached_tok_eos_id = tok.eos_token_id
+                self._cached_tok_additional_stop_ids = tok.additional_stop_token_ids
+            tok_eos_id = self._cached_tok_eos_id
+            tok_additional_stop_ids = self._cached_tok_additional_stop_ids
+        else:
+            tok_eos_id = None
+            tok_additional_stop_ids = None
 
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
-                matched_eos |= token_id in self.sampling_params.stop_token_ids
-            if self.eos_token_ids:
-                matched_eos |= token_id in self.eos_token_ids
-            if self.tokenizer is not None:
-                matched_eos |= token_id == self.tokenizer.eos_token_id
-                if self.tokenizer.additional_stop_token_ids:
-                    matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
+            matched_eos = (
+                (bool(stop_token_ids) and token_id in stop_token_ids)
+                or (bool(eos_token_ids) and token_id in eos_token_ids)
+                or (tok is not None and token_id == tok_eos_id)
+                or (
+                    bool(tok_additional_stop_ids)
+                    and token_id in tok_additional_stop_ids
+                )
+            )
             if matched_eos:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 if self.sampling_params.ignore_eos:

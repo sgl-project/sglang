@@ -375,20 +375,42 @@ class ReqState:
 
     # For streaming output
     last_output_offset: int = 0
+    waiting_for_event: bool = False
+    disconnect_check_due: bool = False
+    last_event_time: float = dataclasses.field(default_factory=time.monotonic)
 
     # Accumulate text lazily so incremental streaming can emit the incoming
     # delta directly without rebuilding the full output prefix.
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
+    text_delta_cursor: int = 0
+    text_delta_offset: int = 0
 
     def append_text(self, chunk: str):
         if chunk:
             self.text_chunks.append(chunk)
 
+    def consume_text_delta(self) -> str:
+        if self.text:
+            full = self.get_text()
+            delta = full[self.text_delta_offset :]
+            self.text_delta_offset = len(full)
+            return delta
+        cursor = self.text_delta_cursor
+        chunks = self.text_chunks
+        n = len(chunks)
+        if cursor >= n:
+            return ""
+        self.text_delta_cursor = n
+        delta = chunks[cursor] if cursor + 1 == n else "".join(chunks[cursor:])
+        self.text_delta_offset += len(delta)
+        return delta
+
     def get_text(self) -> str:
         if self.text_chunks:
             self.text += "".join(self.text_chunks)
             self.text_chunks.clear()
+            self.text_delta_cursor = 0
         return self.text
 
     def update_request_stats(
@@ -697,6 +719,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # several tokenizer workers it reads every worker's. Left None with the
     # counts above.
     unsent_to_ranks: Optional[UnsentToRanks] = None
+    _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    _disconnect_sweep_active: bool = False
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -3088,41 +3112,68 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
-        is_stream = getattr(obj, "stream", False)
+        is_stream = isinstance(obj, GenerateReqInput) and obj.stream
+        stream_text_delta = is_stream and obj._stream_text_delta
+        incremental_stream = is_stream and self.incremental_streaming_output
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         while True:
-            try:
-                if request is None:
-                    # Engine requests have no HTTP client to poll for disconnects.
-                    await state.event.wait()
-                else:
-                    await asyncio.wait_for(
-                        state.event.wait(), timeout=_REQUEST_STATE_WAIT_TIMEOUT
-                    )
-            except asyncio.TimeoutError:
-                if (
+            if not state.out_list:
+                use_sweep = (
                     request is not None
-                    and not obj.background
-                    and await request.is_disconnected()
-                ):
-                    # Abort the request for disconnected requests (non-streaming, waiting queue)
-                    self.abort_request(obj.rid)
-                    # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
-                        f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
-                    )
-                continue
+                    and self._disconnect_sweep_active
+                    and _REQUEST_STATE_WAIT_TIMEOUT >= 1.0
+                )
+                try:
+                    if request is None:
+                        # Engine requests have no HTTP client to poll for disconnects.
+                        await state.event.wait()
+                    elif use_sweep:
+                        if not state.disconnect_check_due:
+                            state.waiting_for_event = True
+                            try:
+                                await state.event.wait()
+                            finally:
+                                state.waiting_for_event = False
+                        if state.disconnect_check_due and not state.out_list:
+                            state.disconnect_check_due = False
+                            state.event.clear()
+                            state.last_event_time = time.monotonic()
+                            if not obj.background and await request.is_disconnected():
+                                self.abort_request(obj.rid)
+                                raise ValueError(
+                                    f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
+                                )
+                            continue
+                    else:
+                        await asyncio.wait_for(
+                            state.event.wait(), timeout=_REQUEST_STATE_WAIT_TIMEOUT
+                        )
+                except asyncio.TimeoutError:
+                    if (
+                        request is not None
+                        and not obj.background
+                        and await request.is_disconnected()
+                    ):
+                        # Abort the request for disconnected requests (non-streaming, waiting queue)
+                        self.abort_request(obj.rid)
+                        # Use exception to kill the whole call stack and asyncio task
+                        raise ValueError(
+                            f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
+                        )
+                    continue
 
             # Drain all pending outputs atomically.
             out_list = state.out_list
             state.out_list = []
             finished = state.finished
+            state.disconnect_check_due = False
             state.event.clear()
+            if not out_list:
+                continue
 
-            # With incremental streaming, each chunk is a delta — coalesce
-            # multiple queued chunks to avoid dropping token ids.
-            incremental_stream = is_stream and self.incremental_streaming_output
+            # With incremental streaming, each chunk is a delta and queued chunks
+            # are coalesced so token ids are preserved.
             if incremental_stream and len(out_list) > 1:
                 out = self._coalesce_streaming_chunks(
                     out_list,
@@ -3151,7 +3202,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and "text" in out
                 and out["text"] is None
             ):
-                out["text"] = state.get_text()
+                if stream_text_delta:
+                    out["text_delta"] = state.consume_text_delta()
+                else:
+                    out["text"] = state.get_text()
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -3721,6 +3775,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
+        self._disconnect_sweep_active = True
+        self.asyncio_tasks.add(
+            loop.create_task(print_exception_wrapper(self._disconnect_sweep_loop))
+        )
+
+    async def _disconnect_sweep_loop(self):
+        while True:
+            timeout = _REQUEST_STATE_WAIT_TIMEOUT
+            await asyncio.sleep(max(0.5, timeout * 0.5))
+            if timeout < 1.0:
+                continue
+            now = time.monotonic()
+            for state in list(self.rid_to_state.values()):
+                if (
+                    state.waiting_for_event
+                    and not state.finished
+                    and not state.out_list
+                    and (now - state.last_event_time) >= timeout
+                ):
+                    state.disconnect_check_due = True
+                    state.event.set()
 
     async def handle_loop(self):
         """The event loop that handles requests"""
@@ -3745,12 +3820,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchTokenIDOutput,
         ],
     ):
-        if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
+        is_str_output = isinstance(recv_obj, BatchStrOutput)
+        is_token_output = isinstance(recv_obj, BatchTokenIDOutput)
+        is_embed_output = isinstance(recv_obj, BatchEmbeddingOutput)
+        if is_str_output or is_token_output:
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
+            output_hidden_states = recv_obj.output_hidden_states
+            routed_experts = recv_obj.routed_experts
+            indexer_topk = recv_obj.indexer_topk
+            dp_ranks = recv_obj.dp_ranks
         else:
             customized_info = None
+            output_hidden_states = None
+            routed_experts = None
+            indexer_topk = None
+            dp_ranks = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        weight_version = self.config_value("weight_version")
+        has_spec_algorithm = bool(get_spec().speculative_algorithm)
+        canary_hook = (
+            self.canary_info_hook if (is_str_output or is_token_output) else None
+        )
+        batch_now = time.monotonic()
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -3768,10 +3860,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
 
-            if (hook := self.canary_info_hook) is not None and isinstance(
-                recv_obj, (BatchStrOutput, BatchTokenIDOutput)
-            ):
-                hook.on_batch_output(
+            if canary_hook is not None:
+                canary_hook.on_batch_output(
                     state=state,
                     recv_obj=recv_obj,
                     customized_info=customized_info,
@@ -3783,7 +3873,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "id": rid,
                 "finish_reason": recv_obj.finished_reasons[i],
                 "prompt_tokens": request_stats.prompt_tokens,
-                "weight_version": self.config_value("weight_version"),
+                "weight_version": weight_version,
                 "num_retractions": request_stats.retraction_count,
             }
 
@@ -3813,14 +3903,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     finished=recv_obj.finished_reasons[i] is not None,
                 )
 
-            if not isinstance(recv_obj, BatchEmbeddingOutput):
-                meta_info.update(
-                    {
-                        "reasoning_tokens": recv_obj.reasoning_tokens[i],
-                        "completion_tokens": recv_obj.completion_tokens[i],
-                        "cached_tokens": request_stats.cached_tokens,
-                    }
-                )
+            if not is_embed_output:
+                meta_info["reasoning_tokens"] = recv_obj.reasoning_tokens[i]
+                meta_info["completion_tokens"] = recv_obj.completion_tokens[i]
+                meta_info["cached_tokens"] = request_stats.cached_tokens
                 if (
                     recv_obj.weight_versions is not None
                     and (spans := recv_obj.weight_versions[i]) is not None
@@ -3855,26 +3941,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if request_stats.video_tokens:
                     meta_info["video_tokens"] = request_stats.video_tokens
 
-            if getattr(recv_obj, "output_hidden_states", None):
-                hidden_states = recv_obj.output_hidden_states[i]
+            if output_hidden_states:
+                hidden_states = output_hidden_states[i]
                 if hidden_states is not None:
                     meta_info["hidden_states"] = hidden_states
-            if getattr(recv_obj, "routed_experts", None):
-                val = recv_obj.routed_experts[i]
+            if routed_experts:
+                val = routed_experts[i]
                 if val is not None:
-                    # BatchStrOutput is pre-encoded by the detokenizer;
+                    # BatchStrOutput is pre-encoded by the detokenizer.
                     # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
                     if isinstance(val, torch.Tensor):
                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
                     meta_info["routed_experts"] = val
-            if getattr(recv_obj, "indexer_topk", None):
-                val = recv_obj.indexer_topk[i]
+            if indexer_topk:
+                val = indexer_topk[i]
                 if val is not None:
                     if isinstance(val, torch.Tensor):
                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
                     meta_info["indexer_topk"] = val
-            if getattr(recv_obj, "dp_ranks", None):
-                meta_info["dp_rank"] = recv_obj.dp_ranks[i]
+            if dp_ranks:
+                meta_info["dp_rank"] = dp_ranks[i]
 
             state.finished = recv_obj.finished_reasons[i] is not None
 
@@ -3883,7 +3969,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if beam_out_dict is not None:
                 out_dict = beam_out_dict
-            elif isinstance(recv_obj, BatchStrOutput):
+            elif is_str_output:
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
                 incremental = is_stream and self.incremental_streaming_output
@@ -4018,13 +4104,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
                 meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
 
-                if get_spec().speculative_algorithm:
+                if has_spec_algorithm:
                     self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
                 if self.enable_metrics:
                     completion_tokens = (
-                        recv_obj.completion_tokens[i]
-                        if not isinstance(recv_obj, BatchEmbeddingOutput)
-                        else 0
+                        recv_obj.completion_tokens[i] if not is_embed_output else 0
                     )
                     meta_info.update(
                         state.time_stats.convert_to_output_meta_info(
@@ -4040,6 +4124,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
+                state.last_event_time = batch_now
                 pending_notify[rid] = state
 
                 if len(pending_notify) >= batch_notify_size:
