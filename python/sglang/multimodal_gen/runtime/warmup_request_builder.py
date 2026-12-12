@@ -24,6 +24,7 @@ from copy import copy
 from dataclasses import fields, replace
 from typing import Any
 
+from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     align_num_frames_for_num_gpus,
@@ -77,6 +78,7 @@ def get_model_sampling_defaults(server_args: ServerArgs) -> SamplingParams:
         server_args.model_path,
         backend=server_args.backend,
         model_id=server_args.model_id,
+        revision=getattr(server_args, "revision", None),
     )
     return _apply_warmup_sampling_overrides(server_args, defaults)
 
@@ -350,13 +352,15 @@ def lighten_warmup_req(server_args: ServerArgs, req: Req) -> Req | None:
     cutting them leaves the spatial kernels at their serving shape.
     """
     params = req.sampling_params
-    if params is None:
+    if params is None or not params.supports_warmup_lightening:
         return None
 
-    num_frames = params.num_frames or 1
-    lighter_frames = _lighter_valid_num_frames(server_args, num_frames)
-    if lighter_frames < num_frames:
-        return _replace_warmup_workload(req, num_frames=lighter_frames)
+    # Explicit Nomas events must span exactly num_frames.
+    if not (isinstance(params, NomasSamplingParams) and params.segments is not None):
+        num_frames = params.num_frames or 1
+        lighter_frames = _lighter_valid_num_frames(server_args, num_frames)
+        if lighter_frames < num_frames:
+            return _replace_warmup_workload(req, num_frames=lighter_frames)
 
     width = params.width
     height = params.height
@@ -435,7 +439,7 @@ def _apply_warmup_frame_contract(
     Warmup requests skip ``SamplingParams._adjust``, so the cap must run the
     model frame contract itself -- without this, e.g. LongLive2's capped 17
     frames map to 5 latent frames (not divisible by its 8-frame causal block)
-    and every server warmup fails silently under fail-open. Pipelines that
+    and server warmup fails. Pipelines that
     align frames to ``num_gpus`` (rather than sharding the sequence dim) get
     the same latent alignment real requests get.
     """
@@ -568,7 +572,10 @@ def should_include_warmup_image(
         # graphs and silently run eager. Capture the T2V signature instead;
         # image-conditioned requests fall back to eager.
         return False
-    if type(server_args.pipeline_config).__name__ == "GlmImagePipelineConfig":
+    if type(server_args.pipeline_config).__name__ in (
+        "GlmImagePipelineConfig",
+        "Ideogram46PipelineConfig",
+    ):
         return False
     if server_based_warmup:
         return task_type in (ModelTaskType.TI2I, ModelTaskType.TI2V)
@@ -580,11 +587,20 @@ def supports_synthetic_warmup(server_args: ServerArgs) -> bool:
     return task_type.is_visual_gen() or task_type.is_mesh_gen()
 
 
+def should_include_warmup_audio(server_args: ServerArgs) -> bool:
+    """Whether server warmup needs a synthetic audio input: only audio-conditioned
+    models (Wan2.2-S2V) do, and get a silent WAV."""
+    if not supports_synthetic_warmup(server_args):
+        return False
+    return server_args.pipeline_config.task_type.requires_audio_input()
+
+
 def build_warmup_reqs(
     server_args: ServerArgs,
     *,
     warmup_resolutions: list[str] | None,
     warmup_input_path: str | None = None,
+    warmup_audio_path: str | None = None,
     return_warmup_result: bool = False,
     server_based_warmup: bool = False,
 ) -> list[Req]:
@@ -662,6 +678,11 @@ def build_warmup_reqs(
             prompt=warmup_prompt,
         )
         req_kwargs["sampling_params"] = copy(sampling_defaults)
+        # Synthetic requests skip SamplingParams._adjust, which resolves this for real ones;
+        # unset, SP shards latents along time instead of tokens, a path no real request takes.
+        req_kwargs["sampling_params"].enable_sequence_shard = resolve_sequence_shard(
+            server_args.pipeline_config, sampling_defaults.enable_sequence_shard
+        )
         req_kwargs.update(
             negative_prompt=negative_prompt,
             guidance_scale=sampling_defaults.guidance_scale,
@@ -670,25 +691,21 @@ def build_warmup_reqs(
             num_inference_steps=sampling_defaults.num_inference_steps,
             num_frames=num_frames,
         )
-        if (
-            server_args.enable_breakable_cuda_graph is True
-            and sampling_defaults.image_path
-        ):
-            # Optional image conditioning changes the captured signature. Use
-            # the configured references rather than capturing text-only inputs.
+        if sampling_defaults.image_path:
+            # The reference geometry can specialize attention even without CUDA graphs.
             req_kwargs["image_path"] = sampling_defaults.image_path
         elif include_warmup_image:
             if warmup_input_path is None:
                 raise RuntimeError(
                     "Warmup image path is required for image-input model"
                 )
-            default_image_path = sampling_defaults.image_path
-            image_count = (
-                len(default_image_path)
-                if isinstance(default_image_path, (list, tuple))
-                else 1
-            )
-            req_kwargs["image_path"] = [warmup_input_path] * max(1, image_count)
+            req_kwargs["image_path"] = [warmup_input_path]
+        if task_type.requires_audio_input():
+            if warmup_audio_path is None:
+                raise RuntimeError(
+                    "Warmup audio path is required for audio-input model"
+                )
+            req_kwargs["audio_path"] = warmup_audio_path
         if server_args.enable_cfg_parallel:
             if not req_kwargs.get("negative_prompt"):
                 req_kwargs["negative_prompt"] = DEFAULT_PLACEHOLDER_PROMPT

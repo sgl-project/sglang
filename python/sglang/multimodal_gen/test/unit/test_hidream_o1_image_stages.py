@@ -8,6 +8,7 @@ derived from.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from einops import rearrange
@@ -23,6 +24,10 @@ from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
+from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream_dit
+from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import _mixed_attention
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
@@ -33,6 +38,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HIDREAM_O1_MROPE_FIX_POINT,
     HIDREAM_O1_NOISE_SCALE,
     HIDREAM_O1_T_EPS,
+    HiDreamO1ImageDenoisingStage,
+    _attention_schedule,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -106,6 +113,269 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         text_len = 6
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
+
+    def test_mask_values_and_storage_layout(self) -> None:
+        devices = [CPU]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for device in devices:
+            for dtype in (torch.bfloat16, torch.float32):
+                for text_len, image_len in ((1, 8), (4, 4), (4, 7)):
+                    with self.subTest(
+                        device=device,
+                        dtype=dtype,
+                        text_len=text_len,
+                        image_len=image_len,
+                    ):
+                        n = text_len + image_len
+                        mask = build_hidream_o1_attention_mask(
+                            text_len=text_len,
+                            image_len=image_len,
+                            device=device,
+                            dtype=dtype,
+                        )
+                        rows = torch.arange(n, device=device)
+                        hidden = (rows[:, None] < text_len - 1) & (
+                            rows[None, :] > rows[:, None]
+                        )
+                        expected = torch.zeros_like(hidden, dtype=dtype).masked_fill_(
+                            hidden, torch.finfo(dtype).min
+                        )
+                        self.assertTrue(torch.equal(mask[0, 0], expected))
+                        pitch = n + (
+                            -n % 8
+                            if device.type == "cuda" and dtype == torch.bfloat16
+                            else 0
+                        )
+                        self.assertEqual(mask.shape, (1, 1, n, n))
+                        self.assertEqual(
+                            mask.stride(), (n * pitch, n * pitch, pitch, 1)
+                        )
+                        self.assertEqual(
+                            mask.untyped_storage().nbytes(),
+                            n * pitch * mask.element_size(),
+                        )
+
+
+class TestHiDreamO1GraphInputs(unittest.TestCase):
+    def test_exact_length_warmup_matches_mixed_attention(self) -> None:
+        inputs = {
+            "input_ids": torch.tensor([[8, 3, 42]]),
+            "image_grid": (2, 3),
+            "attention_mask": torch.empty(0, dtype=torch.bfloat16),
+        }
+        for text_len in (2, 7):
+            with self.subTest(text_len=text_len):
+                warm = HiDreamO1ImageDenoisingStage._graph_inputs_for_length(
+                    inputs, text_len
+                )
+                self.assertEqual(
+                    warm["input_ids"].tolist(), [[0] * (text_len - 1) + [42]]
+                )
+                self.assertTrue(
+                    torch.equal(
+                        warm["position_ids"],
+                        build_hidream_o1_position_ids(
+                            text_len=text_len, h_patches=2, w_patches=3, device=CPU
+                        ),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        warm["attention_mask"],
+                        build_hidream_o1_attention_mask(
+                            text_len=text_len,
+                            image_len=6,
+                            dtype=torch.bfloat16,
+                            device=CPU,
+                        ),
+                    )
+                )
+
+    def test_replay_keeps_layout_but_updates_prompt(self) -> None:
+        from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+            _signature_kwargs,
+        )
+
+        batch = SimpleNamespace(
+            height=64,
+            width=96,
+            is_warmup=False,
+            sampling_params=SimpleNamespace(quality="lossless"),
+        )
+        model = Mock(patch_size=32)
+        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
+        runner = Mock(_signature=_signature_kwargs, entries={})
+        call = dict(
+            hidden_states=torch.zeros(1, 6, 4),
+            timestep=torch.zeros(1),
+            input_ids=torch.tensor([[2, 42]]),
+            attention_mask=build_hidream_o1_attention_mask(
+                text_len=2, image_len=6, dtype=torch.bfloat16, device=CPU
+            ),
+            position_ids=build_hidream_o1_position_ids(
+                text_len=2, h_patches=2, w_patches=3, device=CPU
+            ),
+        )
+        static = {
+            name: call[name].clone() for name in ("position_ids", "attention_mask")
+        }
+        key = _signature_kwargs(dict(call, image_grid=(2, 3)))
+        runner.entries[key] = SimpleNamespace(static_kwargs=static)
+        with patch(
+            f"{HiDreamO1ImageDenoisingStage.__module__}.get_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ):
+            for token in (4, 8):
+                call["input_ids"] = torch.tensor([[token, 42]])
+                stage._bcg_run(runner, call, model)
+                live = runner.call_args.kwargs
+                self.assertIs(live["input_ids"], call["input_ids"])
+                self.assertIs(live["position_ids"], static["position_ids"])
+                self.assertIs(live["attention_mask"], static["attention_mask"])
+
+            self.assertEqual(live["image_grid"], (2, 3))
+
+            # A transposed grid has the same tensor shapes but different mRoPE.
+            batch.height, batch.width = batch.width, batch.height
+            call["position_ids"] = build_hidream_o1_position_ids(
+                text_len=2, h_patches=3, w_patches=2, device=CPU
+            )
+            stage._bcg_run(runner, call, model)
+            self.assertIs(runner.call_args.kwargs["position_ids"], call["position_ids"])
+            self.assertEqual(runner.call_args.kwargs["image_grid"], (3, 2))
+
+            for quality, batch_size in (("exact", 1), ("high", 1), ("lossless", 2)):
+                with self.subTest(quality=quality, batch_size=batch_size):
+                    batch.sampling_params.quality = quality
+                    call["input_ids"] = call["input_ids"].expand(batch_size, -1)
+                    runner.reset_mock()
+                    model.reset_mock()
+                    stage._bcg_run(runner, call, model)
+                    model.assert_called_once_with(**call)
+                    runner.assert_not_called()
+        runner.capture.assert_not_called()
+
+    def test_warmup_at_capacity_preserves_existing_graph(self) -> None:
+        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
+        stage.server_args = Mock(bcg_text_buckets=(3, 5))
+        stage.server_args.resolved_bcg_text_buckets.return_value = (3, 5)
+        batch = SimpleNamespace(
+            height=64,
+            width=64,
+            is_warmup=True,
+            extra={},
+            sampling_params=SimpleNamespace(quality="lossless"),
+        )
+        model = Mock(patch_size=32)
+        runner = Mock(max_entries=1, entries={"resident": object()})
+        runner._signature.return_value = "uncaptured"
+        inputs = dict(
+            hidden_states=torch.zeros(1, 4, 4),
+            timestep=torch.zeros(1),
+            input_ids=torch.tensor([[2, 42]]),
+            position_ids=torch.zeros(3, 1, 6),
+            attention_mask=torch.zeros(1, 1, 6, 6),
+        )
+        with patch(
+            f"{HiDreamO1ImageDenoisingStage.__module__}.get_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ):
+            self.assertIs(stage._bcg_run(runner, inputs, model), model.return_value)
+        model.assert_called_once_with(**inputs)
+        runner.assert_not_called()
+        runner.capture.assert_not_called()
+
+
+class TestHiDreamO1MaskedGQA(unittest.TestCase):
+    def test_native_sdpa_keeps_kv_heads_and_mask(self):
+        attention = LocalAttention.__new__(LocalAttention)
+        torch.nn.Module.__init__(attention)
+        attention.is_cross_attention = False
+        attention.allow_cudnn_sdp = False
+        attention.softmax_scale = 8**-0.5
+
+        q = torch.randn(1, 9, 8, 8, dtype=torch.float64)
+        k = torch.randn(1, 9, 2, 8, dtype=q.dtype)
+        v = torch.randn_like(k)
+        mask = build_hidream_o1_attention_mask(
+            text_len=4,
+            image_len=5,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        real_sdpa = torch.nn.functional.scaled_dot_product_attention
+        with (
+            set_forward_context(0, None),
+            patch(
+                "torch.nn.functional.scaled_dot_product_attention", wraps=real_sdpa
+            ) as sdpa,
+        ):
+            reference = attention(q, k, v, attn_mask=mask)
+            legacy = sdpa.call_args
+            actual = attention(q, k, v, attn_mask=mask, native_masked_gqa=True)
+            native = sdpa.call_args
+        self.assertEqual(legacy.args[1].shape[1], 8)
+        self.assertEqual(native.args[1].shape[1], 2)
+        self.assertEqual(native.args[2].shape[1], 2)
+        self.assertTrue(native.kwargs["enable_gqa"])
+        self.assertIs(native.kwargs["attn_mask"], mask)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=1e-12)
+        static = attention._new_bcg_output(
+            q, k, v, attn_mask=mask, native_masked_gqa=True
+        )
+        self.assertEqual(static.shape, actual.shape)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
+        "requires SM100",
+    )
+    def test_explicit_backend_and_other_requests_keep_the_original_path(self):
+        module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)
+        torch.nn.Module.__init__(module)
+        module._native_masked_gqa_heads = True
+        module.attn = Mock(side_effect=lambda q, k, v, **unused: q)
+        module.attn.allow_cudnn_sdp = False
+        q = torch.zeros(1, 64, 32, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.empty(1, 64, 8, 128, device="cuda", dtype=q.dtype)
+        mask = torch.zeros(1, 1, 64, 64, device="cuda", dtype=q.dtype)
+        gate = hidream_dit.BitExactFusionGate("test grouped SDPA", per_signature=True)
+        for quality, override, skip, batch, native in [
+            ("lossless", None, None, 1, True),
+            ("exact", None, None, 1, False),
+            ("high", None, None, 1, False),
+            ("lossless", "torch_sdpa", None, 1, False),
+            ("lossless", None, object(), 1, False),
+            ("lossless", None, None, 2, False),
+        ]:
+            with self.subTest(
+                quality=quality, override=override, skip=skip, batch=batch
+            ):
+                module.attn.reset_mock()
+                params = SimpleNamespace(
+                    quality=quality,
+                    attention_backend_override=override,
+                    skip_softmax_params=skip,
+                )
+                with (
+                    set_forward_context(
+                        0, None, SimpleNamespace(sampling_params=params)
+                    ),
+                    patch.object(hidream_dit, "_HIDREAM_MASKED_GQA", gate),
+                    torch.nn.attention.sdpa_kernel(
+                        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION
+                    ),
+                ):
+                    x = q.expand(batch, -1, -1, -1)
+                    kv = k.expand(batch, -1, -1, -1)
+                    module._masked_attention(x, kv, kv, mask)
+                self.assertEqual(
+                    any(
+                        call.kwargs.get("native_masked_gqa", False)
+                        for call in module.attn.call_args_list
+                    ),
+                    native,
+                )
 
 
 class TestHiDreamO1Patchify(unittest.TestCase):
@@ -262,12 +532,13 @@ class TestHiDreamO1Config(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be sharded"):
             config.validate_server_args(SimpleNamespace(sp_degree=2))
 
-    def test_breakable_cuda_graph_is_refused(self) -> None:
-        """BCG prompt padding misreads the token-id conditioning and breaks warmup."""
+    def test_multigpu_breakable_cuda_graph_is_refused(self) -> None:
         config = HiDreamO1ImagePipelineConfig()
-        with self.assertRaisesRegex(ValueError, "breakable-cuda-graph"):
+        with self.assertRaisesRegex(ValueError, "require one GPU"):
             config.validate_server_args(
-                SimpleNamespace(sp_degree=1, enable_breakable_cuda_graph=True)
+                SimpleNamespace(
+                    sp_degree=1, enable_breakable_cuda_graph=True, num_gpus=2
+                )
             )
 
     def test_weight_and_quantization_overrides_are_refused(self) -> None:
@@ -346,6 +617,61 @@ class TestHiDreamO1Registry(unittest.TestCase):
             "/root/.cache/huggingface/hub/"
             "models--HiDream-ai--HiDream-O1-Image/snapshots/abc123"
         )
+
+
+class TestHiDreamO1MixedAttention(unittest.TestCase):
+    def test_schedule_preserves_the_dense_cfg_branches(self) -> None:
+        mask = torch.ones(1, 1, 4, 4)
+        ids = torch.arange(4)
+        policy = CFGPolicy(
+            branches=[
+                CFGBranch("positive", True, {"input_ids": ids, "attention_mask": mask}),
+                CFGBranch(
+                    "negative", False, {"input_ids": ids + 1, "attention_mask": mask}
+                ),
+            ]
+        )
+        early, boundary, late = _attention_schedule(policy, [1.0, 0.5, 0.25])
+        self.assertIs(early, policy)
+        self.assertIs(boundary, late)
+        for original, compact in zip(early.branches, late.branches):
+            self.assertIs(original.kwargs["attention_mask"], mask)
+            self.assertIsNone(compact.kwargs["attention_mask"])
+            self.assertIs(compact.kwargs["input_ids"], original.kwargs["input_ids"])
+            self.assertEqual(compact.is_conditional, original.is_conditional)
+
+    def test_split_grouped_attention_matches_the_dense_mask(self) -> None:
+        generator = torch.Generator().manual_seed(7)
+        for text_len in (1, 2, 11, 25):
+            for kv_heads in (1, 4):
+                with self.subTest(text_len=text_len, kv_heads=kv_heads):
+                    image_len = 13
+                    q, k, v = (
+                        torch.randn(
+                            2,
+                            text_len + image_len,
+                            heads,
+                            16,
+                            generator=generator,
+                            dtype=torch.float64,
+                        )
+                        for heads in (4, kv_heads, kv_heads)
+                    )
+                    mask = build_hidream_o1_attention_mask(
+                        text_len=text_len,
+                        image_len=image_len,
+                        dtype=q.dtype,
+                        device=CPU,
+                    )
+                    expected = torch.nn.functional.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        attn_mask=mask,
+                        enable_gqa=kv_heads != 4,
+                    ).transpose(1, 2)
+                    actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
+                    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
 
 if __name__ == "__main__":

@@ -132,6 +132,9 @@ def _snapshot_ndarray(array: np.ndarray) -> MediaSnapshot:
 
 def _read_media_bytes(media: str | bytes) -> bytes:
     if isinstance(media, bytes):
+        from sglang.srt.multimodal.media_budget import charge_media_buffer
+
+        charge_media_buffer(media)
         return bytes(media)
 
     from sglang.srt.multimodal.media_io import (
@@ -429,7 +432,6 @@ def build_processor_fingerprint(
         "model_config": hf_payload,
         "model_revision": get_model().revision,
         "processor_revision": get_model().revision,
-        "disable_fast_image_processor": get_mm().disable_fast_image_processor,
         "mm_process_config": get_mm().mm_process_config or {},
         "processor": processor_payload,
         "extra": extra or {},

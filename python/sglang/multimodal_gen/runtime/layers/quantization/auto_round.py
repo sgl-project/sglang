@@ -60,7 +60,7 @@ class AutoRoundConfig(QuantizationConfig):
                     f"AutoRound fused module {target!r} has inconsistent shard configs."
                 )
 
-        self.srt_config.extra_config = remapped
+        self.srt_config.set_extra_config(remapped)
         self.srt_config.block_name_to_quantize = None
         self.srt_config.packed_modules_mapping = self.packed_modules_mapping
 

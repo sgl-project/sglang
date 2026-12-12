@@ -86,9 +86,18 @@ class XpuPlatform(Platform):
         if empty_cache:
             torch.xpu.empty_cache()
 
-        used_memory = torch.xpu.memory_allocated(device_id)
-        total_gpu_memory = torch.xpu.get_device_properties(device_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
+        total_memory = int(torch.xpu.get_device_properties(device_id).total_memory)
+        used_memory = int(torch.xpu.memory_allocated(device_id))
+        process_free = max(0, total_memory - used_memory)
+        try:
+            device_free, _ = torch.xpu.mem_get_info(device_id)
+            free_gpu_memory = min(int(device_free), process_free)
+        except (RuntimeError, AttributeError):
+            logger.warning(
+                "torch.xpu.mem_get_info() failed; falling back to "
+                "get_device_properties().total_memory - memory_allocated()."
+            )
+            free_gpu_memory = process_free
 
         if distributed:
             import torch.distributed as dist

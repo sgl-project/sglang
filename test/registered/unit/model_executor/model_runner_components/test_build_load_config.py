@@ -60,6 +60,15 @@ class TestBuildLoadConfig(CustomTestCase):
                 target_config = self._build(draft_format=None, extra=extra)
                 self.assertEqual(target_config.model_loader_extra_config, original)
 
+    def test_early_model_selection_uses_draft_loader_options(self):
+        extra = {"enable_gds": True, "num_threads": 4}
+        with get_context().override_server_args(
+            load_format="fastsafetensors", model_loader_extra_config=extra
+        ):
+            config = load_model_utils.build_model_selection_load_config("safetensors")
+        self.assertEqual(config.model_loader_extra_config, {"num_threads": 4})
+        self.assertTrue(extra["enable_gds"])
+
     def test_other_loader_profiles_preserve_options(self):
         for target_format, draft_format, extra in (
             ("fastsafetensors", "fastsafetensors", {"enable_gds": True}),

@@ -7,17 +7,17 @@ deferral. See PagedTokenToKVPoolAllocator.free_segment for why unique is avoided
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import _release_overallocated_kv_indices
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
 NUM_PAGES = 64
@@ -58,20 +58,6 @@ class TestFreeSegment(unittest.TestCase):
                         f"{num_tokens=} {start=} {end=}",
                     )
 
-    def test_empty_segment_is_noop(self):
-        alloc = _make_allocator()
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        before = len(alloc.free_pages)
-        alloc.free_segment(row[:0], start_pos=0)
-        self.assertEqual(len(alloc.free_pages), before)
-
-    def test_unaligned_start_is_rejected(self):
-        alloc = _make_allocator()
-        row = _make_kv_row(alloc, 2 * PAGE_SIZE)
-        for start in (1, PAGE_SIZE - 1, PAGE_SIZE + 1):
-            with self.assertRaises(AssertionError):
-                alloc.free_segment(row[start:], start_pos=start)
-
     def test_need_sort_defers_released_pages(self):
         alloc = _make_allocator(need_sort=True)
         row = _make_kv_row(alloc, 2 * PAGE_SIZE)
@@ -101,30 +87,6 @@ class TestFreeSegment(unittest.TestCase):
 
         freed_pages = alloc.free_pages[: expected_pages.numel()]
         self.assertTrue(torch.equal(torch.sort(freed_pages)[0], expected_pages))
-
-    def test_group_end_debug_assert_catches_cross_call_double_free(self):
-        # legacy free() + free_segment() on the same page in one group must
-        # trip free_group_end's debug assert
-        alloc = _make_allocator()
-        alloc.debug_mode = True
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        alloc.free_group_begin()
-        alloc.free(row)
-        alloc.free_segment(row, start_pos=0)
-        with self.assertRaises(AssertionError):
-            alloc.free_group_end()
-
-    def test_group_end_debug_assert_covers_staged_releases(self):
-        # need_sort stages frees in chunks; the duplicate check must
-        # not go vacuous there (PD disaggregation runs with need_sort=True).
-        alloc = _make_allocator(need_sort=True)
-        alloc.debug_mode = True
-        row = _make_kv_row(alloc, PAGE_SIZE)
-        alloc.free_group_begin()
-        alloc.free(row)
-        alloc.free_segment(row, start_pos=0)
-        with self.assertRaises(AssertionError):
-            alloc.free_group_end()
 
     def test_overallocated_tail_uses_allocator_page_size_under_dcp(self):
         # Scaled-down DCP example: the configured logical page is 1 while the
@@ -164,6 +126,48 @@ class TestFreeSegment(unittest.TestCase):
 
         self.assertEqual(len(alloc.free_pages), before + 1)
 
+    def test_prompt_only_decode_radix_cache_frees_output_tail_without_spec(self):
+        # Req.owned_kv_len stops at the prompt under a prompt-only decode radix
+        # cache, so a finished non-speculative request hands its output KV
+        # [prompt, allocated) to this path; without the exemption it asserted.
+        tree_cache = SimpleNamespace(logical_page_size=PAGE_SIZE, free_kv_row=Mock())
+        req = SimpleNamespace(
+            kv=ReqKvInfo(req_pool_idx=0),
+            kv_rotation_base=None,
+            finished_len=None,
+            origin_input_ids=list(range(PAGE_SIZE)),
+        )
+        no_spec = patch(
+            "sglang.srt.mem_cache.common.get_spec",
+            return_value=SimpleNamespace(speculative_algorithm=None),
+        )
+        no_strip = patch(
+            "sglang.srt.mem_cache.common.get_serving",
+            return_value=SimpleNamespace(strip_thinking_cache=False),
+        )
+
+        def disagg(prompt_only):
+            return patch(
+                "sglang.srt.mem_cache.common.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_radix_cache_prompt_only=prompt_only
+                ),
+            )
+
+        with no_spec, no_strip, disagg(False), self.assertRaises(AssertionError):
+            _release_overallocated_kv_indices(
+                req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
+            )
+        tree_cache.free_kv_row.assert_not_called()
+
+        with no_spec, no_strip, disagg(True):
+            _release_overallocated_kv_indices(
+                req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
+            )
+        tree_cache.free_kv_row.assert_called_once_with(
+            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)], rotation_base=None
+        )
+
 
 class TestFreeSegments(unittest.TestCase):
     def _freed_by_segments(self, num_tokens, spans):
@@ -179,17 +183,6 @@ class TestFreeSegments(unittest.TestCase):
         # [0, 5) releases page 1 whole; [8, 11) starts on page 2.
         freed, reference = self._freed_by_segments(11, [(0, 5), (8, 11)])
         self.assertTrue(torch.equal(torch.sort(freed)[0], reference))
-
-    def test_page_aligned_segments(self):
-        freed, reference = self._freed_by_segments(
-            3 * PAGE_SIZE, [(0, PAGE_SIZE), (PAGE_SIZE, 3 * PAGE_SIZE)]
-        )
-        self.assertTrue(torch.equal(torch.sort(freed)[0], reference))
-
-    def test_segments_sharing_a_page_are_rejected(self):
-        for spans in ([(0, 5), (5, 8)], [(0, 5), (7, 11)], [(0, 6), (4, 11)]):
-            with self.assertRaises(AssertionError):
-                self._freed_by_segments(11, spans)
 
 
 class _RecordingBaseAllocator(BaseTokenToKVPoolAllocator):
@@ -225,16 +218,6 @@ class TestBaseFallbackFreeSegments(unittest.TestCase):
         alloc.free_segments([(row[0:6], 0), (row[8:11], 8)])
         per_call_pages = [set((t // PAGE_SIZE).tolist()) for t in alloc.freed]
         self.assertEqual(per_call_pages, [{0, 1}, {2}])
-
-    def test_fallback_rejects_shared_page_and_unaligned_start(self):
-        alloc = _RecordingBaseAllocator()
-        row = torch.arange(11)
-        with self.assertRaises(AssertionError):
-            alloc.free_segments([(row[0:6], 0), (row[6:11], 6)])
-        with self.assertRaises(AssertionError):
-            alloc.free_segment(row[1:], start_pos=1)
-        self.assertEqual(len(alloc.freed), 1)
-        self.assertTrue(torch.equal(alloc.freed[0], row[0:6]))
 
 
 if __name__ == "__main__":

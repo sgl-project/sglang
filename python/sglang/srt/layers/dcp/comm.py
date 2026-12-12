@@ -20,6 +20,7 @@ PR #25090 vs #14194):
   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
 """
 
+import itertools
 import logging
 from typing import Optional
 
@@ -40,11 +41,15 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.device import is_fi_a2a_supported
+from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_npu = is_npu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import attention_update
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:
@@ -137,8 +142,6 @@ def cp_lse_ag_out_rs_mla_npu(
     if cp_group.world_size == 1:
         return cp_attn_out
 
-    import torch_npu
-
     batch_size, total_heads, head_dim = cp_attn_out.shape
     world_size = cp_group.world_size
     local_heads = total_heads // world_size
@@ -157,9 +160,7 @@ def cp_lse_ag_out_rs_mla_npu(
         .view(world_size, batch_size * local_heads, head_dim + 1)
     )
     out_flat, lse_flat = torch.split(gathered, [head_dim, 1], dim=-1)
-    merged, _ = torch_npu.npu_attention_update(
-        lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0
-    )
+    merged, _ = attention_update(lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0)
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
@@ -172,7 +173,11 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     )
     # pynccl has no fp8 dtype; all-gather is a byte copy, so transport an fp8 KV
     # cache as raw bytes via a uint8 view (works with --kv-cache-dtype fp8_*).
-    if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+    if kv_a.dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+    ):
         parallel.dcp_group.all_gather_into_tensor(
             gathered_kv_a.view(torch.uint8), kv_a.contiguous().view(torch.uint8)
         )
@@ -229,21 +234,18 @@ def all_gather_kv_cache_for_mha_extend(
     token_to_kv_pool,
     attn_mqa,
     dcp_local_prefix_kv_indices,
-    seq_lens,
-    extend_prefix_lens,
     extend_prefix_lens_cpu: list[int],
-    extend_seq_lens,
+    extend_seq_lens_cpu: list[int],
     kv_a: torch.Tensor,
     k_pe: torch.Tensor,
 ):
     prefix_kv_a, prefix_k_pe = token_to_kv_pool.layer_router.read(
         attn_mqa.layer_id
     ).read_mla(attn_mqa, dcp_local_prefix_kv_indices, dst_dtype=kv_a.dtype)
-    extend_prefix_lens_cpu = torch.tensor(extend_prefix_lens_cpu)
     gathered_kv_cache = all_gather_kv_cache_for_dcp(
         prefix_kv_a,
         prefix_k_pe,
-        extend_prefix_lens_cpu,
+        torch.tensor(extend_prefix_lens_cpu),
     )
     prefix_kv_a, prefix_k_pe = gathered_kv_cache.split(
         [kv_a.shape[-1], k_pe.shape[-1]], dim=-1
@@ -255,29 +257,26 @@ def all_gather_kv_cache_for_mha_extend(
         prefix_kv_a = prefix_kv_a.to(kv_a.dtype)
     if prefix_k_pe.dtype != k_pe.dtype:
         prefix_k_pe = prefix_k_pe.to(k_pe.dtype)
-    # re-organize kv with query orders
-    prefix_lens_cu = torch.zeros(
-        len(seq_lens) + 1,
-        dtype=torch.int32,
-        device=kv_a.device,
+    # Host lengths avoid a device sync per slice bound, and this runs once per MLA layer.
+    prefix_starts = [0, *itertools.accumulate(extend_prefix_lens_cpu)]
+    extend_starts = [0, *itertools.accumulate(extend_seq_lens_cpu)]
+    assert len(prefix_starts) == len(extend_starts), (
+        f"{len(extend_prefix_lens_cpu)=} != {len(extend_seq_lens_cpu)=}"
     )
-    extend_lens_cu = torch.zeros_like(prefix_lens_cu)
-    prefix_lens_cu[1:] = torch.cumsum(extend_prefix_lens, dim=0)
-    extend_lens_cu[1:] = torch.cumsum(extend_seq_lens, dim=0)
-    kv_a_tuple = ()
-    k_pe_tuple = ()
-    for i in range(len(seq_lens)):
-        kv_a_tuple += (
-            prefix_kv_a[prefix_lens_cu[i] : prefix_lens_cu[i + 1]],
-            kv_a[extend_lens_cu[i] : extend_lens_cu[i + 1]],
-        )
-        k_pe_tuple += (
-            prefix_k_pe[prefix_lens_cu[i] : prefix_lens_cu[i + 1]],
-            k_pe[extend_lens_cu[i] : extend_lens_cu[i + 1]],
-        )
-    kv_a = torch.cat(kv_a_tuple, dim=0)
-    k_pe = torch.cat(k_pe_tuple, dim=0)
-    return kv_a.contiguous(), k_pe.contiguous()
+    # kv_a may end in attention-TP padding rows, which the slices below drop.
+    assert extend_starts[-1] <= kv_a.shape[0], (
+        f"{extend_starts[-1]=} > {kv_a.shape[0]=}"
+    )
+    kv_a_parts = []
+    k_pe_parts = []
+    for i in range(len(extend_seq_lens_cpu)):
+        prefix = slice(prefix_starts[i], prefix_starts[i + 1])
+        extend = slice(extend_starts[i], extend_starts[i + 1])
+        kv_a_parts += [prefix_kv_a[prefix], kv_a[extend]]
+        k_pe_parts += [prefix_k_pe[prefix], k_pe[extend]]
+    kv_a = torch.cat(kv_a_parts, dim=0)
+    k_pe = torch.cat(k_pe_parts, dim=0)
+    return kv_a, k_pe
 
 
 def all_gather_q_for_mla_decode(
@@ -557,6 +556,9 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
     from sglang.srt.environ import envs
 
     if _PUSH_COMBINE_COMM is not None or cp_group.world_size == 1:
+        return
+    # gfx950 keeps the a2a reduce: the push plane's HIP VMM IPC stalls DCP8 startup
+    if get_platform().is_gfx95:
         return
     if not envs.SGLANG_ENABLE_DCP_PUSH_COMBINE.get() or num_heads % cp_group.world_size:
         return

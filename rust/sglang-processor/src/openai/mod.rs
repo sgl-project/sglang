@@ -16,11 +16,16 @@ mod wire;
 use serde::Deserialize;
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
-pub use chat::{ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, lower_chat};
+pub use chat::{
+    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias, lower_chat,
+};
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
 pub use sglang_api_types::api::v1::GenerateRequest;
 pub use wire::Reply;
+
+/// Python's `OPENAI_MAX_N`: the request models refuse an `n` past it.
+pub const OPENAI_MAX_N: i64 = 128;
 
 /// Builds the OpenAI response of a lowered request from the engine's `/generate` output.
 pub enum Responder {
@@ -105,6 +110,10 @@ pub struct OpenAiSettings {
     pub tokenizer_metrics_allowed_custom_labels: Option<Vec<String>>,
     pub tool_call_parser: Option<String>,
 }
+
+/// The routing-key request header; must equal `ROUTING_KEY_HEADER` in
+/// python/sglang/srt/constants.py.
+pub const ROUTING_KEY_HEADER: &str = "x-sgl-routing-key";
 
 /// The request headers Python's OpenAI layer reads.
 #[derive(Debug, Clone, Copy, Default)]
