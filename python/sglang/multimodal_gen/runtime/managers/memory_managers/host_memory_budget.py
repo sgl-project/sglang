@@ -230,17 +230,32 @@ def page_cache_cannot_hold(mapped_bytes: int) -> bool:
     )
 
 
+# GPU workers on this host that each make their own copy of a replicated
+# component. Every worker checks free host memory at about the same time, so
+# each copy has to fit next to the others, not alone.
+_local_worker_count = 1
+
+
+def set_local_worker_count(count: int) -> None:
+    global _local_worker_count
+    _local_worker_count = max(1, count)
+
+
 def host_copies_would_not_fit(weight_bytes: int) -> bool:
     """Whether copying `weight_bytes` into host memory would run the host out.
 
     The alternative to a copy is leaving the weights on their file mapping,
     which the kernel may drop under pressure and re-read from disk. That is
     slower per byte but bounded, so it is the right answer exactly when the
-    copies do not fit -- and the wrong one when they do.
+    copies do not fit -- and the wrong one when they do. Every local worker
+    makes the same copy, and file-backed pages are shared between them.
     """
     if weight_bytes <= 0:
         return False
-    return weight_bytes >= host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES
+    return (
+        weight_bytes * _local_worker_count
+        >= host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES
+    )
 
 
 def host_pin_reserve_bytes(available_bytes: int) -> int:
