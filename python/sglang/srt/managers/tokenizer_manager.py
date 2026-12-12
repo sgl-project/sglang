@@ -2521,7 +2521,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _batch_tokenize_and_process(
         self, batch_size: int, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]]:
-        """Handle batch tokenization for text inputs only."""
+        """Handle batch tokenization for texts and cross-encoder pairs."""
         logger.debug(f"Starting batch tokenization for {batch_size} text requests")
 
         # A request-scoped token budget applies after processor expansion, so
@@ -2542,15 +2542,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self._validate_batch_tokenization_constraints(batch_size, obj)
 
-        # Collect requests and texts
         requests = [obj[i] for i in range(batch_size)]
-        texts = [req.text for req in requests]
-
-        # Check if any request is a cross-encoder request
-        is_cross_encoder_request = any(
-            isinstance(req, EmbeddingReqInput) and req.is_cross_encoder_request
-            for req in requests
+        is_cross_encoder_request = (
+            isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
+        # Each cross-encoder subrequest wraps its pair in a singleton list.
+        # The parent already holds the flat batch of query/document pairs.
+        texts = obj.text if is_cross_encoder_request else [req.text for req in requests]
 
         # Batch tokenize all texts using unified method
         if isinstance(obj, EmbeddingReqInput):
@@ -2561,6 +2559,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ) = await self._tokenize_embedding_texts(
                 texts, obj, is_cross_encoder_request
             )
+            # _tokenize_texts removes the batch dimension for a single pair.
+            if is_cross_encoder_request and batch_size == 1:
+                input_ids_list = [input_ids_list]
+                if token_type_ids_list is not None:
+                    token_type_ids_list = [token_type_ids_list]
         else:
             (
                 input_ids_list,
