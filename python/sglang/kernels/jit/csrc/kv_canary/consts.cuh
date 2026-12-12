@@ -18,6 +18,11 @@ constexpr int64_t kReqPoolIdxPadding = 0;
 // entry <= 0, or a row outside the band. Kernels report it and never dereference it.
 constexpr int64_t kUnboundRow = -2;
 
+// A token that is not known: a plan's expected token past the request's known
+// tokens, or a label's for a row a draft wrote from its own guess. The token
+// check skips the row.
+constexpr int64_t kUnknownToken = -1;
+
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;

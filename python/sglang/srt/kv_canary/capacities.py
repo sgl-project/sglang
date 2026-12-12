@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, TypeVar
@@ -133,23 +132,15 @@ def fixed_canary_bytes(
         pool_slot_count=1,
     )
 
-    def state(*, token_check: bool) -> int:
-        return CanaryDeviceState.allocation_bytes(
-            config=dataclasses.replace(
-                config,
-                enable_verify_token_assert=config.enable_verify_token_assert
-                and token_check,
-            ),
-            num_tags=len(CanaryLaunchTag),
-            req_to_token_alloc_size=req_to_token_rows,
-            req_to_token_row_width=req_to_token_row_width,
-        )
-
-    # (bands, device state) per manager. Multi-layer EAGLE's steps past the
-    # first skip the token check (install_canary), so keep no table.
-    managers = [(num_target_bands, state(token_check=True))] + [
-        (1, state(token_check=step == 0)) for step in range(num_draft_pools)
-    ]
+    # Every manager's device state, the expected-token table included: each
+    # multi-layer EAGLE step keeps the token check.
+    device_state = CanaryDeviceState.allocation_bytes(
+        config=config,
+        num_tags=len(CanaryLaunchTag),
+        req_to_token_alloc_size=req_to_token_rows,
+        req_to_token_row_width=req_to_token_row_width,
+    )
+    bands_per_manager = [num_target_bands] + [1] * num_draft_pools
     per_runner = forward_managers_per_runner * SingleForwardManager.allocation_bytes(
         num_tags=len(CanaryLaunchTag),
         swa_verify_total_count_shape=(
@@ -173,7 +164,7 @@ def fixed_canary_bytes(
         )
         + device_state
         + per_runner
-        for num_bands, device_state in managers
+        for num_bands in bands_per_manager
     )
 
 

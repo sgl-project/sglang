@@ -89,7 +89,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
         verify plan, which grow with the pool, and each manager's workspace and
         device state, the expected-token table included when the token check is
         on. Each draft pool has its own canary manager, so multi-layer EAGLE's
-        steps each bring one; past the first they keep no token table. A field
+        steps each bring one, each with its token table. A field
         added to any of them without its count would leave the canary to run
         out of memory beside a full pool."""
         device = torch.device("cpu")
@@ -120,7 +120,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
                 # (band slots, token check) per manager: the target's bands,
                 # then each draft pool's one, as install_canary sets them up.
                 managers = [([slots] + ([window_slots] if window_slots else []), True)]
-                managers += [([slots], step == 0) for step in range(num_draft_pools)]
+                managers += [([slots], True) for _ in range(num_draft_pools)]
                 allocated = 0
                 for band_slots, manager_token_check in managers:
                     workspace = ForwardWorkspace.allocate(

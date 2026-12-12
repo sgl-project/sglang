@@ -105,7 +105,7 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
     }
     if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {
-      if (expected_input_id != -1 && stored_token != expected_input_id) {
+      if (expected_input_id != kUnknownToken && stored_token != kUnknownToken && stored_token != expected_input_id) {
         fail_reason_bits |= FailReason::kVerifyTokenMismatch;
       }
     }

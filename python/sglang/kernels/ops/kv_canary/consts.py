@@ -18,6 +18,11 @@ TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 # entry <= 0, or a row outside the band. Kernels report it and never dereference it.
 UNBOUND_ROW: Final[int] = -2
 
+# A token that is not known: a plan's expected token past the request's known
+# tokens, or a label's for a row a draft wrote from its own guess. The token
+# check skips the row.
+UNKNOWN_TOKEN: Final[int] = -1
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1

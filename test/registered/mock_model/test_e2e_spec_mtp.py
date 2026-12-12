@@ -67,12 +67,12 @@ class TestE2ESpeculativeMtp(CustomTestCase):
         self._assert_checked(result, runners=_MTP_RUNNERS)
 
     def test_multi_layer_eagle_eager_rows_hold_the_next_token(self) -> None:
-        """Eager draft extends, whose verified rows the token check compares
-        with the request's tokens: the first step's row p holds token p + 1.
-        Later steps' rows hold their own guesses at each window's end and are
-        checked for identity only. Prompts stay whole: a split prompt's chunk
-        ends on a sampled token in the first step (multi-layer EAGLE has no
-        equivalent of EAGLE's fix in #26329)."""
+        """Eager draft extends, whose rows the token check compares with the
+        request's tokens: step k's row p holds token p + k + 1, except the
+        draft's own guesses at each window's end, which no forward writes
+        again and whose labels record the token unknown. Prompts of 2,048
+        tokens split into chunks of 1,024, whose last rows read the prompt
+        past their end (as EAGLE's since #26329)."""
         result = run_mock_model_bench_server_traffic(
             model_path=MOCK_MTP_MODEL_PATH,
             extra_server_args=[
@@ -82,7 +82,7 @@ class TestE2ESpeculativeMtp(CustomTestCase):
                 *_MTP_POOL_CAP,
                 "--disable-decode-cuda-graph",
                 "--chunked-prefill-size",
-                "-1",
+                "1024",
             ],
             input_check_enabled=False,
             token_check_enabled=True,
