@@ -1261,6 +1261,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from triton_kernels.matmul import matmul
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
+        from sglang.kernels.ops.moe.w4a16_expert_routing import (
+            can_use_w4a16_expert_routing,
+            w4a16_expert_routing,
+        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1272,15 +1276,24 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+        valid = topk_ids.reshape(-1) >= 0
+        if can_use_w4a16_expert_routing(topk_ids):
+            combine, gather, gammas, counts = w4a16_expert_routing(
+                topk_ids, topk_weights, self.num_experts
+            )
+        else:
+            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
+            flat_ids = flat_ids.to(torch.int64)
+            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+            gather = torch.div(combine, top_k, rounding_mode="trunc")
+            counts = torch.zeros(
+                self.num_experts + 1, dtype=torch.int32, device=x.device
+            )
+            counts.scatter_add_(
+                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
+            )
+            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
         gate_up = matmul(
             x,

@@ -299,6 +299,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.w4a16_expert_routing",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.w4a16_expert_routing:w4a16_expert_routing",
+        capabilities=_HIP,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.gemma4_fused_routing",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.gemma4_routing:gemma4_fused_routing",
