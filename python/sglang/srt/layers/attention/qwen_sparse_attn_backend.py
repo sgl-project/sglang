@@ -178,6 +178,39 @@ def _resolve_fa3_sparse_decode():
     return flash_attn_with_kvcache
 
 
+@lru_cache(maxsize=8)
+def _cuda_capability(device_index: Optional[int]) -> Tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+def _use_splitk_decode(device: torch.device, kv_dtype: torch.dtype) -> bool:
+    """Decode with the split-K kernel that reads the selected K/V in place.
+
+    HIP follows SGLANG_QSA_HIP_SPLITK_DECODE. On CUDA it covers SM80-SM89, where
+    the fallback packs every row's selection into scratch for a varlen kernel.
+    """
+    if is_hip():
+        return envs.SGLANG_QSA_HIP_SPLITK_DECODE.get()
+    if device.type != "cuda" or not envs.SGLANG_QSA_CUDA_SPLITK_DECODE.get():
+        return False
+    capability = _cuda_capability(device.index)
+    if not (8, 0) <= capability < (9, 0):
+        return False
+    # Triton has no e4m3 type below SM89, so an FP8 pool stays on the fallback there.
+    return kv_dtype != torch.float8_e4m3fn or capability >= (8, 9)
+
+
+# The default split count follows the batch size; a fixed one keeps every row's
+# reduction order, so under deterministic inference a row has the same bits in any batch.
+_DETERMINISTIC_DECODE_SPLITS = 16
+
+
+def _splitk_decode_num_splits() -> Optional[int]:
+    if is_batch_invariant_mode_enabled():
+        return _DETERMINISTIC_DECODE_SPLITS
+    return None
+
+
 @lru_cache(maxsize=1)
 def _resolve_flydsl_sparse_decode():
     """The fused gfx950 FlyDSL decode module, or None when off or unavailable."""
@@ -2428,7 +2461,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+        if _use_splitk_decode(q.device, k_buffer.dtype):
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2438,6 +2471,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                num_splits=_splitk_decode_num_splits(),
             )
             return output.reshape(q.shape[0], -1)
 
