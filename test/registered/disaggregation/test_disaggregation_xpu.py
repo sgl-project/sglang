@@ -57,19 +57,27 @@ class _DisaggregationXpuTestMixin:
 
     transfer_backend_name: str
     backend_module: str
+    model_name = DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
+    decode_dcp_size = 1
+    min_xpu_device_count = 2
     # The XPU runners have no RDMA NIC; in CI the fixture would otherwise pass its
     # CUDA-runner default (mlx5_roce*), which Mooncake rejects at startup.
     use_rdma = False
 
     @classmethod
     def setUpClass(cls):
-        if _XPU_DEVICE_COUNT < 2:
-            raise RuntimeError(_SKIP_REASON)
+        if _XPU_DEVICE_COUNT < cls.min_xpu_device_count:
+            raise RuntimeError(
+                _SKIP_REASON
+                if not _XPU_AVAILABLE
+                else f"PD disaggregation needs {cls.min_xpu_device_count} XPUs, "
+                f"found {_XPU_DEVICE_COUNT}"
+            )
         # Fail rather than skip, so a CI image missing a backend build from
         # docker/xpu.Dockerfile shows up red instead of silently green.
         importlib.import_module(cls.backend_module)
         super().setUpClass()
-        cls.model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
+        cls.model = cls.model_name
         cls.transfer_backend = [
             "--disaggregation-transfer-backend",
             cls.transfer_backend_name,
@@ -79,6 +87,11 @@ class _DisaggregationXpuTestMixin:
         xpu_args = ["--device", "xpu", "--attention-backend", "intel_xpu"]
         cls.extra_prefill_args = xpu_args + ["--chunked-prefill-size", "256"]
         cls.extra_decode_args = xpu_args
+        if cls.decode_dcp_size > 1:
+            cls.extra_decode_args = cls.extra_decode_args + [
+                "--dcp-size",
+                str(cls.decode_dcp_size),
+            ]
         cls.launch_all()
 
     def test_completion_returns_text(self):

@@ -214,5 +214,134 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(pack_view.numel(), src.size * item_len)
 
 
+class TestDcpTransferPlanPartitionsAcrossDecodeRanks(CustomTestCase):
+    """PD + DCP, without a transport: does every prefill token reach the one
+    decode rank that will later read it?
+
+    The transfer plan and decode-side attention derive ownership independently --
+    the plan from (dcp_rank - chunk_start) % dcp_size, attention from
+    maybe_dcp_kernel_indices' slot % dcp_size == dcp_rank, row = slot //
+    dcp_size. If those ever disagree, KV lands on a rank that never reads it and
+    decode is silently wrong rather than failing, so the agreement is asserted
+    here rather than left to an end-to-end transfer.
+    """
+
+    @staticmethod
+    def _collect(num_tokens, dcp_size, *, page_size=1, offset=0):
+        """{global position: (owning rank, decode row)} as the plan assigns it."""
+        owned = {}
+        src = np.arange(offset, offset + num_tokens, dtype=np.int32)
+        # Wide enough that a destination page index is never the constraint.
+        dst = np.arange(offset + num_tokens + dcp_size, dtype=np.int32)
+        for rank in range(dcp_size):
+            plan = _plan(
+                src=src,
+                dst=dst,
+                page_size=page_size,
+                dcp_size=dcp_size,
+                dcp_rank=rank,
+                src_page_offset=offset,
+                num_kv_tokens=num_tokens,
+            )
+            for s, d in zip(
+                plan.target_src_token_indices.tolist(),
+                plan.target_dst_token_indices.tolist(),
+            ):
+                assert s not in owned, f"token {s} claimed by two ranks"
+                owned[s] = (rank, d)
+        return owned
+
+    def test_every_token_reaches_exactly_one_rank_at_the_owner_rule_row(self):
+        for dcp_size in (2, 4, 8):
+            with self.subTest(dcp_size=dcp_size):
+                num_tokens = 8 * dcp_size + 3  # deliberately not a whole number
+                owned = self._collect(num_tokens, dcp_size)
+                # Complete, so no token is silently left behind.
+                self.assertEqual(sorted(owned), list(range(num_tokens)))
+                for pos, (rank, row) in owned.items():
+                    self.assertEqual(rank, pos % dcp_size)
+                    self.assertEqual(row, pos // dcp_size)
+
+    def test_a_chunk_boundary_does_not_break_the_global_partition(self):
+        """Chunked prefill sends a chunk at a time; ownership stays global.
+
+        An odd chunk size is the case that matters: the stride start has to shift
+        per chunk, or chunk two repeats chunk one's ranks and drops its own.
+        """
+        dcp_size, chunk = 2, 3
+        combined = {}
+        for offset in (0, chunk, 2 * chunk):
+            for pos, owner in self._collect(chunk, dcp_size, offset=offset).items():
+                self.assertNotIn(pos, combined)
+                combined[pos] = owner
+        self.assertEqual(sorted(combined), list(range(3 * chunk)))
+        for pos, (rank, row) in combined.items():
+            self.assertEqual((rank, row), (pos % dcp_size, pos // dcp_size))
+
+    def test_the_plan_agrees_with_the_attention_side_owner_rule(self):
+        """Cross-check against the helper decode actually localizes with."""
+        from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+
+        dcp_size, num_tokens = 4, 32
+        owned = self._collect(num_tokens, dcp_size)
+        slots = torch.arange(num_tokens, dtype=torch.int64)
+        for rank in range(dcp_size):
+            with self.subTest(dcp_rank=rank):
+                rows = maybe_dcp_kernel_indices(slots, dcp_size, rank).tolist()
+                from_plan = sorted(row for _, (r, row) in owned.items() if r == rank)
+                self.assertEqual(sorted(rows), from_plan)
+
+
+class TestDcpPackPlatformGate(CustomTestCase):
+    """The pack gather runs on cuda and xpu; other devices take per-token RDMA.
+
+    XPU was gated out while copy_mla_rows_into_pack carried kv_data_ptrs as
+    int64, which cannot hold a USM address with bit 63 set. It now builds the
+    table through uint64, so the gate admits XPU. Returning no buffers is what
+    routes the sender to the per-token path, so it is the whole contract for the
+    devices still excluded.
+    """
+
+    KV_ARGS = SimpleNamespace(
+        kv_item_lens=[64 * 16],
+        num_draft_entries=0,
+        page_size=64,
+        gpu_id=0,
+        dsa_index_k_token_bytes=None,
+    )
+
+    def test_gate_admits_cuda_and_xpu_whatever_the_index(self):
+        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_supported
+
+        # "xpu:0" is what get_device().device hands the caller; the index must
+        # change no decision either way.
+        for device_type in ("cuda", "cuda:3", "xpu", "xpu:0"):
+            with self.subTest(device_type=device_type):
+                self.assertTrue(dcp_pack_supported(device_type))
+        for device_type in ("cpu", "hpu", "hpu:1"):
+            with self.subTest(device_type=device_type):
+                self.assertFalse(dcp_pack_supported(device_type))
+
+    def test_excluded_device_allocates_no_pack_buffer(self):
+        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+
+        for device_type in ("cpu", "hpu"):
+            with self.subTest(device_type=device_type):
+                register_fn = Mock()
+                buffers = init_dcp_pack_buffers(
+                    register_fn, self.KV_ARGS, 2, 2, 512, device_type=device_type
+                )
+                self.assertEqual(buffers, [])
+                register_fn.assert_not_called()
+
+    def test_the_geometry_itself_is_packable(self):
+        """So the empty return above is the platform gate, not a sizing failure."""
+        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_buffer_bytes
+
+        self.assertGreater(
+            dcp_pack_buffer_bytes(self.KV_ARGS.kv_item_lens, 64, 512, 2), 0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
