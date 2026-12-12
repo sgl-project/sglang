@@ -291,11 +291,8 @@ impl UnifiedLRUList {
         node_ids
     }
 
-    // ==== Test-only conveniences ====
-
     /// The members, MRU to LRU.
-    #[cfg(test)]
-    pub fn iter(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
         let mut cell = self.cell_(HEAD).next;
         std::iter::from_fn(move || {
             if cell == TAIL {
@@ -306,6 +303,8 @@ impl UnifiedLRUList {
             Some(node)
         })
     }
+
+    // ==== Test-only conveniences ====
 
     /// Panics if the links, membership flags, or member counter are inconsistent.
     /// Reads cells raw: it inspects possibly-inconsistent state that the gated

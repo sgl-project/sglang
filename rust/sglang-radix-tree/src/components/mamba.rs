@@ -1014,6 +1014,45 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
     }
 
+    /// Reclaim redundant host slots before evicting host-only Mamba states.
+    fn reclaim_coexisting_host_values(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        num_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        // Prefer hot device states. Keep backups of imminent demotions until
+        // other duplicates run out, as Full does.
+        for spare_imminent_demotes in [true, false] {
+            if tracker[&MAMBA] >= num_tokens {
+                break;
+            }
+            let candidates: Vec<_> = tree_core
+                .device_lru_list(MAMBA)
+                .iter()
+                .filter(|&id| {
+                    !tree_core.arena.node(id).write_back_queued
+                        && tree_core.can_reclaim_coexisting_host_value_(id, MAMBA)
+                        && !(spare_imminent_demotes && tree_core.is_device_walk_candidate_(id))
+                })
+                .take(num_tokens - tracker[&MAMBA])
+                .collect();
+            for node_id in candidates {
+                tree_core.release_coexisting_host_value_(
+                    node_id,
+                    MAMBA,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                );
+            }
+        }
+    }
+
     /// Evict mamba host resources: internal nodes tombstone privately, host
     /// leaves evict atomically.
     fn drive_host_eviction(
