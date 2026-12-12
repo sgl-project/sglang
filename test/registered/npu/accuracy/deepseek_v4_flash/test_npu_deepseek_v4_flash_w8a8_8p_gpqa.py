@@ -28,11 +28,7 @@ register_npu_ci(
 # The PR pipeline (pr-test-npu.yml) runs on both `pull_request` and a daily
 # `schedule`, so match the workflow file instead of the event name. Every other
 # caller (nightly, full test) still gets the full run.
-#
-# TEMP (do not merge): force the full gpqa_diamond variant so this PR validates
-# the long-tail path; revert this hunk before merging.
-_is_pr_pipeline = False
-# _is_pr_pipeline = "pr-test-npu.yml" in os.environ.get("GITHUB_WORKFLOW_REF", "")
+_is_pr_pipeline = "pr-test-npu.yml" in os.environ.get("GITHUB_WORKFLOW_REF", "")
 
 DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_ENVS = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
