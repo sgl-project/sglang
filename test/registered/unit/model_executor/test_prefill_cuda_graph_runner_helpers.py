@@ -45,6 +45,51 @@ def _make_pp_buffers_and_registry():
 
 
 class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
+    def test_full_prefill_prepares_device_metadata_before_attention(self):
+        """Full capture previously reached sparse attention with empty metadata."""
+        metadata = torch.zeros(2, dtype=torch.int64)
+        batch = SimpleNamespace(
+            input_ids=torch.tensor([7, 11]),
+            positions=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([3, 5]),
+            global_dp_buffer_len=2,
+            global_num_tokens_cpu=[2],
+            dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
+        )
+        backend = SimpleNamespace(
+            init_forward_metadata_in_graph=lambda fb: metadata.copy_(fb.seq_lens)
+        )
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._is_full_backend = True
+        runner.enable_cp_bcg_capture = False
+        runner.model_runner = SimpleNamespace(attn_backend=backend)
+        runner.layer_model = SimpleNamespace(
+            forward=lambda ids, positions, fb: ids + metadata
+        )
+        runner._prefill_forward_context = lambda fb: nullcontext()
+        runner._capture_pp_proxy_tensors = lambda count: None
+        runner._get_layer_model_positions = lambda fb: fb.positions
+        runner._uses_eager_prefill_tail = lambda: True
+        runner._pack_qwen_bcg_hc_output = lambda output: output
+        module = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
+        with (
+            patch(module + ".set_dp_buffer_len"),
+            patch(module + ".set_is_extend_in_batch"),
+        ):
+            torch.testing.assert_close(
+                runner._run_forward(batch, 2), torch.tensor([10, 16])
+            )
+            batch.seq_lens.add_(2)
+            torch.testing.assert_close(
+                runner._run_forward(batch, 2), torch.tensor([12, 18])
+            )
+            # Breakable capture retains metadata prepared by its own lifecycle.
+            runner._is_full_backend = False
+            metadata.fill_(19)
+            torch.testing.assert_close(
+                runner._run_forward(batch, 2), torch.tensor([26, 30])
+            )
+
     def test_attention_padding_respects_cuda_moe_and_quantization(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = True
