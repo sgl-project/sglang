@@ -36,12 +36,12 @@ if not hasattr(_hf_activations, "PytorchGELUTanh"):
 
 from sglang import Engine
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+from sglang.srt.hf_transformers import _fix_added_tokens_encoding
 from sglang.srt.parser.conversation import generate_chat_conv
-from sglang.srt.utils.common import is_cuda, is_xpu
-from sglang.srt.utils.hf_transformers import _fix_added_tokens_encoding
+from sglang.srt.utils.device import is_cuda, is_xpu
 from sglang.test.test_utils import CustomTestCase, empty_gpu_cache
 
-register_cuda_ci(est_time=213, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=357, stage="extra-a", runner_config="1-gpu-large")
 
 IMAGE_MAN_IRONING_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/man_ironing_on_back_of_suv.png"
 IMAGE_SGL_LOGO_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/images/sgl_logo.png"
@@ -257,7 +257,66 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
     model_path = "Qwen/Qwen2.5-VL-3B-Instruct"
     chat_template = "qwen2-vl"
 
-    def test_colliding_low_hash_bits_do_not_reuse_image_kv(self):
+    def test_appended_images_reuse_only_unchanged_prefix(self):
+        def user_turn(prompt):
+            return {
+                "role": "user",
+                "content": [{"type": "image"}, {"type": "text", "text": prompt}],
+            }
+
+        first_turn = user_turn(
+            "Name the main color in the latest image. Answer with one word."
+        )
+        first_prompt = self.processor.apply_chat_template(
+            [first_turn], tokenize=False, add_generation_prompt=True
+        )
+        appended_prompt = self.processor.apply_chat_template(
+            [
+                first_turn,
+                {"role": "assistant", "content": "Red."},
+                user_turn("What color is the second image? Answer with one word."),
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        red = Image.new("RGB", (448, 448), "red")
+        params = dict(temperature=0.0, max_new_tokens=8)
+        before_media = self.processor.tokenizer.encode(first_prompt).index(
+            self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        )
+        for color in ("blue", "green"):
+            with self.subTest(appended_color=color):
+                images = [red, Image.new("RGB", (448, 448), color)]
+                self.engine.flush_cache()
+                cold = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                self.engine.flush_cache()
+                first = self.engine.generate(
+                    prompt=first_prompt, image_data=[red], sampling_params=params
+                )
+                warm = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                hot = self.engine.generate(
+                    prompt=appended_prompt, image_data=images, sampling_params=params
+                )
+                self.assertIn("red", first["text"].lower())
+                self.assertIn(color, cold["text"].lower())
+                self.assertEqual(warm["text"], cold["text"])
+                self.assertEqual(hot["text"], cold["text"])
+                self.assertEqual(
+                    warm["meta_info"]["prompt_tokens"],
+                    cold["meta_info"]["prompt_tokens"],
+                )
+                # an appended image must not invalidate the first image's KV
+                self.assertGreater(warm["meta_info"]["cached_tokens"], before_media)
+                self.assertLess(
+                    warm["meta_info"]["cached_tokens"],
+                    cold["meta_info"]["prompt_tokens"],
+                )
+
+    def test_caller_hashes_do_not_reuse_different_image_kv(self):
         prompt = self.processor.apply_chat_template(
             [
                 {
@@ -274,31 +333,47 @@ class TestQwenVLUnderstandsImage(VLMInputTestBase, CustomTestCase):
         red = Image.new("RGB", (224, 224), "red")
         blue = Image.new("RGB", (224, 224), "blue")
         params = dict(temperature=0.0, max_new_tokens=16)
-        # these distinct caller hashes collapse to the same legacy 30-bit pad
-        self.engine.flush_cache()
-        cold_blue = self.engine.generate(
-            prompt=prompt,
-            image_data=[blue],
-            mm_hashes=["40000007"],
-            sampling_params=params,
-        )
-        self.engine.flush_cache()
-        red_output = self.engine.generate(
-            prompt=prompt, image_data=[red], mm_hashes=["7"], sampling_params=params
-        )
-        warm_blue = self.engine.generate(
-            prompt=prompt,
-            image_data=[blue],
-            mm_hashes=["40000007"],
-            sampling_params=params,
-        )
-        self.assertIn("red", red_output["text"].lower())
-        self.assertIn("blue", cold_blue["text"].lower())
-        self.assertEqual(warm_blue["text"], cold_blue["text"])
-        self.assertLess(
-            warm_blue["meta_info"]["cached_tokens"],
-            warm_blue["meta_info"]["prompt_tokens"] - 1,
-        )
+        # cover identical hints and distinct hints with the same legacy low bits
+        for blue_hash in ("7", "40000007"):
+            with self.subTest(blue_hash=blue_hash):
+                self.engine.flush_cache()
+                cold_blue = self.engine.generate(
+                    prompt=prompt,
+                    image_data=[blue],
+                    mm_hashes=[blue_hash],
+                    sampling_params=params,
+                )
+                self.engine.flush_cache()
+                red_output = self.engine.generate(
+                    prompt=prompt,
+                    image_data=[red],
+                    mm_hashes=["7"],
+                    sampling_params=params,
+                )
+                warm_blue = self.engine.generate(
+                    prompt=prompt,
+                    image_data=[blue],
+                    mm_hashes=[blue_hash],
+                    sampling_params=params,
+                )
+                warm_red = self.engine.generate(
+                    prompt=prompt,
+                    image_data=[red],
+                    mm_hashes=["7"],
+                    sampling_params=params,
+                )
+                self.assertIn("red", red_output["text"].lower())
+                self.assertIn("blue", cold_blue["text"].lower())
+                self.assertEqual(warm_blue["text"], cold_blue["text"])
+                self.assertEqual(warm_red["text"], red_output["text"])
+                # different pictures can share the instruction, but no image KV
+                before_media = self.processor.tokenizer.encode(prompt).index(
+                    self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+                )
+                self.assertLessEqual(
+                    warm_blue["meta_info"]["cached_tokens"], before_media
+                )
+                self.assertGreater(warm_red["meta_info"]["cached_tokens"], before_media)
 
     @classmethod
     def _init_visual(cls):
@@ -701,7 +776,7 @@ class TestMiniCPMVUnderstandsImage(VLMInputTestBase, CustomTestCase):
         # which lacks model-specific attributes (e.g. im_start_id for MiniCPM-V).
         # Replace with sglang's tokenizer which handles this via declared-class
         # fallback, then fix added tokens encoding.
-        from sglang.srt.utils.hf_transformers import get_tokenizer
+        from sglang.srt.hf_transformers import get_tokenizer
 
         cls.processor.tokenizer = get_tokenizer(cls.model_path, trust_remote_code=True)
         _fix_added_tokens_encoding(cls.processor.tokenizer)

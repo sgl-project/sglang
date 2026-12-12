@@ -50,6 +50,11 @@ class TestMambaSpeculativeBudget(CustomTestCase):
         if request_limit is None:
             # The same declaration used by speculation; raw input stays unset.
             declare_resolution(args, "_handle_eagle_family", max_running_requests=48)
+        declare_resolution(
+            args,
+            "_handle_cache_compatibility",
+            _max_running_requests_explicitly_set=request_limit is not None,
+        )
         publish(args, role="scheduler")
         params = Mamba2CacheParams(
             dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
@@ -73,6 +78,8 @@ class TestMambaSpeculativeBudget(CustomTestCase):
         planner.hybrid_gdn_config = planner.mambaish_config
         planner.hybrid_kda_config = None
         planner.extra_mamba_cache_bytes_per_req = 0
+        planner.extra_mamba_cache_bytes_per_request_row = 0
+        planner.allocate_intermediate_ssm = True
         planner.spec_algorithm = SpeculativeAlgorithm.EAGLE
         return planner
 
