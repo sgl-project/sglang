@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.srt.mem_cache.pool_host import PoolEntry
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -52,7 +53,7 @@ _DSA_UTILS = "sglang.srt.layers.attention.dsa.utils"
 
 
 def _entry(name, host):
-    return SimpleNamespace(name=name, host_pool=host, packed_draft_device_pools=())
+    return PoolEntry(name=name, host_pool=host, device_pool=None, layer_mapper=None)
 
 
 def _build(builder, model_id, root, group, page_size, **memory):

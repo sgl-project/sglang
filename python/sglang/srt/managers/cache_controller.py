@@ -692,7 +692,10 @@ class HiCacheController:
         self.backup_thread = None
 
     def _register_storage_pool(self, entry: PoolEntry) -> None:
-        if self._uses_unified_keys() and entry is not self.mem_pool_host.anchor_entry:
+        if (
+            self.storage_config.unified_suffixes is not None
+            and entry is not self.mem_pool_host.anchor_entry
+        ):
             suffixes, chunk_spans = self._unified_sidecar_chunks(
                 entry,
                 model_name=self.storage_config.model_name,
@@ -702,6 +705,48 @@ class HiCacheController:
                 str(entry.name), suffixes, chunk_spans
             )
         self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+
+    def _register_storage_backend(
+        self,
+        storage_backend: str,
+        host_pools: Optional[list[PoolEntry]],
+    ) -> None:
+        from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+        error = None
+        try:
+            if self.storage_config.unified_suffixes is not None:
+                for entry in self._unified_sidecar_entries():
+                    if storage_backend == "file":
+                        raise NotImplementedError(
+                            "Unified file storage does not support sidecar pools."
+                        )
+                    self._check_unified_sidecar(entry)
+            self.storage_backend = StorageBackendFactory.create_backend(
+                storage_backend, self.storage_config, self.storage_host_pool
+            )
+            self.storage_backend.register_mem_pool_host(self.storage_host_pool)
+            for entry in host_pools or ():
+                self._register_storage_pool(entry)
+            self.storage_backend.on_host_pools_registered()
+        except Exception as exc:
+            error = exc
+
+        # Creating the sync groups on retry is world-collective, even across
+        # DP replicas. A failed registration must roll back that same world.
+        if self.prefetch_hits_sync_groups:
+            failed = torch.tensor(
+                int(error is not None), dtype=torch.int32, device="cpu"
+            )
+            torch.distributed.all_reduce(
+                failed,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_parallel().world_group.cpu_group,
+            )
+            if failed.item() and error is None:
+                raise RuntimeError("Storage registration failed on another rank.")
+        if error is not None:
+            raise error
 
     def attach_storage_backend(
         self,
@@ -732,14 +777,6 @@ class HiCacheController:
                 f"The unified key scheme supports the "
                 f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} storage "
                 f"backends; got {storage_backend!r}."
-            )
-        if (
-            key_scheme == "unified"
-            and storage_backend == "file"
-            and self._is_hybrid_pool_group()
-        ):
-            raise NotImplementedError(
-                "Unified file storage does not support sidecar pools."
             )
         if get_parallel().attn_dcp_size > 1:
             if self.host_memory_mode == "buffer_only":
@@ -816,18 +853,10 @@ class HiCacheController:
 
         self.get_hash_str = get_hash_str
 
-        # Use storage backend factory for dynamic backend creation
-        from sglang.srt.mem_cache.storage import StorageBackendFactory
-
         try:
-            self.storage_backend = StorageBackendFactory.create_backend(
-                storage_backend, self.storage_config, self.storage_host_pool
-            )
-            self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            for entry in host_pools or ():
-                self._register_storage_pool(entry)
-            self.storage_backend.on_host_pools_registered()
-
+            self.prefetch_hits_sync_groups = self._create_sync_groups()
+            self.prefetch_completion_sync_groups = self._create_sync_groups()
+            self._register_storage_backend(storage_backend, host_pools)
             self.enable_storage = True
             # todo: threshold policy for prefetching
             self.prefetch_threshold = max(prefetch_threshold, self.page_size)
@@ -846,11 +875,6 @@ class HiCacheController:
                 )
             # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
             self.prefetch_tokens_occupied = 0
-
-            # Use dedicated gloo groups so storage prefetch sync is isolated
-            # from other collectives and consistent across CPxTP participants.
-            self.prefetch_hits_sync_groups = self._create_sync_groups()
-            self.prefetch_completion_sync_groups = self._create_sync_groups()
 
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
@@ -1073,8 +1097,6 @@ class HiCacheController:
             # consecutively in key order.
             layout = self.storage_host_pool.page_unified_layout
             unified_chunk_spans = unified_plan.chunk_spans(layout)
-            for entry in self._unified_sidecar_entries():
-                self._check_unified_sidecar(entry)
 
         return HiCacheStorageConfig(
             tp_rank=tp_rank,

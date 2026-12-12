@@ -1946,6 +1946,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 packed_draft_device_pools=(),
             )
             controller.mem_pool_host = SimpleNamespace(
+                layout=layout,
                 entries=[
                     anchor,
                     SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),

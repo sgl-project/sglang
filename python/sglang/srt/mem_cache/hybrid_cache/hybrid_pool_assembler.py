@@ -733,12 +733,12 @@ def build_dsa_unified_pool_plans(
         identity = (
             "dsa-page-unified-v1",
             model_id,
-            entry.name.value,
+            entry.name,
             normalize_dtype(kvcache.dtype),
             page_size,
             geometry,
         )
-        plans[entry.name.value] = _unified_layer_plan(
+        plans[entry.name] = _unified_layer_plan(
             "udsav1",
             identity,
             info.layer_ids,
@@ -784,13 +784,13 @@ def build_dsv4_unified_pool_plans(
         identity = (
             "dsv4-page-unified-v1",
             model_id,
-            name.value,
+            name,
             page_size,
             host.page_size,
         )
         if name == PoolName.KV:
             # Every PP stage writes this zero-byte anchor; side pools carry data.
-            plans[name.value] = UnifiedPoolPlan(
+            plans[name] = UnifiedPoolPlan(
                 (f"udsv4v1-{_unified_digest(identity)}_marker",), ((0, 0),)
             )
             continue
@@ -852,7 +852,7 @@ def build_dsv4_unified_pool_plans(
             ]
         else:
             raise TypeError(f"Unsupported unified DSV4 region: {type(region).__name__}")
-        plans[name.value] = _unified_layer_plan(
+        plans[name] = _unified_layer_plan(
             "udsv4v1", identity, info.layer_ids, geometries, layer_bytes, host.layer_num
         )
     return plans

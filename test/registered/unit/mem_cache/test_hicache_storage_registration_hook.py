@@ -159,20 +159,29 @@ def _attach(
     host_pools: Optional[List[PoolEntry]] = None,
     extra_config: Optional[dict] = None,
     native_hash_build_error: Optional[Exception] = None,
+    storage_backend: str = "dynamic",
+    unified_pool_plans: Optional[dict] = None,
 ) -> None:
     """Run ``attach_storage_backend`` with the heavy pieces stubbed out."""
     storage_config = SimpleNamespace(
-        is_mla_model=False, extra_config=extra_config or {}, unified_suffixes=None
+        is_mla_model=False,
+        extra_config=extra_config or {},
+        unified_suffixes=None,
+        unified_pool_plans=unified_pool_plans,
     )
+    key_scheme = "unified" if unified_pool_plans is not None else "rank-suffix"
     kwargs = {"host_pools": host_pools} if host_pools is not None else {}
     with (
         mock.patch(
             "sglang.srt.managers.cache_controller.get_memory",
-            return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
+            return_value=SimpleNamespace(hicache_storage_key_scheme=key_scheme),
         ),
         mock.patch(
             "sglang.srt.managers.cache_controller.get_parallel",
-            return_value=SimpleNamespace(attn_dcp_size=1),
+            return_value=SimpleNamespace(
+                attn_dcp_size=1,
+                world_group=SimpleNamespace(cpu_group=mock.sentinel.world),
+            ),
         ),
         mock.patch.object(
             StorageBackendFactory, "create_backend", return_value=backend
@@ -187,7 +196,7 @@ def _attach(
         ),
         _native_hash(native_hash_build_error),
     ):
-        controller.attach_storage_backend(storage_backend="dynamic", **kwargs)
+        controller.attach_storage_backend(storage_backend=storage_backend, **kwargs)
 
 
 class TestRegistrationBurstOrder(CustomTestCase):
@@ -248,6 +257,55 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertIsNone(controller.storage_backend)
         _attach(controller, RecordingBackend(order), order, host_pools=group.entries)
         self.assertTrue(controller.enable_storage)
+
+    def test_peer_registration_failure_rolls_back_before_threads_start(self):
+        """If one rank cannot register a buffer, no peer can start storage IO."""
+        order = []
+        group = _group()
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        backend = RecordingBackend(order)
+        with (
+            mock.patch.object(
+                controller, "_create_sync_groups", return_value=[object()]
+            ),
+            mock.patch.object(controller, "_destroy_sync_groups"),
+            mock.patch(
+                "torch.distributed.all_reduce",
+                side_effect=lambda failed, op, group: failed.fill_(1),
+            ) as vote,
+            self.assertRaisesRegex(RuntimeError, "another rank"),
+        ):
+            _attach(controller, backend, order, host_pools=group.entries)
+        self.assertIs(vote.call_args.kwargs["group"], mock.sentinel.world)
+        self.assertNotIn("threads", order)
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        _attach(controller, RecordingBackend(order), order, host_pools=group.entries)
+        self.assertTrue(controller.enable_storage)
+
+    def test_file_registers_native_pools_without_swa_sidecars(self):
+        """Native pool plans already name the indexer independently of the anchor."""
+        order = []
+        group = HostPoolGroup(
+            [
+                _entry(PoolName.KV, _fake_pool("kv"), is_anchor=True),
+                _entry(PoolName.INDEXER, _fake_pool("indexer")),
+            ]
+        )
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        _attach(
+            controller,
+            RecordingBackend(order),
+            order,
+            host_pools=group.entries,
+            storage_backend="file",
+            unified_pool_plans={entry.name: object() for entry in group.entries},
+        )
+        self.assertEqual(order, ["v1", "v2:kv", "v2:indexer", "complete", "threads"])
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []
