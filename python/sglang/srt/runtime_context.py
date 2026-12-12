@@ -692,6 +692,11 @@ class Resources(_FlagGroupBase):
             max_workers=2, thread_name_prefix="sglang-cpu-video"
         )
     )
+    cpu_video_admission_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sglang-cpu-video-admission"
+        )
+    )
     # Persistent reusable CUDA events for non-EP DP TBO, keyed by
     # (kind, subbatch) — see dp_attention._tbo_event for why reuse matters.
     tbo_event_pool: dict = msgspec.field(default_factory=dict)

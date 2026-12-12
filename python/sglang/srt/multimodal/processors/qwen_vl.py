@@ -206,12 +206,21 @@ async def preprocess_video(videos, io_executor, *, video_config):
             return get_resources().cpu_video_executor
         return io_executor
 
+    def select_admission_executor(video):
+        if (
+            isinstance(video, VideoDecoderWrapper)
+            and not video.uses_gpu
+            and io_executor._max_workers == 1
+        ):
+            return get_resources().cpu_video_admission_executor
+
     preprocess = partial(preprocess_video_sync, video_config=video_config)
     return await run_media_batch(
         io_executor,
         preprocess,
         ((video,) for video in videos),
         select_executor=select_executor,
+        select_admission_executor=select_admission_executor,
     )
 
 
