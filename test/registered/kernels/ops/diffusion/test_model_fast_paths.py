@@ -1293,6 +1293,9 @@ def _wan_decode_chunks(dec, chunks):
         pytest.param(1024, 3, 24, 42, 1024, 0, id="wan-F2"),
         pytest.param(1024, 4, 46, 82, 1024, 2, id="wan-F4"),
         pytest.param(1024, 6, 90, 162, 512, 2, id="wan-F4-reuse"),
+        pytest.param(512, 6, 47, 82, 512, 2, id="wan-720p-mid-F4-partial"),
+        pytest.param(512, 6, 92, 162, 512, 2, id="wan-720p-S0-F4-partial"),
+        pytest.param(256, 6, 137, 242, 256, 2, id="wan-1080p-S0-F4-partial"),
         pytest.param(3, 3, 3, 4, 1, 1, id="F2-single-row"),
         pytest.param(48, 4, 9, 13, 19, 1, id="F2-partial-tiles"),
         pytest.param(24, 6, 8, 11, 7, 1, id="F2-reuse-odd-width"),
@@ -1336,6 +1339,18 @@ def test_winograd_conv3d(cin, depth, height, width, cout, history_len):
     )
     assert torch.equal(actual, fused)
     assert torch.equal(next_history, frames[:, :, -2:])
+
+
+def test_winograd_conv3d_tile_selection():
+    """F(4,3) engages on large non-multiple-of-4 16:9 stages; tiny ones stay F(2,3)."""
+    from sglang.kernels.ops.diffusion.conv.winograd_conv3d_triton import (
+        _select_winograd_tile,
+    )
+
+    for out_h, out_w in [(8, 8), (30, 52), (45, 80), (90, 160), (135, 240), (270, 480)]:
+        assert _select_winograd_tile(out_h, out_w) == 4, (out_h, out_w)
+    for out_h, out_w in [(1, 2), (6, 6), (7, 11), (15, 26), (22, 40)]:
+        assert _select_winograd_tile(out_h, out_w) == 2, (out_h, out_w)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
