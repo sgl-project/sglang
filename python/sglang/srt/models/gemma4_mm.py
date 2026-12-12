@@ -1134,16 +1134,31 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         return module_name.startswith("language_model.layers.")
 
     def get_hidden_dim(self, module_name, layer_idx):
+        # LoRA buffer dims must match the per-layer shapes that
+        # Gemma4DecoderLayer / Gemma4Attention build from the SGLang-normalized
+        # text config, where base attributes describe full-attention layers and
+        # `swa_*` overrides describe sliding-window layers.
         text_config = (
             self.config.get_text_config()
             if hasattr(self.config, "get_text_config")
             else getattr(self.config, "text_config", self.config)
         )
-        layer_type = text_config.layer_types[layer_idx]
-        if layer_type == "full_attention":
-            head_dim = getattr(text_config, "global_head_dim", text_config.head_dim)
+        if text_config.layer_types[layer_idx] == "full_attention":
+            head_dim = text_config.head_dim
+            num_heads = text_config.num_attention_heads
+            num_kv_heads = text_config.num_key_value_heads
         else:
             head_dim = getattr(text_config, "swa_head_dim", text_config.head_dim)
+            num_heads = getattr(
+                text_config,
+                "swa_num_attention_heads",
+                text_config.num_attention_heads,
+            )
+            num_kv_heads = getattr(
+                text_config,
+                "swa_num_key_value_heads",
+                text_config.num_key_value_heads,
+            )
 
         intermediate_size = text_config.intermediate_size
         num_kv_shared_layers = getattr(text_config, "num_kv_shared_layers", 0)
@@ -1159,15 +1174,11 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         if module_name == "qkv_proj":
             return (
                 text_config.hidden_size,
-                head_dim
-                * (
-                    text_config.num_attention_heads
-                    + text_config.num_key_value_heads * 2
-                ),
+                head_dim * (num_heads + num_kv_heads * 2),
             )
         elif module_name == "o_proj":
             return (
-                head_dim * text_config.num_attention_heads,
+                head_dim * num_heads,
                 text_config.hidden_size,
             )
         elif module_name == "gate_up_proj":

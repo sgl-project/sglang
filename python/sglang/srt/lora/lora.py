@@ -60,7 +60,8 @@ def _zero_fill_kv_branch(weight_name, q_weight, base_hf_config):
 
     A lora_A shares q_proj's input width, but a lora_B's output width is the KV
     projection size, which is smaller than q_proj under GQA. Derive it from the
-    base attention config; fall back to q_proj's shape when unavailable.
+    base attention config (respecting per-layer SWA overrides when present);
+    fall back to q_proj's shape when unavailable.
     """
     if "lora_B" not in weight_name:
         return torch.zeros_like(q_weight)
@@ -68,6 +69,16 @@ def _zero_fill_kv_branch(weight_name, q_weight, base_hf_config):
         base_hf_config = base_hf_config.get_text_config()
     num_heads = getattr(base_hf_config, "num_attention_heads", None)
     num_kv_heads = getattr(base_hf_config, "num_key_value_heads", num_heads)
+    layer_types = getattr(base_hf_config, "layer_types", None)
+    layer_id = get_layer_id(weight_name)
+    if (
+        layer_types is not None
+        and layer_id is not None
+        and 0 <= layer_id < len(layer_types)
+        and layer_types[layer_id] != "full_attention"
+    ):
+        num_heads = getattr(base_hf_config, "swa_num_attention_heads", num_heads)
+        num_kv_heads = getattr(base_hf_config, "swa_num_key_value_heads", num_kv_heads)
     if not num_heads or not num_kv_heads or num_heads == num_kv_heads:
         return torch.zeros_like(q_weight)
     kv_out = q_weight.shape[0] // num_heads * num_kv_heads
@@ -318,39 +329,34 @@ class LoRAAdapter(nn.Module):
                 v_name = weight_name.replace("q_proj", "v_proj")
                 qkv_name = weight_name.replace("q_proj", "qkv_proj")
 
-                # Zero-fill any missing K/V branch so the stacked qkv tensor
-                # still matches the base layer. When one KV branch is present we
-                # reuse its shape; when both are missing a lora_B's output width
-                # is the (smaller, under GQA) KV projection size and cannot be
-                # inferred from q_proj, so derive it from the base config.
-                if "k_proj" in target_module:
-                    k_proj_weight = weights[k_name]
-                elif "v_proj" in target_module:
-                    k_proj_weight = torch.zeros_like(weights[v_name])
-                else:
+                # k_proj / v_proj presence is checked per projection, not
+                # adapter-wide: e.g. Gemma 4 `attention_k_eq_v` layers omit
+                # v_proj on full-attention layers while sliding layers still
+                # carry it. Zero-fill any missing KV branch from the present
+                # counterpart, or derive the KV width from the base config when
+                # both are absent.
+                q_proj_weight = weights.pop(q_name)
+                k_proj_weight = weights.pop(k_name, None)
+                v_proj_weight = weights.pop(v_name, None)
+                if k_proj_weight is None and v_proj_weight is None:
                     k_proj_weight = _zero_fill_kv_branch(
                         weight_name,
-                        weights[q_name],
+                        q_proj_weight,
                         getattr(self, "base_hf_config", None),
                     )
-                v_proj_weight = (
-                    weights[v_name]
-                    if "v_proj" in target_module
-                    else torch.zeros_like(k_proj_weight)
-                )
+                    v_proj_weight = torch.zeros_like(k_proj_weight)
+                elif k_proj_weight is None:
+                    k_proj_weight = torch.zeros_like(v_proj_weight)
+                elif v_proj_weight is None:
+                    v_proj_weight = torch.zeros_like(k_proj_weight)
                 weights[qkv_name] = torch.cat(
                     (
-                        weights[q_name],
+                        q_proj_weight,
                         k_proj_weight,
                         v_proj_weight,
                     ),
                     0,
                 )
-                weights.pop(q_name)
-                if "k_proj" in target_module:
-                    weights.pop(k_name)
-                if "v_proj" in target_module:
-                    weights.pop(v_name)
             elif "qkv_proj" in weight_name:
                 # If qkv_proj is already stacked, we normalize it following the SGL convention.
                 qkv_name = weight_name
