@@ -761,15 +761,15 @@ class Lfm2Detector(BaseFormatDetector):
         """
         One-time parsing: Detects and parses tool calls in the provided text.
         """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-
         if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
 
         # Find all <|tool_call_start|>...<|tool_call_end|> blocks
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
+        pattern = re.compile(
+            rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}", re.DOTALL
+        )
+        normal_text = self._text_outside_tool_calls(text, pattern)
+        match_result_list = pattern.findall(text)
 
         calls = []
         for match_result in match_result_list:

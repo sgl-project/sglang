@@ -184,10 +184,10 @@ class Xing4_0Detector(BaseFormatDetector):
         return self.bot_token in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
+
+        normal_text = self._text_outside_tool_calls(text, TOOL_CALL_REGEX)
 
         if self._tool_indices is None:
             self._tool_indices = self._get_tool_indices(tools)
