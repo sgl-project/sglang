@@ -35,6 +35,7 @@ _TRITON_KERNELS = [
     ("spec_tree", "verify_tree_greedy_kernel_triton"),
     ("spec_tree", "build_tree_kernel_efficient_func"),
     ("spec_tree", "verify_tree_greedy_func"),
+    ("draft_topk", "draft_topk_postprocess"),
     ("topk1", "draft_topk1_postprocess"),
     ("uno_tree", "build_uno_tree_proposal"),
     ("ragged_verify_kernels", "pad_verify_lens_to_bucket"),
