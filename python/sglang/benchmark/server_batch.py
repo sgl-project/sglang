@@ -25,7 +25,7 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, ClassVar, List, Optional, Tuple
 
 import numpy as np
 import requests
@@ -35,6 +35,14 @@ from transformers import AutoProcessor, PreTrainedTokenizer
 
 from sglang.benchmark.datasets import get_dataset
 from sglang.benchmark.endpoint import acquire_endpoint
+from sglang.benchmark.options import (
+    BatchRunArgs,
+    DatasetArgs,
+    LoraArgs,
+    RequestArgs,
+    ServerEndpointArgs,
+    ServerProfileArgs,
+)
 from sglang.benchmark.stream_metrics import (
     BatchStreamRecorder,
     SteadyStateWindow,
@@ -148,106 +156,73 @@ def _get_cache_tokens_once_counted(
 
 
 @dataclasses.dataclass
-class BenchArgs:
-    run_name: str = "default"
-    batch_size: Tuple[int] = (1,)
-    input_len: Tuple[int] = (1024,)
-    output_len: Tuple[int] = (16,)
-    temperature: float = 0.0
-    disable_ignore_eos: bool = False
-    return_logprob: bool = False
+class ServerBatchArgs(
+    BatchRunArgs,
+    ServerEndpointArgs,
+    ServerProfileArgs,
+    LoraArgs,
+    RequestArgs,
+    DatasetArgs,
+):
+    profile_steps: Optional[int] = 5
+    dataset_name: str = "random"
+    gsp_num_groups: int = 1
+
     client_stream_interval: int = 1
     input_len_step_percentage: float = 0.0
     input_len_list: str = ""
-    base_url: str = ""
     local_tokenizer_path: str = ""
     skip_warmup: bool = False
     skip_token_capacity_check: bool = False
     show_report: bool = False
-    profile: bool = False
-    profile_activities: Tuple[str] = ("CPU", "GPU")
-    profile_start_step: Optional[int] = None
-    profile_steps: int = 5
-    profile_by_stage: bool = False
-    profile_prefix: Optional[str] = None
-    profile_output_dir: Optional[str] = None
-    dataset_path: str = ""
-    dataset_name: str = "random"
     fixed_prompt_file: str = ""
-    apply_chat_template: bool = False
-    gsp_num_groups: int = 1
-    gsp_system_prompt_len: int = 2048
-    gsp_question_len: int = 128
-    gsp_output_len: int = 256
     parallel_batch: bool = False
-    result_filename: str = "result.jsonl"
     pydantic_result_filename: Optional[str] = None
     append_to_github_summary: bool = True
-    seed: int = 42
     cache_hit_rate: float = 0.0
-    backend: str = "sglang"
-    fake_prefill: bool = False
     flush_hicache_storage: bool = False
     server_args_for_metrics: Optional[List[str]] = None
-    lora_name: Optional[List[str]] = None
-    lora_request_distribution: str = "uniform"
-    lora_zipf_alpha: float = 1.1
     enable_multi_batch: bool = False
 
-    @staticmethod
-    def add_cli_args(parser: argparse.ArgumentParser):
-        parser.add_argument("--run-name", type=str, default=BenchArgs.run_name)
-        parser.add_argument(
-            "--batch-size", type=int, nargs="+", default=BenchArgs.batch_size
-        )
-        parser.add_argument(
-            "--input-len", type=int, nargs="+", default=BenchArgs.input_len
-        )
-        parser.add_argument(
-            "--output-len", type=int, nargs="+", default=BenchArgs.output_len
-        )
-        parser.add_argument("--temperature", type=float, default=BenchArgs.temperature)
-        parser.add_argument(
-            "--disable-ignore-eos",
-            action="store_true",
-            help=(
-                "Let requests finish at EOS/stop tokens instead of sending "
-                "ignore_eos=true. Use when benchmarking with real prompts "
-                "(e.g. --dataset-name sharegpt/custom), where forcing decode "
-                "past EOS shifts the output distribution toward gibberish. "
-                "Requests then early-stop, so the whole-run output_throughput "
-                "(actual tokens generated after the last request's first "
-                "token, divided by the time since then) still includes the "
-                "decaying-batch tail; read the steady-state metrics instead, "
-                "which cover only the window where every request is still "
-                "decoding (from the last request's first token to the first "
-                "request's finish)."
-            ),
-        )
-        parser.add_argument("--return-logprob", action="store_true")
+    DATASET_NAMES: ClassVar[Tuple[str, ...]] = (
+        "mmmu",
+        "random",
+        "random-ids",
+        "generated-shared-prefix",
+        "sharegpt",
+        "custom",
+        "longbench_v2",
+    )
+    DATASET_NAME_HELP: ClassVar[str] = (
+        "Name of the dataset to benchmark on. sharegpt and custom replay recorded "
+        "text prompts with --output-len in place of their recorded output lengths."
+    )
+
+    @classmethod
+    def add_cli_args(cls, parser: argparse.ArgumentParser):
+        super().add_cli_args(parser)
         parser.add_argument(
             "--client-stream-interval",
             type=int,
-            default=BenchArgs.client_stream_interval,
+            default=cls.client_stream_interval,
         )
         parser.add_argument(
             "--input-len-step-percentage",
             type=float,
-            default=BenchArgs.input_len_step_percentage,
+            default=cls.input_len_step_percentage,
         )
         parser.add_argument(
             "--input-len-list",
             type=str,
-            default=BenchArgs.input_len_list,
+            default=cls.input_len_list,
             help="Comma-separated per-request input lengths for random/random-ids "
             "batches: request i gets entry i modulo the list length, and the "
             "reported input_len is the batch's mean.",
         )
-        parser.add_argument("--base-url", type=str, default=BenchArgs.base_url)
         parser.add_argument(
             "--local-tokenizer-path",
             type=str,
-            default=BenchArgs.local_tokenizer_path,
+            default=cls.local_tokenizer_path,
             help=(
                 "Local tokenizer path to use when benchmarking an external "
                 "SGLang server via --base-url. Defaults to the tokenizer path "
@@ -261,109 +236,18 @@ class BenchArgs:
             help="Skip the raw-token capacity check; keep max-running-requests checks.",
         )
         parser.add_argument("--show-report", action="store_true")
-        parser.add_argument("--profile", action="store_true")
-        parser.add_argument(
-            "--profile-activities",
-            type=str,
-            nargs="+",
-            default=("CPU", "GPU"),
-            choices=["CPU", "GPU", "XPU", "MLU"],
-            help="Profiler activities: CPU, GPU, XPU, MLU. use torch profiler.",
-        )
-        parser.add_argument(
-            "--profile-start-step",
-            type=int,
-            default=BenchArgs.profile_start_step,
-            help="Start profiling after this many forward steps. Useful for warmup.",
-        )
-        parser.add_argument(
-            "--profile-steps", type=int, default=BenchArgs.profile_steps
-        )
-        parser.add_argument("--profile-by-stage", action="store_true")
-        parser.add_argument(
-            "--profile-prefix",
-            type=str,
-            default=BenchArgs.profile_prefix,
-        )
-        parser.add_argument(
-            "--profile-output-dir",
-            type=str,
-            default=BenchArgs.profile_output_dir,
-        )
-        parser.add_argument(
-            "--dataset-path",
-            type=str,
-            default=BenchArgs.dataset_path,
-            help="Path to the dataset.",
-        )
-        parser.add_argument(
-            "--dataset-name",
-            type=str,
-            default=BenchArgs.dataset_name,
-            choices=[
-                "mmmu",
-                "random",
-                "random-ids",
-                "generated-shared-prefix",
-                "sharegpt",
-                "custom",
-                "longbench_v2",
-            ],
-            help="Name of the dataset to benchmark on. sharegpt/custom replay "
-            "recorded text prompts (custom reads --dataset-path JSONL); their "
-            "recorded output lens are ignored in favor of --output-len. For "
-            "OpenAI-format traces with per-request parameters, use "
-            "sglang.benchmark.server_traffic instead.",
-        )
         parser.add_argument(
             "--fixed-prompt-file",
             type=str,
-            default=BenchArgs.fixed_prompt_file,
+            default=cls.fixed_prompt_file,
             help="Use this file's prompt for every request in the batch, "
             "bypassing --dataset-name.",
         )
-        parser.add_argument(
-            "--apply-chat-template",
-            action="store_true",
-            help="Encode each prompt as a single user message through the "
-            "model's chat template. Requires --fixed-prompt-file or a replay "
-            "text dataset (sharegpt/custom).",
-        )
-        parser.add_argument(
-            "--gsp-num-groups",
-            type=int,
-            default=BenchArgs.gsp_num_groups,
-            help="Number of shared prefix groups. batch_size requests are distributed across groups.",
-        )
-        parser.add_argument(
-            "--gsp-system-prompt-len",
-            type=int,
-            default=BenchArgs.gsp_system_prompt_len,
-            help="Length of the shared system prompt in tokens per group.",
-        )
-        parser.add_argument(
-            "--gsp-question-len",
-            type=int,
-            default=BenchArgs.gsp_question_len,
-            help="Length of the unique question suffix in tokens per request.",
-        )
-        parser.add_argument(
-            "--gsp-output-len",
-            type=int,
-            default=BenchArgs.gsp_output_len,
-            help="Output length in tokens for generated-shared-prefix requests.",
-        )
         parser.add_argument("--parallel-batch", action="store_true")
-        parser.add_argument(
-            "--result-filename",
-            type=str,
-            default=BenchArgs.result_filename,
-            help="Store the results line by line in the JSON Line format to this file.",
-        )
         parser.add_argument(
             "--pydantic-result-filename",
             type=str,
-            default=BenchArgs.pydantic_result_filename,
+            default=cls.pydantic_result_filename,
             help="Store the results as pydantic models in the JSON format to this file.",
         )
         parser.add_argument(
@@ -372,33 +256,17 @@ class BenchArgs:
             dest="append_to_github_summary",
             help="Disable appending the output of this run to github ci summary",
         )
-        parser.add_argument("--seed", type=int, default=BenchArgs.seed)
         parser.add_argument(
             "--cache-hit-rate",
             type=float,
-            default=BenchArgs.cache_hit_rate,
+            default=cls.cache_hit_rate,
             help="Cache hit rate for benchmarking (0.0-1.0). "
             "0.0 means no cache hits (flush all), 0.4 means 40%% of input tokens are cached.",
         )
         parser.add_argument(
-            "--backend",
-            type=str,
-            default=BenchArgs.backend,
-            choices=["sglang", "vllm"],
-            help="Backend server type (sglang or vllm).",
-        )
-        parser.add_argument(
-            "--fake-prefill",
-            action="store_true",
-            default=BenchArgs.fake_prefill,
-            help="Enable fake prefill mode for decode-only benchmarking. "
-            "Use with a decode server running --disaggregation-transfer-backend fake "
-            "to benchmark pure decode performance without a real prefill node.",
-        )
-        parser.add_argument(
             "--flush-hicache-storage",
             action="store_true",
-            default=BenchArgs.flush_hicache_storage,
+            default=cls.flush_hicache_storage,
             help="Also clear the hierarchical cache's storage tier before each case; "
             "/flush_cache resets the radix tree and the host tier only.",
         )
@@ -408,38 +276,6 @@ class BenchArgs:
             nargs="*",
             default=None,
             help="Server launch arguments to record in metrics output (for tracking configurations).",
-        )
-        parser.add_argument(
-            "--lora-name",
-            type=str,
-            nargs="*",
-            default=BenchArgs.lora_name,
-            help="Name(s) of pre-loaded LoRA adapter(s) to apply to the batch "
-            "(sent as `lora_path` in the SGLang /generate payload). Requires "
-            "the server to be launched with --enable-lora and --lora-paths "
-            "<name>=<path> for every name listed here. Pass one name to apply "
-            "a single adapter to every prompt, or multiple names to sample a "
-            "per-prompt adapter per --lora-request-distribution.",
-        )
-        parser.add_argument(
-            "--lora-request-distribution",
-            type=str,
-            default=BenchArgs.lora_request_distribution,
-            choices=["uniform", "distinct", "skewed"],
-            help="How to sample a LoRA adapter per prompt when more than one "
-            "is listed in --lora-name. Mirrors server_traffic.py. "
-            "'uniform' picks uniformly at random, 'distinct' round-robins so "
-            "consecutive prompts get different adapters, 'skewed' samples "
-            "from a Zipf distribution over --lora-name (alpha controls the "
-            "skew; see --lora-zipf-alpha).",
-        )
-        parser.add_argument(
-            "--lora-zipf-alpha",
-            type=float,
-            default=BenchArgs.lora_zipf_alpha,
-            help="Zipf exponent for 'skewed' LoRA sampling: the number of "
-            "requests to adapter i is alpha times the number to adapter i+1. "
-            "Must be > 1. Only used when --lora-request-distribution=skewed.",
         )
         parser.add_argument(
             "--enable-multi-batch",
@@ -460,10 +296,9 @@ class BenchArgs:
             ),
         )
 
-    @classmethod
-    def from_cli_args(cls, args: argparse.Namespace):
-        attrs = [attr.name for attr in dataclasses.fields(cls)]
-        return cls(**{attr: getattr(args, attr) for attr in attrs})
+
+# The old name, kept for callers outside the repo for one release.
+BenchArgs = ServerBatchArgs
 
 
 class BenchOneCaseResult(BaseModel):
@@ -806,29 +641,30 @@ def run_one_case(
     result_filename: str,
     tokenizer: PreTrainedTokenizer | AutoProcessor,
     profile: bool = False,
-    profile_activities: Tuple[str] = ("CPU", "GPU"),
+    profile_activities: Tuple[str, ...] = ServerBatchArgs.profile_activities,
     profile_start_step: Optional[int] = None,
-    profile_steps: int = BenchArgs.profile_steps,
+    profile_steps: int = ServerBatchArgs.profile_steps,
     profile_by_stage: bool = False,
-    profile_prefix: Optional[str] = BenchArgs.profile_prefix,
-    profile_output_dir: Optional[str] = BenchArgs.profile_output_dir,
+    profile_prefix: Optional[str] = ServerBatchArgs.profile_prefix,
+    profile_output_dir: Optional[str] = ServerBatchArgs.profile_output_dir,
     admin_api_key: Optional[str] = None,
-    dataset_name: str = BenchArgs.dataset_name,
-    dataset_path: str = BenchArgs.dataset_path,
+    dataset_name: str = ServerBatchArgs.dataset_name,
+    dataset_path: str = ServerBatchArgs.dataset_path,
     parallel_batch: bool = False,
-    cache_hit_rate: float = BenchArgs.cache_hit_rate,
+    cache_hit_rate: float = ServerBatchArgs.cache_hit_rate,
     backend: str = "sglang",
     model_name: Optional[str] = None,
-    gsp_num_groups: int = BenchArgs.gsp_num_groups,
-    gsp_system_prompt_len: int = BenchArgs.gsp_system_prompt_len,
-    gsp_question_len: int = BenchArgs.gsp_question_len,
-    gsp_output_len: int = BenchArgs.gsp_output_len,
+    gsp_num_groups: int = ServerBatchArgs.gsp_num_groups,
+    gsp_system_prompt_len: int = ServerBatchArgs.gsp_system_prompt_len,
+    gsp_question_len: int = ServerBatchArgs.gsp_question_len,
+    gsp_output_len: int = ServerBatchArgs.gsp_output_len,
     fake_prefill: bool = False,
     lora_name: Optional[List[str]] = None,
-    lora_request_distribution: str = BenchArgs.lora_request_distribution,
-    lora_zipf_alpha: float = BenchArgs.lora_zipf_alpha,
+    lora_request_distribution: str = ServerBatchArgs.lora_request_distribution,
+    lora_zipf_alpha: float = ServerBatchArgs.lora_zipf_alpha,
     fixed_prompt_file: str = "",
     apply_chat_template: bool = False,
+    seed: int = ServerBatchArgs.seed,
     flush_hicache_storage: bool = False,
     input_len_list: str = "",
     listener_urls: Optional[List[str]] = None,
@@ -887,7 +723,7 @@ def run_one_case(
             sharegpt_context_len=None,
             prompt_suffix="",
             apply_chat_template=apply_chat_template,
-            seed=BenchArgs.seed,
+            seed=seed,
             gsp_num_groups=actual_gsp_groups,
             gsp_prompts_per_group=(batch_size + actual_gsp_groups - 1)
             // actual_gsp_groups,
@@ -1309,7 +1145,9 @@ def should_skip_due_to_max_running_requests(
 
 
 def get_report_summary(
-    results: List[BenchOneCaseResult], bench_args: BenchArgs, server_args: ServerArgs
+    results: List[BenchOneCaseResult],
+    bench_args: ServerBatchArgs,
+    server_args: ServerArgs,
 ):
     summary = (
         f"\nInput lens: {bench_args.input_len}. Output lens: {bench_args.output_len}."
@@ -1402,7 +1240,7 @@ def get_report_summary(
 
 def run_benchmark_internal(
     server_args: ServerArgs,
-    bench_args: BenchArgs,
+    bench_args: ServerBatchArgs,
     launch_server_func: Callable = launch_server,
 ):
     # Validate flags that depend only on bench_args before launching a server.
@@ -1663,6 +1501,7 @@ def run_benchmark_internal(
                 lora_zipf_alpha=bench_args.lora_zipf_alpha,
                 fixed_prompt_file=bench_args.fixed_prompt_file,
                 apply_chat_template=bench_args.apply_chat_template,
+                seed=bench_args.seed,
                 listener_urls=listener_urls,
                 **gsp_kwargs,
             )
@@ -1717,6 +1556,7 @@ def run_benchmark_internal(
                     lora_zipf_alpha=bench_args.lora_zipf_alpha,
                     fixed_prompt_file=bench_args.fixed_prompt_file,
                     apply_chat_template=bench_args.apply_chat_template,
+                    seed=bench_args.seed,
                     input_len_list=bench_args.input_len_list,
                     listener_urls=listener_urls,
                     **gsp_kwargs,
@@ -1783,6 +1623,7 @@ def run_benchmark_internal(
                             lora_zipf_alpha=bench_args.lora_zipf_alpha,
                             fixed_prompt_file=bench_args.fixed_prompt_file,
                             apply_chat_template=bench_args.apply_chat_template,
+                            seed=bench_args.seed,
                             input_len_list=bench_args.input_len_list,
                             listener_urls=listener_urls,
                             **gsp_kwargs,
@@ -1812,7 +1653,7 @@ def run_benchmark_internal(
     return results, server_info
 
 
-def run_benchmark(server_args: ServerArgs, bench_args: BenchArgs):
+def run_benchmark(server_args: ServerArgs, bench_args: ServerBatchArgs):
     cfg = resolving_view(server_args)
     results, server_info = run_benchmark_internal(server_args, bench_args)
 
@@ -1831,12 +1672,12 @@ def run_benchmark(server_args: ServerArgs, bench_args: BenchArgs):
 def cli_main():
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
-    BenchArgs.add_cli_args(parser)
+    ServerBatchArgs.add_cli_args(parser)
     args = parser.parse_args()
 
     server_args = ServerArgs.from_cli_args(args)
     server_args.resolve_once()
-    bench_args = BenchArgs.from_cli_args(args)
+    bench_args = ServerBatchArgs.from_cli_args(args)
 
     run_benchmark(server_args, bench_args)
 

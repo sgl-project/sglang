@@ -9,7 +9,7 @@ import unittest
 
 import requests
 
-from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
@@ -79,7 +79,7 @@ class TestDSV4FlashMTPSimulatedAcc(CustomTestCase):
     def _run_server_batch(self, input_len):
         requests.get(self.base_url + "/flush_cache")
         server_args = ServerArgs(model_path=DSV4_FLASH_MODEL_PATH)
-        bench_args = ServerBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             run_name=f"dsv4_flash_simacc_isl{input_len}",
             batch_size=(1,),
             input_len=(input_len,),

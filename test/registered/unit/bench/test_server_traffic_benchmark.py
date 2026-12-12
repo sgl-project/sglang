@@ -68,7 +68,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.output_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.output_dir.cleanup)
 
-    def _run(self, rows, backend, use_trace_timestamps=False):
+    def _run(self, rows, backend, use_trace_timestamps=False, **extra_args):
         set_global_args(
             Namespace(
                 backend=backend,
@@ -89,6 +89,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 random_range_ratio=None,
                 output_file=os.path.join(self.output_dir.name, "result.jsonl"),
                 output_details=False,
+                **extra_args,
             )
         )
         base_url = f"http://127.0.0.1:{self.server.server_port}"
@@ -149,6 +150,26 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.server.flushes.clear()
                 self._run([row], backend="sglang-oai-chat")
                 self.assertEqual(len(self.server.flushes), flushes)
+
+
+class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
+    def test_ratio_adds_a_steady_state_report(self):
+        rows = [
+            DatasetRow(prompt=f"p{i}", prompt_len=1, output_len=1) for i in range(4)
+        ]
+
+        result = self._run(rows, backend="vllm-chat")
+        self.assertNotIn("steady_state", result)
+
+        result = self._run(
+            rows, backend="vllm-chat", steady_state_concurrency_ratio=0.5
+        )
+        steady_state = result["steady_state"]
+        self.assertEqual(steady_state["concurrency_ratio"], 0.5)
+        self.assertIsNotNone(steady_state["total_input"])
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            records = [json.loads(line) for line in f]
+        self.assertEqual(records[-1]["steady_state"], steady_state)
 
 
 if __name__ == "__main__":

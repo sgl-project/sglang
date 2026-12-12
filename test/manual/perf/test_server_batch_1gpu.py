@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
@@ -42,7 +42,7 @@ class TestServerBatch1GPU(CustomTestCase):
         try:
             results, _ = run_server_batch_benchmark(
                 ServerArgs(model_path=model),
-                ServerBatchBenchArgs(
+                ServerBatchArgs(
                     batch_size=(1,),
                     input_len=(256,),
                     output_len=(1024,),

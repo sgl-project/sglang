@@ -222,10 +222,11 @@ class TestDpListenerSplit(CustomTestCase):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
         # A retried test method runs again without setUp.
         self.recorders = []
+        self.dataset_args = []
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
-        bench_args = server_batch.BenchArgs(
+        bench_args = server_batch.ServerBatchArgs(
             base_url=base.url,
             batch_size=(BATCH_SIZE,),
             input_len=(INPUT_LEN,),
@@ -241,7 +242,11 @@ class TestDpListenerSplit(CustomTestCase):
                 lambda *args: BenchEndpoint(base_url=base.url),
             ),
             patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
-            patch.object(server_batch, "get_dataset", lambda *a, **k: prompts),
+            patch.object(
+                server_batch,
+                "get_dataset",
+                lambda args, *a, **k: self.dataset_args.append(args) or prompts,
+            ),
             patch.object(server_batch, "BatchStreamRecorder", self._make_recorder),
         ):
             results, _ = server_batch.run_benchmark_internal(
@@ -324,6 +329,14 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(self.recorders[0].tokens_by_index, [1, 2, 3, 4, 5])
         self.assertEqual(result.total_output_tokens, 15)
         self.assertEqual(result.cache_hit_rate, 0.5)
+
+    def test_dataset_uses_the_parsed_seed(self):
+        base = self._listener(serves_metrics=True)
+        base.server_info = _server_info([])
+
+        self._run(base, seed=7)
+
+        self.assertEqual(self.dataset_args[-1].seed, 7)
 
     def test_failed_sub_batch_fails_the_batch(self):
         # Rank 0 alone would stream for about 30 s.
