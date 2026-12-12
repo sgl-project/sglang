@@ -66,6 +66,8 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
+from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import get_device_capability, is_cuda, is_hip
 
@@ -149,31 +151,36 @@ class PixtralForConditionalGeneration(nn.Module):
 
         self.vision_args = VisionEncoderArgs(**vision_args)
 
-        # Choose language model based on text architecture:
-        # MLA text configs use DeepSeek V3 backbone (model_type="deepseek_v3"),
-        # GQA text configs use the standard Llama-style Mistral backbone.
-        text_config = self.config.text_config
-        is_mla = getattr(text_config, "model_type", "") == "deepseek_v3"
-        if text_config.model_type == "mistral_large_4":
-            self.language_model = MistralLarge4ForCausalLM(
-                config=text_config,
-                quant_config=kwargs.get("quant_config"),
-            )
-        elif is_mla:
-            self.language_model = MistralLarge3ForCausalLM(
-                config=text_config,
-                quant_config=kwargs.get("quant_config"),
-            )
-        else:
-            self.language_model = MistralForCausalLMMistralFormat(
-                config=text_config,
-                quant_config=kwargs.get("quant_config"),
-            )
+        self.language_model = None
+        if not config.encoder_only:
+            # Choose language model based on text architecture:
+            # MLA text configs use DeepSeek V3 backbone (model_type="deepseek_v3"),
+            # GQA text configs use the standard Llama-style Mistral backbone.
+            text_config = self.config.text_config
+            is_mla = getattr(text_config, "model_type", "") == "deepseek_v3"
+            if text_config.model_type == "mistral_large_4":
+                self.language_model = MistralLarge4ForCausalLM(
+                    config=text_config,
+                    quant_config=kwargs.get("quant_config"),
+                )
+            elif is_mla:
+                self.language_model = MistralLarge3ForCausalLM(
+                    config=text_config,
+                    quant_config=kwargs.get("quant_config"),
+                )
+            else:
+                self.language_model = MistralForCausalLMMistralFormat(
+                    config=text_config,
+                    quant_config=kwargs.get("quant_config"),
+                )
 
-        if isinstance(self.language_model, DeepseekV2ForCausalLM):
-            self.prepare_context_parallel_metadata_for_dcp = (
-                self.language_model.prepare_context_parallel_metadata_for_dcp
-            )
+            if isinstance(self.language_model, DeepseekV2ForCausalLM):
+                self.prepare_context_parallel_metadata_for_dcp = (
+                    self.language_model.prepare_context_parallel_metadata_for_dcp
+                )
+
+        if config.language_only:
+            return
 
         self.vision_encoder = VisionTransformer(
             self.vision_args,
@@ -197,18 +204,22 @@ class PixtralForConditionalGeneration(nn.Module):
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        vision = name.startswith(
+            (
+                "vision_encoder.",
+                "vision_language_adapter.",
+                "patch_merger.",
+                "pre_mm_projector_norm.",
+            )
+        )
+        return self.config.language_only if vision else self.config.encoder_only
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        def is_vision_encoder_weights(weight: tuple[str, torch.Tensor]):
-            return weight[0].startswith("vision_encoder")
-
-        def is_vision_lang_adapter_weights(weight: tuple[str, torch.Tensor]):
-            return weight[0].startswith("vision_language_adapter")
-
-        def is_patch_merger(weight: tuple[str, torch.Tensor]):
-            return weight[0].startswith("patch_merger")
-
-        def is_pre_mm_projector_norm(weight: tuple[str, torch.Tensor]):
-            return weight[0].startswith("pre_mm_projector_norm")
+        if self.config.language_only:
+            # The standalone ML4 loader already skips Pixtral weights.
+            self.language_model.load_weights(weights)
+            return
 
         # Get references to parameters for direct loading
         vision_encoder_dict = dict(self.vision_encoder.named_parameters())
@@ -235,7 +246,7 @@ class PixtralForConditionalGeneration(nn.Module):
         def llm_weights_generator():
             # Single pass over weights
             for name, w in weights:
-                if is_vision_encoder_weights((name, w)):
+                if name.startswith("vision_encoder."):
                     # Load vision encoder weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
                     # NOTE: The current nvfp4 model has extra weights that we need to ignore, called
@@ -274,19 +285,19 @@ class PixtralForConditionalGeneration(nn.Module):
                         )
                         with torch.no_grad():
                             weight_loader(param, w)
-                elif is_patch_merger((name, w)):
+                elif name.startswith("patch_merger."):
                     # Load vision patch merger weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
                     param = patch_merger_dict[trimmed_name]
                     with torch.no_grad():
                         default_weight_loader(param, w)
-                elif is_pre_mm_projector_norm((name, w)):
+                elif name.startswith("pre_mm_projector_norm."):
                     # Load vision pre_mm_projector_norm weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
                     param = pre_mm_projector_norm_dict[trimmed_name]
                     with torch.no_grad():
                         default_weight_loader(param, w)
-                elif is_vision_lang_adapter_weights((name, w)):
+                elif name.startswith("vision_language_adapter."):
                     # Load vision-language adapter weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
                     param = vision_lang_adapter_dict[trimmed_name]
@@ -300,15 +311,39 @@ class PixtralForConditionalGeneration(nn.Module):
                     # by language_model.load_weights
                     yield (name, w)
 
-        # Now we call the language model load with the generator
-        self.language_model.load_weights(llm_weights_generator())
+        if self.language_model is None:
+            for _ in llm_weights_generator():
+                pass
+        else:
+            self.language_model.load_weights(llm_weights_generator())
 
     def post_load_weights(self) -> None:
         if hasattr(self.language_model, "post_load_weights"):
             self.language_model.post_load_weights()
 
+    def preprocess_mm_for_encoder(self, mm_data, modality, config, *, image_processor):
+        if modality != Modality.IMAGE:
+            raise ValueError("Pixtral supports images only")
+        patch = self.vision_args.patch_size
+        merge = self.vision_args.spatial_merge_size
+        options = dict(config.get("image", {}))
+        options.update(patch_size=patch * merge, return_tensors="pt")
+        batch = image_processor(images=mm_data, **options)
+        pixels = []
+        grids = []
+        for image, (height, width) in zip(
+            batch["pixel_values"], batch["image_sizes"].tolist(), strict=True
+        ):
+            pixels.append(image[None, :, :height, :width].contiguous())
+            grids.append([1, height // patch, width // patch])
+        return EncoderPreprocessOutput(
+            {"pixel_values": pixels, "image_grid_thw": torch.tensor(grids)},
+            mm_items=[MultimodalDataItem(modality=modality, feature=x) for x in pixels],
+        )
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        images = [item.feature for item in items]
+        device = self.vision_encoder.patch_conv.weight.device
+        images = [item.feature.to(device, non_blocking=True) for item in items]
         # Process images through vision encoder
         post_norm = (
             self.pre_mm_projector_norm

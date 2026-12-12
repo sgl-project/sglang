@@ -85,6 +85,58 @@ class PixtralProcessor(BaseMultimodalProcessor):
             }
         )
 
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        """Rebuild Pixtral rows without assigning embeddings to separator tokens."""
+        ids = prompt if isinstance(prompt, list) else self._tokenizer.encode(prompt)
+        grid = kwargs["img_grid_thw"]
+        merge = self._spatial_merge_size
+        expanded = self._img_end_id in ids
+        output = []
+        items = []
+        cursor = consumed = 0
+        for frames, height, width in grid.tolist():
+            if (
+                frames != 1
+                or min(height, width) <= 0
+                or height % merge
+                or width % merge
+            ):
+                raise ValueError("Invalid Pixtral image grid")
+            try:
+                start = ids.index(self.IM_TOKEN_ID, cursor)
+            except ValueError as exc:
+                raise ValueError("Missing Pixtral image placeholder") from exc
+            output.extend(ids[cursor:start])
+            rows, cols = height // merge, width // merge
+            offsets = []
+            grid_start = len(output)
+            for row in range(rows):
+                offsets.append((len(output), len(output) + cols - 1))
+                output.extend([self.IM_TOKEN_ID] * cols)
+                output.append(
+                    self._img_end_id if row == rows - 1 else self._img_break_id
+                )
+            cursor = start + 1
+            if expanded:
+                cursor = start + len(output) - grid_start
+                if ids[start:cursor] != output[grid_start:]:
+                    raise ValueError("Pixtral prompt grid differs from encoder grid")
+            end = consumed + rows * cols
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=offsets,
+                    precomputed_embeddings=embeddings[Modality.IMAGE][consumed:end],
+                )
+            )
+            consumed = end
+        if self.IM_TOKEN_ID in ids[cursor:]:
+            raise ValueError("Extra Pixtral image placeholder")
+        output.extend(ids[cursor:])
+        return MultimodalProcessorOutput(
+            input_ids=output, mm_items=items, im_token_id=self.IM_TOKEN_ID
+        )
+
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],

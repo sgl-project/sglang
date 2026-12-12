@@ -33,6 +33,7 @@ from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
+from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
@@ -53,6 +54,51 @@ class TestPixtralProcessor(CustomTestCase):
         processor._effective_patch_size = 28
         processor._precompute_hashes_before_cpu_transfer = MagicMock()
         return processor
+
+    def test_encoder_matches_individual_pixtral_images(self):
+        processor = PixtralImageProcessor(patch_size=14)
+        images = [
+            Image.new("RGB", (224, 224), "red"),
+            Image.new("RGB", (173, 399), "blue"),
+        ]
+        tower = SimpleNamespace(
+            vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2)
+        )
+        batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
+            tower,
+            images,
+            Modality.IMAGE,
+            {},
+            image_processor=processor,
+        )
+        self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16], [1, 30, 14]])
+        for item, image in zip(batch.mm_items, images, strict=True):
+            expected = processor(images=[image], patch_size=28, return_tensors="pt")
+            torch.testing.assert_close(item.feature, expected["pixel_values"])
+
+    def test_remote_encoder_mixed_image_rows(self):
+        processor = self._make_processor()
+        processor.IM_TOKEN_ID = 2
+        processor._img_break_id = 3
+        processor._img_end_id = 4
+        processor._spatial_merge_size = 2
+        grids = torch.tensor([[1, 4, 6], [1, 2, 2]])
+        features = torch.arange(14).reshape(7, 2)
+        expanded = [9, 2, 2, 2, 3, 2, 2, 2, 4, 8, 2, 4, 7]
+        for prompt in ([9, 2, 8, 2, 7], expanded):
+            out = processor.get_validated_mm_data(
+                prompt, {Modality.IMAGE: features}, img_grid_thw=grids
+            )
+            self.assertEqual(out.input_ids, expanded)
+            first, second = out.mm_items
+            self.assertEqual(first.offsets, [(1, 3), (5, 7)])
+            self.assertEqual(second.offsets, [(10, 10)])
+            torch.testing.assert_close(first.precomputed_embeddings, features[:6])
+            torch.testing.assert_close(second.precomputed_embeddings, features[6:])
+        with self.assertRaisesRegex(ValueError, "grid differs"):
+            processor.get_validated_mm_data(
+                expanded, {Modality.IMAGE: features}, img_grid_thw=grids.flip(0)
+            )
 
     def test_reranker_removes_padding_without_changing_other_pixtral_models(self):
         """Masked tokens must not enter reranker attention or mean pooling."""
