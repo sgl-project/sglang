@@ -221,7 +221,11 @@ class TestLoadSpec(CustomTestCase):
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
-                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head"),
+                *(
+                    "flashinfer_cutedsl_swap_ab",
+                    "enable_fp32_lm_head",
+                    "quantize_lm_head_fp8",
+                ),
                 # Environment.
                 *("device_capability", "torch_version"),
             ),

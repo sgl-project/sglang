@@ -1583,6 +1583,11 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        from sglang.srt.layers.quantization.lm_head_fp8 import (
+            maybe_quantize_lm_head_fp8,
+        )
+
+        maybe_quantize_lm_head_fp8(self.model, is_draft_worker=self.is_draft_worker)
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:

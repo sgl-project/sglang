@@ -608,5 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    # Appended: new flags go last so existing positional calls keep their slots.
+    "quantize_lm_head_fp8",
 )
 # fmt: on

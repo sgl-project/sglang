@@ -2036,6 +2036,7 @@ class PreshardedModelLoader(DefaultModelLoader):
             "moe_dp_size": get_parallel().moe_dp_size,
             "enable_dp_lm_head": parallel.enable_dp_lm_head,
             "enable_fp32_lm_head": get_exec().features.enable_fp32_lm_head,
+            "quantize_lm_head_fp8": get_exec().features.quantize_lm_head_fp8,
             "quantization": model_config.quantization,
             "model_dtype": str(model_config.dtype),
             "ep_num_redundant_experts": get_exec().moe.ep_num_redundant_experts,
