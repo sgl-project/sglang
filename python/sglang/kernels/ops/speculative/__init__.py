@@ -61,6 +61,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="speculative.dflash2_score_edges",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dflash_npu:dflash2_score_edges_npu",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="speculative.simulated_accept",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.speculative.simulated_accept:simulated_accept",

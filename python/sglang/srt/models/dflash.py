@@ -78,6 +78,9 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+
+    from sglang.kernels.ops.speculative.dflash_npu import dflash2_score_edges_npu
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -1690,6 +1693,19 @@ class CandidateSelector(nn.Module):
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
         hidden = self.hidden_projection(hidden_states)
+        # Graph replay amortizes the Triton launch overhead on these small tiles.
+        if _is_npu and get_is_capture_mode():
+            scores = dflash2_score_edges_npu(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+                top_k=self.top_k,
+            )
+            if scores is not None:
+                return scores
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
