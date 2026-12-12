@@ -32,9 +32,14 @@ def fused_moe_forward_native(
 
     topk_weights, topk_ids, _ = topk_output
 
-    w13_weights = layer.w13_weight[topk_ids]
+    # The dispatcher marks nonlocal experts and padded routes with -1.
+    # Gather a valid slot, then discard its contribution before the top-k sum.
+    local_expert_mask = topk_ids >= 0
+    safe_topk_ids = topk_ids.clamp_min(0)
+    topk_weights = topk_weights.masked_fill(~local_expert_mask, 0)
+    w13_weights = layer.w13_weight[safe_topk_ids]
     w1_weights, w3_weights = torch.chunk(w13_weights, 2, dim=2)
-    w2_weights = layer.w2_weight[topk_ids]
+    w2_weights = layer.w2_weight[safe_topk_ids]
     x1 = torch.einsum("ti,taoi -> tao", x, w1_weights)
     if moe_runner_config.activation == "silu":
         x1 = F.silu(x1)
@@ -52,6 +57,7 @@ def fused_moe_forward_native(
         raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
     x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
     expert_outs = torch.einsum("tao, taio -> tai", (x1 * x3), w2_weights)
+    expert_outs = expert_outs.masked_fill(~local_expert_mask.unsqueeze(-1), 0)
     expert_outs = torch.einsum(
         "tai,ta -> ti", expert_outs, topk_weights.to(expert_outs.dtype)
     )
