@@ -194,6 +194,8 @@ def _pool_name(pool: object) -> str:
         )
     if isinstance(pool, MHATokenToKVPool) and pool.kv_cache_layout != "nhd":
         return f"the {pool.kv_cache_layout} KV cache layout"
+    if isinstance(pool, MHATokenToKVPool) and pool.is_quantized_kv_cache:
+        return f"the {pool.quant_method.name} KV cache"
     return f"the {type(pool).__name__} KV pool"
 
 
