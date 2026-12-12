@@ -1139,7 +1139,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         parallel = get_parallel()
         dcp_size = parallel.attn_dcp_size
         pool = self.draft_model_runner.token_to_kv_pool
-        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        draft_model_config = self.draft_model_runner.model_config
+        draft_hf_config = draft_model_config.hf_config
         req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
         self.draft_kv_ring = DFlashDraftKVRing(
             rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
@@ -1152,6 +1153,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             page_size=(
                 pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
             ),
+            total_kv_heads=draft_model_config.get_total_num_kv_heads(),
         )
         self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
         if parallel.tp_rank == 0:

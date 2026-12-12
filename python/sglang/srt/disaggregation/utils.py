@@ -2105,6 +2105,9 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+        kv_args.draft_kv_ring_replicated = getattr(
+            draft_kv_ring, "is_replicated_kv_heads", False
+        )
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )

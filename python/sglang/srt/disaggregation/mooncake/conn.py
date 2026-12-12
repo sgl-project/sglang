@@ -1156,11 +1156,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"decode={registration_info.dst_attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
-        if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
-            # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
+        if (
+            StateType.DRAFT_RING in state_types
+            and self.kv_args.draft_kv_ring_paged
+            and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
+        ):
+            # An MHA/GQA draft's ring rows hold this rank's head shard, sent unsliced.
             # Under CP-TP group sharing the registered TP is the CP size: decode
             # pairs its TP rank r with CP rank r, whose plain-TP draft holds
-            # head shard r.
+            # head shard r. An MQA draft (draft_kv_ring_replicated=True) replicates
+            # its single KV head identically on every rank and skips this guard.
             registered_attn_tp_size = self.attn_tp_size
             if registration_info.dst_attn_tp_size != registered_attn_tp_size:
                 (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
@@ -2722,10 +2727,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
-                if st == StateType.DRAFT_RING and getattr(
-                    self.kv_args, "draft_kv_ring_paged", False
-                ):
-                    # An MHA draft's ring is head-sharded: pairing checked equal
+                is_head_sharded_draft_ring = (
+                    st == StateType.DRAFT_RING
+                    and getattr(self.kv_args, "draft_kv_ring_paged", False)
+                    and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
+                )
+                if is_head_sharded_draft_ring:
+                    # An MHA/GQA draft's ring is head-sharded: pairing checked equal
                     # registered TP sizes, so this rank sends its own rows to its
                     # peer, also under CP-TP group sharing (attn TP 1, CP n).
                     has_heterogeneous_attn_tp = False
@@ -2765,16 +2773,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             "prefill and decode entries: "
                             f"{layout_mismatches}"
                         )
-                if has_heterogeneous_attn_tp and is_replicated_state:
-                    local_tp_rank_in_group = (
-                        self.kv_args.engine_rank % self.attn_tp_size
-                    )
-                    if not should_send_replicated_state(
-                        src_attn_tp_size=self.attn_tp_size,
-                        dst_attn_tp_size=(
-                            target_rank_registration_info.dst_attn_tp_size
-                        ),
-                        local_tp_rank_in_group=local_tp_rank_in_group,
+                if (
+                    is_replicated_state
+                    and not is_head_sharded_draft_ring
+                    and target_rank_registration_info is not None
+                ):
+                    if (
+                        getattr(self, "attn_cp_size", 1) > 1
+                        and get_parallel().enable_cp_tp_group_sharing
+                    ):
+                        (src_tp_size, local_tp_rank_in_group), _ = (
+                            self._registered_attn_tp_cp()
+                        )
+                    else:
+                        src_tp_size = self.attn_tp_size
+                        local_tp_rank_in_group = (
+                            self.kv_args.engine_rank % self.attn_tp_size
+                        )
+                    if (
+                        src_tp_size != target_rank_registration_info.dst_attn_tp_size
+                        and not should_send_replicated_state(
+                            src_attn_tp_size=src_tp_size,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                            local_tp_rank_in_group=local_tp_rank_in_group,
+                        )
                     ):
                         continue
                 src_indices = list(indices)

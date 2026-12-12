@@ -507,8 +507,22 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        for paged, dst_tp, rejected in ((True, 2, False), (True, 4, True)):
-            with self.subTest(paged=paged, dst_tp=dst_tp):
+        for paged, replicated, dst_tp, dst_lens, rejected in (
+            (True, False, 2, [[256, 256], [4]], False),
+            (True, False, 4, [[256, 256], [4]], True),
+            # MQA (total_kv_heads == 1) replicates its single KV head identically
+            # on every rank, so heterogeneous attn_tp is allowed when strides match.
+            (True, True, 4, [[256, 256], [4]], False),
+            (True, True, 1, [[256, 256], [4]], False),
+            # Even when replicated, mismatched entry strides are still rejected.
+            (True, True, 1, [[512, 512], [4]], True),
+        ):
+            with self.subTest(
+                paged=paged,
+                replicated=replicated,
+                dst_tp=dst_tp,
+                dst_lens=dst_lens,
+            ):
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
                     state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
@@ -519,6 +533,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=[],
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
+                    draft_kv_ring_replicated=replicated,
                 )
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
@@ -535,7 +550,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     dst_kv_layer_ids=[],
                     dst_kv_item_lens=[],
                     dst_state_data_ptrs=[[2000, 2100], [3000]],
-                    dst_state_item_lens=[[256, 256], [4]],
+                    dst_state_item_lens=dst_lens,
                     dst_state_layer_ids=[[], []],
                     dst_dcp_size=1,
                     requires_dcp_relayout=False,
@@ -549,7 +564,12 @@ class TestDisaggregationWire(unittest.TestCase):
                     )
                 if rejected:
                     self.assertFalse(fully_checked)
-                    self.assertIn("same attention TP size", reason)
+                    expected_msg = (
+                        "same attention TP size"
+                        if not replicated
+                        else "item length mismatch"
+                    )
+                    self.assertIn(expected_msg, reason)
                 else:
                     self.assertTrue(fully_checked)
                     self.assertIsNone(reason)
@@ -1869,6 +1889,68 @@ class TestQwen4StateWire(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual([kw["state_type"] for kw in manager.sent], expected)
             self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
+
+    def test_replicated_paged_draft_ring_elects_one_writer_under_mixed_tp(self):
+        state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
+        req = SimpleNamespace(
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[5, 6], [3]],
+        )
+        decode_info = SimpleNamespace(
+            dst_attn_tp_size=1,
+            dst_state_data_ptrs=[[2000, 2100], [3000]],
+            dst_state_item_lens=[[256, 256], [4]],
+            dst_state_dim_per_tensor=[[], []],
+            dst_state_layer_ids=[[], []],
+        )
+        # Standard heterogeneous TP (attn_tp=4 -> decode_tp=1) and CP-TP group
+        # sharing (attn_tp=1, attn_cp=4 -> decode_tp=1): only rank 0 writes.
+        for cp_sharing in (False, True):
+            for rank, expected in ((0, state_types), (1, []), (3, [])):
+                with self.subTest(cp_sharing=cp_sharing, rank=rank):
+                    manager = self._qsa_compressed_manager(src_item_len=256)
+                    if cp_sharing:
+                        manager.attn_tp_size = 1
+                        manager.attn_tp_rank = 0
+                        manager.attn_cp_size = 4
+                        manager.attn_cp_rank = rank
+                    else:
+                        manager.attn_tp_size = 4
+                        manager.attn_tp_rank = rank
+                        manager.attn_cp_size = 1
+                        manager.attn_cp_rank = 0
+                    manager.kv_args = SimpleNamespace(
+                        engine_rank=rank,
+                        state_types=state_types,
+                        state_data_ptrs=[[1000, 1100], [1200]],
+                        state_item_lens=[[256, 256], [4]],
+                        state_dim_per_tensor=[[], []],
+                        state_layer_ids=[[], []],
+                        draft_kv_ring_paged=True,
+                        draft_kv_ring_replicated=True,
+                    )
+                    attach_mooncake_transport(
+                        manager,
+                        engine_writes(Mock(return_value=0)),
+                        state=manager.kv_args.state_data_ptrs,
+                        peer_state=decode_info.dst_state_data_ptrs,
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=cp_sharing,
+                    ):
+                        rc = MooncakeKVManager.maybe_send_extra(
+                            manager,
+                            req,
+                            [[1, 2], [7]],
+                            None,
+                            target_rank_registration_info=decode_info,
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(
+                        [kw["state_type"] for kw in manager.sent], expected
+                    )
+                    self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
 
     def test_replicated_state_tp_policy(self):
         for src_tp, dst_tp, rank, expected in (

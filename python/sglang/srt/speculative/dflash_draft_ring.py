@@ -249,6 +249,7 @@ class DFlashDraftKVRing:
         dcp_rank: int,
         pool,
         page_size: Optional[int] = None,
+        total_kv_heads: Optional[int] = None,
     ):
         self.rows_per_req = rows_per_req
         self.dcp_size = dcp_size
@@ -256,6 +257,10 @@ class DFlashDraftKVRing:
         self.dcp_rank = dcp_rank
         self.pool = pool
         self.paged = page_size is not None
+        # An MQA draft (1 KV head) replicates that head identically on every
+        # attention-TP rank, so its paged ring needs no head slicing across
+        # heterogeneous prefill/decode attention-TP sizes.
+        self.is_replicated_kv_heads = total_kv_heads == 1
         self.sink_rows = page_size if self.paged else 1
         if self.paged:
             if dcp_size != 1 or rows_per_req % page_size != 0:

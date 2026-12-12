@@ -92,6 +92,7 @@ from sglang.srt.disaggregation.utils import (
     draft_kv_ring_row_pairs,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
+    should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.environ import envs
@@ -3320,7 +3321,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_ptrs:
                     continue
-                if st == StateType.DRAFT_RING and self.kv_args.draft_kv_ring_paged:
+                is_head_sharded_draft_ring = (
+                    st == StateType.DRAFT_RING
+                    and self.kv_args.draft_kv_ring_paged
+                    and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
+                )
+                if is_head_sharded_draft_ring:
                     # Under CP-TP group sharing the registered TP is the CP size.
                     registered_attn_tp_size = self.attn_tp_size
                     if registered_attn_tp_size != decode_tp_size:
@@ -3338,6 +3344,25 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 if len(src_ptrs) != len(dst_ptrs) or src_lens != dst_lens:
                     raise RuntimeError(f"{st} buffer layout mismatch")
+                if not is_head_sharded_draft_ring and (
+                    self.attn_tp_size != decode_tp_size or self.attn_cp_size > 1
+                ):
+                    if (
+                        self.attn_cp_size > 1
+                        and get_parallel().enable_cp_tp_group_sharing
+                    ):
+                        (src_tp_size, src_tp_rank), _ = self._registered_attn_tp_cp()
+                    else:
+                        src_tp_size, src_tp_rank = self.attn_tp_size, self.attn_tp_rank
+                    if (
+                        src_tp_size != decode_tp_size
+                        and not should_send_replicated_state(
+                            src_attn_tp_size=src_tp_size,
+                            dst_attn_tp_size=decode_tp_size,
+                            local_tp_rank_in_group=src_tp_rank,
+                        )
+                    ):
+                        continue
                 if st == StateType.DRAFT_RING:
                     src_indices, dst_indices = draft_kv_ring_row_pairs(
                         src_indices, dst_indices
