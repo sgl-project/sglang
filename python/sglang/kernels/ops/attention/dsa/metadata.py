@@ -31,6 +31,7 @@ def _v2p_args(v2p: Optional[torch.Tensor], dummy: torch.Tensor):
         "real_page_table_stride_0",
         "max_len",
         "bs",
+        "max_splits",
     ]
 )
 def _fused_dsa_decode_metadata_kernel(
@@ -55,6 +56,7 @@ def _fused_dsa_decode_metadata_kernel(
     real_page_table_stride_1: tl.constexpr,
     bs,
     max_len,
+    max_splits,
     dsa_index_topk: tl.constexpr,
     physical_page_size: tl.constexpr,
     HAS_REAL_PAGE_TABLE: tl.constexpr,
@@ -83,55 +85,91 @@ def _fused_dsa_decode_metadata_kernel(
         tl.store(dsa_cu_seqlens_k + 1 + offs_b, dsa_cu, mask=mask_b)
         return
 
-    num_col_blocks = tl.cdiv(max_len, BLOCK_N)
+    # One column program covers ``unit_span`` tokens: BLOCK_N page_size=1 tokens
+    # when the wide table is materialized, otherwise BLOCK_N *physical pages*
+    # (BLOCK_N * physical_page_size tokens), so a page-table-only launch visits
+    # each token exactly once no matter how large physical_page_size is.
+    unit_span: tl.constexpr = (
+        BLOCK_N if HAS_PAGE_TABLE_1 else BLOCK_N * physical_page_size
+    )
+    num_col_progs = tl.maximum(tl.minimum(tl.cdiv(max_len, unit_span), max_splits), 1)
     page_pid = pid - 1
-    row = page_pid // num_col_blocks
-    col_block = page_pid - row * num_col_blocks
-    offs_n = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = (row < bs) & (offs_n < max_len)
+    row = page_pid // num_col_progs
+    col_prog = page_pid - row * num_col_progs
 
+    # int64: req_idx * req_to_token_stride_0 overflows int32 at ~1M tokens.
     req_idx = tl.load(
         req_pool_indices + row * req_pool_indices_stride,
         mask=row < bs,
         other=0,
-    )
-    # Skip column blocks past the request's kv length: no consumer reads there
-    # (attention and the indexer both stay within cache_seqlens). Loaded after
-    # req_idx so the two scalar loads pipeline (no added latency when live).
+    ).to(tl.int64)
+    # Loaded after req_idx so the two scalar loads pipeline.
     kv_len = tl.load(
         seq_lens + row * seq_lens_stride,
         mask=row < bs,
         other=0,
     ).to(tl.int32)
-    if col_block * BLOCK_N >= kv_len:
+    live_len = tl.minimum(kv_len, max_len)
+    # Handles kv_len <= 0 (mask=0 request) and max_len <= 0 (empty launch).
+    if (row >= bs) | (col_prog * unit_span >= live_len):
         return
-    vals = tl.load(
-        req_to_token + req_idx * req_to_token_stride_0 + offs_n * req_to_token_stride_1,
-        mask=mask,
-        other=0,
-    ).to(tl.int32)
-    if HAS_V2P:
-        vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
-    # Write the wide page_size=1 table only when the caller provides it; the
-    # fused decode CUDA graph drops it and consumes real_page_table alone.
-    if HAS_PAGE_TABLE_1:
-        tl.store(
-            page_table_1
-            + row.to(tl.int64) * page_table_stride_0
-            + offs_n * page_table_stride_1,
-            vals,
-            mask=mask,
-        )
 
-    if HAS_REAL_PAGE_TABLE:
-        real_mask = mask & ((offs_n % physical_page_size) == 0)
-        real_cols = offs_n // physical_page_size
+    if HAS_PAGE_TABLE_1:
+        # Wide page_size=1 table materialized: grid-stride over the live tokens.
+        for start_n in range(col_prog * BLOCK_N, live_len, num_col_progs * BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            mask = offs_n < live_len
+            vals = tl.load(
+                req_to_token
+                + req_idx * req_to_token_stride_0
+                + offs_n.to(tl.int64) * req_to_token_stride_1,
+                mask=mask,
+                other=0,
+            ).to(tl.int32)
+            if HAS_V2P:
+                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
+            tl.store(
+                page_table_1
+                + row.to(tl.int64) * page_table_stride_0
+                + offs_n.to(tl.int64) * page_table_stride_1,
+                vals,
+                mask=mask,
+            )
+            if HAS_REAL_PAGE_TABLE:
+                real_mask = mask & ((offs_n % physical_page_size) == 0)
+                tl.store(
+                    real_page_table
+                    + row.to(tl.int64) * real_page_table_stride_0
+                    + (offs_n // physical_page_size).to(tl.int64)
+                    * real_page_table_stride_1,
+                    vals // physical_page_size,
+                    mask=real_mask,
+                )
+        return
+
+    # Page-stepped path: walk only the physical pages that are live, one
+    # BLOCK_N-page tile per column program, striding by num_col_progs tiles so
+    # the grid stays bounded (bs * max_splits) instead of bs * cdiv(max_len, 1 token).
+    live_pages = tl.cdiv(live_len, physical_page_size)
+    for start_p in range(col_prog * BLOCK_N, live_pages, num_col_progs * BLOCK_N):
+        offs_p = start_p + tl.arange(0, BLOCK_N)
+        p_mask = offs_p < live_pages
+        offs_n = offs_p.to(tl.int64) * physical_page_size
+        vals = tl.load(
+            req_to_token
+            + req_idx * req_to_token_stride_0
+            + offs_n * req_to_token_stride_1,
+            mask=p_mask,
+            other=0,
+        ).to(tl.int32)
+        if HAS_V2P:
+            vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
         tl.store(
             real_page_table
             + row.to(tl.int64) * real_page_table_stride_0
-            + real_cols * real_page_table_stride_1,
+            + offs_p.to(tl.int64) * real_page_table_stride_1,
             vals // physical_page_size,
-            mask=real_mask,
+            mask=p_mask,
         )
 
 
@@ -201,8 +239,16 @@ def fused_dsa_decode_metadata(
     v2p, num_v_pages, has_v2p = _v2p_args(v2p, req_to_token)
 
     block_bs = triton.next_power_of_2(bs)
-    block_n = 128
-    num_col_blocks = triton.cdiv(max_len, block_n)
+    block_n = 128 if not has_page_table_1 else 512
+    unit_span = block_n if has_page_table_1 else block_n * physical_page_size
+    # Bound the column grid: decode graphs replay this kernel out of graph, so
+    # grid = bs * cdiv(max_len, unit_span) would reach 524K CTAs at bs=64,
+    # max_len=1M. ``max_splits`` caps it near bs * 8192/unit_span tiles; each
+    # column program then strides over its share of the live span.
+    max_splits = max(16, triton.cdiv(8192, bs))
+    num_col_blocks = (
+        min(triton.cdiv(max_len, unit_span), max_splits) if max_len > 0 else 0
+    )
     grid = (1 + bs * num_col_blocks,)
 
     _fused_dsa_decode_metadata_kernel[grid](
@@ -227,6 +273,7 @@ def fused_dsa_decode_metadata(
         real_page_table.stride(1) if has_real_page_table else 0,
         bs,
         max_len,
+        max_splits,
         dsa_index_topk,
         physical_page_size,
         has_real_page_table,

@@ -1,6 +1,7 @@
 import unittest
 
 import torch
+import triton
 
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
@@ -551,6 +552,138 @@ class TestDSAMetadataKernels(CustomTestCase):
             max_total_len=bs,
             static_extend_len=True,
         )
+
+
+def _bounded_v2p_apply(
+    vals: torch.Tensor, v2p, physical_page_size: int
+) -> torch.Tensor:
+    """Reference for `_physical_token_ids`: unmapped/out-of-range -> 0."""
+    if v2p is None:
+        return vals
+    page = vals // physical_page_size
+    keep = (vals >= 0) & (page < v2p.shape[0])
+    phys = v2p[torch.where(keep, page, torch.zeros_like(page))]
+    ids = (phys * physical_page_size + vals % physical_page_size).clamp(min=0)
+    return torch.where(keep, ids, torch.zeros_like(ids)).to(torch.int32)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+class TestDSADecodeMetadataBoundedPageStep(CustomTestCase):
+    """Grid-bounded, page-stepped decode metadata fill (page_table_1 dropped)."""
+
+    TAILS = (0, 1, 63, 64, 65, 4097, 32705)
+
+    def setUp(self):
+        super().setUp()
+        self.device = torch.device("cuda")
+
+    def _check(self, bs: int, max_len: int, physical_page_size: int, with_wide: bool):
+        dev = self.device
+        width = max(max_len, 1)
+        seq_lens = torch.tensor(
+            [self.TAILS[i % len(self.TAILS)] for i in range(bs)],
+            dtype=torch.int64,
+            device=dev,
+        )
+        req_pool_indices = torch.arange(bs, dtype=torch.int64, device=dev)
+        req_to_token = _make_req_to_token(bs, width, dev)
+        cache_seqlens = torch.empty(bs, dtype=torch.int32, device=dev)
+        cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=dev)
+        dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=dev)
+        dsa_cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=dev)
+
+        page_table_1 = (
+            torch.empty((bs, width), dtype=torch.int32, device=dev)
+            if with_wide
+            else None
+        )
+        if physical_page_size == 1:
+            real_page_table = page_table_1
+        else:
+            real_page_table = torch.empty(
+                (bs, (width + physical_page_size - 1) // physical_page_size),
+                dtype=torch.int32,
+                device=dev,
+            )
+        use_ref_real = physical_page_size > 1
+
+        # v2p covers every page reachable from req_to_token, and is a non-identity
+        # permutation so an unapplied translation can never compare equal.
+        num_v_pages = max(
+            1,
+            triton.cdiv(int(req_to_token.max().item()) + 1, physical_page_size),
+        )
+        v2p = (
+            (torch.arange(num_v_pages, dtype=torch.int64, device=dev) * 7 + 3)
+            % num_v_pages
+        ).contiguous()
+
+        fused_dsa_decode_metadata(
+            seq_lens=seq_lens,
+            req_pool_indices=req_pool_indices,
+            req_to_token=req_to_token,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_k=cu_seqlens_k,
+            page_table_1=page_table_1,
+            dsa_cache_seqlens=dsa_cache_seqlens,
+            dsa_cu_seqlens_k=dsa_cu_seqlens_k,
+            real_page_table=real_page_table,
+            bs=bs,
+            max_len=max_len,
+            dsa_index_topk=4096,
+            physical_page_size=physical_page_size,
+            v2p=v2p,
+        )
+
+        expected_cache = seq_lens.to(torch.int32)
+        live_len = torch.minimum(
+            expected_cache, torch.tensor(max_len, dtype=torch.int32, device=dev)
+        )
+        _assert_equal(cache_seqlens, expected_cache, "bounded cache_seqlens")
+        _assert_equal(cu_seqlens_k, _cu_seqlens(expected_cache), "bounded cu_seqlens_k")
+        if max_len == 0 or width == 0:
+            return
+        if with_wide:
+            live = torch.arange(width, device=dev).view(1, -1) < live_len.view(-1, 1)
+            expected_wide = _bounded_v2p_apply(
+                req_to_token[:bs, :width], v2p, physical_page_size
+            )
+            _assert_equal(
+                page_table_1[live], expected_wide[live], "bounded page_table_1 live"
+            )
+        if use_ref_real:
+            n_pages = real_page_table.shape[1]
+            pages = torch.arange(n_pages, device=dev).view(1, -1)
+            live_pages = pages * physical_page_size < live_len.view(-1, 1)
+            cols = pages * physical_page_size
+            tok = req_to_token[:bs, :width].gather(
+                1, cols.clamp(max=width - 1).expand(bs, -1)
+            )
+            expected_real = (
+                _bounded_v2p_apply(tok.to(torch.int32), v2p, physical_page_size)
+                // physical_page_size
+            )
+            _assert_equal(
+                real_page_table[live_pages],
+                expected_real[live_pages],
+                "bounded real_page_table live pages",
+            )
+
+    def test_page_stepped_bounded_grid(self):
+        for bs in (1, 64, 128):
+            for max_len in (0, 130, 131072):
+                for physical_page_size in (1, 64):
+                    if physical_page_size == 1:
+                        self._check(bs, max_len, 1, with_wide=True)
+                    else:
+                        self._check(bs, max_len, 64, with_wide=False)
+                        self._check(bs, max_len, 64, with_wide=True)
+
+    def test_huge_max_len_without_wide_table(self):
+        # max_len=1M with page_table_1=None: exercises the int64 offsets and the
+        # bounded grid (bs * max_splits tiles) at the production worst case.
+        for bs in (1, 64):
+            self._check(bs, 1_048_576, 64, with_wide=False)
 
 
 if __name__ == "__main__":
