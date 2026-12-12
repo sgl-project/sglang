@@ -732,6 +732,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_prefix_lens: Optional[torch.Tensor] = None
     extend_start_loc: Optional[torch.Tensor] = None
     extend_prefix_lens_cpu: Optional[List[int]] = None
+    kv_shard_block_pages: Optional[int] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
@@ -1450,6 +1451,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             model_runner.lora_manager.prepare_lora_batch(ret)
 
         parallel = get_parallel()
+        if (
+            ret.extend_prefix_lens_cpu is not None
+            and len(batch.reqs) > 1
+            and parallel.enable_kv_cache_sharding
+        ):
+            from sglang.srt.mem_cache.page_interleave import prefix_gather_block_pages
+
+            ret.kv_shard_block_pages = prefix_gather_block_pages(
+                tree_cache=batch.tree_cache,
+                reqs=batch.reqs,
+                prefix_lens=ret.extend_prefix_lens_cpu,
+            )
         if parallel.attn_dcp_size > 1 and ret.out_cache_loc is not None and is_hip():
             ret.dcp_kv_mask = (
                 ret.positions % parallel.attn_dcp_size == parallel.attn_dcp_rank

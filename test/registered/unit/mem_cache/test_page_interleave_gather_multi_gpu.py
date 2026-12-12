@@ -527,14 +527,19 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
             torch.equal(pool.get_value_buffer(0)[rows], kv[..., :_GATHER_KV_LORA_RANK])
         )
 
-        # Both requests reuse group 1: send its local page once, then padding.
+        # Both requests reuse group 1. A host plan removes the padding.
         seq_lens = torch.tensor([span + 1, 2 * span], device="cpu")
         with (
             unittest.mock.patch.object(pool, "_prefetch_layer"),
             _sync_debug_error(),
         ):
             pool.begin_shard_extend(table, indices, [span] * 2, seq_lens)
-        self.assertEqual(pool._send_pages.tolist(), [1, 0])
+            padded = pool._send_pages
+            pool.begin_shard_extend(
+                table, indices, [span] * 2, seq_lens, prefix_block_pages=1
+            )
+        self.assertEqual(padded.tolist(), [1, 0])
+        self.assertEqual(pool._send_pages.tolist(), [1])
 
 
 @unittest.skipIf(

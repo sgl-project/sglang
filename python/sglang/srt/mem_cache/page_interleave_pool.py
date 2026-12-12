@@ -24,13 +24,10 @@ the prefix *and* of the current chunk. Attention reads a per-layer assembled
 scratch slot laid out ``[prefix region | chunk region | trash page]``:
 
 - The prefix is allgathered from the shard group into the slot one layer
-  ahead, off the compute stream. Under rotated owner-classed allocation the
-  owners of a cached prefix's pages are exactly cyclic, so per-rank owned
-  counts differ by <= 1: each rank packs its own prefix pages in local-page
-  order, padded to ``ceil(prefix_pages / N)`` pages with the (never
-  referenced) trash page, into its block of the slot on a dedicated side
-  stream — a *regular* in-place allgather, owner-major output, no reorder
-  pass.
+  ahead, off the compute stream. Each rank packs its unique prefix pages in
+  local-page order, padded with trash pages to the busiest owner's count
+  when the host has the shared radix paths. The in-place allgather produces
+  owner-major output without a reorder pass.
 - Multicast gather (single-node shard groups on GPUs with CUDA multicast):
   both slots are carved out of one PyTorch symmetric-memory buffer, and
   ``MulticastAllGather`` copies each rank's block to its place on every rank
@@ -407,6 +404,7 @@ class PageInterleaveKVPoolMixin:
         req_pool_indices: torch.Tensor,
         prefix_lens_cpu: List[int],
         seq_lens_cpu: List[int],
+        prefix_block_pages: Optional[int] = None,
     ) -> None:
         """Capture the batch's gather plan and kick the first layer's gather.
 
@@ -490,6 +488,11 @@ class PageInterleaveKVPoolMixin:
 
         self._page_pos.fill_(self._trash_base // ps)
         if n_prefix:
+            # Admission and sampling cover every request. Only the collective
+            # and its scratch offsets use the smaller deduplicated span.
+            if prefix_block_pages is not None:
+                assert 0 < prefix_block_pages <= block_pages
+                block_pages = prefix_block_pages
             # Owner-major slot assignment: sort the batch's sampled pages by
             # (owner, local page) so rank r's pages are contiguous at
             # r * block_pages in local-page order — the same order rank r

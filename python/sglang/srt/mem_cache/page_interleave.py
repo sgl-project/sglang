@@ -32,7 +32,7 @@ therefore can be striped without extra compute-time communication:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -47,6 +47,8 @@ from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
@@ -110,6 +112,52 @@ class PageInterleavePlacement:
     def filter_local(self, loc: torch.Tensor, rank: int) -> torch.Tensor:
         """Logical slots -> this rank's physical pool rows, order-preserving."""
         return self.local_index(loc[self.local_mask(loc, rank)])
+
+
+def prefix_gather_block_pages(
+    *, tree_cache: BasePrefixCache, reqs: Sequence[Req], prefix_lens: Sequence[int]
+) -> Optional[int]:
+    """Size a regular allgather from mirrored host metadata without a GPU readback."""
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    if not isinstance(tree_cache, UnifiedRadixCache) or tree_cache.kv_shard_size == 1:
+        return None
+    prefixes = [
+        (req, length) for req, length in zip(reqs, prefix_lens, strict=True) if length
+    ]
+    if len(prefixes) < 2:
+        return None
+
+    ps, n = tree_cache.page_size, tree_cache.kv_shard_size
+    nodes = list(
+        dict.fromkeys(req.last_node for req, _ in prefixes if req.last_node is not None)
+    )
+    paths = dict(zip(nodes, tree_cache.tree_core.collect_path_info(nodes)))
+    covered = {}
+    turns = 0
+    extras = [0] * n
+    for req, length in prefixes:
+        # Only the tree-owned prefix can alias another row. A private
+        # continuation still consumes pages even for identical input tokens.
+        protected = min(length, req.kv.cache_protected_len)
+        shared = 0
+        for node in reversed(paths.get(req.last_node, ())):
+            if node.path_start >= protected:
+                continue
+            end = min(node.path_end, protected)
+            previous = covered.get(node.node_id, 0)
+            covered[node.node_id] = max(previous, end)
+            if previous:
+                shared = min(previous, end)
+                break
+
+        # The unseen suffix is one cyclic run starting at its original offset.
+        full, tail = divmod((length - shared) // ps, n)
+        turns += full
+        start = req.kv_rotation_base + shared // ps
+        for i in range(tail):
+            extras[(start + i) % n] += 1
+    return turns + max(extras)
 
 
 def get_kv_shard_group(use_mla_backend: bool) -> GroupCoordinator:
