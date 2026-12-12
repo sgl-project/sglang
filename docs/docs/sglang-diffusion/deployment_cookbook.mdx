@@ -77,6 +77,14 @@ livenessProbe:
 See [Health endpoints](/docs/sglang-diffusion/api/cli#health-endpoints) for the
 status-code contract and warmup-mode behavior.
 
+## Checkpoint read failures
+
+Safetensors header validation fails without deleting checkpoint files, symlinks,
+or shared cache blobs. A read error can indicate permissions or storage I/O
+problems, not just an incomplete download. Check the underlying error before
+repairing or re-downloading weights. Do not remove shared cache files while other
+replicas may be using them.
+
 ## Stable Model Identity
 
 Use `--served-model-name` when the public model name must remain stable across replicas, hosts, or checkpoint mount paths:
@@ -115,7 +123,7 @@ See [OpenAI API: Served model name](/docs/sglang-diffusion/api/openai_api#served
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Default. Keeps legacy safe offload defaults and uses FSDP/CFG only on validated multi-GPU deployments where FSDP can replace DiT offload.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Default. Keeps every component resident when the least-free GPU has at least twice the model's per-GPU weights free (sized from the cached checkpoint; not with batching or on shared-memory devices). Otherwise keeps legacy safe offload defaults and uses FSDP/CFG only on validated multi-GPU deployments where FSDP can replace DiT offload.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`speed`</td>
@@ -144,7 +152,7 @@ Existing per-component CPU-offload and layerwise flags remain supported. Canonic
 
 When `torch.compile` is enabled, `--offload-during-compile` stays on by default. During compile warmup it temporarily offloads the DiT and evicts resident non-DiT components so `max-autotune` fits on tighter-memory GPUs, then restores the configured serving residency before real traffic.
 
-Breakable CUDA graph is a separate manual opt-in for supported image pipelines. If you enable `--enable-breakable-cuda-graph`, declare every served resolution in `--warmup-resolutions` so warmup captures matching graph signatures.
+Breakable CUDA graph is a separate manual opt-in for supported pipelines; the one exception is LTX-2 two-stage serving on GPUs with at least 130 GiB of memory, where it turns on by default. If you enable `--enable-breakable-cuda-graph`, declare every served resolution in `--warmup-resolutions` so warmup captures matching graph signatures.
 
 <Note>
 The preset is intentionally coarse. A future continuous value such as `0.0` to `1.0` could express the speed-memory tradeoff more precisely, but it would need model-specific memory models and clearer user expectations. Until then, use the preset plus explicit flags for overrides.

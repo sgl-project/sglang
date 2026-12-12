@@ -29,7 +29,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.hicache_spec_storage_common import HiCacheSpecStorageMixin
 from sglang.test.test_utils import CustomTestCase, find_available_port
 
-register_cuda_ci(est_time=186, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=179, stage="extra-a", runner_config="2-gpu-large")
 
 
 @unittest.skipIf(
@@ -65,6 +65,7 @@ class TestHiCacheSpecMooncakeStorage(
         cls.mooncake_metadata_port = find_available_port(
             cls.mooncake_metadata_port_base
         )
+        cls.mooncake_metrics_port = find_available_port(20000)
         cls.mooncake_store_port = find_available_port(cls.mooncake_store_port_base)
         cls.mooncake_store_http_port = find_available_port(
             cls.mooncake_store_http_port_base

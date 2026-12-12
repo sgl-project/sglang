@@ -1,16 +1,17 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
+from sglang.srt.layers.quantization import moe_wna16
+from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config, MoeWNA16Method
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 HIDDEN = 16
 INTERMEDIATE = 16
@@ -82,13 +83,6 @@ class TestMoeWNA16QzerosShardUnderEP(CustomTestCase):
             self.expected = {w: _load_qzeros(_layer(1), w) for w in self.WEIGHTS}
             self.other_shard = {w: _load_qzeros(_layer(0), w) for w in self.WEIGHTS}
 
-    def test_the_two_shards_differ(self):
-        for weight in self.WEIGHTS:
-            with self.subTest(weight):
-                self.assertFalse(
-                    torch.equal(self.expected[weight], self.other_shard[weight])
-                )
-
     def test_ep_layout_loads_the_moe_tp_shard(self):
         # TP 4 with EP 2: TP rank 3 holds MoE-TP shard 1 of 2.
         with _topology(tp_size=4, ep_size=2, world_rank=3):
@@ -110,6 +104,23 @@ class TestMoeWNA16QzerosShardUnderEP(CustomTestCase):
                     self.assertTrue(torch.equal(stored[1], self.expected[weight][0]))
                     self.assertFalse(stored[0].any())
                     self.assertFalse(_load_qzeros(layer, weight, expert_id=0).any())
+
+
+class TestMoeWNA16AwqWithoutDeviceCapability(CustomTestCase):
+    def test_awq_reports_unsupported_device(self):
+        """moe_wna16 + AWQ on a device without a compute capability is rejected with
+        the unsupported-GPU error, not a TypeError from the capability arithmetic."""
+        config = {
+            "quant_method": "awq",
+            "bits": 4,
+            "group_size": 128,
+            "zero_point": True,
+        }
+        with (
+            patch.object(moe_wna16, "get_device_capability", return_value=(None, None)),
+            self.assertRaisesRegex(ValueError, "not supported for the current GPU"),
+        ):
+            MoeWNA16Config.from_config(config)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,14 @@ import pkgutil
 
 from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
-from sglang.srt.runtime_context import get_model
+from sglang.srt.multimodal.token_space_mm_process.registry import (
+    serving_spec_for,
+    strategy_for,
+)
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
+from sglang.srt.runtime_context import get_mm, get_model
 from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -54,6 +61,14 @@ def get_mm_processor_cls(hf_config, model_config=None):
             get_resolved_model_impl(model_config) == ModelImpl.TRANSFORMERS
         )
 
+    # The transformers backend keeps the legacy processors.
+    if get_mm().enable_token_space_processor and not uses_transformers_backend:
+        strategy_class = strategy_for(hf_config)
+        if strategy_class is not None:
+            return TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                strategy_class, serving_spec_for(hf_config)
+            )
+
     for model_cls, processor_cls in PROCESSOR_MAPPING.items():
         if model_cls.__name__ not in hf_config.architectures:
             continue
@@ -86,4 +101,10 @@ def get_mm_processor(
             f"No processor registered for architecture: {hf_config.architectures}.\n"
             f"Registered architectures: {[model_cls.__name__ for model_cls in PROCESSOR_MAPPING.keys()]}"
         )
-    return processor_cls(hf_config, server_args, processor, transport_mode, **kwargs)
+    mm_processor = processor_cls(
+        hf_config, server_args, processor, transport_mode, **kwargs
+    )
+    # Bound after construction, so a subclass's own constructor needs no new argument.
+    if model_config is not None and isinstance(mm_processor, BaseMultimodalProcessor):
+        mm_processor.bind_model_dtype(model_config.dtype)
+    return mm_processor

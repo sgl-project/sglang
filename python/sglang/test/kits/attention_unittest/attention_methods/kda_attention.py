@@ -15,7 +15,13 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
-from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_backends
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
@@ -26,10 +32,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 _parallel_override = get_parallel().override(attn_tp_size=1)
@@ -296,7 +303,7 @@ class MockKDAModelRunner(ModelRunner):
             size=pool_batch_size,
             mamba_size=pool_batch_size,
             mamba_spec_state_size=pool_batch_size,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
             cache_params=cache_params,
@@ -317,9 +324,16 @@ class MockKDAModelRunner(ModelRunner):
             enable_memory_saver=False,
             enable_alt_stream=False,
         )
-        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=case.page_size)
+        self.req_to_token_pool.state.bind_routes(self.token_to_kv_pool.layer_router)
+        # A static allocator: ids index the pools as they are.
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=case.page_size,
+            hands_out_virtual_ids=False,
+            state_id_spaces=lambda: {},
+            request_id_spaces=lambda: {},
+        )
         self.is_draft_worker = False
-        self.init_kv_index_translator()
+        self.init_runner_ids()
         self.attention_chunk_size = None
         self.hisparse_coordinator = None
         self.init_new_workspace = False
@@ -553,7 +567,7 @@ def _make_forward_batch(
         positions=torch.tensor(positions, dtype=torch.int64, device=device),
     )
     # Production batches take their KV ids from a plan (`init_new`).
-    runner.kv_index_translator.bind_own_plan(batch)
+    runner.runner_ids.bind_own_plan(batch)
 
     if case.forward_mode.is_extend(include_draft_extend_v2=True):
         extend_seq_lens = torch.tensor(input_lens, dtype=torch.int32, device=device)
@@ -612,10 +626,15 @@ def build_kda_attention_fixture(
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
-    # Standing in for `attn_backend_wrapper`, which is what stamps this on a
-    # runner before building the backend that reads it.
-    runner.linear_attn_backends = resolve_linear_attn_backends()
-    linear_backend = KDAAttnBackend(runner)
+    # Standing in for a runner's model scope: the configured kernels, without
+    # a model's auto-default.
+    configured = select_linear_attn_backends(
+        launch=LinearAttnLaunch.from_published(),
+        model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+        platform=LinearAttnPlatformFacts.probe(),
+    )
+    with get_model().override(linear_attn_backends=configured):
+        linear_backend = KDAAttnBackend(runner)
     backend = HybridLinearAttnBackend(full_backend, linear_backend, full_attn_layers=[])
     actual_module = ProjectedKDAAttention(
         num_k_heads=case.num_k_heads,
@@ -735,11 +754,11 @@ def _copy_kda_parameters(
 
 
 def _ssm_states(fixture: KDAAttentionFixture) -> torch.Tensor:
-    return fixture.runner.req_to_token_pool.mamba2_layer_cache(0).temporal
+    return fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).temporal
 
 
 def _conv_states(fixture: KDAAttentionFixture) -> torch.Tensor:
-    return fixture.runner.req_to_token_pool.mamba2_layer_cache(0).conv[0]
+    return fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).conv[0]
 
 
 def _clone_kda_cache(fixture: KDAAttentionFixture):

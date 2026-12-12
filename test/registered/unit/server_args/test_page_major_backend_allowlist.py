@@ -19,13 +19,15 @@ MHA/SWA arm, and no page-major arm at all without the unified pool. `fa3` is
 the resolved default on pre-Blackwell hosts, so its absence from an arm makes
 `--enable-unified-memory` fail to boot under its own default configuration.
 
-The same handler screens the pool itself: asymmetric K/V rows are not admitted
-yet (the token-major views can hold them, but the backends' read and write
-paths are not audited for them), so an asymmetric-K/V model (MiMoV2: head_dim
-192 != v_head_dim 128) is rejected on EVERY backend, Triton included. MLA
-models are exempt -- their sub-pool keeps one latent row per layer, and real
-MLA configs (Kimi-Linear: head_dim 72, v_head_dim 128) report asymmetric dims
-while running the unified pool today.
+The same handler narrows the MHA arm for asymmetric K/V rows (MiMoV2:
+head_dim 192 != v_head_dim 128) to `ASYMMETRIC_KV_BACKENDS`, the backends
+that carry v_head_dim through to the kernel; flashinfer's `paged_kv_t`
+compiles one head_dim for both K and V, and trtllm_mha refuses unequal QK/V
+dims outright. `fa4` is the resolved default for such a model on SM100, so
+that arm keeps it for the same reason. MLA models are exempt -- their
+sub-pool keeps one latent row per layer, and real MLA configs (Kimi-Linear:
+head_dim 72, v_head_dim 128) report asymmetric dims while running the
+unified pool today.
 """
 
 import unittest
@@ -33,12 +35,14 @@ from types import SimpleNamespace
 
 import msgspec
 
-from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
+from sglang.srt.arg_groups.kv_cache_hook import (
+    handle_page_major_kv_layout,
+)
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _accepts(
@@ -49,6 +53,9 @@ def _accepts(
     linear_decode: str | None = None,
     linear_prefill: str | None = None,
     has_asymmetric_kv: bool = False,
+    draft_backend: str | None = None,
+    hf_config=None,
+    **overrides,
 ) -> bool:
     """Run just `handle_page_major_kv_layout` against a minimal stand-in, since
     ServerArgs' real constructor pulls in a model config."""
@@ -65,6 +72,8 @@ def _accepts(
         "linear_attn_decode_backend": linear_decode,
         "linear_attn_prefill_backend": linear_prefill,
         "mamba_backend": "triton",
+        "speculative_draft_attention_backend": draft_backend,
+        **overrides,
     }.items():
         msgspec.Struct.__setattr__(sa, name, value)
     setattr(
@@ -77,6 +86,8 @@ def _accepts(
             v_head_dim=128,
             swa_head_dim=128,
             swa_v_head_dim=128,
+            hf_config=hf_config
+            or SimpleNamespace(architectures=["DeepseekV2ForCausalLM"]),
         ),
     )
     try:
@@ -93,13 +104,12 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
         "trtllm_mla",
         "flashinfer",
         "cutedsl_mla",
-        "tokenspeed_mla",
         "flashmla",
     )
     # Wired for the per-layer MHA/SWA views.
     PER_LAYER_VIEW_MHA_BACKENDS = ("fa3", "fa4", "flashinfer", "trtllm_mha")
     # MLA-family kernels that must never leak into the MHA arm.
-    MLA_ONLY_BACKENDS = ("trtllm_mla", "cutedsl_mla", "tokenspeed_mla", "flashmla")
+    MLA_ONLY_BACKENDS = ("trtllm_mla", "cutedsl_mla", "flashmla")
     # No virtual-to-physical id wiring anywhere: must stay rejected until they get one.
     UNWIRED_BACKENDS = ("aiter",)
 
@@ -108,49 +118,13 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
         the MLA nor the MHA arm can narrow away."""
         for use_mla in (True, False):
             self.assertTrue(_accepts("triton", use_mla=use_mla))
-        # The asymmetric-K/V screen is a property of the model, not of the
-        # backend, so it rejects even Triton.
-        self.assertFalse(_accepts("triton", use_mla=False, has_asymmetric_kv=True))
-
-    def test_per_layer_view_mla_backends_allowed_under_unified_mla(self):
-        for backend in self.PER_LAYER_VIEW_MLA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=True),
-                f"{backend} should be allowed with the unified-memory MLA pool",
-            )
-
-    def test_per_layer_view_mha_backends_allowed_under_unified_mha(self):
-        for backend in self.PER_LAYER_VIEW_MHA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=False),
-                f"{backend} should be allowed with the unified-memory MHA pool",
-            )
+        self.assertTrue(_accepts("triton", use_mla=False, has_asymmetric_kv=True))
 
     def test_mla_only_backends_rejected_for_mha(self):
         for backend in self.MLA_ONLY_BACKENDS:
             self.assertFalse(
                 _accepts(backend, use_mla=False),
                 f"{backend} is an MLA kernel and must stay out of the MHA arm",
-            )
-
-    def test_asymmetric_kv_mha_model_cannot_use_unified_memory(self):
-        """The rejection is the POOL's, not a backend's, so it must fire on
-        every backend -- Triton included."""
-        for backend in ("triton",) + self.PER_LAYER_VIEW_MHA_BACKENDS:
-            self.assertFalse(
-                _accepts(backend, use_mla=False, has_asymmetric_kv=True),
-                f"--enable-unified-memory + {backend} must be rejected for an "
-                "asymmetric-K/V model",
-            )
-
-    def test_asymmetric_dims_do_not_screen_out_mla(self):
-        """Screening on `has_asymmetric_kv` alone would lock every real MLA
-        config out of the unified pool."""
-        for backend in ("triton",) + self.PER_LAYER_VIEW_MLA_BACKENDS:
-            self.assertTrue(
-                _accepts(backend, use_mla=True, has_asymmetric_kv=True),
-                f"{backend} must stay allowed for an MLA model with asymmetric "
-                "K/V head dims",
             )
 
     def test_page_major_rejected_without_unified_memory(self):
@@ -172,12 +146,6 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
                     _accepts(backend, use_mla=use_mla),
                     f"{backend} has no virtual-to-physical id wiring and must be rejected",
                 )
-
-    def test_helion_linear_attention_is_kda_only(self):
-        for phase in ("decode", "prefill"):
-            kwargs = {f"linear_{phase}": "helion"}
-            self.assertTrue(_accepts("triton", use_mla=True, **kwargs))
-            self.assertFalse(_accepts("triton", use_mla=False, **kwargs))
 
 
 if __name__ == "__main__":

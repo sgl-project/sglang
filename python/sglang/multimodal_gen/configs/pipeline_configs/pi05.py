@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ModelTaskType,
-    PipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
+
+
+class _DefaultTokenizerName(str):
+    pass
+
+
+_DEFAULT_TOKENIZER_NAME = _DefaultTokenizerName("google/paligemma-3b-pt-224")
 
 
 @dataclass
@@ -30,7 +38,7 @@ class Pi05PipelineConfig(PipelineConfig):
     default_num_inference_steps: int = 10
     time_embedding_min_period: float = 4e-3
     time_embedding_max_period: float = 4.0
-    tokenizer_name: str = "google/paligemma-3b-pt-224"
+    tokenizer_name: str = _DEFAULT_TOKENIZER_NAME
 
     image_keys: tuple[str, ...] = (
         "base_0_rgb",
@@ -39,8 +47,9 @@ class Pi05PipelineConfig(PipelineConfig):
     )
     empty_cameras: int = 0
     image_size: tuple[int, int] = (224, 224)
-    image_normalization_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
-    image_normalization_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
+
+    # Experimental eager completion-boundary execution; scheduler opt-in.
+    enable_segmented_actions: bool = False
 
     enable_global_prefix_cache: bool = False
     enable_prefix_cuda_graph: bool = True
@@ -69,6 +78,11 @@ class Pi05PipelineConfig(PipelineConfig):
     parallel_layout_version: str = "pi05-split-prefix-action-v1"
 
     skip_unused_lm_head: bool = True
+    # Online W8A8 INT8 projections (sm80+), applied after BF16 weights load; lossy.
+    # Components: "paligemma", "action_expert", "vision", "projector". Empty keeps BF16.
+    int8_components: list[str] = field(default_factory=list)
+    # Online W8A8 FP8 (E4M3) projections (sm89+), same components and contract; lossy.
+    fp8_components: list[str] = field(default_factory=list)
     materialize_dtype: str = "bf16"
     loader_component_map: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
@@ -89,6 +103,20 @@ class Pi05PipelineConfig(PipelineConfig):
 
     def __post_init__(self) -> None:
         self._validate_cuda_graph_config()
+        self._validate_int8_config()
+
+    def _validate_int8_config(self) -> None:
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            validate_int8_components,
+            validate_w8a8_components,
+        )
+
+        self.int8_components = validate_int8_components(list(self.int8_components))
+        self.fp8_components = validate_w8a8_components(
+            list(self.fp8_components), "fp8_components"
+        )
+        if self.int8_components and self.fp8_components:
+            raise ValueError("int8_components and fp8_components are exclusive")
 
     def _validate_cuda_graph_config(self) -> None:
         try:
@@ -117,13 +145,82 @@ class Pi05PipelineConfig(PipelineConfig):
             raise ValueError("action_cuda_graph_max_entries must be non-negative")
         self.prompt_token_buckets = buckets
 
+    def validate_server_args(self, server_args: Any) -> None:
+        super().validate_server_args(server_args)
+        # The HTTP process never loads the model, so it must read the camera
+        # layout here; otherwise flat OpenPI camera keys and metadata use defaults.
+        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            maybe_download_model,
+        )
+
+        root = maybe_download_model(
+            server_args.model_path,
+            force_diffusers_model=False,
+            allow_patterns=["config.json"],
+            revision=server_args.revision,
+        )
+        config_path = Path(root) / "config.json"
+        if config_path.is_file():
+            self.load_checkpoint_config(
+                json.loads(config_path.read_text(encoding="utf-8"))
+            )
+
+    def load_checkpoint_config(self, payload: dict[str, Any]) -> None:
+        """Adopt the camera layout, shapes and recipe of a LeRobot policy config."""
+        self.paligemma_variant = payload.get(
+            "paligemma_variant", self.paligemma_variant
+        )
+        self.action_expert_variant = payload.get(
+            "action_expert_variant", self.action_expert_variant
+        )
+        self.action_horizon = int(payload.get("chunk_size", self.action_horizon))
+        self.n_action_steps = int(payload.get("n_action_steps", self.n_action_steps))
+        self.action_dim = int(payload.get("max_action_dim", self.action_dim))
+        self.state_dim = int(payload.get("max_state_dim", self.state_dim))
+        self.default_num_inference_steps = int(
+            payload.get("num_inference_steps", self.default_num_inference_steps)
+        )
+        self.max_token_len = int(
+            payload.get("tokenizer_max_length", self.max_token_len)
+        )
+        self.time_embedding_min_period = float(
+            payload.get("min_period", self.time_embedding_min_period)
+        )
+        self.time_embedding_max_period = float(
+            payload.get("max_period", self.time_embedding_max_period)
+        )
+        if "image_resolution" in payload:
+            resolution = tuple(payload["image_resolution"])
+            self.image_size = (int(resolution[0]), int(resolution[1]))
+        image_keys = []
+        for key, feature in (payload.get("input_features") or {}).items():
+            if feature.get("type") == "VISUAL":
+                image_keys.append(key.rsplit(".", 1)[-1])
+            elif feature.get("type") == "STATE":
+                shape = feature.get("shape") or []
+                if shape:
+                    self.state_dim = int(shape[0])
+        self.empty_cameras = int(payload.get("empty_cameras", 0) or 0)
+        image_keys.extend(f"empty_camera_{i}" for i in range(self.empty_cameras))
+        if image_keys:
+            self.image_keys = tuple(image_keys)
+        action_feature = (payload.get("output_features") or {}).get("action") or {}
+        action_shape = action_feature.get("shape") or []
+        if action_shape:
+            self.output_action_dim = int(action_shape[0])
+
     def check_pipeline_config(self) -> None:
         super().check_pipeline_config()
         self._validate_cuda_graph_config()
+        if self.enable_segmented_actions and self.offload_action_expert_after_denoise:
+            raise ValueError(
+                "Segmented actions do not support per-request action offload"
+            )
 
     def prefix_cuda_graph_available(self) -> bool:
         return bool(
-            self.enable_prefix_cuda_graph
+            not self.enable_segmented_actions
+            and self.enable_prefix_cuda_graph
             and self.prefix_cuda_graph_max_entries > 0
             and not any(
                 (
@@ -140,7 +237,8 @@ class Pi05PipelineConfig(PipelineConfig):
 
     def action_cuda_graph_available(self) -> bool:
         return bool(
-            self.enable_action_cuda_graph
+            not self.enable_segmented_actions
+            and self.enable_action_cuda_graph
             and self.action_cuda_graph_max_entries > 0
             and not self.offload_action_expert_after_denoise
         )

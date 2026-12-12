@@ -77,6 +77,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    PrecisionRule,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
@@ -93,6 +97,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader i
     TransformerLoader,
     _default_quantized_attention_backend,
     _resolve_checkpoint_load_device,
+    _validate_fsdp_quantization,
     _warn_if_expected_param_dtype_missing,
 )
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
@@ -602,6 +607,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             nunchaku_config=None,
             quantization=None,
             quantization_ignored_layers=None,
+            quantization_overrides=None,
             revision="test-revision",
             tp_size=1,
             dit_cpu_offload=False,
@@ -936,6 +942,36 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertTrue(markers["blocks.0.mlp.fc1"]["_has_codebook"])
         self.assertTrue(config.supports_input_partition("blocks.0.mlp.fc1", 256))
         self.assertFalse(config.supports_input_partition("blocks.0.mlp.fc1", 128))
+
+    def test_metadata_layer_names_relative_to_the_diffusion_model(self):
+        """Community INT8 converters name _quantization_metadata layers without the
+        tensors' model.diffusion_model. prefix; ComfyUI strips it before matching."""
+        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+            inspect_comfy_quant_markers,
+        )
+
+        layer = "blocks.0.attn.qkv_proj"
+        metadata = {
+            "_quantization_metadata": json.dumps(
+                {"layers": {layer: {"format": "int8_tensorwise"}}}
+            )
+        }
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as checkpoint:
+            save_file(
+                {
+                    f"model.diffusion_model.{layer}.weight": torch.ones(
+                        (2, 4), dtype=torch.int8
+                    ),
+                    f"model.diffusion_model.{layer}.weight_scale": torch.ones(2, 1),
+                },
+                checkpoint.name,
+                metadata=metadata,
+            )
+            markers = inspect_comfy_quant_markers([checkpoint.name])
+
+        self.assertEqual(
+            markers[f"model.diffusion_model.{layer}"]["format"], "int8_tensorwise"
+        )
 
     @patch(
         "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8."
@@ -1487,6 +1523,43 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
         self.assertIsInstance(quant_config, Fp8Config)
         self.assertEqual(quant_config.ignored_layers, ignored_layers)
+
+    def _resolve_online_quant_config(self, method, ignored_layers):
+        return _resolve_quant_config(
+            hf_config={},
+            server_args=self._make_server_args(
+                quantization=method,
+                quantization_ignored_layers=ignored_layers,
+            ),
+            safetensors_list=[],
+            component_model_path="/unused/component/path",
+        )
+
+    def test_online_quant_configs_accepting_ignored_layers_receive_them(self):
+        # The online methods that honour `ignored_layers` in their
+        # `get_quant_method` must be handed the CLI patterns.
+        ignored_layers = ["blocks.0.attn.out_proj", "condition_proj"]
+        for method in ("fp8", "mxfp4", "mxfp6", "a6w4", "convrot_int8"):
+            with self.subTest(method=method):
+                quant_config = self._resolve_online_quant_config(method, ignored_layers)
+                self.assertEqual(quant_config.ignored_layers, ignored_layers)
+
+    def test_online_quant_config_without_ignored_layers_param_does_not_raise(self):
+        # Methods outside the online-quant set must be built without the
+        # kwarg rather than raising TypeError when the CLI flag is set.
+        quant_config = self._resolve_online_quant_config(
+            "mxfp4_npu", ["blocks.0.attn.out_proj"]
+        )
+        self.assertIsNotNone(quant_config)
+        self.assertFalse(hasattr(quant_config, "ignored_layers"))
+
+    def test_unset_ignored_layers_leaves_config_default(self):
+        # Omitting the kwarg when the flag is unset must match the previous
+        # behaviour of passing ignored_layers=None explicitly.
+        for ignored_layers in (None, []):
+            with self.subTest(ignored_layers=ignored_layers):
+                quant_config = self._resolve_online_quant_config("fp8", ignored_layers)
+                self.assertEqual(quant_config.ignored_layers, [])
 
     @patch(
         "sglang.multimodal_gen.runtime.loader.transformer_load_utils.build_nvfp4_config_from_safetensors_list",
@@ -2054,6 +2127,122 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertIsInstance(block.proj_mlp.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.proj_out.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.attn.to_q.quant_method, UnquantizedLinearMethod)
+
+
+class _FakeFusedQkvTransformer:
+    packed_modules_mapping = {"to_qkv": ["to_q", "to_k", "to_v"]}
+
+
+class TestMixedPrecisionLoading(unittest.TestCase):
+    """The loader treats a mixed config as the union of its routed formats."""
+
+    def _server_args(self, **overrides):
+        defaults = dict(
+            transformer_weights_path=None,
+            pipeline_config=SimpleNamespace(
+                dit_precision="bf16",
+                dit_config=SimpleNamespace(
+                    arch_config=SimpleNamespace(
+                        param_names_mapping={},
+                        reverse_param_names_mapping={},
+                        quant_ignore_remap={},
+                    )
+                ),
+            ),
+            nunchaku_config=None,
+            quantization="mxfp4",
+            quantization_ignored_layers=None,
+            quantization_overrides=None,
+            revision="test-revision",
+            tp_size=1,
+            dit_cpu_offload=False,
+            direct_gpu_weight_loading=False,
+            text_encoder_cpu_offload=False,
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def _load_spec(self, server_args):
+        return resolve_transformer_quant_load_spec(
+            hf_config={},
+            server_args=server_args,
+            safetensors_list=[],
+            component_model_path="/unused/component/path",
+            model_cls=_FakeFusedQkvTransformer,
+            cls_name=_FakeFusedQkvTransformer.__name__,
+        )
+
+    def test_ignored_shards_keep_a_fused_layer_unquantized_in_every_format(self):
+        """The model's fused-layer mapping reaches each routed config, so
+        ignoring every shard of ``to_qkv`` keeps it unquantized whichever
+        format the layer is routed to."""
+        ignored = [
+            f"blocks.{block}.attn.{shard}"
+            for block in (0, 1)
+            for shard in ("to_q", "to_k", "to_v")
+        ]
+        spec = self._load_spec(
+            self._server_args(
+                quantization_overrides=["blocks.0=fp8"],
+                quantization_ignored_layers=ignored,
+            )
+        )
+        config = spec.quant_config
+        layer = LinearBase(input_size=16, output_size=48)
+
+        self.assertIsInstance(config, MixedPrecisionConfig)
+        for sub_config in config.sub_configs:
+            self.assertEqual(
+                _FakeFusedQkvTransformer.packed_modules_mapping,
+                sub_config.packed_modules_mapping,
+            )
+        for prefix, format_name in (
+            ("blocks.0.attn.to_qkv", "fp8"),
+            ("blocks.1.attn.to_qkv", "mxfp4"),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(format_name, config.format_for(prefix))
+                self.assertIsInstance(
+                    config.get_quant_method(layer, prefix), UnquantizedLinearMethod
+                )
+
+    def test_device_postprocess_follows_the_routed_formats(self):
+        """A mix that holds FP8 or MXFP4 quantizes on the device after load,
+        like each of those formats alone."""
+        for base_format, rule_format in (
+            ("mxfp4", "fp8"),
+            ("convrot_int8", "fp8"),
+            ("convrot_int8", "mxfp4"),
+        ):
+            with self.subTest(base=base_format, rule=rule_format):
+                config = MixedPrecisionConfig(
+                    base_format=base_format,
+                    rules=(PrecisionRule(pattern="blocks.0", format=rule_format),),
+                )
+                spec = TransformerQuantLoadSpec([], config, None, None)
+
+                self.assertTrue(_needs_device_weight_postprocess(config))
+                self.assertFalse(spec.is_convrot_int8)
+
+    def test_fsdp_pins_comfy_kitchen_for_a_routed_convrot_config(self):
+        config = MixedPrecisionConfig(
+            base_format="mxfp4",
+            rules=(PrecisionRule(pattern="blocks.0", format="convrot_int8"),),
+        )
+        (convrot,) = [
+            sub_config
+            for sub_config in config.sub_configs
+            if isinstance(sub_config, ConvRotInt8Config)
+        ]
+        spec = TransformerQuantLoadSpec([], config, None, None)
+
+        convrot.backend = "auto"
+        _validate_fsdp_quantization(spec)
+        self.assertEqual("comfy_kitchen", convrot.backend)
+
+        convrot.backend = "jit"
+        with self.assertRaisesRegex(ValueError, "diffusion FSDP"):
+            _validate_fsdp_quantization(spec)
 
 
 if __name__ == "__main__":
