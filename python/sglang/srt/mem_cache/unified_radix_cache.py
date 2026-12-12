@@ -285,6 +285,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._enable_metrics_flag = params.enable_metrics
         self.enable_storage_metrics = False
         self.storage_metrics_collector: Optional[StorageMetricsCollector] = None
+        # Last published drain-gauge sample and when, to skip unchanged writes.
+        self._hicache_gauge_last_state: Optional[tuple[int, ...]] = None
+        self._hicache_gauge_last_ts = 0.0
         self.extra_metric_labels = None
 
         assert params.tree_slots is not None
@@ -602,6 +605,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
 
+        self.clear_hicache_gauges()
         self.tree_core.kv_events.record_all_cleared()
 
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
@@ -3020,6 +3024,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        if self.enable_storage_metrics and self.storage_metrics_collector is not None:
+            self.storage_metrics_collector.log_backup_submitted_tokens(
+                len(spec.hash_value) * self.page_size
+            )
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -4654,6 +4662,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 collector.log_storage_backup_failed_tokens(
                     requested_tokens - agreed_tokens
                 )
+            if getattr(operation, "failed", False):
+                collector.log_backup_failed_op(
+                    page_size,
+                    operation.unwritten_pages,
+                    operation.sidecar_unwritten_by_pool,
+                )
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
@@ -5256,6 +5270,18 @@ class UnifiedRadixCache(BasePrefixCache):
         word, no row change, no PP caveat."""
         dead = self.cache_controller.dead_storage_workers()
         if dead:
+            if (
+                self.enable_storage_metrics
+                and self.storage_metrics_collector is not None
+            ):
+                # The raise ends this tick before the end-of-drain gauge
+                # update: publish the dead worker now, or the worker-alive
+                # gauge keeps its last value, 1. A worker records its failure
+                # before it exits, so is_alive() can still be true here:
+                # ``dead`` is the authority for the backup-worker gauge.
+                self._update_hicache_gauges(
+                    force=True, backup_worker_dead="hicache-backup" in dead
+                )
             raise RuntimeError(
                 "HiCache storage worker thread(s) exited on this rank: "
                 + ", ".join(dead)
@@ -5315,6 +5341,45 @@ class UnifiedRadixCache(BasePrefixCache):
             if not hasattr(storage_metrics, "prefetch_stats"):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+            self._update_hicache_gauges()
+
+    def _update_hicache_gauges(
+        self, force: bool = False, backup_worker_dead: bool = False
+    ) -> None:
+        """Sample and publish the write-path queue depths at most once a
+        second: the two queue sizes take locks, so the throttle comes first
+        and an idle tick costs one clock read."""
+        now = time.monotonic()
+        if not force and now - self._hicache_gauge_last_ts < 1.0:
+            return
+        cc = self.cache_controller
+        # Buffer mode tracks its D2H and L3 writes on the pipeline.
+        tracker = self.buffer_pipeline if self.buffer_pipeline is not None else self
+        state = (
+            len(tracker.ongoing_write_through),
+            len(cc.ack_write_queue),
+            len(tracker.ongoing_backup),
+            cc.backup_queue.qsize(),
+            cc.ack_backup_queue.qsize(),
+            int(
+                not backup_worker_dead
+                and cc.backup_thread is not None
+                and cc.backup_thread.is_alive()
+            ),
+        )
+        self._hicache_gauge_last_ts = now
+        if state == self._hicache_gauge_last_state:
+            return
+        self._hicache_gauge_last_state = state
+        self.storage_metrics_collector.set_hicache_gauges(*state)
+
+    def clear_hicache_gauges(self) -> None:
+        """Zero the write-path gauges, which otherwise keep their last value
+        after a reset or a storage detach."""
+        if self.storage_metrics_collector is not None:
+            self.storage_metrics_collector.clear_hicache_gauges()
+        self._hicache_gauge_last_state = None
+        self._hicache_gauge_last_ts = 0.0
 
     def _commit_linker_offloads(self) -> None:
         finish_counts = torch.tensor(
