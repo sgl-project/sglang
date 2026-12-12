@@ -1,6 +1,6 @@
 [package]
 name = "sglang-bench"
-description = "Serving benchmark client: the Rust port of python/sglang/benchmark/serving.py"
+description = "Serving benchmark client: the Rust port of python/sglang/benchmark/server_traffic.py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

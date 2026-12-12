@@ -152,7 +152,7 @@ We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
