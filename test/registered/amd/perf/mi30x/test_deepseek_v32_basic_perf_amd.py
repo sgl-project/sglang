@@ -107,7 +107,7 @@ class TestNightlyDeepseekV32BasicPerformance(unittest.TestCase):
         # Set the report header for this test
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark for basic variant."""
         try:
             result_tuple = self.runner.run_benchmark_for_model(

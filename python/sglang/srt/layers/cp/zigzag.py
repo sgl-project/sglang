@@ -59,8 +59,34 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.runtime_context import attention_backends, get_device, get_parallel
+from sglang.srt.utils.device import async_h2d
 
 logger = logging.getLogger(__name__)
+
+# int32 elements per 16 bytes: attention kernels may specialize on alignment.
+_SEGMENT_ALIGN = 4
+
+
+def _lists_to_device(
+    lists: dict[str, list[int]], device: torch.device
+) -> dict[str, torch.Tensor]:
+    """Upload int32 host lists as 16-byte-aligned views of one device buffer.
+
+    A pageable ``torch.tensor(..., device=...)`` is a synchronous copy that
+    waits for queued work on the stream; ``async_h2d`` stages in pinned memory
+    so the copy is ordered on the current stream without blocking the host.
+    """
+    flat: list[int] = []
+    starts: list[int] = []
+    for values in lists.values():
+        starts.append(len(flat))
+        flat.extend(values)
+        flat.extend([0] * (-len(flat) % _SEGMENT_ALIGN))
+    buffer = async_h2d(flat, dtype=torch.int32, device=device)
+    return {
+        name: buffer[start : start + len(values)]
+        for (name, values), start in zip(lists.items(), starts)
+    }
 
 
 @dataclass
@@ -165,17 +191,24 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         if not has_forward_context():
             return True
 
-        from sglang.srt.layers.attention.hybrid_attn_backend import (
-            HybridAttnBackend,
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
         )
-        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        backend = get_attn_backend()
-        while isinstance(backend, (HybridAttnBackend, TboAttnBackend)):
-            backend = (
-                backend.prefill_backend
-                if isinstance(backend, HybridAttnBackend)
-                else backend.primary
+        backend = get_attn_backend().resolve(ForwardMode.EXTEND)
+        if isinstance(backend, QwenSparseAttnBackend):
+            # QSA replaces FlashInfer as Qwen4-Exp's full-attention backend and
+            # runs zigzag CP itself.
+            self._prefill_backend_supported = True
+            return True
+        if not isinstance(backend, FlashInferAttnBackend):
+            raise ValueError(
+                "Zigzag prefill CP is not validated with "
+                f"{type(backend).__name__} as the full-attention backend."
             )
         reason = backend.prefill_cp_unsupported_reason()
         if reason is not None:
@@ -304,6 +337,20 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         assert sorted(cp_reverse_index) == list(range(bs * cp_segment_num))
         assert sum(per_rank_actual_token) == total_seq_lens
 
+        device_lists = {
+            "kv_len_prev_tensor": kv_len_prev_list,
+            "kv_len_next_tensor": kv_len_next_list,
+            "cu_seqlens_kv_prev_tensor": cu_kv_prev,
+            "cu_seqlens_kv_next_tensor": cu_kv_next,
+            "actual_seq_q_prev_tensor": actual_seq_q_prev_list,
+            "actual_seq_q_next_tensor": actual_seq_q_next_list,
+            "cu_seqlens_q_prev_tensor": cu_prev,
+            "cu_seqlens_q_next_tensor": cu_next,
+            "actual_seq_q_combined_tensor": actual_seq_q_combined_list,
+            "kv_len_combined_tensor": kv_len_combined_list,
+            "cu_seqlens_q_combined_tensor": cu_q_combined,
+            "cu_seqlens_kv_combined_tensor": cu_kv_combined,
+        }
         return ZigzagContextParallelMetadata(
             split_list=split_list,
             zigzag_index=zigzag_index,
@@ -311,42 +358,7 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             reverse_split_len=reverse_split_len,
             per_rank_actual_token=per_rank_actual_token,
             max_rank_len=max_rank_len,
-            kv_len_prev_tensor=torch.tensor(
-                kv_len_prev_list, device=device, dtype=torch.int32
-            ),
-            kv_len_next_tensor=torch.tensor(
-                kv_len_next_list, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_kv_prev_tensor=torch.tensor(
-                cu_kv_prev, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_kv_next_tensor=torch.tensor(
-                cu_kv_next, device=device, dtype=torch.int32
-            ),
-            actual_seq_q_prev_tensor=torch.tensor(
-                actual_seq_q_prev_list, device=device, dtype=torch.int32
-            ),
-            actual_seq_q_next_tensor=torch.tensor(
-                actual_seq_q_next_list, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_q_prev_tensor=torch.tensor(
-                cu_prev, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_q_next_tensor=torch.tensor(
-                cu_next, device=device, dtype=torch.int32
-            ),
-            actual_seq_q_combined_tensor=torch.tensor(
-                actual_seq_q_combined_list, device=device, dtype=torch.int32
-            ),
-            kv_len_combined_tensor=torch.tensor(
-                kv_len_combined_list, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_q_combined_tensor=torch.tensor(
-                cu_q_combined, device=device, dtype=torch.int32
-            ),
-            cu_seqlens_kv_combined_tensor=torch.tensor(
-                cu_kv_combined, device=device, dtype=torch.int32
-            ),
+            **_lists_to_device(device_lists, device),
             total_q_prev_tokens=cu_prev[-1],
             total_q_next_tokens=cu_next[-1],
             max_seqlen_q_prev=(

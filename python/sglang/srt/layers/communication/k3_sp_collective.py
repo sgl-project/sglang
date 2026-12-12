@@ -29,11 +29,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _HIDDEN_SIZE = 7168
-_SUPPORTED_WORLD_SIZES = (4, 8, 16)
+_SUPPORTED_WORLD_SIZES = (2, 4, 8, 16)
 
 # Named persistent symmetric buffers, one per NVLS-aliased tensor. Every rank
 # must resolve the same (buffer, offset) for these, which a per-forward
-# allocation does not give -- see k3_ar_fusion.symm_buffer.
+# allocation does not give -- see k3_ar_fusion.SymmBuffer.
 _O_PROJ = "sp_o_proj"  # TP-partial o_proj output, read by the pull RS
 _ALL_GATHER = "sp_all_gather"  # full-batch output of the direct AG
 _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
@@ -43,6 +43,7 @@ class _State:
     def __init__(self, group: GroupCoordinator, lease: WorkspaceLease):
         self.group = group
         self.lease = lease
+        self.buffers: dict[str, k3_ar_fusion.SymmBuffer] = {}
 
     @property
     def push_slot_bytes(self) -> int:
@@ -90,7 +91,7 @@ def _init_state() -> Optional[_State]:
     has_multicast = lease is not None and lease.has_multicast
     if not has_multicast:
         message = (
-            "K3 SP collective requires SM100/SM103, TP4/TP8/TP16, "
+            "K3 SP collective requires SM100/SM103, TP2/TP4/TP8/TP16, "
             "MegaMoE/DeepEP, and a multicast symmetric workspace; using NCCL "
             "(sm=%s, world_size=%s, a2a=%s, workspace=%s, has_multicast=%s)."
             % (
@@ -148,7 +149,10 @@ def _create_sp_symm_buffers(state: _State) -> None:
     if envs.SGLANG_K3_SP_ATTN_RES.get():
         names.append(_ATTN_RES_AG)
     for name in names:
-        _symm_buffer(state, name, 1, _HIDDEN_SIZE, torch.bfloat16)
+        state.buffers[name] = k3_ar_fusion.request_buffer(
+            name, _HIDDEN_SIZE, group_name=state.group.cpu_group.group_name
+        )
+        state.buffers[name].bind()
 
 
 def enabled() -> bool:
@@ -159,9 +163,34 @@ def _symm_buffer(
     state: _State, name: str, rows: int, width: int, dtype: torch.dtype
 ) -> torch.Tensor:
     """Named persistent symmetric buffer over the group this module reduces on."""
-    return k3_ar_fusion.symm_buffer(
-        name, rows, width, dtype, group_name=state.group.cpu_group.group_name
-    )
+    buffer = state.buffers[name]
+    assert (width, dtype) == (buffer.width, torch.bfloat16), (name, width, dtype)
+    return buffer.rows(rows)
+
+
+def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
+    """Whether both K3 SP collectives over ``num_tokens`` rows on ``group`` push:
+    push output is stream-ordered and never aliases the SP stage boundary's buffers."""
+    state = _init_state()
+    if state is None or (group is not None and group is not state.group):
+        return False
+    if num_tokens <= 0 or num_tokens % state.group.world_size != 0:
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    for kind in ("all_gather", "reduce_scatter"):
+        dispatch = sp_collective.get_dispatch(
+            kind,
+            state.group.world_size,
+            _HIDDEN_SIZE,
+            num_tokens,
+            device,
+            element_size=2,
+            max_push_size=state.push_slot_bytes,
+        )
+        if dispatch is None or dispatch.strategy != "push":
+            return False
+    return True
 
 
 def requires_symmetric_rs(
@@ -487,8 +516,10 @@ def attn_res_all_gather(
 
 # Measured on GB300 TP8 at 16K rows; re-tune when the kernels change.
 _SP_RS_BLOCKS = 96
-# A low-SM launch for a reduce-scatter that overlaps GEMMs on another stream.
-SP_RS_OVERLAP_BLOCKS = 16
+# A low-SM launch for a reduce-scatter that overlaps GEMMs on another stream. At
+# most 8 blocks: the routed experts' cooperative routing kernel takes all but 8
+# SMs and cannot start beside a kernel that holds more.
+SP_RS_OVERLAP_BLOCKS = 8
 _SP_AG_BLOCKS = 32
 _SP_BLOCK_SIZE = 1024
 
@@ -533,20 +564,37 @@ def _sp_kernel_takes(x: torch.Tensor, shard_rows: int) -> bool:
     )
 
 
-def sp_all_gather(local_rows: torch.Tensor, total_rows: int) -> torch.Tensor:
-    """Gather every rank's token-row shard and trim the padding. The result is
-    overwritten by the next gather of that width."""
+def request_all_gather(width: int) -> k3_ar_fusion.SymmBuffer:
+    """Output buffer of :func:`sp_all_gather` for rows of ``width``."""
+    return k3_ar_fusion.request_buffer(f"sp_gather_{width}", width, fallback=True)
+
+
+def request_partial(name: str, width: int) -> k3_ar_fusion.SymmBuffer:
+    """Storage of :func:`sp_partial_rows` for one TP-partial output."""
+    return k3_ar_fusion.request_buffer(f"sp_partial_{name}", width, fallback=True)
+
+
+def finalize_buffers() -> None:
+    """Under LayerNorm SP, bind the requested K3 buffers before the KV cache is
+    sized; the SP ones only when they would be read."""
+    if not layernorm_sp.layernorm_sp_enabled():
+        return
+    k3_ar_fusion.finalize_buffers()
+    if _sp_multicast():
+        k3_ar_fusion.bind_fallback_buffers()
+
+
+def sp_all_gather(
+    local_rows: torch.Tensor, total_rows: int, *, buffer: k3_ar_fusion.SymmBuffer
+) -> torch.Tensor:
+    """Gather every rank's token-row shard into ``buffer`` and trim the padding.
+    The result is overwritten by the next gather into ``buffer``."""
     world_size = get_parallel().tp_group.world_size
-    rows, width = local_rows.shape[0] * world_size, local_rows.shape[1]
-    output = (
-        k3_ar_fusion.try_symm_buffer(
-            f"sp_gather_{width}", rows, width, local_rows.dtype
-        )
-        if _sp_kernel_takes(local_rows, local_rows.shape[0])
-        else None
-    )
-    if output is None:
+    rows = local_rows.shape[0] * world_size
+    assert local_rows.shape[1] == buffer.width, (local_rows.shape, buffer.name)
+    if not (_sp_kernel_takes(local_rows, local_rows.shape[0]) and buffer.fits(rows)):
         return layernorm_sp.all_gather_token_rows(local_rows, total_rows=total_rows)
+    output = buffer.rows(rows)
     from sglang.kernels.ops.communication import sp_collective
 
     sp_collective.all_gather_direct(
@@ -559,18 +607,16 @@ def sp_all_gather(local_rows: torch.Tensor, total_rows: int) -> torch.Tensor:
     return output[:total_rows]
 
 
-def sp_partial_rows(name: str, like: torch.Tensor, width: int) -> torch.Tensor:
-    """``[like.shape[0], width]`` storage for a TP-partial output that
+def sp_partial_rows(
+    buffer: k3_ar_fusion.SymmBuffer, like: torch.Tensor
+) -> torch.Tensor:
+    """``[like.shape[0], buffer.width]`` storage for a TP-partial output that
     sp_reduce_scatter can read in place."""
     rows = like.shape[0]
-    if _sp_multicast():
-        padded = ceil_align(rows, get_parallel().tp_group.world_size)
-        buffer = k3_ar_fusion.try_symm_buffer(
-            f"sp_partial_{name}", padded, width, like.dtype
-        )
-        if buffer is not None:
-            return buffer[:rows]
-    return like.new_empty((rows, width))
+    padded = ceil_align(rows, get_parallel().tp_group.world_size)
+    if _sp_multicast() and buffer.fits(padded):
+        return buffer.rows(padded, like.dtype)[:rows]
+    return like.new_empty((rows, buffer.width))
 
 
 def sp_reduce_scatter(
