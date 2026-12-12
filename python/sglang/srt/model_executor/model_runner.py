@@ -1492,6 +1492,13 @@ class ModelRunner:
     def maybe_warmup_bf16_gemms(self):
         """Load cuBLASLt's kernel libraries, which CUDA_MODULE_LOADING=EAGER does not
         cover; a first load during a PP prefill can hang in cuLibraryLoadData."""
+        if current_platform.is_rocm() and self.device == "cuda":
+            # Muse Spark: load every hipBLASLt shard / JIT kernel its GEMMs can select before the KV pool is sized.
+            from sglang.srt.rocm_muse_spark.code_object_prewarm import (
+                maybe_prewarm_code_objects,
+            )
+
+            maybe_prewarm_code_objects(self)
         max_m = envs.SGLANG_WARMUP_BF16_GEMM_MAX_M.get()
         if max_m is None:
             # ROCm also spells its torch device "cuda", but has no cuBLASLt

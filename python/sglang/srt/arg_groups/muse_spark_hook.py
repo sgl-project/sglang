@@ -139,6 +139,13 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             and cfg.ep_size > 1
             and cfg.ep_size == cfg.tp_size
         )
+    if (
+        cfg.warmups is None
+        and platform.is_hip
+        and envs.SGLANG_ROCM_MUSE_EAGER_WARMUP.get()
+    ):
+        # Load the eager prefill / draft extend kernels before /health (entrypoints/warmups/muse_rocm_eager_prefill.py).
+        defaults["warmups"] = "muse_rocm_eager_prefill"
     if cfg.speculative_algorithm == "DFLASH" and cfg.speculative_draft_model_path:
         draft_config = get_config(
             cfg.speculative_draft_model_path,
