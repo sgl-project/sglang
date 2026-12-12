@@ -641,6 +641,11 @@ class TestTritonAttention(CustomTestCase):
             self._test_extend_attention_sliding_window_once(
                 19, 12331, 64, 8, 128, window_size
             )
+        # Gemma 4 layers: windowed head_dim 256 and full head_dim 512 have their own tiles on SM8x.
+        for head_dim, window_size in ((256, 512), (256, 1024), (512, -1)):
+            self._test_extend_attention_sliding_window_once(
+                4, 4096, 16, 8, head_dim, window_size
+            )
 
     def _test_extend_attention_block_bidirectional_once(
         self, H_Q, H_KV, D, prefix_lens, extend_lens, boundaries

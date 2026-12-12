@@ -90,7 +90,10 @@ def _extend_len_bucket(max_len_extend: Optional[int]) -> int:
 
 
 def _get_extend_attention_config(
-    Lq: int, Lv: int, max_len_extend: Optional[int] = None
+    Lq: int,
+    Lv: int,
+    max_len_extend: Optional[int] = None,
+    sliding_window: bool = False,
 ) -> _ExtendAttentionConfig:
     """Tile, warp count and pipeline depth for the extend-attention kernels.
 
@@ -112,7 +115,9 @@ def _get_extend_attention_config(
             num_warps,
             _get_num_stages_for_extend_attention(Lq, Lv, block_n),
         )
-    return _cuda_extend_attention_config(Lq, Lv, _extend_len_bucket(max_len_extend))
+    return _cuda_extend_attention_config(
+        Lq, Lv, _extend_len_bucket(max_len_extend), sliding_window
+    )
 
 
 def _head_dim_blocks(Lq: int, Lv: int) -> tuple[int, int, int]:
@@ -164,7 +169,7 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
 # Cached because it runs once per layer and reads the device architecture.
 @functools.lru_cache(maxsize=None)
 def _cuda_extend_attention_config(
-    Lq: int, Lv: int, len_bucket: int
+    Lq: int, Lv: int, len_bucket: int, sliding_window: bool
 ) -> _ExtendAttentionConfig:
     arch = current_arch()
     num_stages = 1
@@ -182,10 +187,14 @@ def _cuda_extend_attention_config(
             # A third stage fits next to the (128, 64) tile and overlaps the
             # K/V loads with the dots. Measured on L40S, RTX A5000 and RTX 5060.
             BLOCK_M, BLOCK_N, num_stages = 128, 64, 3
-        elif Lq <= 256:
+        elif Lq <= 256 and not (sliding_window and arch.is_sm(8)):
             BLOCK_M, BLOCK_N = (64, 64)
         else:
             BLOCK_M, BLOCK_N = (32, 32)
+            if arch.is_sm(8) and Lq <= 512:
+                # Measured on L40S and RTX A5000 at head_dim 256 with a window and at 512.
+                num_warps = 4
+                num_stages = 2 if Lq > 256 else 1
     elif arch.is_sm(10):
         # Blackwell data-center architecture (GB200, B200, sm_100a)
         # sm_100a has different register constraints from Hopper; Hopper block sizes
@@ -206,7 +215,11 @@ def _cuda_extend_attention_config(
         # Ampere data-center (A100, sm80)
         if Lq <= 128:
             BLOCK_M, BLOCK_N = (128, 128)
-        elif Lq <= 256:
+        elif Lq <= 256 and sliding_window:
+            # Measured on A100: (64, 64) with 8 warps spills around the window's skip-tile check.
+            BLOCK_M, BLOCK_N, num_warps = 32, 32, 4
+        elif Lq <= 512:
+            # Measured on A100 at head_dim 512; see _get_block_m_for_short_extend.
             BLOCK_M, BLOCK_N = (64, 64)
         else:
             BLOCK_M, BLOCK_N = (32, 64)
@@ -217,6 +230,32 @@ def _cuda_extend_attention_config(
     return _ExtendAttentionConfig(
         *_head_dim_blocks(Lq, Lv), BLOCK_M, BLOCK_N, num_warps, num_stages
     )
+
+
+def _get_block_m_for_short_extend(
+    *,
+    Lq: int,
+    block_m: int,
+    block_n: int,
+    batch_size: int,
+    head_num: int,
+    max_len_extend: int,
+) -> int:
+    if _is_hip or not 256 < Lq <= 512 or (block_m, block_n) != (64, 64):
+        return block_m
+    arch = current_arch()
+    if not arch.is_sm(8, 0):
+        return block_m
+    # Measured on A100 at head_dim 512: one CTA per SM, and a (64, 64) CTA takes ~4/3 the time
+    # of a (32, 64) one, so launches that need fewer waves of 32-row tiles keep them.
+    # BLOCK_N is unchanged, so the outputs are bitwise identical.
+    waves_32 = triton.cdiv(
+        batch_size * head_num * triton.cdiv(max_len_extend, 32), arch.num_sms
+    )
+    waves_64 = triton.cdiv(
+        batch_size * head_num * triton.cdiv(max_len_extend, 64), arch.num_sms
+    )
+    return 32 if 3 * waves_32 < 4 * waves_64 else block_m
 
 
 def _get_num_stages_for_extend_attention(
@@ -1187,8 +1226,18 @@ def extend_attention_fwd(
         v_extend = v_extend.to(torch.float8_e4m3fn)
 
     # Get block sizes and configuration for the generic fallback.
-    config = _get_extend_attention_config(Lq, Lv, max_len_extend)
+    config = _get_extend_attention_config(
+        Lq, Lv, max_len_extend, sliding_window=sliding_window_size > 0
+    )
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
+    BLOCK_M = _get_block_m_for_short_extend(
+        Lq=Lq,
+        block_m=BLOCK_M,
+        block_n=BLOCK_N,
+        batch_size=batch_size,
+        head_num=head_num,
+        max_len_extend=max_len_extend,
+    )
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -1751,7 +1800,9 @@ def extend_attention_fwd_unified(
 
     # The long-extend rows for every batch: a request's output must not depend on
     # the other requests' lengths, so the tile cannot follow max_len_extend here.
-    config = _get_extend_attention_config(Lq, Lv)
+    config = _get_extend_attention_config(
+        Lq, Lv, sliding_window=sliding_window_size > 0
+    )
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
@@ -1765,6 +1816,15 @@ def extend_attention_fwd_unified(
     # head_num lives at dim 1 (3-D) or dim 2 (4-D view).
     kv_head_num = k_buffer.shape[-2]
     kv_group_num = q.shape[1] // kv_head_num
+    # Only BLOCK_M follows the batch here; BLOCK_N, and so each row's output, is unchanged.
+    BLOCK_M = _get_block_m_for_short_extend(
+        Lq=Lq,
+        block_m=BLOCK_M,
+        block_n=BLOCK_N,
+        batch_size=batch_size,
+        head_num=head_num,
+        max_len_extend=max_len_extend,
+    )
 
     USE_CUSTOM_MASK = custom_mask is not None
     HAS_SINK = sinks is not None
