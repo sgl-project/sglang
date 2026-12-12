@@ -70,6 +70,7 @@ from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_cache.swa_recompute import (
     init_swa_recompute,
     replay_window_host_hits,
+    swa_recompute_fits_chunk,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -1224,9 +1225,9 @@ class PrefillAdder:
         if (
             req.swa_recompute_hit_length
             and not self.can_run_list
-            and self.rem_chunk_tokens is not None
-            and self.rem_chunk_tokens
-            < self.tree_cache.swa_recompute_len + self.page_size
+            and not swa_recompute_fits_chunk(
+                self.rem_chunk_tokens, self.tree_cache.swa_recompute_len, self.page_size
+            )
         ):
             # Even a fresh chunk cannot hold the replay; prefill the prefix instead.
             req.swa_recompute_hit_length = 0

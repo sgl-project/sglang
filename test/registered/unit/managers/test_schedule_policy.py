@@ -11,7 +11,7 @@ from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.common import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -355,6 +355,21 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             self.assertIsNone(
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
             )
+
+    def test_recompute_ranks_as_a_miss_until_replay_and_one_page_fit(self):
+        """A fresh chunk too small for replay forces ordinary prefill."""
+        self.planner.tree_cache.page_size = 256
+        self.planner.tree_cache.swa_recompute_len = 5632
+        hit = self.make_req("hit", 12289)
+        hit.swa_recompute_hit_length = 12288
+        miss = self.make_req("miss", 6144)
+        for chunk in (4096, 5887, 5888, 0, -1, None):
+            with (
+                self.subTest(chunk=chunk),
+                get_schedule().override(chunked_prefill_size=chunk),
+            ):
+                expected = ["miss", "hit"] if chunk in (4096, 5887) else ["hit", "miss"]
+                self.assertEqual(self.rank([hit, miss]), expected)
 
     def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
         """A full hit loses the final page at admission, but the preceding

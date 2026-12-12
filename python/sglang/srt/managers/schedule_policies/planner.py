@@ -523,14 +523,12 @@ class SchedulePlanner:
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            replay = PrefillAdder._replay_len(req, cached, self.tree_cache)
-            # A recompute hit's work already holds its replay; page-round its extend.
-            extend = work - replay if req.swa_recompute_hit_length else work
-            charge = ceil_div(extend, page_size) * page_size + replay
+            # Recompute work already includes any feasible replay, which is page-aligned.
+            charge = ceil_div(work, page_size) * page_size
+            if not req.swa_recompute_hit_length:
+                # Encoder replay is charged separately at admission.
+                cached = len(req.origin_input_ids) + len(req.output_ids) - work
+                charge += PrefillAdder._replay_len(req, cached, self.tree_cache)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size

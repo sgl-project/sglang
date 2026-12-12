@@ -35,6 +35,12 @@ def swa_recompute_len(*, sliding_window: int, num_layers: int, page_size: int) -
     )
 
 
+def swa_recompute_fits_chunk(
+    chunk_tokens: Optional[int], replay_len: int, page_size: int
+) -> bool:
+    return chunk_tokens is None or chunk_tokens >= replay_len + page_size
+
+
 class SWARecompute(msgspec.Struct):
     # First prefix position the worker replays; page-aligned.
     start: int
