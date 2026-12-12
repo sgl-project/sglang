@@ -33,7 +33,7 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma4_fused_routing,
     gemma_routing_post_topk,
 )
-from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.distributed.utils import get_group_rank_size, get_pp_indices
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -1328,6 +1328,22 @@ class Gemma4TextModel(PreTrainedModel):
         return hidden_states, aux_hidden_states
 
 
+def reported_layer_range(text_model: Gemma4TextModel) -> Tuple[int, int]:
+    """The layer range a Gemma 4 outer model exposes to size the KV cache."""
+    config = text_model.config
+    num_layers = config.num_hidden_layers
+    pp_size = text_model.pp_group.world_size
+    for pp_rank in range(pp_size):
+        start, end = get_pp_indices(num_layers, pp_rank, pp_size)
+        if not {"full_attention", "sliding_attention"} <= set(
+            config.layer_types[start:end]
+        ):
+            # Hybrid SWA pool setup can assert on a stage with one attention
+            # kind, and stages must size alike, so all of them cover every layer.
+            return 0, num_layers
+    return text_model.start_layer, text_model.end_layer
+
+
 class Gemma4ForCausalLM(PreTrainedModel):
     config_class = Gemma4TextConfig
     base_model_prefix = "language_model"
@@ -1400,6 +1416,14 @@ class Gemma4ForCausalLM(PreTrainedModel):
 
         self.capture_aux_hidden_states = False
         self.post_init()
+
+    @property
+    def start_layer(self) -> int:
+        return reported_layer_range(self.model)[0]
+
+    @property
+    def end_layer(self) -> int:
+        return reported_layer_range(self.model)[1]
 
     def tie_weights(self, *args, **kwargs):
         # HF's PreTrainedModel.tie_weights uses ``_tied_weights_keys`` to bind
