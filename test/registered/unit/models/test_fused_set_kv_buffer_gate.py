@@ -1,5 +1,6 @@
-"""Fused RoPE + KV store: ROCm steps aside for a unified window pool, and the
-attention layer skips its own store only when RoPE wrote K/V."""
+"""Fused RoPE + KV store: ROCm steps aside for a unified window pool, CUDA for a
+pool whose token is not one row, and the attention layer skips its own store
+only when RoPE wrote K/V."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -124,6 +126,55 @@ class TestHipFusedStoreGate(CustomTestCase):
             ).requires_physical_write_loc
         )
         self.assertFalse(_hip_gate(pool))
+
+
+def _cuda_gate(pool) -> bool:
+    with (
+        patch.object(fused_set_kv_buffer, "_is_hip", False),
+        patch.object(fused_set_kv_buffer, "_is_cuda", True),
+        patch.object(
+            fused_set_kv_buffer,
+            "get_parallel",
+            return_value=SimpleNamespace(dcp_enabled=False),
+        ),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
+        patch.object(fused_set_kv_buffer, "is_cp_active", return_value=False),
+    ):
+        return fused_set_kv_buffer.enable_fused_set_kv_buffer(
+            SimpleNamespace(dcp_kv_mask=None)
+        )
+
+
+class TestCudaFusedStoreGate(CustomTestCase):
+    def test_cuda_writes_fused_only_where_a_token_is_one_row(self):
+        """Regression: the CUDA store viewed a static HND pool's
+        [pages, heads, page_size, dim] buffer as one row per page, while the
+        write ids are token slots. Unified token-major rows stay fused."""
+        pools = {
+            layout: MHATokenToKVPool(
+                size=28,
+                page_size=4,
+                dtype=torch.bfloat16,
+                head_num=2,
+                head_dim=8,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                enable_alt_stream=False,
+                kv_cache_layout=layout,
+            )
+            for layout in ("nhd", "hnd")
+        }
+        pools["unified"] = _unified_pool(
+            chain="mamba",
+            full_layer_ids=(0,),
+            state_layer_ids=(1,),
+            kv_cache_dtype=torch.bfloat16,
+        )
+        for name, fused in (("nhd", True), ("hnd", False), ("unified", True)):
+            with self.subTest(pool=name):
+                self.assertEqual(pools[name].layer_router.flat_token_rows, fused)
+                self.assertEqual(_cuda_gate(pools[name]), fused)
 
 
 class TestRadixAttentionRopeStore(CustomTestCase):
