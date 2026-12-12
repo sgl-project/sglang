@@ -880,6 +880,36 @@ def test_layerwise_configuration_filters_by_component_name(monkeypatch):
     assert not is_layerwise_offloaded_module(vae)
 
 
+def test_layerwise_configuration_casts_to_declared_use_dtype(monkeypatch):
+    """A layerwise component runs in the dtype its uses declare, as a resident one
+    does; a mixed-dtype component keeps its per-parameter dtypes."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+    vae = _NestedEncoderDummyModel()
+    mixed = _NestedEncoderDummyModel()
+    mixed.encoder.blocks[0].bias.data = mixed.encoder.blocks[0].bias.data.bfloat16()
+
+    configure_layerwise_offload_modules(
+        {"vae": vae, "mixed": mixed},
+        _server_args(),
+        component_names=["vae", "mixed"],
+        use_dtypes={"vae": torch.bfloat16, "mixed": torch.bfloat16},
+    )
+
+    def stored_dtypes(module):
+        return {
+            meta["dtype"]
+            for manager in module.layerwise_offload_managers
+            for metadata in manager._weight_metadata.values()
+            for meta in metadata.values()
+        }
+
+    assert stored_dtypes(vae) == {torch.bfloat16}
+    assert stored_dtypes(mixed) == {torch.float32, torch.bfloat16}
+
+
 def test_layerwise_configuration_default_group_selects_non_dit_defaults(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
