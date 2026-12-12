@@ -319,6 +319,31 @@ class VDNSoftmaxGate(nn.Module):
         return torch.sigmoid(gate)
 
 
+def _can_use_vdn_spatial_conv(tokens, weight, frames, frame_size):
+    height, width = frame_size
+    channels = 56 * 128
+    # ComfyUI can supply latents outside the native request limits. Keep the
+    # int32 pixel and column offsets in range, including the 12x6 tile halo.
+    max_int32 = (1 << 31) - 1
+    return (
+        tokens.is_cuda
+        and torch.version.hip is None
+        and not torch.is_grad_enabled()
+        and tokens.dtype == _BF16
+        and min(frames, height, width) > 0
+        and tokens.shape == (frames * height * width, 56, 128)
+        and tokens.stride()[1:] == (128, 1)
+        and tokens.stride(0) >= channels
+        and (frames * height + 13) * width + 6 <= max_int32
+        and (width + 6) * tokens.stride(0) <= max_int32
+        and weight.device == tokens.device
+        and weight.dtype == tokens.dtype
+        and weight.shape == (channels, 1, SHORT_CONV_KERNEL, SHORT_CONV_KERNEL)
+        and weight.is_contiguous()
+        and torch.cuda.get_device_capability(tokens.device) == (10, 0)
+    )
+
+
 class VDNShortConv(nn.Module):
     """Separable depthwise short conv (5x5 spatial per frame, then 5 taps
     across frames) on the projections named in ``targets``; channels are
@@ -355,6 +380,8 @@ class VDNShortConv(nn.Module):
         num_frames: int,
         frame_size: tuple[int, int],
         heads: slice | None = None,
+        *,
+        fused: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The 5x5 depthwise half on [F*S, H, d] tokens -> ([F, S, C], w_tm [C, 5]);
         ``heads`` selects the weight channels of a head range."""
@@ -366,6 +393,17 @@ class VDNShortConv(nn.Module):
         if heads is not None:
             rows = slice(heads.start * head_dim, heads.stop * head_dim)
             w_sp, w_tm = w_sp[rows], w_tm[rows]
+        if (
+            fused
+            and proj in ("k", "v")
+            and _can_use_vdn_spatial_conv(tokens, w_sp, num_frames, frame_size)
+        ):
+            from sglang.kernels.ops.diffusion.vdn_spatial_conv import (
+                vdn_spatial_conv,
+            )
+
+            x = vdn_spatial_conv(tokens, w_sp, num_frames, grid_h, grid_w)
+            return x, w_tm.squeeze(1).to(x.dtype)
         # [F*S, H, d] read as channels_last [F, C, gh, gw]: cuDNN NHWC depthwise
         volume = tokens.reshape(num_frames, grid_h, grid_w, channels).permute(
             0, 3, 1, 2
@@ -424,7 +462,9 @@ def linear_features(
     if conv is not None and proj in conv.targets:
         if frame_size is None or num_frames is None:
             raise ValueError("the short conv needs the (frames, height, width) grid")
-        x, w_tm = conv.spatial(proj, tokens, num_frames, frame_size, heads=heads)
+        x, w_tm = conv.spatial(
+            proj, tokens, num_frames, frame_size, heads=heads, fused=fused
+        )
         if fused and can_use_vdn_temporal_conv_act(x, n_heads, head_dim):
             # one kernel: 5 taps + SiLU + L2 norm, the conv output never hits HBM
             return vdn_temporal_conv_act(
