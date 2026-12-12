@@ -672,29 +672,29 @@ class TestAbortOutputPayload(CustomTestCase):
         self.assertNotIn("prompt_token_ids", without_ids.out_list[0])
 
     def test_abort_output_ids_match_the_streaming_mode(self):
-        """Only incremental streaming collapses the abort chunk to the last
-        token; cumulative chunks supersede, so they carry the whole generation.
-        """
-        cases = [
-            ("incremental stream", True, True, [7]),
-            ("cumulative stream", True, False, [5, 6, 7]),
-            ("non-stream", False, False, [5, 6, 7]),
-        ]
-        for name, is_stream, incremental, expected in cases:
-            with self.subTest(name):
+        """An abort after a committed block adds no tokens or text to a delta stream."""
+        for is_stream, incremental in ((True, True), (True, False), (False, False)):
+            with self.subTest(stream=is_stream, incremental=incremental):
                 tm = _make_tokenizer_manager(self)
                 tm.incremental_streaming_output = incremental
-                rid = f"abort_output_ids_{name}"
-                state = _make_req_state(rid)
+                state = _make_req_state("abort_after_commit")
                 state.obj.stream = is_stream
-                state.output_ids = [5, 6, 7]
-                tm.rid_to_state[rid] = state
+                tm.rid_to_state[state.obj.rid] = state
+                block = _make_batch_str_output(state.obj.rid, _NOT_FINISHED)
+                block.output_ids_flat = array("q", [5, 6, 7])
+                block.output_ids_offsets = [0, 3]
+                block.completion_tokens = [3]
+                asyncio.run(tm._handle_batch_output(block))
 
-                tm._handle_abort_req(_make_abort_req(rid))
+                tm._handle_abort_req(_make_abort_req(state.obj.rid))
 
-                out = state.out_list[0]
-                self.assertEqual(out["output_ids"], expected)
+                out = state.out_list[-1]
+                self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
                 self.assertEqual(out["meta_info"]["completion_tokens"], 3)
+                if incremental:
+                    out = tm._coalesce_streaming_chunks(state.out_list, state.obj.rid)
+                self.assertEqual(out["output_ids"], [5, 6, 7])
+                self.assertEqual(out["text"], "hello")
 
     def test_abort_with_routed_experts_returns_no_output(self):
         """An abort echo has no routed-experts rows, so a request that asked
