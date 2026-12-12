@@ -9,7 +9,11 @@ group's ``add_cli_args`` on its own parser instead of inheriting.
 
 import argparse
 import dataclasses
-from typing import ClassVar, List, Optional, Tuple
+import itertools
+import random
+from typing import ClassVar, Iterator, List, Optional, Tuple
+
+import numpy as np
 
 PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU")
 
@@ -168,6 +172,38 @@ class LoraArgs(OptionGroup):
             "Must be > 1. Only used when --lora-request-distribution=skewed.",
         )
         super().add_cli_args(parser)
+
+    def validate_lora(self) -> None:
+        if self.lora_request_distribution in ("distinct", "skewed"):
+            assert self.lora_name is not None and len(self.lora_name) > 1, (
+                "More than 1 LoRA adapter must be specified via --lora-name to use "
+                "'distinct' or 'skewed' request distribution."
+            )
+        assert self.lora_zipf_alpha > 1, (
+            f"Got invalid value for --lora-zipf-alpha of {self.lora_zipf_alpha}. "
+            "It must be greater than 1."
+        )
+
+    def sample_lora_names(self) -> Iterator[str]:
+        """One --lora-name entry per request, picked per
+        --lora-request-distribution; each pick draws from the seeded global
+        `random` or `numpy.random` state when it is taken."""
+        names = self.lora_name
+        if self.lora_request_distribution == "uniform":
+            while True:
+                yield random.choice(names)
+        elif self.lora_request_distribution == "distinct":
+            yield from itertools.cycle(names)
+        elif self.lora_request_distribution == "skewed":
+            weights = np.array([self.lora_zipf_alpha**-i for i in range(len(names))])
+            probs = weights / np.sum(weights)
+            while True:
+                yield np.random.choice(names, p=probs)
+        else:
+            raise ValueError(
+                "Unexpected lora_request_distribution: "
+                f"{self.lora_request_distribution!r}"
+            )
 
 
 @dataclasses.dataclass

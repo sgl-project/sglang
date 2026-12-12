@@ -46,7 +46,6 @@ from sglang.benchmark.traffic_metrics import calculate_metrics
 from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     BACKEND_API_PATHS,
-    DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
     EMBEDDING_BACKENDS,
     RequestFuncInput,
     RequestFuncOutput,
@@ -216,39 +215,22 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
 
 
 async def benchmark(
-    backend: str,
     api_url: str,
     base_url: str,
     model_id: str,
     tokenizer: PreTrainedTokenizerBase,
     input_requests: List[Union[DatasetRow, Dict[str, Any]]],
-    request_rate: float,
-    max_concurrency: Optional[int],
-    disable_tqdm: bool,
-    lora_names: List[str],
-    lora_request_distribution: Optional[str],
-    lora_zipf_alpha: Optional[float],
     extra_request_body: Dict[str, Any],
-    profile: bool,
-    pd_separated: bool = False,
-    flush_cache: bool = False,
-    flush_cache_timeout: float = DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT,
-    warmup_requests: int = 1,
-    use_trace_timestamps: bool = False,
-    mooncake_slowdown_factor=1.0,
-    mooncake_num_rounds=1,
-    profile_prefill_url: Optional[List[str]] = None,
-    profile_decode_url: Optional[List[str]] = None,
     args: Optional[TrafficArgs] = None,
     *,
     get_request: Callable = get_request,
     calculate_metrics: Callable = calculate_metrics,
 ):
     args = args_or_global(args)
-    if backend in ASYNC_REQUEST_FUNCS:
-        request_func = ASYNC_REQUEST_FUNCS[backend]
+    if args.backend in ASYNC_REQUEST_FUNCS:
+        request_func = ASYNC_REQUEST_FUNCS[args.backend]
     else:
-        raise ValueError(f"Unknown backend: {backend}")
+        raise ValueError(f"Unknown backend: {args.backend}")
 
     is_mooncake = args.dataset_name == "mooncake"
     # Multi-turn iff prompt[0] is a valid per-round payload. Single-shot
@@ -265,11 +247,13 @@ async def benchmark(
             and _normalize_round_messages(first_prompt[0]) is not None
         )
     if is_multi_turn:
-        request_func = wrap_multi_turn_request_func(request_func, backend=backend)
+        request_func = wrap_multi_turn_request_func(request_func, backend=args.backend)
 
     # Limit concurrency
     # From https://github.com/vllm-project/vllm/pull/9390
-    semaphore = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+    semaphore = (
+        asyncio.Semaphore(args.max_concurrency) if args.max_concurrency else None
+    )
 
     async def limited_request_func(request_func_input, pbar):
         if semaphore is None:
@@ -278,7 +262,7 @@ async def benchmark(
             return await request_func(request_func_input=request_func_input, pbar=pbar)
 
     # Warmup
-    print(f"Starting warmup with {warmup_requests} sequences...")
+    print(f"Starting warmup with {args.warmup_requests} sequences...")
 
     # Handle the data structure difference for the warmup request
     if is_mooncake:
@@ -307,10 +291,7 @@ async def benchmark(
         # For all other datasets, input_requests is a list of DatasetRow objects
         test_request = input_requests[0]
 
-    if lora_names is not None and len(lora_names) != 0:
-        lora_name = lora_names[0]
-    else:
-        lora_name = None
+    lora_name = args.lora_name[0] if args.lora_name else None
 
     # Create the test input once
     test_input = RequestFuncInput(
@@ -329,7 +310,7 @@ async def benchmark(
     warmup_tasks = []
     # Keep warmup at the same concurrency as the measured run. Otherwise,
     # --warmup-requests also becomes an unbounded warmup burst.
-    for _ in range(warmup_requests):
+    for _ in range(args.warmup_requests):
         warmup_tasks.append(
             asyncio.create_task(
                 limited_request_func(
@@ -344,7 +325,9 @@ async def benchmark(
         warmup_outputs = [x for output in warmup_outputs for x in output]
 
     # Check if at least one warmup request succeeded
-    if warmup_requests > 0 and not any(output.success for output in warmup_outputs):
+    if args.warmup_requests > 0 and not any(
+        output.success for output in warmup_outputs
+    ):
         raise ValueError(
             "Warmup failed - Please make sure benchmark arguments "
             f"are correctly specified. Error: {warmup_outputs[0].error}"
@@ -358,13 +341,13 @@ async def benchmark(
     # request-local prefix reuse. vLLM exposes a different, development-mode
     # endpoint for the same purpose.
     should_flush_cache = (
-        "sglang" in backend and envs.SGLANG_IS_IN_CI.get()
-    ) or flush_cache
+        "sglang" in args.backend and envs.SGLANG_IS_IN_CI.get()
+    ) or args.flush_cache
     if should_flush_cache:
         flush_server_cache(
             base_url,
-            backend,
-            flush_cache_timeout,
+            args.backend,
+            args.flush_cache_timeout,
             args.admin_api_key,
         )
 
@@ -372,8 +355,10 @@ async def benchmark(
 
     # Build profile URLs for PD separated mode (do this once at the beginning)
     pd_profile_urls = []
-    if profile and pd_separated:
-        pd_profile_urls = build_profile_urls(profile_prefill_url, profile_decode_url)
+    if args.profile and args.pd_separated:
+        pd_profile_urls = build_profile_urls(
+            args.profile_prefill_url, args.profile_decode_url
+        )
         if not pd_profile_urls:
             print(
                 "Warning: PD separated mode requires --profile-prefill-url or --profile-decode-url"
@@ -381,8 +366,8 @@ async def benchmark(
             print("Skipping profiler start. Please specify worker URLs for profiling.")
 
     # Start profiler
-    if profile:
-        if pd_separated:
+    if args.profile:
+        if args.pd_separated:
             if pd_profile_urls:
                 await call_profile_pd(pd_profile_urls, "start", args)
         else:
@@ -398,52 +383,33 @@ async def benchmark(
     tasks: List[asyncio.Task] = []
     pbar_total = len(input_requests)
     if (
-        backend == "sglang" and is_mooncake
+        args.backend == "sglang" and is_mooncake
     ):  # Assuming mooncake is mainly for sglang or similar backends
         print("Using time-based Mooncake request scheduler, ignoring --request-rate.")
         request_generator = get_mooncake_request_over_time(
-            input_requests, tokenizer, mooncake_slowdown_factor, mooncake_num_rounds
+            input_requests,
+            tokenizer,
+            args.mooncake_slowdown_factor,
+            args.mooncake_num_rounds,
         )
         print(
-            f"Starting Mooncake trace replay. Sessions: {len(input_requests)}, Rounds per session: {mooncake_num_rounds}. Slowdown factor: {mooncake_slowdown_factor}"
+            f"Starting Mooncake trace replay. Sessions: {len(input_requests)}, Rounds per session: {args.mooncake_num_rounds}. Slowdown factor: {args.mooncake_slowdown_factor}"
         )
         pbar_total *= args.mooncake_num_rounds
     else:
         request_generator = get_request(
             input_requests,
-            request_rate,
-            use_trace_timestamps=use_trace_timestamps,
-            slowdown_factor=mooncake_slowdown_factor,
+            args.request_rate,
+            use_trace_timestamps=args.use_trace_timestamps,
+            slowdown_factor=args.mooncake_slowdown_factor,
         )
 
-    # Prepare LoRA request distribution parameters
-    if lora_request_distribution == "distinct":
-        lora_idx = 0
-    elif lora_request_distribution == "skewed":
-        weights = np.array([lora_zipf_alpha**-i for i in range(len(lora_names))])
-        lora_probs = weights / np.sum(weights)
-    else:
-        lora_idx = None
-        lora_probs = None
-
-    pbar = None if disable_tqdm else tqdm(total=pbar_total)
+    sampled_lora_names = args.sample_lora_names() if args.lora_name else None
+    pbar = None if args.disable_tqdm else tqdm(total=pbar_total)
     benchmark_requests: List[DatasetRow] = []
     async for request in request_generator:
         benchmark_requests.append(request)
-        if lora_names is not None and len(lora_names) != 0:
-            if lora_request_distribution == "uniform":
-                lora_name = random.choice(lora_names)
-            elif lora_request_distribution == "distinct":
-                lora_name = lora_names[lora_idx]
-                lora_idx = (lora_idx + 1) % len(lora_names)
-            else:
-                assert lora_request_distribution == "skewed", (
-                    f"Unexpected lora_request_distribution: {lora_request_distribution}. Expected 'skewed'."
-                )
-
-                lora_name = np.random.choice(lora_names, p=lora_probs)
-        else:
-            lora_name = None
+        lora_name = next(sampled_lora_names) if sampled_lora_names is not None else None
 
         # Merge global extra_request_body with per-request extras
         # Per-request parameters take precedence over global ones
@@ -473,8 +439,8 @@ async def benchmark(
         outputs = [x for output in outputs for x in output]
 
     # Stop profiler (only if profile_steps was not provided, as it auto-stops)
-    if profile and args.profile_steps is None:
-        if pd_separated:
+    if args.profile and args.profile_steps is None:
+        if args.pd_separated:
             if pd_profile_urls:
                 await call_profile_pd(pd_profile_urls, "stop", args)
         else:
@@ -489,7 +455,7 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
-    if "sglang" in backend:
+    if "sglang" in args.backend:
         server_info = requests.get(
             base_url + "/server_info", headers=get_auth_headers()
         )
@@ -519,7 +485,7 @@ async def benchmark(
         outputs=outputs,
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
-        backend=backend,
+        backend=args.backend,
         accept_length=accept_length,
         plot_throughput=args.plot_throughput,
     )
@@ -543,16 +509,17 @@ async def benchmark(
             print(f"Steady-state report skipped: {e}")
 
     print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
-    print("{:<40} {:<10}".format("Backend:", backend))
+    print("{:<40} {:<10}".format("Backend:", args.backend))
     print(
         "{:<40} {:<10}".format(
-            "Traffic request rate:", "trace" if use_trace_timestamps else request_rate
+            "Traffic request rate:",
+            "trace" if args.use_trace_timestamps else args.request_rate,
         )
     )
     print(
         "{:<40} {:<10}".format(
             "Max request concurrency:",
-            max_concurrency if max_concurrency else "not set",
+            args.max_concurrency if args.max_concurrency else "not set",
         )
     )
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
@@ -565,7 +532,7 @@ async def benchmark(
                 "Total input vision tokens:", metrics.total_input_vision
             )
         )
-    is_embedding = backend in EMBEDDING_BACKENDS
+    is_embedding = args.backend in EMBEDDING_BACKENDS
     if not is_embedding:
         print("{:<40} {:<10}".format("Total generated tokens:", metrics.total_output))
         print(
@@ -723,8 +690,8 @@ async def benchmark(
             "tag": args.tag,
             "backend": args.backend,
             "dataset_name": args.dataset_name,
-            "request_rate": "trace" if use_trace_timestamps else request_rate,
-            "max_concurrency": max_concurrency,
+            "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+            "max_concurrency": args.max_concurrency,
             **dataset_specific_args(args),
             # Information
             "server_info": server_info,
@@ -787,7 +754,7 @@ async def benchmark(
                 "storage_backend": storage_backend_name,
             }
     else:
-        print(f"Error running benchmark for request rate: {request_rate}")
+        print(f"Error running benchmark for request rate: {args.request_rate}")
         print("-" * 30)
 
     # Determine output file name
@@ -972,19 +939,11 @@ def run_benchmark(
             "`--tokenize-prompt` not compatible with image dataset"
         )
 
-    if args.lora_request_distribution in ["distinct", "skewed"]:
-        assert args.lora_name is not None and len(args.lora_name) > 1, (
-            "More than 1 LoRA adapter must be specified via --lora-name to use 'distinct' or 'skewed' request distribution."
-        )
-
-    assert args.lora_zipf_alpha > 1, (
-        f"Got invalid value for --lora-zipf-alpha of {args.lora_zipf_alpha}. It must be greater than 1."
-    )
+    args.validate_lora()
 
     print(f"{args}\n")
 
     # Read dataset
-    backend = args.backend
     model_id = args.served_model_name or args.model
     tokenizer_id = args.tokenizer
     if tokenizer_id is None:
@@ -1008,42 +967,14 @@ def run_benchmark(
         )
     input_requests = get_dataset(args, tokenizer, model_id)
 
-    # Prepare LoRA arguments
-    lora_request_distribution = (
-        args.lora_request_distribution if args.lora_name is not None else None
-    )
-
-    lora_zipf_alpha = (
-        args.lora_zipf_alpha
-        if args.lora_name is not None and args.lora_request_distribution == "skewed"
-        else None
-    )
-
     return asyncio.run(
         benchmark(
-            backend=backend,
             api_url=api_url,
             base_url=base_url,
             model_id=model_id,
             tokenizer=tokenizer,
             input_requests=input_requests,
-            request_rate=args.request_rate,
-            max_concurrency=args.max_concurrency,
-            disable_tqdm=args.disable_tqdm,
-            lora_names=args.lora_name,
-            lora_request_distribution=lora_request_distribution,
-            lora_zipf_alpha=lora_zipf_alpha,
             extra_request_body=extra_request_body,
-            profile=args.profile,
-            pd_separated=args.pd_separated,
-            flush_cache=args.flush_cache,
-            flush_cache_timeout=args.flush_cache_timeout,
-            warmup_requests=args.warmup_requests,
-            use_trace_timestamps=args.use_trace_timestamps,
-            mooncake_slowdown_factor=args.mooncake_slowdown_factor,
-            mooncake_num_rounds=args.mooncake_num_rounds,
-            profile_prefill_url=args.profile_prefill_url,
-            profile_decode_url=args.profile_decode_url,
             args=args,
             get_request=get_request,
             calculate_metrics=calculate_metrics,
