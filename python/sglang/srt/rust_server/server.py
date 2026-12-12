@@ -1025,8 +1025,8 @@ class RustServer:
     def _admit_ext(self, obj, ext: bytes):
         """The request to admit for one with an ``ext`` buffer, once its other
         buffers are attached: the msgpack map an embedding package's HTTP
-        layer set (``sglang-server`` ``GenerateExt``), which only that
-        package's subclass reads. Here nothing set it to be read, so the
+        layer or body hook set (``sglang-server`` ``GenerateExt``), which only
+        that package's subclass reads. Here nothing set it to be read, so the
         request fails."""
         raise RuntimeError(
             "the request carries an ext buffer this server does not read"
