@@ -20,7 +20,8 @@ constexpr int64_t kUnboundRow = -2;
 
 // A token that is not known: a plan's expected token past the request's known
 // tokens, or a label's for a row a draft wrote from its own guess. The token
-// check skips the row.
+// check skips a row whose expected token is unknown, and one whose stored token
+// is only in a launch whose rows can hold guesses.
 constexpr int64_t kUnknownToken = -1;
 
 constexpr int kCanaryFieldsPerSlot = 4;

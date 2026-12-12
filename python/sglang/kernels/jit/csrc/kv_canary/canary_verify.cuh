@@ -48,7 +48,11 @@ struct VerifyKernelParams {
 
 // CHECK_FINGERPRINT: compare each row's fingerprint with its bytes. Off for the head
 // pass, which runs before this forward's tail seals the rows it stamped.
-template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT>
+// SKIP_UNKNOWN_STORED_TOKEN: a row whose label records its token as unknown is not
+// compared with the request's token. Only a manager whose rows can hold its draft's
+// own guesses (multi-layer EAGLE's later steps) labels rows so; everywhere else an
+// unknown stored token against a known expected one is a mismatch.
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool SKIP_UNKNOWN_STORED_TOKEN>
 __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t stride = gridDim.x * blockDim.x;
@@ -105,7 +109,8 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
     }
     if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {
-      if (expected_input_id != kUnknownToken && stored_token != kUnknownToken && stored_token != expected_input_id) {
+      const bool guessed = SKIP_UNKNOWN_STORED_TOKEN && stored_token == kUnknownToken;
+      if (expected_input_id != kUnknownToken && !guessed && stored_token != expected_input_id) {
         fail_reason_bits |= FailReason::kVerifyTokenMismatch;
       }
     }
@@ -157,7 +162,7 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
 //   num_bytes_per_token, read_bytes). Lives on CPU because the host wrapper materializes it from a tuple
 //   of Python dataclasses.
 // - num_sources is passed as int64 (tvm-ffi scalar convention) but always in [0, kMaxRealKvSources].
-template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT>
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool SKIP_UNKNOWN_STORED_TOKEN>
 struct CanaryVerifyKernel {
   static void
   run(tvm::ffi::TensorView canary_buf,
@@ -286,7 +291,7 @@ struct CanaryVerifyKernel {
 
     const uint32_t grid = kPersistentBlocks;
     LaunchKernel(grid, kVerifyBlockSize, device)(
-        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, PAGED, CHECK_FINGERPRINT>, p);
+        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, PAGED, CHECK_FINGERPRINT, SKIP_UNKNOWN_STORED_TOKEN>, p);
   }
 };
 

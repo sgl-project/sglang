@@ -113,11 +113,14 @@ class SingleForwardManager:
             and min(offsets) > 1
             else None
         )
+        # Only this manager's labels can record a guess, so only its launches
+        # skip a stored unknown token; everywhere else it is a mismatch.
+        self._labels_guesses = self._guess_token_offset is not None
         # A draft extend's window holds this many rows per request; read only
         # where guesses are labelled.
         self._num_draft_tokens = (
             int(get_spec().speculative_num_draft_tokens or 0)
-            if self._guess_token_offset is not None
+            if self._labels_guesses
             else 0
         )
         self._info_band_index = (
@@ -315,6 +318,7 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
             )
         return resolved
 
@@ -371,6 +375,7 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
             )
 
         verify_plan_enable_combined = _torch_reduce_minimum(
