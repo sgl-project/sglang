@@ -1524,6 +1524,28 @@ class TestMiniMaxH3Routing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported MiniMax H3 model variant"):
             MiniMaxH3Pipeline.model_subfolder_for_variant("v2v")
 
+    def test_checkpoint_is_sized_from_the_variant_partition(self):
+        # sglang downloads only the partition it loads, so that is what is sized
+        config = MiniMaxH3PipelineConfig()
+        hub_id = "MiniMaxAI/MiniMax-H3"
+        for variant, subfolder, expected in (
+            ("fl2va", "custom", "FL2VA"),
+            (None, "custom", "custom"),
+            ("v2v", "custom", "custom"),
+            (None, None, "FL2VA"),
+        ):
+            with self.subTest(variant=variant, subfolder=subfolder):
+                args = SimpleNamespace(
+                    model_variant=variant, model_subfolder=subfolder, model_path=hub_id
+                )
+                self.assertEqual(config.checkpoint_subfolder(args), expected)
+        with tempfile.TemporaryDirectory() as root:
+            open(os.path.join(root, "model_index.json"), "w").close()
+            args = SimpleNamespace(
+                model_variant=None, model_subfolder=None, model_path=root
+            )
+            self.assertIsNone(config.checkpoint_subfolder(args))
+
     def test_modelscope_id_resolves_to_the_huggingface_config(self):
         expected = _get_config_info("MiniMaxAI/MiniMax-H3")
         actual = _get_config_info("MiniMax/MiniMax-H3")

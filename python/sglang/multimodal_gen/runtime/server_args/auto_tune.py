@@ -925,7 +925,9 @@ class ServerArgsAutoTuner:
         if available_gb is None:
             return False
         sizes = checkpoint_component_sizes(
-            args.model_path, subfolder=args.model_subfolder, revision=args.revision
+            args.model_path,
+            subfolder=args.pipeline_config.checkpoint_subfolder(args),
+            revision=args.revision,
         )
         if sizes is None:
             return False
@@ -988,7 +990,9 @@ class ServerArgsAutoTuner:
             return False
         self._dit_fit_checked = True
         num_params = dit_parameter_count(
-            args.model_path, subfolder=args.model_subfolder, revision=args.revision
+            args.model_path,
+            subfolder=args.pipeline_config.checkpoint_subfolder(args),
+            revision=args.revision,
         )
         if num_params is None:
             logger.info(
