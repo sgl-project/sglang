@@ -10,8 +10,10 @@
 
 use std::sync::LazyLock;
 
+use jsonschema::paths::Location;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::py::{
     MAX_INT_DIGITS, py_strip, py_truthy, python_dict, python_float, python_json,
@@ -258,40 +260,49 @@ fn strip_newline(value: &str) -> &str {
     value.strip_suffix('\n').unwrap_or(value)
 }
 
-/// `_get_arguments_config`: the named tool's parameter schemas, or its whole
-/// `parameters` schema when that declares none.
-fn arguments_config(tools: &[Value], func_name: Option<&str>) -> Map<String, Value> {
+struct ArgumentsConfig<'a> {
+    root: &'a Value,
+    properties: Vec<(Location, &'a Map<String, Value>)>,
+}
+
+/// `_get_arguments_config`: the named tool's parameter schemas and their enclosing schema.
+fn arguments_config<'a>(tools: &'a [Value], func_name: Option<&str>) -> ArgumentsConfig<'a> {
     let tool = tools.iter().find(|tool| {
         tool.get("type").is_none_or(|kind| kind == "function")
             && func_name.is_some_and(|name| tool["function"]["name"] == name)
     });
-    let Some(Value::Object(params)) = tool.and_then(|tool| tool["function"].get("parameters"))
-    else {
-        return Map::new();
-    };
-    let properties = schema_properties(params);
-    match !properties.is_empty() || params.contains_key("properties") {
-        true => properties,
-        false => params.clone(),
+    let root = tool.map_or(&Value::Null, |tool| &tool["function"]["parameters"]);
+    let mut properties = Vec::new();
+    collect_properties(root, Location::new(), &mut properties);
+    if properties.is_empty()
+        && root.get("properties").is_none()
+        && let Some(params) = root.as_object()
+    {
+        properties.push((Location::new(), params));
     }
+    ArgumentsConfig { root, properties }
 }
 
 /// `get_schema_properties`: top-level `properties`, else those of the
 /// `anyOf`/`oneOf`/`allOf` branches, the first branch winning.
-fn schema_properties(schema: &Map<String, Value>) -> Map<String, Value> {
+fn collect_properties<'a>(
+    schema: &'a Value,
+    path: Location,
+    found: &mut Vec<(Location, &'a Map<String, Value>)>,
+) {
     if let Some(Value::Object(properties)) = schema.get("properties") {
-        return properties.clone();
+        if !properties.is_empty() {
+            found.push((path.join("properties"), properties));
+        }
+        return;
     }
-    let mut merged = Map::new();
     for keyword in ["anyOf", "oneOf", "allOf"] {
-        let branches = schema.get(keyword).and_then(Value::as_array);
-        for branch in branches.into_iter().flatten().filter_map(Value::as_object) {
-            for (key, value) in schema_properties(branch) {
-                merged.entry(key).or_insert(value);
+        if let Some(branches) = schema[keyword].as_array() {
+            for (index, branch) in branches.iter().enumerate() {
+                collect_properties(branch, path.join(keyword).join(index), found);
             }
         }
     }
-    merged
 }
 
 /// `infer_type_from_json_schema`.
@@ -375,18 +386,30 @@ fn infer_type(schema: &Value) -> Option<String> {
 }
 
 /// `_convert_param_value`, as `json.dumps(value, ensure_ascii=False)`.
-fn convert_param_value(value: &str, name: &str, config: &Map<String, Value>) -> String {
+fn convert_param_value(value: &str, name: &str, config: &ArgumentsConfig<'_>) -> String {
     if value.to_lowercase() == "null" {
         return "null".into();
     }
     let string = || python_json(&Value::String(value.to_owned()), false);
-    let Some(schema) = config.get(name) else {
+    let Some((path, schema)) = config
+        .properties
+        .iter()
+        .find_map(|(path, properties)| properties.get(name).map(|schema| (path, schema)))
+    else {
         return string();
     };
     let kind = infer_type(schema).map_or("string".into(), |t| py_strip(&t).to_lowercase());
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| kind.starts_with(p));
     match kind.as_str() {
-        "string" | "str" | "text" | "varchar" | "char" | "enum" => string(),
+        "string" | "str" | "text" | "varchar" | "char" | "enum" => {
+            if (schema.get("anyOf").is_some() || schema.get("oneOf").is_some())
+                && value.trim_start().starts_with(['{', '['])
+            {
+                return structured_union_value(value, config.root, &path.join(name))
+                    .unwrap_or_else(string);
+            }
+            string()
+        }
         _ if starts(&["int", "uint", "long", "short", "unsigned"]) => {
             py_int(value).unwrap_or_else(string)
         }
@@ -408,6 +431,30 @@ fn convert_param_value(value: &str, name: &str, config: &Map<String, Value>) -> 
                 .or_else(|| literal_eval(value))
                 .unwrap_or_else(string)
         }
+    }
+}
+
+/// Return Python-formatted JSON on a schema match, resolving local refs against `root`.
+fn structured_union_value(value: &str, root: &Value, path: &Location) -> Option<String> {
+    const ROOT_URI: &str = "urn:sglang:tool-parameters";
+    const POINTER_FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'~');
+    let decoded: Value = serde_json::from_str(value).ok()?;
+    let registry = jsonschema::Registry::new()
+        .add(ROOT_URI, root)
+        .ok()?
+        .prepare()
+        .ok()?;
+    let fragment = utf8_percent_encode(path.as_str(), POINTER_FRAGMENT);
+    let entry = json!({ "$ref": format!("{ROOT_URI}#{fragment}") });
+    let validator = jsonschema::draft202012::options()
+        .offline()
+        .with_registry(&registry)
+        .build(&entry)
+        .ok()?;
+    if validator.is_valid(&decoded) {
+        python_json_reencode(value)
+    } else {
+        None
     }
 }
 
