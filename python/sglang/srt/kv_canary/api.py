@@ -60,16 +60,29 @@ def install_canary(
 
     pool = model_runner.token_to_kv_pool
     disaggregation_mode = get_disagg().disaggregation_mode
-    if isinstance(pool, HybridLinearKVPool):
+    # Match the exact pool type used by the canary attacher registry.
+    if type(pool) is HybridLinearKVPool:
         if disaggregation_mode != "null":
             raise ValueError(
                 "kv-canary: HybridLinearKVPool is unsupported with prefill/decode "
                 "disaggregation"
             )
-        if get_memory().enable_hierarchical_cache:
+        # These backends restore KV rows without their corresponding canary rows.
+        memory = get_memory()
+        if memory.enable_hierarchical_cache:
             raise ValueError(
                 "kv-canary: HybridLinearKVPool is unsupported with hierarchical "
                 "cache (--enable-hierarchical-cache)"
+            )
+        if memory.enable_unified_cache_external_linker:
+            raise ValueError(
+                "kv-canary: HybridLinearKVPool is unsupported with the unified cache "
+                "external linker (--enable-unified-cache-external-linker)"
+            )
+        if memory.enable_lmcache:
+            raise ValueError(
+                "kv-canary: HybridLinearKVPool is unsupported with LMCache "
+                "(--enable-lmcache)"
             )
 
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (

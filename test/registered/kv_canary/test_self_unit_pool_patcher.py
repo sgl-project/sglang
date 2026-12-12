@@ -20,6 +20,7 @@ from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
@@ -141,9 +142,44 @@ class TestHybridLinearPool(PoolPatcherHelper, CustomTestCase):
             ):
                 install_canary(model_runner=runner)
 
-    def test_install_rejects_hierarchical_cache(self):
-        """Hybrid canary rows do not participate in HiCache backup/load."""
+    def test_install_rejects_cache_restore_backends(self):
+        """Each restore backend is independently incompatible with hybrid canary."""
         runner = SimpleNamespace(token_to_kv_pool=self.pool)
+        cases = (
+            ("enable_hierarchical_cache", "--enable-hierarchical-cache"),
+            (
+                "enable_unified_cache_external_linker",
+                "--enable-unified-cache-external-linker",
+            ),
+            ("enable_lmcache", "--enable-lmcache"),
+        )
+        with (
+            patch(
+                "sglang.srt.kv_canary.api.CanaryConfig.from_env",
+                return_value=self.config,
+            ),
+            patch(
+                "sglang.srt.kv_canary.api.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+        ):
+            for enabled_flag, cli_flag in cases:
+                memory = SimpleNamespace(
+                    **{flag: flag == enabled_flag for flag, _ in cases}
+                )
+                with (
+                    self.subTest(flag=cli_flag),
+                    patch("sglang.srt.kv_canary.api.get_memory", return_value=memory),
+                    self.assertRaisesRegex(ValueError, cli_flag),
+                ):
+                    install_canary(model_runner=runner)
+
+    def test_qsa_reports_missing_attacher(self):
+        runner = SimpleNamespace(
+            token_to_kv_pool=object.__new__(QSATokenToKVPool),
+            device=self.device,
+            is_draft_worker=False,
+        )
         with (
             patch(
                 "sglang.srt.kv_canary.api.CanaryConfig.from_env",
@@ -157,7 +193,18 @@ class TestHybridLinearPool(PoolPatcherHelper, CustomTestCase):
                 "sglang.srt.kv_canary.api.get_memory",
                 return_value=SimpleNamespace(enable_hierarchical_cache=True),
             ),
-            self.assertRaisesRegex(ValueError, "unsupported with hierarchical cache"),
+            patch(
+                "sglang.srt.kv_canary.api.check_cuda_graph_backend", return_value=False
+            ),
+            patch("sglang.srt.kv_canary.api.PerturbConfig.from_env"),
+            patch(
+                "sglang.srt.kv_canary.api.torch_reference_conflicts_with_decode_graph",
+                return_value=False,
+            ),
+            self.assertRaisesRegex(
+                NotImplementedError,
+                "no attacher registered for pool class QSATokenToKVPool",
+            ),
         ):
             install_canary(model_runner=runner)
 
