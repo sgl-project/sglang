@@ -150,12 +150,36 @@ A replica that starts mid-fleet subscribes to each worker's KV topic
 mid-stream, so everything already resident in the engines' caches is invisible
 to it and it routes cache-blind until traffic re-stores those blocks —
 degrading the engines' locality for the whole fleet, once per replica on every
-rolling update. With a peer selector set, a booting replica instead pulls a
+rolling update. With peer discovery enabled, a booting replica pulls a
 tree snapshot from a warm sibling over `/internal/kv_snapshot` and splices it
 under its own live delta stream, and `/readyz` stays 503 until that bootstrap
-settles. Off unless `--kv-peer-selector` is set; requires `--policy
-cache_aware` with the Router-local radix tree (not an external Indexer) and
-`--service-discovery`, which the CLI enforces.
+settles. Peer bootstrap is off by default. It requires `--policy cache_aware`
+with the router's local radix tree. Choose one of the following peer sources.
+
+#### DNS discovery without Kubernetes API access
+
+```bash
+sgl-router \
+  --host 0.0.0.0 --port 30000 \
+  --model-id qwen3 --policy cache_aware \
+  --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
+  --kv-peer-dns-host routers.prod.svc.cluster.local
+```
+
+Point `--kv-peer-dns-host` at a headless Service (`clusterIP: None`) that selects
+the routers and publishes only ready pods. Use a bare DNS name. Each A or AAAA
+record must reach a sibling directly on the same HTTP `--port`. Inject `POD_IP`
+from `status.podIP` through the downward API so each router can exclude itself.
+For dual-stack pods, inject `POD_IPS` from `status.podIPs` to cover both addresses.
+
+The router resolves the name on startup and every five seconds using the system
+resolver. A successful lookup replaces the peer list. Three consecutive errors
+or five-second lookup timeouts clear the list, allowing the first replicas to
+start cold when there are no ready DNS records yet. Polling continues. DNS
+here discovers routers only. Worker discovery is configured separately, and
+the example uses static worker URLs so no Kubernetes API token is needed.
+
+#### EndpointSlice discovery with `--service-discovery`
 
 ```bash
 sgl-router \
@@ -169,6 +193,13 @@ sgl-router \
   router Service's labels plus `kubernetes.io/service-name`, never the pods'
   labels, so `kubernetes.io/service-name=<router-service>` is the unambiguous
   choice. A pod-template label matches nothing and every replica boots cold.
+- The router's ServiceAccount needs `get`, `list` and `watch` on `endpointslices`
+  in the watched namespace. The worker-discovery Role already grants this.
+  Set `POD_NAME`, `POD_NAMESPACE` and `POD_IP` from the downward API so a replica
+  can exclude itself.
+
+#### Bootstrap settings for both sources
+
 - `--kv-bootstrap-timeout-ms` (default 600000) bounds the whole bootstrap;
   readiness waits on it, so startup/readiness probes must tolerate a replica
   staying unready this long.
@@ -180,14 +211,10 @@ sgl-router \
   with it a rolling update) rather than shipping it cache-blind; it cannot
   stall a rollout indefinitely.
 
-The deployment needs two things beyond the flags: the router's ServiceAccount
-must hold `get`/`list`/`watch` on `endpointslices` in the watched namespace
-(the worker-discovery Role already grants this), and the pod spec should wire
-`POD_NAME`, `POD_NAMESPACE` and `POD_IP` from the downward API so a replica
-can exclude itself from its own peer list. A rolling update should surge
+A rolling update should surge
 (`maxUnavailable: 0`) so new replicas always have warm siblings to copy from.
-`tests/e2e/k8s_integration/manifests/kv-bootstrap.yaml` is a worked example of
-all of it, and the `sgl_router_kv_bootstrap_*` series in
+`tests/e2e/k8s_integration/manifests/kv-bootstrap.yaml` shows a headless Service
+and a Deployment using EndpointSlices. The `sgl_router_kv_bootstrap_*` series in
 [monitoring/README.md](monitoring/README.md) make the whole path observable.
 
 ## Bucket file membership

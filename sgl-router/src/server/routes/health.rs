@@ -18,7 +18,7 @@ pub async fn healthz() -> StatusCode {
 /// 2. The configured model has a usable plain or PD pool.
 /// 3. Peer bootstrap has settled (`BootstrapTracker::settled`): every rank
 ///    resolved, or the `--kv-bootstrap-timeout-ms` deadline passed. Always
-///    true without cache-aware and `--kv-peer-selector`.
+///    true when peer bootstrap is disabled.
 /// 4. The seed gate is open (`BootstrapTracker::seed_gate_open`). Condition 3
 ///    settles on the deadline either way, so it cannot tell "seeded" from
 ///    "gave up"; with `--kv-bootstrap-seed-required` this holds a failed seed
