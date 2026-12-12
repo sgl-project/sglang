@@ -44,6 +44,16 @@ DEFAULT_TENANT_ID = "default"
 logger = logging.getLogger(__name__)
 
 
+def _span_bytes(tensor: torch.Tensor) -> int:
+    """Bytes from a tensor's first element to the end of its last one. A host
+    pool padded for O_DIRECT (``alloc_padded_pages``) lays its pages out wider
+    than they are, so its view spans more than ``numel`` elements."""
+    if tensor.numel() == 0:
+        return 0
+    last = sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+    return (last + 1) * tensor.element_size()
+
+
 class MooncakeHostTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
@@ -493,7 +503,7 @@ class MooncakeBaseStore:
         if self.store is None:
             raise RuntimeError("Mooncake store is not initialized.")
         ptr = tensor.data_ptr()
-        size = tensor.numel() * tensor.element_size()
+        size = _span_bytes(tensor)
         if size == 0:
             # conv-only models have a 0-element ssm state; nothing to register
             return
