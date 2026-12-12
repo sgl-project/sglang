@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -34,12 +39,47 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="mamba.mamba2_replayssm_verify",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "verify_mamba2_replayssm_spec"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.mamba2_replayssm_commit",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "commit_mamba2_replayssm_after_verify"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="mamba.causal_conv1d_fn",
         backend=KernelBackend.TRITON,
         target=(
             "sglang.kernels.ops.mamba.causal_conv1d_triton:"
             "_CAUSAL_CONV1D_OP.forward_triton"
         ),
+    )
+)
+# AITER FlyDSL on gfx950 under SGLANG_USE_AITER; CausalConv1dOp falls back to
+# Triton where it is unavailable or declines the batch.
+register_kernel(
+    KernelSpec(
+        op="mamba.causal_conv1d_fn",
+        backend=KernelBackend.FLYDSL,
+        target=(
+            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
+            "_CAUSAL_CONV1D_OP.forward_flydsl"
+        ),
+        capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
 
