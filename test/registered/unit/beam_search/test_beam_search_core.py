@@ -20,6 +20,8 @@ from sglang.srt.beam_search import (
     materialize_tokens,
     select_final_topk,
 )
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -265,6 +267,30 @@ class TestBeamGroup(CustomTestCase):
             self.assertIsNone(group())
         finally:
             gc.enable()
+
+
+class TestCompactSIDScoring(CustomTestCase):
+    def test_streamed_normalizer_preserves_candidate_order_with_row_shifts(self):
+        logits = torch.zeros(2, 12)
+        logits[0] += 2**20
+        logits[1, 0] -= 0.015625
+        config = TrieOutputHeadConfig(
+            tensor_path="unused", token_start=0, codebook_size=2, num_codebooks=3
+        )
+        head = BeamTrieOutputHead(config=config, vocab_size=12, chunk_size=4)
+        output = head.project_mixed(
+            hidden_states=torch.eye(2),
+            weight=logits.T.contiguous(),
+            depths=torch.zeros(2, dtype=torch.int64),
+            project=torch.nn.functional.linear,
+            transform=lambda x: x,
+        )
+
+        row_max, row_log_sum = output.normalizer.unbind(dim=1)
+        scores = (output.logits[:, 0] - row_max) - row_log_sum
+        reference = torch.log_softmax(logits, dim=-1)[:, 0]
+        torch.testing.assert_close(scores, reference, atol=1e-6, rtol=0)
+        self.assertGreater(scores[0].item(), scores[1].item())
 
 
 if __name__ == "__main__":
