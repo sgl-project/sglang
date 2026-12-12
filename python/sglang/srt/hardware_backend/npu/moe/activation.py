@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -91,31 +91,6 @@ class NPUSwigluQuant(BaseActivation):
         return hidden_states, swiglu_out_scale
 
 
-class NPUSwigluQuantWithScales(BaseActivation):
-    def _apply_activation(
-        self,
-        hidden_states: torch.Tensor,
-        weight_scale: torch.Tensor,
-        activation_scale: torch.Tensor,
-        group_index: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-        quant_scale: Optional[torch.Tensor] = None,
-        quant_offset: Optional[torch.Tensor] = None,
-    ):
-        hidden_states, swiglu_out_scale = torch.ops.npu.npu_dequant_swiglu_quant(
-            x=hidden_states,
-            weight_scale=weight_scale,
-            activation_scale=activation_scale,
-            bias=bias,
-            quant_scale=quant_scale,
-            quant_offset=quant_offset,
-            group_index=group_index,
-            activate_left=True,
-            quant_mode=1,
-        )
-        return hidden_states, swiglu_out_scale
-
-
 class NPUSwigluDeepEPKernel(BaseActivation):
     """DeepEP grouped SwiGLU for the Ascend MoE runner; picks ``swiglu_quant`` vs the MiniMax
     SwiGLU-OAI variant (``swiglu_oai_quant``: ``gate*sigmoid(gate*alpha)*(up+1)`` w/ clamping)
@@ -138,8 +113,14 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         # as min(silu(gate), limit) instead.
         self.fused_limit = fused_limit
         self._use_oai = alpha is not None and limit is not None
+        self._fused_clipped_quant = None
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
+        if swiglu_limit is not None and not fused_limit:
+            from sgl_kernel_npu.operators.activation import swiglu_quant
+
+            self._fused_clipped_quant = swiglu_quant
+            return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
 
@@ -156,6 +137,22 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list_type: int,
     ):
         if self.swiglu_limit is not None and not self.fused_limit:
+            if (
+                self._fused_clipped_quant is not None
+                and hidden_states.device.type == "npu"
+                and hidden_states.ndim == 2
+                and hidden_states.is_contiguous()
+                and group_list.is_contiguous()
+            ):
+                # Both grouped matmuls use this same metadata to delimit the
+                # packed valid prefix. GMM2 skips the unwritten capacity rows.
+                return self._fused_clipped_quant(
+                    hidden_states,
+                    group_list,
+                    group_list_type,
+                    limit=self.swiglu_limit,
+                    clamp_before_silu=True,
+                )
             return _clipped_swiglu_quant(
                 hidden_states, self.swiglu_limit, group_list, group_list_type
             )
@@ -350,26 +347,3 @@ class AllGatherActivationWrapper(BaseActivation):
         if get_parallel().tp_size > 1:
             out = tensor_model_parallel_all_gather(out, dim=self.dim)
         return out, scale
-
-
-# =============================================================================
-# Factory (unchanged, returns *base* activations)
-# =============================================================================
-def get_swiglu_variant(method: str, **kwargs: Any) -> BaseActivation:
-    variants: dict[str, type[BaseActivation]] = {
-        "standard": NPUSwiglu,
-        "dequant_swiglu_quant": NPUSwigluQuant,
-        "dequant_swiglu_quant_with_scales": NPUSwigluQuantWithScales,
-        "swiglu_quant_deepep_kernel": NPUSwigluDeepEPKernel,
-        "gelu_and_mul": NPUGeluAndMul,
-    }
-    if method == "swiglu_oai":
-        # The OAI variant now uses the triton kernel that derives the gate_up
-        # dimension from the tensor itself.  No extra parameters are needed.
-        return NPUSwigluOAI()
-    if method == "swiglustep_and_mul":
-        clamp_limit = kwargs.pop("clamp_limit", None)
-        return NPUSwigluStepAndMul(clamp_limit=clamp_limit)
-    if method not in variants:
-        raise ValueError(f"Unknown SwiGLU variant: {method}")
-    return variants[method]()

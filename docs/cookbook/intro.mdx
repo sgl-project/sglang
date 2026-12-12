@@ -15,11 +15,10 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 
 ## Guides
 
-SGLang Diffusion covers image, video, audio, and action generation. Media and
-world-model recipes are in [Diffusion Models](/cookbook/diffusion/intro);
-dedicated robot action policies are in [Action Models](/cookbook/vla/intro).
+SGLang Diffusion covers image, video, audio, and action generation; its recipes,
+robot action policies included, are in [Diffusion Models](/cookbook/diffusion/intro).
 
-<CardGroup cols={3}>
+<CardGroup cols={2}>
   <Card
     title="Autoregressive Models"
     mode="card"
@@ -32,24 +31,24 @@ dedicated robot action policies are in [Action Models](/cookbook/vla/intro).
     href="./diffusion/intro"
     img="/cards/Diffusion-card.png"
   />
-  <Card
-    title="Action Models"
-    mode="card"
-    href="./vla/intro"
-    img="/cards/Action-Models-card.png"
-  />
 </CardGroup>
 
-## Use Cases
+## Browse
 
-Recipes grouped by application, linking to the model pages above.
+Every cookbook model, listed by the modality it outputs or by the application it serves.
 
-<CardGroup cols={3}>
+<CardGroup cols={2}>
   <Card
-    title="Robotics & Physical AI"
+    title="By Modality"
     mode="card"
-    href="./use-cases/robotics-physical-ai"
-    img="/cards/Robotics-Physical-AI-card.png"
+    href="./browse/by-modality"
+    img="/cards/By-Modality-card.png"
+  />
+  <Card
+    title="By Use Case"
+    mode="card"
+    href="./browse/by-use-case"
+    img="/cards/By-Use-Case-card.png"
   />
 </CardGroup>
 

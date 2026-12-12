@@ -10,6 +10,10 @@ the transfer is that kernel's loads and the separate reduce pass is gone.
 Two slots alternate per call. A rank rewrites a slot two calls later, queued
 behind its wait for the peer's next publish, and the peer issues that publish
 in stream order after the kernel that read the slot.
+
+A model opts a row-parallel layer in with ``row_parallel_deferred`` and hands
+the result to an epilogue kernel that takes a ``PartialSum`` (its input loaded
+through ``load_partial_sum``); every other case gets the all-reduced tensor.
 """
 
 import logging
@@ -17,6 +21,7 @@ import logging
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     _Unsupported,
@@ -26,17 +31,37 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     _member_devices,
     _StreamMemOps,
 )
+from sglang.multimodal_gen.runtime.layers.linear import (
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
 
-def _open_peer(t: torch.Tensor, group, rank: int) -> torch.Tensor:
-    """The peer's `t`, opened in this rank's device context."""
+def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
+    """The peer's `t`, opened in this rank's device context.
+
+    The handle exchange runs even when this rank has nothing to export, and a
+    local error is raised only after it: a rank that left early would pair its
+    next collective with the peer's exchange.
+    """
     from torch.multiprocessing.reductions import reduce_tensor
 
+    handle, error = None, None
+    try:
+        if t is None:
+            raise _Unsupported("this rank has no buffer to export")
+        handle = reduce_tensor(t)
+    except Exception as e:
+        error = e
     handles: list = [None, None]
-    dist.all_gather_object(handles, reduce_tensor(t), group=group)
+    dist.all_gather_object(handles, handle, group=group)
+    if error is not None:
+        raise error
+    if handles[1 - rank] is None:
+        raise _Unsupported("the peer rank could not export its buffer")
     fn, args = handles[1 - rank]
     dev = torch.cuda.current_device()
     args = list(args)
@@ -47,6 +72,62 @@ def _open_peer(t: torch.Tensor, group, rank: int) -> torch.Tensor:
             # rebuild_cuda_tensor positional device index
             args[i] = dev
     return fn(*args)
+
+
+# How long a rank waits for the peer's probe write before giving up on the path.
+_PEER_SIGNAL_TIMEOUT_S = 5.0
+_PEER_SIGNAL_PROBE_VALUE = 0x5EED
+
+
+def _peer_signal_delivered(memops, group, rank: int) -> bool:
+    """Whether a stream write into the peer's memory actually lands there.
+
+    ``can_device_access_peer`` reports the capability, not delivery: on two RTX
+    PRO 6000s on different CPU sockets (``nvidia-smi topo``: SYS) it returns
+    True, yet a ``cuStreamWriteValue32`` into the peer mapping never shows up,
+    so both ranks wait on each other forever at the first denoising step. Each
+    rank writes a probe value into the other's flag and watches its own from the
+    host with a timeout; the ranks then agree, so both take the same path.
+    """
+    import time
+
+    # A rank that fails locally still runs every collective below and votes
+    # False: leaving early would pair its next all-reduce with the peer's vote
+    # and strand the peer at the barrier.
+    probe = peer_probe = None
+    local_error = None
+    try:
+        probe = ipc_shareable_zeros(1, dtype=torch.int32)
+    except Exception as e:
+        local_error = e
+    try:
+        peer_probe = _open_peer(probe, group, rank)
+    except Exception as e:
+        local_error = local_error or e
+    if local_error is None:
+        try:
+            torch.cuda.synchronize()
+            stream = torch.cuda.Stream()
+            memops.write(stream, peer_probe, _PEER_SIGNAL_PROBE_VALUE)
+        except Exception as e:
+            local_error = e
+    delivered = False
+    deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
+    while local_error is None and time.monotonic() < deadline:
+        if probe.item() == _PEER_SIGNAL_PROBE_VALUE:
+            delivered = True
+            break
+        time.sleep(0.001)
+    agreed = torch.tensor([int(delivered)], dtype=torch.int32, device="cuda")
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
+    # neither rank touches the probe mappings again; keep them alive until both
+    # are past the exchange
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    del peer_probe, probe
+    if local_error is not None:
+        raise local_error
+    return bool(agreed.item())
 
 
 class TpPeerPartials:
@@ -95,6 +176,11 @@ class TpPeerPartials:
             )
         # a kernel dereferencing the peer mapping needs explicit peer access
         ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
+        if not _peer_signal_delivered(memops, group, self.rank):
+            raise _Unsupported(
+                "a stream write into the peer's memory never arrived (peer access "
+                "is reported but not delivered, e.g. PCIe across CPU sockets)"
+            )
         self.memops = memops
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
@@ -188,3 +274,29 @@ def staged_partials(
     layer.partial_into(hidden, mine)
     TP_PEER_PARTIALS.publish_and_wait()
     return mine, theirs
+
+
+def defers_reduce(layer) -> bool:
+    """Whether ``row_parallel_deferred`` may leave ``layer``'s all-reduce to the
+    kernel that reads its output: an unquantized RowParallelLinear (not a
+    wrapper such as LoRA) on a two-rank TP group. Static; the per-call checks
+    are ``staged_partials``'."""
+    return (
+        type(layer) is RowParallelLinear
+        and type(layer.quant_method) is UnquantizedLinearMethod
+        and layer.tp_size == 2
+        and layer.reduce_results
+    )
+
+
+def row_parallel_deferred(
+    layer, hidden: torch.Tensor, like: torch.Tensor
+) -> torch.Tensor | PartialSum:
+    """``layer(hidden)``, or, where the two ranks' partial sums can be staged,
+    a ``PartialSum`` of them shaped like ``like`` for an epilogue kernel that
+    adds them as it reads. Every rank decides alike."""
+    if like.is_cuda and like.dtype == torch.bfloat16 and defers_reduce(layer):
+        partials = staged_partials(layer, hidden, like)
+        if partials is not None:
+            return PartialSum(*(p.view(like.shape) for p in partials))
+    return layer(hidden)[0]

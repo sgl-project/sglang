@@ -73,6 +73,7 @@ from sglang.srt.model_loader.ci_weight_validation import (
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
+from sglang.srt.model_loader.utils import _is_moe_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
@@ -427,8 +428,23 @@ def _modelopt_quant_section(config: dict) -> dict:
     return config
 
 
-# TODO(woosuk): Move this to other place.
 def get_quant_config(
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    packed_modules_mapping: Dict[str, List[str]],
+    remap_prefix: Dict[str, str] | None = None,
+) -> QuantizationConfig:
+    quant_config = _get_quant_config(
+        model_config, load_config, packed_modules_mapping, remap_prefix
+    )
+    if getattr(quant_config, "is_nvfp4_online", False):
+        quant_config.set_quantize_dense_linears(
+            not _is_moe_model(model_config, model_config.hf_config.architectures)
+        )
+    return quant_config
+
+
+def _get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,
     packed_modules_mapping: Dict[str, List[str]],
@@ -441,12 +457,11 @@ def get_quant_config(
         return quant_cls.from_config({})
 
     checkpoint_quant_spec = resolve_checkpoint_quant_spec(model_config.hf_config)
-    if checkpoint_quant_spec is not None:
-        hf_quant_config = checkpoint_quant_spec.config
-        # For modelopt_mixed, config.json's quantization_config may not
-        # contain all runtime metadata. Fall through to the file-based
-        # hf_quant_config.json path when the per-layer map or KV-cache
-        # quantization metadata is missing.
+    hf_quant_config = (
+        checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
+    )
+    if hf_quant_config is not None:
+        # ModelOpt can put the layer map or KV-cache settings in the sidecar.
         modelopt_mixed_config_incomplete = (
             model_config.quantization == "modelopt_mixed"
             and (
@@ -457,7 +472,12 @@ def get_quant_config(
                 )
             )
         )
-        if not modelopt_mixed_config_incomplete:
+        # Backend-only ModelSlim metadata has its per-layer descriptions in
+        # quant_model_description.json rather than config.json.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
+            hf_quant_config.keys() - {"quant_method"}
+        )
+        if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
@@ -538,14 +558,26 @@ def get_quant_config(
                 online_scheme=model_config.quantization,
                 hf_config=model_config.hf_config,
             )
+        if model_config.quantization == "nvfp4_online":
+            return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 
-    config_files = glob.glob(os.path.join(hf_folder, "*.json"))
+    config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
     quant_config_files = [
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if (
+            model_config.quantization == "modelopt_mixed"
+            and hf_quant_config is not None
+            and hf_quant_config.get("quantized_layers")
+        ):
+            # An inline-only export may leave the KV cache unquantized.
+            hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
+            return _resolve_explicit_draft_quant_config(
+                model_config, quant_cls.from_config(hf_quant_config)
+            )
         if model_config.quantization == "modelopt_fp4":
             # Without serialized metadata, quantize MoE expert weights online;
             # leave dense layers in source precision.
@@ -926,6 +958,23 @@ def download_safetensors_index_file_from_hf(
                 index_file,
                 model_name_or_path,
             )
+
+
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    is_unused_weight: Optional[Callable[[str], bool]],
+) -> List[str]:
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+    kept = []
+    for path in hf_weights_files:
+        with safetensors.safe_open(path, framework="pt") as weights:
+            names = weights.keys()
+            if any(not is_unused_weight(name) for name in names):
+                kept.append(path)
+    # Preserve the model's existing missing-weight validation on empty selection.
+    return kept or hf_weights_files
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -1810,6 +1859,9 @@ def gguf_quant_weights_iterator(
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")
             param = torch.tensor(weight)
+            if weight_type == gguf.GGMLQuantizationType.BF16:
+                # gguf-py exposes BF16 data as raw bytes.
+                param = param.view(torch.bfloat16)
             yield name, param
 
 

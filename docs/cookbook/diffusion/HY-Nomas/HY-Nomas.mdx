@@ -4,6 +4,8 @@ description: "Serve the HY-Nomas event-conditioned video world model with SGLang
 metatags:
     description: "Serve the HY-Nomas event-conditioned video world model with SGLang-diffusion, as offline video jobs or a realtime WebSocket session."
 tag: EXPERIMENTAL
+modalities: [video]
+use_cases: [robotics]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

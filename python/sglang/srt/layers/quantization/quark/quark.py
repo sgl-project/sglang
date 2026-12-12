@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.base_config import (  # noqa: E501
@@ -45,6 +44,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -311,8 +311,8 @@ _NAMED_MOE_LAYER = re.compile(
 #
 # The restriction is deliberate, and it carries more weight now that the opt-in
 # is --enforce-shared-experts-fusion: the DeepSeek-V4 recipes pass that flag as a
-# matter of course. can_fuse_shared_expert() is also reached from
-# quant_blocks_shared_experts_fusion() in models/deepseek_common/utils.py, so
+# matter of course. can_fuse_shared_expert() is also reached from the
+# DeepSeek-family shared-expert fusion gates, so
 # without this list a DeepSeek-family Quark MXFP4 checkpoint that excludes its
 # shared-expert body would silently start quantizing it. That combination is
 # unmeasured, and DeepSeek's layer 0 is a dense MLP, so the layer-0 probe below
@@ -1190,7 +1190,7 @@ class QuarkConfig(QuantizationConfig):
         # naming it would point the user at the wrong fix.
         if not is_hip():
             return self._warn_online_mxfp4_unavailable("this is not a ROCm build")
-        if not envs.SGLANG_USE_AITER.get():
+        if not use_aiter():
             return self._warn_online_mxfp4_unavailable("SGLANG_USE_AITER is not set")
         if not is_gfx95_supported():
             return self._warn_online_mxfp4_unavailable(

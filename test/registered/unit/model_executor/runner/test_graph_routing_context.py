@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import DpPaddingMode
@@ -41,7 +40,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 breakable_graph = importlib.import_module(
     "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph"
@@ -81,8 +80,6 @@ def _attention_backend():
 
 
 class _RoutingModel:
-    shared_experts_config = SharedExpertsConfig()
-
     def __init__(self, *, proxy_output):
         self.topk = TopK(
             2,

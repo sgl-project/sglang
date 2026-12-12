@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import gc
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
+    _modules_with_quant_method,
+    device_loading_context,
     get_model_loader,
     post_load_weights,
 )
@@ -19,7 +32,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -28,6 +41,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
     FlattenedTensorMetadata,
@@ -94,6 +108,17 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _in_weight_scope(method):
+    """Run a weight-changing operation in the updater's ``weight_scope``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.weight_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WeightUpdater:
     tp_rank: int
@@ -105,6 +130,9 @@ class WeightUpdater:
     update_model_fields: Callable[..., None]
     recapture_cuda_graph: Callable[[], None]
     get_model_runner: Callable[[], ModelRunner]
+    # Entered around every operation that loads or post-processes weights: the
+    # owning runner's model scope (its MoE choices included); none without one.
+    weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
     _model_update_group: dict = field(default_factory=dict)
 
     def init_weights_update_group(
@@ -166,21 +194,6 @@ class WeightUpdater:
             logger.error(message)
             return False, message
 
-    def _assert_weight_cache_inactive(self: WeightUpdater, op: str) -> None:
-        """Reject weight mutations while the CUDA IPC weight cache is active:
-        param.data is the daemon's master copy shared with every co-attached
-        engine, so an in-place update would silently corrupt them all.
-        """
-        mode = get_model().weight_cache_mode
-        if mode != "off":
-            raise RuntimeError(
-                f"[weight_cache] {op} is not supported while the weight cache is "
-                f"active (--weight-cache-mode {mode}): model weights are shared "
-                f"with the daemon via CUDA IPC, so mutating them in place would "
-                f"corrupt the daemon's master copy and every co-attached engine. "
-                f"Restart with --weight-cache-mode off to use this operation."
-            )
-
     def load_rejection(self: WeightUpdater, op: str) -> Optional[str]:
         """Why ``op`` may not write this runner's weights, or None.
 
@@ -188,11 +201,12 @@ class WeightUpdater:
         derived-weight caches that in-place writes would leave stale.
         """
         try:
-            self._assert_weight_cache_inactive(op)
+            assert_weight_cache_inactive(op)
         except RuntimeError as e:
             return str(e)
         return _unsupported_derived_weight_cache_error(self.get_model())
 
+    @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -201,7 +215,7 @@ class WeightUpdater:
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
-        self._assert_weight_cache_inactive("update_weights_from_disk")
+        assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
@@ -242,6 +256,8 @@ class WeightUpdater:
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
             loader.load_weights_and_postprocess(model, iter, target_device)
+            if weight_name_filter is None:
+                model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
@@ -272,6 +288,7 @@ class WeightUpdater:
         if recapture_cuda_graph and (
             self.device == "cuda"
             or self.device == "musa"
+            or self.device == "mlu"
             or (
                 current_platform.is_out_of_tree()
                 and current_platform.capabilities.graph_capture
@@ -343,6 +360,7 @@ class WeightUpdater:
         )
         return bucket.reconstruct_tensors()
 
+    @_in_weight_scope
     def begin_weight_update(self: WeightUpdater) -> None:
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
@@ -352,18 +370,23 @@ class WeightUpdater:
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
 
+    @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
-        return _unpaired_weight_halves_error(model)
+        err = _unpaired_weight_halves_error(model)
+        if err is None:
+            model._weights_invalid_error = None
+        return err
 
+    @_in_weight_scope
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
-        self._assert_weight_cache_inactive("update_weights_from_distributed")
+        assert_weight_cache_inactive("update_weights_from_distributed")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
@@ -379,6 +402,7 @@ class WeightUpdater:
             return False, error_msg
         return True, "Succeeded to update parameter online."
 
+    @_in_weight_scope
     def update_weights_from_tensor(
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
@@ -391,7 +415,7 @@ class WeightUpdater:
             return False, error
 
         monkey_patch_torch_reductions()
-        self._assert_weight_cache_inactive("update_weights_from_tensor")
+        assert_weight_cache_inactive("update_weights_from_tensor")
         if load_format == "flattened_bucket":
             # Handle flattened bucket format
             return self._update_weights_from_flattened_bucket(
@@ -464,9 +488,10 @@ class WeightUpdater:
 
         return True, "Success"
 
+    @_in_weight_scope
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
-        self._assert_weight_cache_inactive("update_weights_from_ipc")
+        assert_weight_cache_inactive("update_weights_from_ipc")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
@@ -479,19 +504,95 @@ class WeightUpdater:
             # An IPC update loads its buckets in several load_weights calls with
             # no session around them: drop halves held from before, and log any
             # left after.
-            _discard_pending_weight_halves(self.get_model())
+            model = self.get_model()
+            _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            worker.update_weights_from_ipc(recv_req.zmq_handles)
-            error = _unpaired_weight_halves_error(self.get_model())
+            if stageable := [
+                (m, qm)
+                for m, qm in _modules_with_quant_method(model)
+                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+            ]:
+                loaded = self._update_ipc_with_staged_scales(
+                    worker, recv_req, model, stageable
+                )
+            else:
+                worker.update_weights_from_ipc(recv_req.zmq_handles)
+                loaded = True
+            error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
+            elif loaded:
+                model._weights_invalid_error = None
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"
         except Exception as e:
-            logger.error(f"IPC weight update failed: {e}")
+            logger.error(f"IPC weight update failed (tp_rank={self.tp_rank}): {e}")
             return False, str(e)
+
+    def _update_ipc_with_staged_scales(self, worker, recv_req, model, stageable):
+        dev = torch.device(self.device)
+        staged, loaded, post_ran, post_err = [], False, False, None
+
+        def _fail(exc):
+            from sglang.srt.layers.quantization import fp8_utils
+
+            for m, _ in reversed(staged):
+                fp8_utils.revert_deepgemm_ue8m0_scales(m)
+            staged.clear()
+            if loaded:
+                # Live weight bytes may already be overwritten; fail closed until reload.
+                model._weights_invalid_error = (
+                    f"Model weights are inconsistent after failed IPC update "
+                    f"(tp_rank={self.tp_rank}): {exc}. Reload weights before serving."
+                )
+
+        def _restore():
+            if staged:
+                return
+            for m, qm in stageable:
+                staged.append((m, qm))
+                with device_loading_context(m, dev):
+                    qm.restore_weights_before_loading(m)
+
+        def _postprocess():
+            nonlocal post_ran, post_err
+            post_ran = True
+            try:
+                DefaultModelLoader.postprocess_weights(model, dev)
+                post_load_weights(model)
+                staged.clear()
+            except Exception as exc:
+                post_err = exc
+                _fail(exc)
+                raise
+
+        def _run_load(fn, *args, **kwargs):
+            nonlocal loaded, post_ran
+            _restore()
+            loaded, post_ran = True, False
+            return fn(*args, **kwargs)
+
+        if (orig_loader := getattr(worker, "get_model_loader", None)) is not None:
+            worker.get_model_loader = lambda: functools.partial(
+                _run_load, orig_loader()
+            )
+        if getattr(worker, "get_post_hook", None) is not None:
+            worker.get_post_hook = lambda: _postprocess
+        try:
+            if orig_loader is None:
+                _restore()
+                loaded = True
+            worker.update_weights_from_ipc(recv_req.zmq_handles)
+        except Exception as exc:
+            _fail(exc)
+            raise
+        if post_err is not None:
+            raise post_err
+        if loaded and not post_ran:
+            _postprocess()
+        return loaded
 
 
 def _discard_pending_weight_halves(model: torch.nn.Module) -> List[str]:

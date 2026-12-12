@@ -12,15 +12,17 @@ use tokio::sync::{SetOnce, mpsc, watch};
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
 use crate::message::ids::Rid;
-use crate::message::request::{Request, RequestKind};
+use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
 use crate::multi_modality::worker::MmProcessor;
+use crate::tokenizer_manager::channel::PushedCounters;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
+use crate::utils::threads::ThreadPanics;
 
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
@@ -37,6 +39,8 @@ pub(crate) const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct CoreConfig {
     pub(crate) response_capacity: usize,
     pub(crate) response_activity: ActivityCounter,
+    /// The runtime's thread panics, which fail health.
+    pub(crate) thread_panics: Arc<ThreadPanics>,
     pub(crate) startup_ready: bool,
     pub(crate) is_disaggregation: bool,
     pub(crate) mm_limits: Vec<(String, usize)>,
@@ -87,6 +91,7 @@ pub(crate) struct CoreMetadata {
     pub(super) incremental_streaming_output: bool,
     pub(super) allow_auto_truncate: bool,
     pub(super) skip_tokenizer_init: bool,
+    pub(super) external_encoder_handoff: bool,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
@@ -134,6 +139,7 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             allow_auto_truncate: args.allow_auto_truncate,
             skip_tokenizer_init: args.skip_tokenizer_init,
+            external_encoder_handoff: args.external_encoder_handoff,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),
@@ -157,6 +163,7 @@ pub(super) struct CoreInner {
     pub(super) abort_tx: flume::Sender<AbortSource>,
     pub(super) response_capacity: usize,
     pub(super) response_activity: ActivityCounter,
+    pub(super) thread_panics: Arc<ThreadPanics>,
     pub(super) startup_ready: AtomicBool,
     /// `true` while Python runs its `--warmups` through this listener.
     pub(super) custom_warmups_pending: watch::Sender<bool>,
@@ -189,6 +196,9 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
+    /// The generation requests this listener accepted and intake pushed to
+    /// the local scheduler (see [`CoreHandle::set_pushed_counters`]).
+    pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
 impl CoreHandle {
@@ -205,6 +215,7 @@ impl CoreHandle {
                 abort_tx,
                 response_capacity: config.response_capacity,
                 response_activity: config.response_activity,
+                thread_panics: config.thread_panics,
                 startup_ready: AtomicBool::new(config.startup_ready),
                 custom_warmups_pending: watch::Sender::new(false),
                 is_disaggregation: config.is_disaggregation,
@@ -224,6 +235,7 @@ impl CoreHandle {
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),
                 metadata,
+                pushed: OnceLock::new(),
             }),
         }
     }
@@ -267,6 +279,18 @@ impl CoreHandle {
         let _ = pending.wait_for(|pending| !*pending).await;
     }
 
+    /// Whether a runtime thread died of a panic: health answers 503 for good.
+    pub(crate) fn thread_panicked(&self) -> bool {
+        self.inner.thread_panics.thread_died()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_thread_death_for_test(&self) {
+        self.inner
+            .thread_panics
+            .record_thread_death("test-pool", &"injected panic");
+    }
+
     /// The request metrics, when enabled.
     pub(crate) fn metrics(&self) -> Option<&Arc<FrontendMetrics>> {
         self.inner.metrics.as_ref()
@@ -283,6 +307,38 @@ impl CoreHandle {
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
         self.inner.drain.begin(force);
+    }
+
+    /// Report `pushed`, intake's count of the generation requests it pushed
+    /// to the local scheduler, in `/v1/loads`, and count there the ones this
+    /// listener accepted and has not pushed yet; set once, at boot.
+    pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
+        let _ = self.inner.pushed.set(pushed);
+    }
+
+    /// Count `request`, a generation this listener accepted, with the input
+    /// ids it carries now, until intake pushes it to the local scheduler or
+    /// it is dropped before that (see
+    /// [`Unpushed`](crate::tokenizer_manager::channel::Unpushed)); nothing
+    /// when no count is wired. A token-in request's ids already hold its
+    /// media placeholders; a text request has none until it is tokenized, so
+    /// its tokens count from its push.
+    pub(super) fn count_unpushed(&self, request: &mut GenerateRequest) {
+        let input_tokens = request.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+        request.unpushed = self
+            .inner
+            .pushed
+            .get()
+            .map(|pushed| pushed.accept(input_tokens));
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far
+    /// plus those accepted and not pushed yet; zeros when no count is wired.
+    pub(crate) fn pushed(&self) -> (u64, u64) {
+        self.inner
+            .pushed
+            .get()
+            .map_or((0, 0), |pushed| pushed.get())
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.
