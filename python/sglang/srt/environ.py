@@ -2249,6 +2249,10 @@ class Envs:
     SGLANG_ENCODER_SEND_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_HTTP_TIMEOUT = EnvFloat(1800.0)
     SGLANG_ENCODER_REQ_TIMEOUT = EnvFloat(180.0)
+    # Decoded gRPC parts waiting for the encoder runtime, in MiB.
+    SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB = EnvInt(256)
+    # Per-connection gRPC streams. Match the HTTP/2 frontend's default.
+    SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS = EnvInt(200)
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
@@ -2267,9 +2271,8 @@ class Envs:
     # ===================================================================
     # Native gRPC server
     # ===================================================================
-    # Native gRPC server. SGLANG_GRPC_PORT is the env fallback for the
-    # --grpc-port CLI flag; setting either enables the Rust server's native
-    # gRPC listener (requires SGLANG_RUST_SERVER).
+    # Fallback for --grpc-port. Encoder-only launches serve EncoderService
+    # directly. Language serving requires SGLANG_RUST_SERVER.
     SGLANG_GRPC_PORT = EnvInt(None)
 
     # ===================================================================

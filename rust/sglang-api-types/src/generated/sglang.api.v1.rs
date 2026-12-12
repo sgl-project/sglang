@@ -3815,6 +3815,34 @@ pub struct LoraUpdateResponse {
     pub loaded_adapters:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EncoderMediaPart {
+    /// One of "image", "video", or "audio", supported by the encoder's model.
+    /// Uses the same names as Generate's encoder_handoff.parts.
+    #[prost(string, tag = "1")]
+    pub modality: ::prost::alloc::string::String,
+    /// One source per occurrence, in prompt order within this modality.
+    /// Source formats follow the encoder's media loader.
+    #[prost(string, repeated, tag = "2")]
+    pub sources: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EncodeRequest {
+    /// Logical request ID shared with Prefill. Do not append a part suffix.
+    #[prost(string, tag = "1")]
+    pub rid: ::prost::alloc::string::String,
+    /// Defaults to one part. The index is zero-based.
+    #[prost(uint32, optional, tag = "2")]
+    pub num_parts: ::core::option::Option<u32>,
+    #[prost(uint32, tag = "3")]
+    pub part_idx: u32,
+    /// Required. The modality and sources describe one part. The index matches the
+    /// position of this modality in Generate's encoder_handoff.parts.
+    #[prost(message, optional, tag = "4")]
+    pub media: ::core::option::Option<EncoderMediaPart>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EncodeResponse {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListModelsRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]

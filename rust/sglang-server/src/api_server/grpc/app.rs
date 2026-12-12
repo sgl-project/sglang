@@ -15,7 +15,7 @@ use crate::api_server::handlers::CoreHandle;
 /// bodies; keep the limit the Python-backed gRPC server established.
 const DEFAULT_GRPC_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
-fn max_message_size() -> usize {
+pub(super) fn max_message_size() -> usize {
     match std::env::var("SGLANG_TONIC_PAYLOAD") {
         Ok(raw) => match raw.parse::<usize>() {
             Ok(bytes) if bytes > 0 => {

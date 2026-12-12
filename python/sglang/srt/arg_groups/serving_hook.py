@@ -315,18 +315,25 @@ def handle_grpc_args(server_args: Any):
                 "serve launch path does not start the native gRPC server."
             )
         if cfg.encoder_only:
-            raise ValueError(
-                "--grpc-port is not supported with --encoder-only: "
-                "encoder disaggregation uses its own server."
-            )
+            if cfg.grpc_mode or cfg.sidecar is not None:
+                raise ValueError(
+                    "--encoder-only with --grpc-port serves native gRPC alongside HTTP; "
+                    "--grpc-mode and managed --sidecar are unsupported in this mode."
+                )
+            for setting in (
+                "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB",
+                "SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS",
+            ):
+                if not 1 <= getattr(envs, setting).get() < 2**32:
+                    raise ValueError(f"{setting} must be between 1 and 4294967295.")
+            return
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(
                 "--grpc-port is incompatible with --api-key/--admin-api-key "
                 "(or SGLANG_ADMIN_API_KEY): "
                 "the native gRPC listener bypasses HTTP auth middleware."
             )
-        # Only the Rust server serves native gRPC (sglang.api.v1); the Python
-        # server's sglang.runtime.v1 bridge was removed.
+        # The language server needs native serving for api.v1 gRPC.
         if not envs.SGLANG_RUST_SERVER.get():
             raise ValueError(
                 "--grpc-port / SGLANG_GRPC_PORT requires the Rust server: set "

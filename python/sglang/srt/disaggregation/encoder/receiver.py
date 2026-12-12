@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse, Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder import PART_REQ_ID_SEPARATOR, create_part_req_id
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -806,16 +807,9 @@ def _select_mm_processor_prompt(recv_req, mm_processor):
     return recv_req.input_text or input_ids
 
 
-def create_part_req_id(original_req_id: str, part_idx: int) -> str:
-    """Create a unique part request ID by appending part index suffix."""
-    return f"{original_req_id}_local_part_{part_idx}"
-
-
 def extract_original_req_id(part_req_id: str) -> str:
     """Extract the original request ID from a part request ID."""
-    if "_local_part_" in part_req_id:
-        return part_req_id.rsplit("_local_part_", 1)[0]
-    return part_req_id
+    return part_req_id.rsplit(PART_REQ_ID_SEPARATOR, 1)[0]
 
 
 def _resolve_embedding_part_request_id(

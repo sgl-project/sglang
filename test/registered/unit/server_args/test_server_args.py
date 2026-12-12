@@ -5084,8 +5084,8 @@ class TestHandleCrashDumpEnv(CustomTestCase):
 
 
 class TestGrpcServerArgs(CustomTestCase):
-    """Native gRPC is enabled by --grpc-port (or SGLANG_GRPC_PORT), which only
-    the Rust server serves; --grpc-mode serves the encoder over gRPC.
+    """--grpc-port (or SGLANG_GRPC_PORT) enables native gRPC on the Rust
+    language server or alongside the encoder's HTTP server.
 
     The gRPC setup lives in `serving_hook.handle_grpc_args`, which
     __post_init__ skips for dummy models, so these tests build a dummy
@@ -5109,6 +5109,74 @@ class TestGrpcServerArgs(CustomTestCase):
         with envs.SGLANG_RUST_SERVER.override(True):
             handle_grpc_args(sa)
         self.assertEqual(resolution_result(sa, "grpc_port"), 50051)
+
+    def test_encoder_native_grpc_requires_scheduler_transfer(self):
+        config = dict(
+            encoder_only=True,
+            grpc_port=50051,
+            allowed_local_media_paths="/media",
+            admin_api_key="admin",
+        )
+        for arch, tp_size, backend, accepted in [
+            ("Qwen2_5_VLForConditionalGeneration", 1, "auto", True),
+            ("KimiK3ForConditionalGeneration", 2, "auto", False),
+            ("KimiK3ForConditionalGeneration", 2, "zmq_to_scheduler", True),
+            ("Qwen2_5_VLForConditionalGeneration", 1, "zmq_to_tokenizer", False),
+        ]:
+            with self.subTest(architecture=arch, backend=backend):
+                sa = self._args(
+                    **config, tp_size=tp_size, encoder_transfer_backend=backend
+                )
+                model = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
+                with (
+                    envs.SGLANG_RUST_SERVER.override(False),
+                    patch.object(
+                        pd_disaggregation_hook, "model_config_of", return_value=model
+                    ),
+                ):
+                    handle_grpc_args(sa)
+                    if accepted:
+                        pd_disaggregation_hook.handle_encoder_disaggregation(sa)
+                        self.assertEqual(
+                            resolution_result(sa, "encoder_transfer_backend"),
+                            "zmq_to_scheduler",
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "zmq_to_scheduler"):
+                            pd_disaggregation_hook.handle_encoder_disaggregation(sa)
+
+    def test_encoder_native_grpc_rejects_other_encoder_launch_modes(self):
+        for invalid in (dict(grpc_mode=True), dict(sidecar="example.sidecar")):
+            with (
+                self.subTest(**invalid),
+                self.assertRaisesRegex(ValueError, "unsupported in this mode"),
+            ):
+                handle_grpc_args(
+                    self._args(encoder_only=True, grpc_port=50051, **invalid)
+                )
+
+    def test_encoder_keeps_local_media_allowlist_with_rust_server_enabled(self):
+        with envs.SGLANG_RUST_SERVER.override(True):
+            validation_hook.validate_rust_server_unsupported_args(
+                self._args(encoder_only=True, allowed_local_media_paths="/media")
+            )
+            with self.assertRaisesRegex(ValueError, "--allowed-local-media-paths"):
+                validation_hook.validate_rust_server_unsupported_args(
+                    self._args(allowed_local_media_paths="/media")
+                )
+
+    def test_encoder_native_grpc_requires_valid_limits(self):
+        for setting in (
+            "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB",
+            "SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS",
+        ):
+            for invalid in (0, 2**32):
+                with (
+                    self.subTest(setting=setting, value=invalid),
+                    getattr(envs, setting).override(invalid),
+                    self.assertRaisesRegex(ValueError, setting),
+                ):
+                    handle_grpc_args(self._args(encoder_only=True, grpc_port=50051))
 
     def test_env_grpc_port_enables_native(self):
         sa = self._args(port=30000)
