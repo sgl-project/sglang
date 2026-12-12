@@ -8,11 +8,16 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
+from uuid import UUID
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+from sglang.srt.layers.dp_attention import (
+    get_dp_global_num_tokens,
+    get_is_extend_in_batch,
+    is_dp_max_padding,
+)
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     BaseDispatcherConfig,
@@ -280,19 +285,21 @@ class DeepEPBuffer:
         state.num_experts = num_experts
 
         # Collective: every rank reaches this together, unlike the config constructor.
-        DeepEPConfig.get_instance().resolve_topology(
-            group, enable_normal=deepep_mode.enable_normal()
+        deepep_config = DeepEPConfig.get_instance()
+        deepep_config.resolve_topology(
+            group, hidden_size=hidden_size, enable_normal=deepep_mode.enable_normal()
         )
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
             hidden_bytes = hidden_size * param_bytes
-            for config in (
-                DeepEPConfig.get_instance().normal_dispatch_config
+            normal_configs = (
+                deepep_config.normal_dispatch_config
                 or Buffer.get_dispatch_config(group.size()),
-                DeepEPConfig.get_instance().normal_combine_config
+                deepep_config.normal_combine_config
                 or Buffer.get_combine_config(group.size()),
-            ):
+            )
+            for config in normal_configs + (deepep_config.hopper_prefill_configs or ()):
                 num_nvl_bytes = max(
                     config.get_nvl_buffer_size_hint(hidden_bytes, group.size()),
                     num_nvl_bytes,
@@ -339,7 +346,8 @@ class DeepEPBuffer:
             if (
                 (deepep_mode != DeepEPMode.LOW_LATENCY)
                 and not is_tbo_enabled()
-                and (DeepEPConfig.get_instance().num_sms < total_num_sms // 2)
+                and deepep_config.hopper_prefill_configs is None
+                and deepep_config.num_sms < total_num_sms // 2
             ):
                 logger.warning(
                     f"Only use {DeepEPConfig.get_instance().num_sms} SMs for DeepEP communication. "
@@ -399,10 +407,13 @@ class DeepEPBuffer:
 # Measured on 8x B200 (4096-token prefill, hidden 6144, top-8 of 256 experts): DeepEP's
 # 20-SM default leaves NVLink dispatch + combine SM-bound at ~2.5 ms per MoE layer;
 # 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
-_SM100_INTRANODE_NORMAL_NUM_SMS = 64
+_INTRANODE_NORMAL_NUM_SMS = 64
+# The H4096 64-SM configuration reliably outperforms the default at 128+
+# tokens per rank. Decode and smaller prefills use the default pair.
+_HOPPER_NORMAL_MIN_PREFILL_ROWS = 128
 
-# Per TP group: whether every rank shares one B200 (SM10.0) host. Resolved once, at buffer build.
-_SINGLE_HOST_B200_TP_GROUPS: dict = {}
+# Per TP group: the common CUDA capability on a single host, if any.
+_SINGLE_HOST_TP_ARCHS: dict = {}
 
 
 def _host_identity() -> Tuple[str, str]:
@@ -414,7 +425,7 @@ def _host_identity() -> Tuple[str, str]:
     return socket.gethostname(), boot
 
 
-def _group_sm100_intranode_normal_eligible(
+def _group_intranode_normal_eligible(
     num_ranks: int, *, enable_normal: bool = True
 ) -> bool:
     """Group-wide guards safe to check before entering dist.all_gather_object."""
@@ -425,17 +436,18 @@ def _group_sm100_intranode_normal_eligible(
     return not is_tbo_enabled()
 
 
-def _local_sm100_intranode_normal_eligible() -> bool:
-    """Per-rank CUDA capability check gathered alongside host identity."""
+def _local_intranode_normal_arch() -> Optional[Tuple[int, int]]:
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return (props.major, props.minor) == (
-        10,
-        0,
-    ) and props.multi_processor_count >= 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+    arch = (props.major, props.minor)
+    if arch in ((9, 0), (10, 0)) and props.multi_processor_count >= (
+        2 * _INTRANODE_NORMAL_NUM_SMS
+    ):
+        return arch
+    return None
 
 
-def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
-    """Whether every rank of the TP group runs on the same B200 (SM10.0) host.
+def _single_host_tp_arch(group: dist.ProcessGroup) -> Optional[Tuple[int, int]]:
+    """Return the shared capability of a single-host Hopper or SM100 group.
 
     Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
     custom placement group the bundle-to-rank mapping never consults it, so TP8 can
@@ -444,54 +456,72 @@ def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
     collective together before short-circuiting per-device mismatches.
     """
     key = id(group)
-    cached = _SINGLE_HOST_B200_TP_GROUPS.get(key)
-    if cached is not None:
-        return cached
-    local_entry = (_host_identity(), _local_sm100_intranode_normal_eligible())
+    if key in _SINGLE_HOST_TP_ARCHS:
+        return _SINGLE_HOST_TP_ARCHS[key]
+    try:
+        local_entry = (_host_identity(), _local_intranode_normal_arch())
+    except Exception:
+        logger.debug("Could not identify the DeepEP device", exc_info=True)
+        local_entry = (("", ""), None)
     gathered: List[object] = [None] * group.size()
     dist.all_gather_object(gathered, local_entry, group=group)
     # An unreadable boot id is not evidence of anything, and two containers on different
-    # hosts can share a hostname, so eight empty boot ids would compare equal and select
-    # the single-host config across two nodes. Also require every rank to be an eligible
-    # B200 before using 64 SMs and 64 queue pairs per rank.
-    host_ids: List[Tuple[str, str]] = []
-    for entry in gathered:
-        if not isinstance(entry, tuple) or len(entry) != 2:
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
-        ident, eligible = entry
-        if (
-            not isinstance(ident, tuple)
-            or len(ident) != 2
-            or not isinstance(ident[0], str)
-            or not isinstance(ident[1], str)
-            or not ident[1]
-            or eligible is not True
-        ):
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
-        host_ids.append(ident)
-    same = len(set(host_ids)) == 1
-    _SINGLE_HOST_B200_TP_GROUPS[key] = same
-    return same
+    # hosts can share a hostname, so require a boot id as well.
+    arch = local_entry[1]
+    if not local_entry[0][1] or any(entry != local_entry for entry in gathered):
+        arch = None
+    _SINGLE_HOST_TP_ARCHS[key] = arch
+    return arch
 
 
-def _sm100_intranode_normal_configs(
-    num_ranks: int, single_host_b200: bool, *, enable_normal: bool = True
-) -> Optional[Tuple[Config, Config]]:
-    """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
-    if not single_host_b200 or not _group_sm100_intranode_normal_eligible(
-        num_ranks, enable_normal=enable_normal
-    ):
-        return None
-    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
-    return Config(num_sms, 12, 80, 6, 128), Config(num_sms, 6, 80, 6, 128)
+def _hopper_tp_has_full_nvlink(group: dist.ProcessGroup, device: torch.device) -> bool:
+    """Collectively check the NVLink connectivity of an already local TP group."""
+    # CUDA reports the selected device UUID through either ordinal or UUID masks.
+    try:
+        cuda_uuid = str(torch.cuda.get_device_properties(device).uuid)
+        device_uuid = f"GPU-{UUID(cuda_uuid.removeprefix('GPU-'))}"
+    except Exception:
+        logger.debug("Could not resolve the CUDA UUID for DeepEP", exc_info=True)
+        device_uuid = ""
+
+    device_uuids = [""] * group.size()
+    dist.all_gather_object(device_uuids, device_uuid, group=group)
+    if "" in device_uuids or len(set(device_uuids)) != len(device_uuids):
+        return False
+
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            local_handle = pynvml.nvmlDeviceGetHandleByUUID(device_uuid)
+            full_nvlink = all(
+                pynvml.nvmlDeviceGetP2PStatus(
+                    local_handle,
+                    pynvml.nvmlDeviceGetHandleByUUID(peer_uuid),
+                    pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+                )
+                == pynvml.NVML_P2P_STATUS_OK
+                for peer_uuid in device_uuids
+                if peer_uuid != device_uuid
+            )
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        logger.debug("Could not verify DeepEP NVLink connectivity", exc_info=True)
+        full_nvlink = False
+
+    # Per-rank NVML access may differ, so every rank must choose the same config.
+    gathered = [False] * group.size()
+    dist.all_gather_object(gathered, full_nvlink, group=group)
+    return all(gathered)
 
 
 class DeepEPConfig(BaseDispatcherConfig):
     _instance = None
 
     def __init__(self):
+        self.hopper_prefill_configs = None
         config_str = get_deepep_config()
         if config_str:
             config_parsed = load_json_config(config_str)
@@ -506,8 +536,8 @@ class DeepEPConfig(BaseDispatcherConfig):
             assert config_dispatch["num_sms"] == config_combine["num_sms"]
             self.num_sms = config_dispatch["num_sms"]
         else:
-            # DeepEP's defaults until resolve_topology() runs. The SM100 tuning needs a
-            # collective to establish that every TP rank shares one B200 host, so it
+            # DeepEP's defaults until resolve_topology() runs. Tuning needs a
+            # collective to establish that every TP rank shares one host, so it
             # cannot be decided here: this constructor is lazy and is also reached from
             # TBO planning, where ranks do not arrive together.
             self.explicit = False
@@ -518,12 +548,12 @@ class DeepEPConfig(BaseDispatcherConfig):
         self.explicit = True
 
     def resolve_topology(
-        self, group: dist.ProcessGroup, *, enable_normal: bool = True
+        self, group: dist.ProcessGroup, *, hidden_size: int, enable_normal: bool = True
     ) -> None:
-        """Pick the B200 (SM10.0) intranode configs once the group's topology is known.
+        """Pick intranode configs once the group's topology is known.
 
         Called from buffer construction, which is collective, so the all-gather in
-        _tp_ranks_share_one_b200_host() is safe here. Short-circuits on uniform group,
+        _single_host_tp_arch() is safe here. Short-circuits on uniform group,
         mode, and launch-flag guards before calling the collective, while local CUDA
         device capability is gathered with host identity so heterogeneous groups agree.
         Stays a no-op when --deepep-config was given or once resolved for normal mode.
@@ -531,25 +561,62 @@ class DeepEPConfig(BaseDispatcherConfig):
         if self.explicit or getattr(self, "_resolved", False) or not enable_normal:
             return
         self._resolved = True
-        if not _group_sm100_intranode_normal_eligible(
+        if not _group_intranode_normal_eligible(
             group.size(), enable_normal=enable_normal
         ):
             return
-        tuned = _sm100_intranode_normal_configs(
-            group.size(),
-            _tp_ranks_share_one_b200_host(group),
-            enable_normal=enable_normal,
-        )
-        if tuned is None:
+        arch = _single_host_tp_arch(group)
+        if arch == (9, 0) and hidden_size == 4096:
+            parallel = get_parallel()
+            tp_group = parallel.tp_group
+            if (
+                group is not tp_group.device_group
+                or parallel.attn_dp_size != group.size()
+                or not _hopper_tp_has_full_nvlink(tp_group.cpu_group, tp_group.device)
+            ):
+                return
+            # 32 channels × 80 receive slots matches the default NVLink capacity.
+            self.hopper_prefill_configs = (
+                Config(_INTRANODE_NORMAL_NUM_SMS, 6, 80, 6, 128),
+                Config(_INTRANODE_NORMAL_NUM_SMS, 4, 80, 6, 128),
+            )
+            if dist.get_rank() == 0:
+                logger.info(
+                    "DeepEP SM90 TP8: enable %d SMs for prefills with >= %d rows per rank.",
+                    _INTRANODE_NORMAL_NUM_SMS,
+                    _HOPPER_NORMAL_MIN_PREFILL_ROWS,
+                )
             return
-        self.normal_dispatch_config, self.normal_combine_config = tuned
-        self.num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+        if arch != (10, 0):
+            return
+        self.num_sms = _INTRANODE_NORMAL_NUM_SMS
+        self.normal_dispatch_config = Config(self.num_sms, 12, 80, 6, 128)
+        self.normal_combine_config = Config(self.num_sms, 6, 80, 6, 128)
         if dist.get_rank() == 0:
             logger.info(
-                "Single-host SM100 TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                "Single-host SM%d%d TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                *arch,
                 group.size(),
-                _SM100_INTRANODE_NORMAL_NUM_SMS,
+                self.num_sms,
             )
+
+    def normal_configs_for_batch(self) -> Tuple[Optional[Config], Optional[Config]]:
+        if (
+            self.hopper_prefill_configs is not None
+            and get_is_extend_in_batch()
+            and not is_dp_max_padding()
+        ):
+            # This CPU list comes from the scheduler's DP sync. Local tensor
+            # shapes can differ and cannot decide the channel count.
+            rows_per_rank = get_dp_global_num_tokens()
+            if (
+                rows_per_rank is not None
+                and len(rows_per_rank) == 8
+                and min(rows_per_rank) >= _HOPPER_NORMAL_MIN_PREFILL_ROWS
+            ):
+                logger.info_once("Using the 64-SM DeepEP normal prefill configs.")
+                return self.hopper_prefill_configs
+        return self.normal_dispatch_config, self.normal_combine_config
 
     @classmethod
     def get_instance(cls):
@@ -782,6 +849,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.async_finish = async_finish
         self.src2dst = None
         self.quant_config = {}
+        self._combine_config = None
 
     def dispatch_a(
         self,
@@ -896,6 +964,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
+        dispatch_config, self._combine_config = (
+            DeepEPConfig.get_instance().normal_configs_for_batch()
+        )
         (
             recv_x,
             recv_topk_ids,
@@ -915,7 +986,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             async_finish=self.async_finish,
             allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
             expert_alignment=self._expert_alignment(),
-            config=DeepEPConfig.get_instance().normal_dispatch_config,
+            config=dispatch_config,
             **npu_quantization_opts,
         )
         get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
@@ -953,6 +1024,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         event.current_stream_wait() if self.async_finish else ()
         self.handle = None
         self.src2dst = None
+        self._combine_config = None
         return hidden_states
 
     def _combine_core(self, x: torch.Tensor, previous_event):
@@ -964,7 +1036,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             async_finish=self.async_finish,
             previous_event=previous_event,
             allocate_on_comm_stream=previous_event is not None,
-            config=DeepEPConfig.get_instance().normal_combine_config,
+            config=self._combine_config,
         )
         return combined_x, event
 
