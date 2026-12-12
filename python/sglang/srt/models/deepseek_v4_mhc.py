@@ -919,6 +919,7 @@ def _post_fusion(
             next.norm.variance_epsilon,
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
+            residual_ready_before_pdl=True,
         )
         if quant:
             return HcState(
