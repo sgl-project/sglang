@@ -101,6 +101,42 @@ max_post_edit_steps: 16
 penalty_lambda: 0
 ```
 
+### Prefix budget
+
+`PrefixBudget` commits a left-to-right prefix of the remaining mask positions
+together in each denoising step.
+In `joint` mode (the default), each position costs the negative natural log of
+the greedy token's marginal probability in the current forward pass. In
+`entropy` mode, each position costs the Shannon entropy of its full predicted
+distribution. Both modes use nats. The required `budget` is a finite,
+nonnegative number.
+
+Each denoising step commits the longest writable prefix whose total cost,
+including its last position, fits the budget. It commits the leftmost writable
+position even if that position alone exceeds the budget. Prompt tokens and
+previously committed tokens are preserved and contribute zero cost. The mask
+token is excluded from the greedy candidates. Costs use the full distribution.
+
+For example, on NVIDIA CUDA with a single GPU and the native SDAR B64
+checkpoint, save the following as `prefix-budget.yaml`.
+
+```yaml
+block_size: 64
+cost_mode: joint
+budget: 0.7
+```
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path JetLM/SDAR-1.7B-Chat-b64 \
+  --trust-remote-code \
+  --dllm-algorithm PrefixBudget \
+  --dllm-algorithm-config ./prefix-budget.yaml \
+  --max-running-requests 16 \
+  --no-dllm-fdfo \
+  --tp 1
+```
+
 ## Example Client Code Snippet
 
 Just like other supported models, diffusion language models can be used via the REST API or Python client.
