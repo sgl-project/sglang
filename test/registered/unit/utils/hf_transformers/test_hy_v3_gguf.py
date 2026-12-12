@@ -22,7 +22,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def write_hy_v3(path):
+def write_hy_v3(path, padding_token_id=0):
     writer = gguf.GGUFWriter(path, "hy_v3")
     for key, value in {
         "block_count": 2,
@@ -54,7 +54,8 @@ def write_hy_v3(path):
     writer.add_array("tokenizer.ggml.merges", ["a b"])
     writer.add_uint32("tokenizer.ggml.bos_token_id", 2)
     writer.add_uint32("tokenizer.ggml.eos_token_id", 1)
-    writer.add_uint32("tokenizer.ggml.padding_token_id", 0)
+    if padding_token_id is not None:
+        writer.add_uint32("tokenizer.ggml.padding_token_id", padding_token_id)
     writer.add_string("tokenizer.chat_template", "{{ messages }}")
 
     tensors = {
@@ -147,6 +148,19 @@ class TestHyV3GGUFConfig(CustomTestCase):
             kwargs = hy_v3_config_kwargs_from_gguf(str(path))
             self.assertEqual(kwargs["first_k_dense_replace"], 1)
             self.assertEqual(kwargs["num_shared_experts"], 1)
+
+    def test_a_gguf_without_padding_token_leaves_pad_token_id_unset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "hy-v3.gguf"
+            write_hy_v3(path, padding_token_id=None)
+            config = get_config(str(path), trust_remote_code=False)
+            self.assertEqual(config.model_type, "hy_v3")
+            self.assertIsNone(config.pad_token_id)
+            self.assertEqual(config.bos_token_id, 2)
+            self.assertEqual(config.eos_token_id, 1)
+            tokenizer = build_gguf_tokenizer(str(path))
+            self.assertIsNone(tokenizer.pad_token)
+            self.assertEqual(tokenizer.encode("ab"), [5])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,10 @@
 ``.gguf`` file (no sibling ``config.json``) cannot be opened. This module reads
 the fields HYV3 needs from the GGUF metadata and tensor table, mirroring what
 ``tencent/Hy-MT3-30B-A3B`` stores in its ``config.json``.
+
+The mapping is shaped like the entries transformers itself carries in
+``transformers.integrations.gguf.gguf_config_mapping``, so it can be dropped once
+``GGUF_CONFIG_MAPPING`` gains a ``hy_v3`` entry.
 """
 
 from typing import Any, Dict
@@ -51,6 +55,13 @@ def hy_v3_config_kwargs_from_gguf(gguf_path: str) -> Dict[str, Any]:
 
     def opt(suffix: str):
         return meta.get(f"{_ARCH}.{suffix}")
+
+    def token_id(name: str):
+        # llama.cpp writes a tokenizer's ids only when it has them, and
+        # transformers' own GGUF mapping leaves an absent id as None -- the value
+        # a config carries by default.
+        value = meta.get(f"tokenizer.ggml.{name}")
+        return None if value is None else int(value)
 
     if "token_embd.weight" not in shapes:
         raise ValueError("HYV3 GGUF is missing token_embd.weight")
@@ -96,6 +107,9 @@ def hy_v3_config_kwargs_from_gguf(gguf_path: str) -> Dict[str, Any]:
     if vocab_size <= 0:
         raise ValueError(f"HYV3 GGUF has invalid vocab size {vocab_size}")
 
+    # llama.cpp's HYV3 conversion records none of these switches in metadata, so
+    # the tensor table is the signal: each tensor is written exactly when the
+    # reference config has the matching flag on.
     tie_word_embeddings = "output.weight" not in names
     return dict(
         architectures=["HYV3ForCausalLM"],
@@ -130,9 +144,9 @@ def hy_v3_config_kwargs_from_gguf(gguf_path: str) -> Dict[str, Any]:
             "rope_theta": float(get("rope.freq_base")),
             "rope_type": "default",
         },
-        bos_token_id=int(meta["tokenizer.ggml.bos_token_id"]),
-        eos_token_id=int(meta["tokenizer.ggml.eos_token_id"]),
-        pad_token_id=int(meta["tokenizer.ggml.padding_token_id"]),
+        bos_token_id=token_id("bos_token_id"),
+        eos_token_id=token_id("eos_token_id"),
+        pad_token_id=token_id("padding_token_id"),
         use_cache=True,
         # GGUF stores the output head (and embeddings) as raw BF16/F16, so the
         # fp32-logits path would only add a cast and a second weight copy.
