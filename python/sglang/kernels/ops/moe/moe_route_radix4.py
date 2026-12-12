@@ -120,6 +120,11 @@ def route_radix4(
     _MAX_TOKENS fall back to aiter. None of it depends on how the kernel's
     compaction raced, so a row also repeats bit for bit run to run.
     """
+    from sglang.kernels.ops.rocm_k31_flydsl import k31_flydsl_router_top16
+
+    routed = k31_flydsl_router_top16(scores, bias, renormalize, routed_scaling_factor)
+    if routed is not None:
+        return routed
     M = scores.shape[0]
     out_w = torch.empty((M, topk), dtype=torch.float32, device=scores.device)
     out_i = torch.empty((M, topk), dtype=torch.int32, device=scores.device)
