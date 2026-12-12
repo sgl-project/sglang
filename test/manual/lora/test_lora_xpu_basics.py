@@ -431,8 +431,7 @@ class TestLoRAAccuracy(_HFAccuracyTestCase):
 
 
 class TestEmbedTokensLoRAAccuracy(_HFAccuracyTestCase):
-    """An embed_tokens LoRA must match HF+PEFT on eager batches, where Triton's
-    batch info builds int64 lora_ranks but embedding_lora_a_fwd reads int32."""
+    """An embed_tokens LoRA must match HF+PEFT on eager (non-graph) batches."""
 
     target_modules = ["embed_tokens"]
 
