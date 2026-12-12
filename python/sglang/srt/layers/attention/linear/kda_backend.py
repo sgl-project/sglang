@@ -41,13 +41,14 @@ from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
 
-# KDA always uses the triton causal_conv1d_fn (no CUDA override).
-# Only causal_conv1d_update needs platform-specific overrides for decode.
+# KDA uses the triton causal_conv1d_fn on every accelerator (no CUDA override).
+# CPU has no triton driver, so it takes the CPU convolution for both phases.
 if is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_update
 elif is_cpu():
-    from sgl_kernel.mamba import causal_conv1d_update_cpu
+    from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 
+    causal_conv1d_fn = causal_conv1d_fn_cpu
     causal_conv1d_update = causal_conv1d_update_cpu
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
@@ -1214,12 +1215,22 @@ class KDAAttnBackend(MambaAttnBackendBase):
         graph_kwargs = {} if block_table is None else {"block_table": block_table}
         # Depthwise conv is channel-independent, so one packed call over the
         # full qkv width matches the decode path and saves two kernel launches.
+        # Only the FlashInfer prefill layout splits planes, and the CPU
+        # convolution takes the same arguments as GDN's, without that one.
         split_size = (
             layer.q_dim
-            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
+            if not is_cpu()
+            and self.kernel_dispatcher.prefill_backend.is_flashinfer()
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
+        if is_cpu():
+            # The CPU convolution reads x as the transpose of a contiguous
+            # [tokens, channels] input, and the fused projection splits its
+            # output along the last dimension, which is a column slice.
+            mixed_qkv = mixed_qkv.contiguous()
+        else:
+            graph_kwargs = dict(graph_kwargs, output_split_size=split_size)
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1230,7 +1241,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-            output_split_size=split_size,
             **graph_kwargs,
         )
         if split_size:
