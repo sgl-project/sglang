@@ -205,7 +205,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
     """The full rows' metadata spans the live context at any length, and a replay
     leaves the graph bucket's capture-time metadata in place."""
 
-    def _replay(self, *, seq_len, with_tail=False):
+    def _replay(self, *, seq_len, with_tail=False, dp_padded=False):
         backend = _backend()
         backend.low_ratios = (1, 2)
         backend._opus_prefill_state = None
@@ -215,7 +215,9 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         def build(forward_batch, *, max_seq_len_override):
             widths.append(max_seq_len_override)
             return DSV4Metadata(
-                core_attn_metadata=SimpleNamespace(swa_out_cache_loc=None),
+                core_attn_metadata=SimpleNamespace(
+                    swa_out_cache_loc=None, raw_out_loc=forward_batch.out_cache_loc
+                ),
                 indexer_metadata=None,
             )
 
@@ -241,7 +243,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         # A user-set --cuda-graph-prefill-max-context no longer pins the width.
         live.max_seq_len_override = static.max_seq_len_override = 16384
         backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
-            capture, live, static_forward_batch=static
+            capture, static if dp_padded else live, static_forward_batch=static
         )
         return backend, capture, captured_core, captured_loc, widths, static
 
@@ -263,6 +265,14 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         self.assertIsNotNone(tail.late_layer_tail.scatter_indices)
         self.assertEqual(backend.built[-1]["max_seq_len"], 200_000)
         self.assertEqual(backend._bcg_tail_metadata, {})
+
+    def test_dp_padded_replay_builds_only_the_live_rows(self):
+        """Attention DP pads the live batch to the graph bucket, but the breaks cut
+        their inputs to the live rows; the break-time metadata covers only those."""
+        backend, _, _, _, _, static = self._replay(seq_len=1300, dp_padded=True)
+        raw_out_loc = backend.forward_metadata.core_attn_metadata.raw_out_loc
+        self.assertEqual(raw_out_loc.shape[0], 300)
+        self.assertTrue(torch.equal(raw_out_loc, static.out_cache_loc[:300]))
 
     def test_no_default_replay_limit(self):
         self.assertIsNone(_backend().prefill_cuda_graph_default_max_seq_len)
