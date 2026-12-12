@@ -273,13 +273,22 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the NPU chunk kernel"
                 )
-            recurrent_state = ssm_states[cache_indices]
+            # sgl-kernel-npu's chunk kernel follows the upstream FLA state
+            # layout [N, H, K, V], while the GDN pool and the decode kernel
+            # use [N, H, V, K].
+            recurrent_state = ssm_states.transpose(-1, -2)[cache_indices].contiguous()
             recurrent_state_indices_args = {}
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
+            # sgl-kernel-npu's chunk kernel requires [B, T, H] gating tensors;
+            # with packed prefill B == 1, while GDN computes them token-major.
+            if beta is not None and beta.ndim == 2:
+                beta = beta.unsqueeze(0)
+            if g is not None and g.ndim == 2:
+                g = g.unsqueeze(0)
 
-        return chunk_gated_delta_rule(
+        result = chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
@@ -295,6 +304,17 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **graph_table_args,
             **output_args,
         )
+        if is_npu():
+            # The chunk kernel returns its final state (and the per-chunk
+            # checkpoints) in [N, H, K, V]; both are written back to the
+            # [N, H, V, K] pool, so transpose on the way out.
+            core_attn_out, final_state, h = result
+            if final_state is not None:
+                final_state = final_state.transpose(-1, -2)
+            if h is not None:
+                h = h.transpose(-1, -2).contiguous()
+            return core_attn_out, final_state, h
+        return result
 
     def target_verify(
         self,
