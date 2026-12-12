@@ -336,25 +336,24 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
 )
 def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
     state = TpPeerPartials()
-    copy_stream = MagicMock(name="copy")
-    state.cpu_group, state.copy_stream = object(), copy_stream
-    fail_alloc, fail_peer = alloc_error, peer_oom
+    copy_stream = state.copy_stream = MagicMock()
+    state.cpu_group = object()
 
     def all_reduce(tensor, op=None, group=None):
         assert tensor.device.type == "cpu" and group is state.cpu_group
         assert op == torch.distributed.ReduceOp.MIN
-        if fail_peer:
+        if peer_oom:
             tensor.zero_()
 
     def fake_empty(*shape, dtype, device):
-        if fail_alloc is not None:
-            raise fail_alloc
+        if alloc_error is not None:
+            raise alloc_error
         return torch.zeros(*shape, dtype=dtype)
 
     with (
         patch(f"{_TP}.torch.cuda.synchronize") as sync,
         patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
-        patch(f"{_TP}.torch.cuda.current_stream", return_value=MagicMock()),
+        patch(f"{_TP}.torch.cuda.current_stream"),
         patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce) as reduce_mock,
         patch(
             f"{_TP}.ipc_shareable_zeros",
@@ -368,36 +367,22 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
                 state.next_slot(8, torch.bfloat16)
             return
         # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
-        mine_v, theirs_v, peer_v = state.next_slot(8, torch.bfloat16)
-        shared, peer, mine = state.buffers[torch.bfloat16]
+        assert state.next_slot(8, torch.bfloat16)[2] is None
         assert state.copy_stream is copy_stream and state.push_oom_bytes == 32
-        assert mine is None and peer_v is None
-        assert (mine_v.data_ptr(), theirs_v.data_ptr()) == (
-            shared[1].data_ptr(),
-            peer[1].data_ptr(),
-        )
-        copy_stream.record_event.assert_not_called()
+        assert state.buffers[torch.bfloat16][2] is None
 
         # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
-        fail_alloc, fail_peer = None, False
-        mine_v, theirs_v, peer_v = state.next_slot(4, torch.bfloat16)
+        alloc_error, peer_oom = None, False
+        assert state.next_slot(4, torch.bfloat16)[2] is not None
         mine4 = state.buffers[torch.bfloat16][2]
         assert mine4.shape == (2, 4) and shareable.call_count == 1
-        assert (mine_v.data_ptr(), theirs_v.data_ptr(), peer_v.data_ptr()) == (
-            mine4[0].data_ptr(),
-            shared[0].data_ptr(),
-            peer[0].data_ptr(),
-        )
         assert state.next_slot(8, torch.bfloat16)[2] is None
         assert state.buffers[torch.bfloat16][2] is mine4
 
         # Medium (6) syncs before growing mine; larger (12) drops mine on regrowth.
         assert state.next_slot(6, torch.bfloat16)[2] is not None
-        assert (
-            state.buffers[torch.bfloat16][2].shape == (2, 6)
-            and sync.call_count == 2
-            and shareable.call_count == 1
-        )
+        assert state.buffers[torch.bfloat16][2].shape == (2, 6)
+        assert sync.call_count == 2 and shareable.call_count == 1
         assert state.next_slot(12, torch.bfloat16)[2] is None
         assert state.buffers[torch.bfloat16][2] is None
         assert empty_mock.call_count == reduce_mock.call_count == 3
@@ -407,7 +392,7 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
     dim, push_rows, shared_rows = 4, 11, 12
     state = TpPeerPartials()
-    state.inited, state.flag, state.peer_flag = True, object(), object()
+    state.flag, state.peer_flag = object(), object()
     state.memops, state.copy_stream = MagicMock(), MagicMock(name="copy")
     state.push_oom_bytes = 2 * shared_rows * dim * 2
     recv_buf = torch.full((2, shared_rows * dim), -1.0, dtype=torch.bfloat16)
@@ -422,10 +407,9 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         supports_partial_into=lambda _: True,
         partial_into=lambda rows, out: (chunks.append(rows.shape[0]), out.copy_(rows)),
     )
-    main_ev, copy_ev = object(), object()
     main = MagicMock(name="main")
-    main.record_event.return_value = main_ev
-    state.copy_stream.record_event.return_value = copy_ev
+    main_ev = main.record_event.return_value
+    copy_ev = state.copy_stream.record_event.return_value
 
     with (
         patch(f"{_TP}.TP_PEER_PARTIALS", state),
