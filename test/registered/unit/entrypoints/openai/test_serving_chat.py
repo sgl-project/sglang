@@ -780,6 +780,62 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertIsNone(self.chat._validate_request(multimodal_request))
 
+    def test_unimplemented_openai_fields_are_rejected_before_generation(self):
+        """OpenAI fields the server does not implement get a 400 that names
+        them, instead of being dropped from a request that is then served."""
+        cases = {
+            "functions": [
+                {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            "function_call": "auto",
+            "audio": {"voice": "alloy", "format": "wav"},
+            "modalities": ["text", "audio"],
+            "web_search_options": {},
+        }
+        processed_messages = MessageProcessingResult(
+            "Test prompt", [1, 2, 3], None, None, [], [], None
+        )
+        for field, value in cases.items():
+            with self.subTest(field=field):
+                self.tm.generate_request.reset_mock()
+                request = ChatCompletionRequest.model_validate(
+                    {
+                        "model": "x",
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        field: value,
+                    }
+                )
+                with patch.object(
+                    self.chat, "_process_messages", return_value=processed_messages
+                ):
+                    response = get_or_create_event_loop().run_until_complete(
+                        self.chat.handle_request(request, self.fastapi_request)
+                    )
+                self.tm.generate_request.assert_not_called()
+                self.assertEqual(response.status_code, HTTPStatus.BAD_REQUEST)
+                error = json.loads(response.body)
+                self.assertEqual(error["type"], "BadRequestError")
+                self.assertIn(field, error["message"])
+
+    def test_unset_unimplemented_openai_fields_are_accepted(self):
+        """Null values and text-only modalities ask for nothing the server
+        lacks, so they still pass validation."""
+        request = ChatCompletionRequest.model_validate(
+            {
+                "model": "x",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "functions": None,
+                "function_call": None,
+                "audio": None,
+                "modalities": ["text"],
+                "web_search_options": None,
+            }
+        )
+        self.assertIsNone(self.chat._validate_request(request))
+
     def test_output_limit_precedence_preserves_zero_during_validation(self):
         """A zero completion limit must not fall back during context validation."""
         with patch(

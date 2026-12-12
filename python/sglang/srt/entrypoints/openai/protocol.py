@@ -1113,6 +1113,14 @@ class ChatCompletionRequest(PDRoutingFields):
         "before generation. Only honored by the dsv4/dsv41 chat encoders; ignored otherwise.",
     )
 
+    # OpenAI fields the server does not implement, declared only so that
+    # _validate_request can refuse them; pydantic drops undeclared fields.
+    functions: Optional[List[Dict[str, Any]]] = None
+    function_call: Optional[Union[str, Dict[str, Any]]] = None
+    audio: Optional[Dict[str, Any]] = None
+    modalities: Optional[List[str]] = None
+    web_search_options: Optional[Dict[str, Any]] = None
+
     # Extra parameters for SRT backend only and will be ignored by OpenAI models.
     top_k: Optional[int] = None
     min_p: Optional[float] = None
