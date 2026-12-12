@@ -10,8 +10,7 @@ constexpr uint64_t kCanaryChainAnchor = 0xC0FFEE1234567890ULL;
 constexpr uint64_t kU64Mask = 0xFFFFFFFFFFFFFFFFULL;
 
 // Mirrors SGLang's TokenToKVPoolAllocator contract: token-to-KV slot 0 is reserved for padded-token dummy
-// writes. Since req_to_token stores token-to-KV slot ids and is zero-initialized, canary slot 0 is skipped
-// instead of treating unfilled entries as real KV slots.
+// writes. No id resolves to it; as a predecessor row it marks a chain link left unchecked.
 constexpr int64_t kTokenToKvSlotPadding = 0;
 constexpr int64_t kReqPoolIdxPadding = 0;
 
