@@ -55,7 +55,7 @@ class TestNightlyVLMModelsPerformance(unittest.TestCase):
         cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
         cls.runner.setup_result_directory()
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         all_model_succeed = True
 
         for model_setup in self.models:
