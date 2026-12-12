@@ -1134,6 +1134,35 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+def default_mm_attention_backend() -> str:
+    """The multimodal attention backend a platform uses when none is set."""
+    if is_cuda():
+        major, _ = get_device_capability()
+        if major == 9:
+            return "fa3"
+        elif major == 10:
+            return "fa4"
+        else:
+            return "triton_attn"
+    elif _is_npu:
+        return "ascend_attn"
+    elif _is_musa:
+        if get_device_capability() >= (3, 1):
+            return "fa3"
+        else:
+            return "triton_attn"
+    elif _is_hip:
+        if get_device_capability() >= (9, 4) and _use_aiter:
+            return "aiter_attn"
+        else:
+            return "triton_attn"
+    elif _is_cpu and _is_cpu_amx_available:
+        return "amx_attn"
+    elif _is_xpu:
+        return "xpu_attn"
+    return "sdpa"
+
+
 def _apply_rotary_pos_emb_eager(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1216,6 +1245,7 @@ class VisionAttention(nn.Module):
         window_size: Tuple[int, int] = (-1, -1),
         eager_rotary: bool = False,
         packed_input: bool = False,
+        cast_position_embeddings_for_rl: bool = True,
         **kwargs,
     ):
         super().__init__()
@@ -1261,6 +1291,7 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
+        self.cast_position_embeddings_for_rl = cast_position_embeddings_for_rl
         self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
         if self._caller_owned_backend:
             self.qkv_backend_name: str = type(qkv_backend).__name__
@@ -1447,32 +1478,8 @@ class VisionAttention(nn.Module):
             backend = override_backend
         elif passed_backend is not None:
             backend = passed_backend
-        elif is_cuda():
-            major, _ = get_device_capability()
-            if major == 9:
-                backend = "fa3"
-            elif major == 10:
-                backend = "fa4"
-            else:
-                backend = "triton_attn"
-        elif _is_npu:
-            backend = "ascend_attn"
-        elif _is_musa:
-            if get_device_capability() >= (3, 1):
-                backend = "fa3"
-            else:
-                backend = "triton_attn"
-        elif _is_hip:
-            if get_device_capability() >= (9, 4) and _use_aiter:
-                backend = "aiter_attn"
-            else:
-                backend = "triton_attn"
-        elif _is_cpu and _is_cpu_amx_available:
-            backend = "amx_attn"
-        elif _is_xpu:
-            backend = "xpu_attn"
         else:
-            backend = "sdpa"
+            backend = default_mm_attention_backend()
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 
@@ -1562,6 +1569,7 @@ class VisionAttention(nn.Module):
         if (
             get_exec().deterministic.rl_on_policy_target is not None
             and position_embeddings is not None
+            and self.cast_position_embeddings_for_rl
         ):
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
