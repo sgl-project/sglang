@@ -425,6 +425,15 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         return logits
 
 
+def _stack_into_rows(params):
+    """Stack parameters into one tensor and make each parameter its row, so a reload
+    (param.data.copy_) updates the stack in place."""
+    stacked = torch.stack([p.data for p in params])
+    for param, row in zip(params, stacked):
+        param.data = row
+    return stacked
+
+
 class Inkling2CausalLLM(nn.Module):
     def __init__(self, config: Inkling2ModelConfig, quant_config, prefix):
         super().__init__()
@@ -544,18 +553,15 @@ class Inkling2CausalLLM(nn.Module):
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
-        if get_platform().is_sm120:
+        platform = get_platform()
+        if platform.is_sm120 or platform.is_hip:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:
-                    params = (
-                        layer.q_input_norm.weight,
-                        layer.k_input_norm.weight,
-                        layer.v_input_norm.weight,
-                    )
-                    stacked_w = torch.stack([p.data for p in params])
-                    for param, row in zip(params, stacked_w):
-                        param.data = row
-                    layer._qkv_norm_weight = stacked_w
+                    norms = (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm)
+                    layer._qkv_norm_weight = _stack_into_rows([n.weight for n in norms])
+                    # ROCm's attention residual reads the pre-weights stacked too
+                    if platform.is_hip and norms[0].pre_weight is not None:
+                        _stack_into_rows([n.pre_weight for n in norms])
         if self.config.loop_config is None:
             return
         scaled = scaled_loop_queries(

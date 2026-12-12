@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
-register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=75, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
@@ -42,9 +42,10 @@ def _attn_res_reference(sources, addend, queries, normalize):
 
 @pytest.mark.parametrize("split", [False, 512, 1024])
 @pytest.mark.parametrize("tokens", [1, 64, 300])
-@pytest.mark.parametrize("n,nq", [(1, 1), (5, 1), (12, 3)])
+@pytest.mark.parametrize("n,nq", [(12, 1), (10, 3), (1, 4), (5, 4)])
 def test_block_attention_residual(tokens, n, nq, split):
-    """One-CTA kernel and the split kernel at both chunk widths (300 rows take the
+    """One-CTA kernel and the split kernel at both chunk widths, on the calls the
+    single-read kernel leaves (10+ sources, or more than 3 queries; 300 rows take the
     one-CTA kernel either way)."""
     from functools import partial
 
@@ -90,14 +91,16 @@ def test_block_attention_residual(tokens, n, nq, split):
 
 def test_split_attention_residual_graph_replay_is_deterministic():
     """The split kernel's row counters persist across launches and graph replays. A
-    graph mixing rows, sources, chunk widths and one or two barriers per launch
-    (without and with the fused norm) replays bitwise equal to its eager run."""
+    graph mixing rows, sources, queries, chunk widths and one or two barriers per launch
+    (without and with the fused norm) replays bitwise equal to its eager run. Sources
+    (10-16) or queries (4) beyond the single-read kernel keep every call on it."""
     from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
 
     torch.manual_seed(0)
     calls = []
     for i in range(24):
-        tokens, n, nq = (1, 2, 8, 16, 64)[i % 5], 1 + i % 10, 3 if i % 4 == 0 else 1
+        tokens, nq = (1, 2, 8, 16, 64)[i % 5], (1, 3, 4)[i % 3]
+        n = 2 + i % 4 if nq == 4 else 10 + i % 7
         srcs = [
             torch.randn(tokens, 4608, device="cuda", dtype=torch.bfloat16)
             for _ in range(n)
@@ -320,6 +323,216 @@ def test_markov_step_fold_matches_addmm_bias(rows):
     assert (logits != expected_logits).float().mean() < 0.01
     diff = (logits.float() - expected_logits.float())[finite].abs().max()
     assert diff <= 0.25  # one BF16 step at |logit| < 30
+
+
+def _normed_reference(ref, norms):
+    """RMS-normalize the float64 attention residual per query as inkling2_norm_hip's
+    norm epilogue does: (x * pre_weight) * rsqrt(mean(.^2) + eps) * weight."""
+    out = []
+    for q, (w, pw, eps, _) in enumerate(norms):
+        u = ref[q] * (pw.double() if pw is not None else 1)
+        y = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + eps)
+        out.append(y * (w.double() if w is not None else 1))
+    return out
+
+
+def _attn_res_problem(tokens, n, n_queries, addend, norm, seed):
+    torch.manual_seed(seed)
+    hidden = 4608
+    sources = [
+        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * (1 + i)
+        for i in range(n)
+    ]
+    add = (
+        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        if addend
+        else None
+    )
+    queries = torch.randn(n_queries, hidden, device="cuda") * 4 * hidden**-0.5
+    norms = None
+    if norm != "none":
+        norms = [
+            (
+                torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5,
+                torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5
+                if norm == "w_pw"
+                else None,
+                1e-6,
+                torch.bfloat16,
+            )
+            for _ in range(n_queries)
+        ]
+    return sources, add, queries, norms
+
+
+@pytest.mark.parametrize("tokens", [1, 64, 203])
+@pytest.mark.parametrize(
+    "n, n_queries", [(1, 1), (2, 1), (5, 1), (9, 1), (2, 3), (5, 3), (9, 3)]
+)
+@pytest.mark.parametrize("addend", [False, True])
+@pytest.mark.parametrize("norm", ["w", "w_pw"])
+def test_attn_res_normed_matches_reference(tokens, n, n_queries, addend, norm):
+    """The normalized outputs (the single-read kernel on both grid layouts: one
+    program per row, or per query and row) match float64 to one BF16 rounding."""
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    sources, add, queries, norms = _attn_res_problem(
+        tokens, n, n_queries, addend, norm, seed=tokens + n * 10 + n_queries
+    )
+    got = attn_res(sources, add, queries, normalize_values=True, norms=norms)
+    ref = _normed_reference(_attn_res_reference(sources, add, queries, True), norms)
+    for a, b in zip(got, ref):
+        assert a.dtype == torch.bfloat16 and not a.isnan().any()
+        assert _rel(a, b) < 4e-3, _rel(a, b)
+
+
+def test_attn_res_beyond_three_queries():
+    """More queries than the single-read kernel holds (3) take the chunked kernel;
+    every query's output is computed."""
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    sources, add, queries, _ = _attn_res_problem(64, 5, 4, True, "none", seed=4)
+    got = attn_res(sources, add, queries, normalize_values=True)
+    ref = _attn_res_reference(sources, add, queries, True)
+    assert len(got) == 4
+    for q in range(4):
+        assert _rel(got[q], ref[q]) < 1e-5, (q, _rel(got[q], ref[q]))
+
+
+def test_stacked_norms_view_follows_reloads():
+    """Norm weights that are rows of one tensor (as Inkling2 stacks its q / k / v norms)
+    are read through a view: a reload into the rows (param.data.copy_) reaches the
+    3-query kernel. Separate weights are stacked per call."""
+    from sglang.kernels.ops.layernorm.inkling2_attn_res_1pass_hip import _stacked_norms
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    hidden = 4608
+    stacked = torch.rand(3, hidden, device="cuda", dtype=torch.bfloat16) + 0.5
+    rows = tuple(stacked)
+    view = _stacked_norms(rows)
+    assert view.data_ptr() == stacked.data_ptr() and torch.equal(view, stacked)
+    separate = tuple(r.clone() for r in rows)
+    assert torch.equal(_stacked_norms(separate), stacked)
+
+    sources, add, queries, _ = _attn_res_problem(64, 8, 3, True, "none", seed=11)
+
+    def normed():
+        norms = [(w, None, 1e-6, torch.bfloat16) for w in rows]
+        return attn_res(sources, add, queries, normalize_values=True, norms=norms)
+
+    before = [x.clone() for x in normed()]
+    rows[1].data.copy_(torch.full_like(rows[1], 5.0))
+    after = normed()
+    want = _normed_reference(
+        _attn_res_reference(sources, add, queries, True),
+        [(w, None, 1e-6, torch.bfloat16) for w in rows],
+    )
+    assert torch.equal(after[0], before[0]) and not torch.equal(after[1], before[1])
+    assert _rel(after[1], want[1]) < 4e-3
+
+
+@pytest.mark.parametrize(
+    "n, n_queries, invariant, single_read",
+    [
+        (9, 3, False, True),
+        (10, 3, False, False),
+        (5, 4, False, False),
+        (5, 3, True, False),
+    ],
+)
+def test_attn_res_single_read_dispatch(
+    n, n_queries, invariant, single_read, monkeypatch
+):
+    """The single-read kernel serves up to 3 queries and 9 sources outside batch-
+    invariant mode; the chunked / split kernels serve the rest, matching float64."""
+    from sglang.kernels.ops.layernorm import inkling2_attn_res_1pass_hip as one_pass
+    from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
+
+    calls = []
+    real = one_pass.attn_res_1pass
+    monkeypatch.setattr(
+        one_pass, "attn_res_1pass", lambda **kw: calls.append(1) or real(**kw)
+    )
+    monkeypatch.setattr(norm_hip, "is_batch_invariant_mode_enabled", lambda: invariant)
+    sources, add, queries, _ = _attn_res_problem(16, n, n_queries, True, "none", seed=n)
+    got = norm_hip.attn_res(sources, add, queries, normalize_values=True)
+    ref = _attn_res_reference(sources, add, queries, True)
+    assert bool(calls) is single_read
+    for q in range(n_queries):
+        assert _rel(got[q], ref[q]) < 1e-5
+
+
+@pytest.mark.parametrize("tokens, n", [(1, 8), (64, 8), (128, 3)])
+def test_attn_res_normed_graph_replay_follows_row_norms(tokens, n):
+    """The normalized 3-query path, on both layouts (one program per query and row at
+    8 sources, per row at 3), with the norm weights as rows of one tensor (as Inkling2
+    stacks them): a captured graph replays bit for bit, and after a reload into a row
+    (.data.copy_) it replays the new weights, like an eager run."""
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    sources, add, queries, _ = _attn_res_problem(tokens, n, 3, True, "none", seed=5)
+    stacked = torch.rand(3, 4608, device="cuda", dtype=torch.bfloat16) + 0.5
+    norms = [(w, None, 1e-6, torch.bfloat16) for w in stacked]
+    out = torch.empty(3, tokens, 4608, device="cuda", dtype=torch.bfloat16)
+
+    def run(o):
+        return attn_res(
+            sources, add, queries, normalize_values=True, norms=norms, out=o
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(out)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out)
+    for reload in (False, True):
+        if reload:
+            norms[1][0].data.copy_(torch.full((4608,), 3.0, device="cuda"))
+        eager = torch.stack(run(torch.empty_like(out)))
+        for _ in range(2):
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, eager)
+    want = _normed_reference(_attn_res_reference(sources, add, queries, True), norms)
+    assert _rel(out[1], want[1]) < 4e-3
+
+
+@pytest.mark.parametrize("hidden", [2048, 4608])
+@pytest.mark.parametrize("n, n_queries, tokens", [(5, 1, 64), (8, 3, 64), (3, 3, 128)])
+def test_attn_res_raw_values_and_widths(hidden, n, n_queries, tokens):
+    """normalize_values=False (the sources weighted as they are), and another hidden
+    width, on the single-read layouts against float64."""
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    torch.manual_seed(hidden + n)
+    sources = [
+        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * (1 + i)
+        for i in range(n)
+    ]
+    add = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    queries = torch.randn(n_queries, hidden, device="cuda") * 4 * hidden**-0.5
+    norms = [
+        (
+            torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5,
+            None,
+            1e-6,
+            torch.bfloat16,
+        )
+        for _ in range(n_queries)
+    ]
+    for normalize in (False, True):
+        ref = _attn_res_reference(sources, add, queries, normalize)
+        got = attn_res(sources, add, queries, normalize_values=normalize)
+        for q in range(n_queries):
+            assert _rel(got[q], ref[q]) < 1e-5
+        normed = attn_res(
+            sources, add, queries, normalize_values=normalize, norms=norms
+        )
+        for a, b in zip(normed, _normed_reference(ref, norms)):
+            assert _rel(a, b) < 4e-3
 
 
 if __name__ == "__main__":
