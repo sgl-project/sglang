@@ -157,6 +157,14 @@ def moe_align_block_size(
     IDs must be in ``[-1, num_experts - 2]`` unless
     ``map_invalid_experts_to_sentinel`` maps other signed IDs into bucket zero.
     """
+    # A zero (or negative) block size divides by zero on the device: CUDA
+    # integer division by zero does not trap, so the kernel spins forever
+    # instead of failing. Reject it before the single-CTA routing below
+    # or the JIT module load.
+    if block_size < 1:
+        raise ValueError(
+            f"moe_align_block_size: block_size must be at least 1, got {block_size}"
+        )
     if topk_ids.is_cuda and torch.version.hip is None:
         threads = select_single_cta_threads(
             topk_ids.numel(),
