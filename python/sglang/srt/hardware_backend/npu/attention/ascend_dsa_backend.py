@@ -331,13 +331,13 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         batch_max_kv_len = self._batch_max_kv_len(forward_batch)
         batch = forward_batch.batch_size
 
-        # prepare page table
-        token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
+        # Slice the page starts before gathering the request rows, so the
+        # advanced index only materializes one entry per physical page.
+        page_starts = self.req_to_token_pool.req_to_token[
+            forward_batch.req_pool_indices[:batch],
+            : max(1, batch_max_kv_len) : self.page_size,
         ]
-        page_table = (token_table[:, :: self.page_size] // self.page_size).to(
-            torch.int32
-        )
+        page_table = (page_starts // self.page_size).to(torch.int32)
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)

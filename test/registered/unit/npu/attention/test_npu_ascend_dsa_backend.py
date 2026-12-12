@@ -713,6 +713,94 @@ class TestReplayDsaMetadata(CustomTestCase):
         backend._replay_dsa_metadata(_make_forward_batch(ForwardMode.EXTEND))
         backend._mtp_update_metadata.assert_not_called()
 
+    def test_page_starts_across_steps_and_replays(self):
+        device = "npu" if hasattr(torch, "npu") and torch.npu.is_available() else "cpu"
+        for page_size in (64, 128):
+            backend = _make_backend(kpool=4, page_size=page_size, drafts=6)
+            # Give each logical page a separate physical page ID. Slot 0 is
+            # the padding slot and the live slots arrive in shuffled order.
+            table = torch.arange(
+                8 * 8 * page_size, dtype=torch.int32, device=device
+            ).view(8, -1)
+            backend.req_to_token_pool.req_to_token = table
+            metadata = self._captured_metadata(kpool=4)
+            backend.forward_metadata = metadata
+            buffer_names = (
+                "cache_lens_int32",
+                "real_page_table",
+                "pool_query_ends",
+                "pool_key_lens",
+                "pool_tail_lens",
+                "pool_page_table",
+            )
+            for name in buffer_names:
+                setattr(metadata, name, getattr(metadata, name).to(device))
+            buffers = [getattr(metadata, name) for name in buffer_names]
+            pointers = [buffer.data_ptr() for buffer in buffers]
+
+            for slots, lens, padding, spec_step in (
+                ([6, 2], [page_size - 1, page_size], 0, None),
+                ([3, 7], [page_size + 1, 2 * page_size + 1], 0, None),
+                ([5, 0], [page_size - 2, 1], 1, 0),
+                ([5, 0], [page_size - 2, 1], 1, 1),
+                ([5, 0], [page_size - 2, 1], 1, 2),
+                ([5, 0], [page_size - 2, 1], 1, 3),
+                ([5, 0], [page_size - 2, 1], 1, 4),
+                ([2, 6], [1, page_size - 1], 0, None),
+                ([0, 0], [0, 0], 2, None),
+            ):
+                with self.subTest(
+                    page_size=page_size, lens=lens, slots=slots, step=spec_step
+                ):
+                    row_ids = torch.tensor(slots, device=device)
+                    lens_cpu = torch.tensor(lens, dtype=torch.int32)
+                    spec_info = None if spec_step is None else SimpleNamespace()
+                    backend.speculative_step_id = spec_step or 0
+                    lengths = lens_cpu.to(device)
+                    effective_lengths = lengths + (
+                        0 if spec_step is None else spec_step + 1
+                    )
+                    max_len = max(
+                        1, max(lens) + (0 if spec_step is None else spec_step + 1)
+                    )
+                    selected_tokens = table[row_ids, :max_len]
+                    expected_pages = (selected_tokens[:, ::page_size] // page_size).to(
+                        torch.int32
+                    )
+                    expected_table = metadata.real_page_table.clone()
+                    expected_table[:, : expected_pages.shape[1]] = expected_pages
+                    backend._replay_dsa_metadata(
+                        _make_forward_batch(
+                            ForwardMode.DECODE,
+                            req_pool_indices=row_ids,
+                            seq_lens=lengths,
+                            seq_lens_cpu=lens_cpu,
+                            num_padding=padding,
+                            spec_info=spec_info,
+                        )
+                    )
+                    torch.testing.assert_close(metadata.real_page_table, expected_table)
+                    torch.testing.assert_close(
+                        metadata.pool_page_table, expected_table[:, ::4] // 4
+                    )
+                    torch.testing.assert_close(
+                        metadata.cache_lens_int32, effective_lengths
+                    )
+                    torch.testing.assert_close(
+                        metadata.pool_key_lens, (effective_lengths // 4).long()
+                    )
+                    torch.testing.assert_close(
+                        metadata.pool_tail_lens, (effective_lengths % 4).long()
+                    )
+                    torch.testing.assert_close(
+                        metadata.pool_query_ends,
+                        torch.arange(1, 3, device=device).clamp_max(2 - padding),
+                    )
+                    self.assertEqual(
+                        [getattr(metadata, name).data_ptr() for name in buffer_names],
+                        pointers,
+                    )
+
 
 class TestMtpUpdateMetadata(CustomTestCase):
     def test_target_verify_write_start_is_seq_len(self):
