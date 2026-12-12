@@ -3,11 +3,14 @@
 import os
 import subprocess
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+from sglang.multimodal_gen.runtime import launch_server as launcher
 from sglang.multimodal_gen.runtime.loader import weight_prefetch
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.srt.environ import envs
 
 
 def test_chunks_tile_every_file_exactly(monkeypatch):
@@ -131,3 +134,72 @@ def test_plan_reads_a_partition_only_when_the_arguments_name_it(tmp_path):
     assert plan(model_subfolder="FL2VA") == [nested]
     assert plan() == []
     assert plan(model_variant="hybrid") == []
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="requires os.preadv")
+def test_failed_scheduler_start_reaps_prefetch_before_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(ServerArgs, "__post_init__", lambda self: None)
+    args = ServerArgs(model_path=str(tmp_path), weight_loader_prefetch_checkpoints=True)
+    (tmp_path / "model_index.json").write_text('{"vae": ["diffusers", "VAE"]}')
+    (tmp_path / "vae").mkdir()
+    (tmp_path / "vae" / "weights.safetensors").write_bytes(b"abcd")
+    monkeypatch.setattr(weight_prefetch, "_host_memory_headroom_bytes", lambda: 1024)
+    monkeypatch.setattr(weight_prefetch, "_CHUNK_BYTES", 2)
+    helpers = [Mock(returncode=-9), Mock(returncode=-9)]
+    reaped = []
+
+    def wait_for_exit(stopped):
+        reaped.append(stopped.wait(timeout=10))
+        return "", None
+
+    for helper in helpers:
+        stopped = threading.Event()
+        helper.kill.side_effect = stopped.set
+        helper.communicate.side_effect = lambda event=stopped: wait_for_exit(event)
+
+    with (
+        patch.object(launcher, "configure_logger"),
+        patch.object(launcher, "apply_plugin_hooks"),
+        patch.object(
+            launcher,
+            "_start_scheduler_processes",
+            side_effect=RuntimeError("worker failed"),
+        ),
+        patch.object(subprocess, "Popen", side_effect=helpers),
+        patch.object(launcher, "_log_weight_prefetch_done") as on_done,
+    ):
+        with pytest.raises(RuntimeError, match="worker failed"):
+            launcher.launch_server(args, launch_http_server=False)
+        for helper in helpers:
+            helper.kill.assert_called_once()
+            helper.communicate.assert_called_once()
+        assert reaped == [True, True]
+        on_done.assert_not_called()
+
+
+@pytest.mark.parametrize("use_modelscope", [True, False])
+def test_prefetch_uses_the_selected_hub_cache(tmp_path, use_modelscope):
+    (tmp_path / "model_index.json").write_text('{"vae": ["diffusers", "VAE"]}')
+    weights = tmp_path / "vae" / "weights.safetensors"
+    weights.parent.mkdir()
+    weights.write_bytes(b"abcd")
+    with (
+        envs.SGLANG_USE_MODELSCOPE.override(use_modelscope),
+        patch("modelscope.snapshot_download", return_value=str(tmp_path)) as ms,
+        patch("huggingface_hub.snapshot_download", return_value=str(tmp_path)) as hf,
+    ):
+        files = weight_prefetch.pipeline_weight_files(
+            "owner/model",
+            revision="pinned",
+            model_subfolder=None,
+            model_variant=None,
+            component_overrides={},
+        )
+    assert files == [str(weights)]
+    selected, unused = (ms, hf) if use_modelscope else (hf, ms)
+    unused.assert_not_called()
+    selected.assert_called_once()
+    kwargs = selected.call_args.kwargs
+    assert kwargs["model_id" if use_modelscope else "repo_id"] == "owner/model"
+    assert kwargs["revision"] == "pinned"
+    assert kwargs["local_files_only"] is True

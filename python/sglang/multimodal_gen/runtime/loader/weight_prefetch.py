@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from typing import Callable
 
 _CHUNK_BYTES = 32 << 20
@@ -48,8 +49,11 @@ def _pipeline_root(
     root = model_path
     if not os.path.isdir(root):
         # Only the launcher gets here; the helper script never needs site-packages.
-        from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
+
+        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            snapshot_download,
+        )
 
         try:
             root = snapshot_download(root, revision=revision, local_files_only=True)
@@ -139,13 +143,15 @@ def _chunks(files: list[tuple[str, int]]) -> list[tuple[str, int, int]]:
 def start_weight_prefetch(
     paths: list[str],
     *,
+    startup: ExitStack | None = None,
     on_done: Callable[[int, float], None] | None = None,
 ) -> int:
     """Start helper processes that read ``paths`` once, and return the bytes planned.
 
     Returns 0 without starting anything when there is nothing to read or the
     files would not fit in the page cache. ``on_done(bytes_read, seconds)`` runs
-    on a background thread after the last helper exits.
+    on a background thread after the last helper exits successfully. The launcher
+    discards the cleanup callbacks once its schedulers are ready.
     """
     # Hub caches link names to shared blobs; read each blob once.
     files = [
@@ -163,6 +169,27 @@ def start_weight_prefetch(
         return 0
 
     helpers = []
+
+    def reap() -> None:
+        bytes_read = 0
+        for helper in helpers:
+            output, _ = helper.communicate()
+            bytes_read += int(output.strip() or 0)
+        if on_done is not None and all(h.returncode == 0 for h in helpers):
+            on_done(bytes_read, time.monotonic() - start)
+
+    reaper = threading.Thread(target=reap, name="weight-prefetch-reap", daemon=True)
+
+    def stop() -> None:
+        for helper in helpers:
+            helper.kill()
+        # a partial spawn has no reaper yet. otherwise it alone drains stdout
+        if reaper.ident is None:
+            for helper in helpers:
+                helper.communicate()
+        else:
+            reaper.join()
+
     with tempfile.TemporaryFile() as plan:
         plan.write(json.dumps(files).encode())
         plan.flush()
@@ -185,22 +212,14 @@ def start_weight_prefetch(
                         text=True,
                     )
                 )
-        except OSError:
-            for helper in helpers:
-                helper.kill()
-                helper.communicate()
+            start = time.monotonic()
+            reaper.start()
+        except BaseException:
+            stop()
             raise
-    start = time.monotonic()
 
-    def reap() -> None:
-        bytes_read = 0
-        for helper in helpers:
-            output, _ = helper.communicate()
-            bytes_read += int(output.strip() or 0)
-        if on_done is not None:
-            on_done(bytes_read, time.monotonic() - start)
-
-    threading.Thread(target=reap, name="weight-prefetch-reap", daemon=True).start()
+    if startup is not None:
+        startup.callback(stop)
     return total
 
 

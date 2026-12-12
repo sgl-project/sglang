@@ -237,7 +237,7 @@ def _log_weight_prefetch_done(bytes_read: int, seconds: float) -> None:
     )
 
 
-def _start_weight_prefetch(server_args: ServerArgs) -> None:
+def _start_weight_prefetch(server_args: ServerArgs, startup: ExitStack) -> None:
     """Warm the page cache with the pipeline's weights while the workers start."""
     if not server_args.weight_loader_prefetch_checkpoints:
         return
@@ -253,7 +253,7 @@ def _start_weight_prefetch(server_args: ServerArgs) -> None:
             component_overrides=overrides,
         )
         planned_bytes = weight_prefetch.start_weight_prefetch(
-            files, on_done=_log_weight_prefetch_done
+            files, startup=startup, on_done=_log_weight_prefetch_done
         )
     except (OSError, ValueError) as exc:
         logger.warning("Skipping optional weight prefetch: %s", exc)
@@ -294,20 +294,22 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
     server_args_payload = ServerArgsPayload.capture(server_args)
-    _start_weight_prefetch(server_args)
-    processes = _start_scheduler_processes(
-        server_args_payload,
-        [
-            (
-                server_args.base_gpu_id + i if server_args.stage_role else i,
-                rank_offset + i,
-            )
-            for i in range(local_num_gpus)
-        ],
-        "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_num_gpus),
-        numa_node=server_args.numa_node,
-    )
+    with ExitStack() as startup:
+        _start_weight_prefetch(server_args, startup)
+        processes = _start_scheduler_processes(
+            server_args_payload,
+            [
+                (
+                    server_args.base_gpu_id + i if server_args.stage_role else i,
+                    rank_offset + i,
+                )
+                for i in range(local_num_gpus)
+            ],
+            "sglang-diffusionWorker-",
+            _ulysses_peer_devices(server_args, local_num_gpus),
+            numa_node=server_args.numa_node,
+        )
+        startup.pop_all()
 
     logger.debug("All workers are ready")
     logger.info("[server-load] workers_ready_monotonic_ns=%d", time.monotonic_ns())
