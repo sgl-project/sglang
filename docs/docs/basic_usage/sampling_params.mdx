@@ -169,7 +169,7 @@ python -m sglang.launch_server --model-path <MODEL> --sampling-defaults openai
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>stop</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[Union[str, List[str]]] = None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>One or multiple [stop words](https://platform.openai.com/docs/api-reference/chat/create#chat-create-stop). Generation will stop if one of these words is sampled.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>One or multiple [stop words](https://platform.openai.com/docs/api-reference/chat/create#chat-create-stop). Generation will stop if one of these words is sampled. With a reasoning parser and thinking enabled, stop strings apply only to the text after the reasoning section (the model may quote them while reasoning); `stop_token_ids` and EOS apply throughout the response.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>stop_token_ids</td>
@@ -179,7 +179,7 @@ python -m sglang.launch_server --model-path <MODEL> --sampling-defaults openai
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>stop_regex</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[Union[str, List[str]]] = None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Stop when hitting any of the regex patterns in this list. Patterns are checked before generation: compounding repetitions, repeated alternatives, excessive repeat counts or nesting, look-around, backreferences, and conditional groups are rejected. Ordinary patterns such as `[.!?]\s*$`, `and|or`, and `\d+` are supported. These checks apply to `stop_regex`; the structured-output `regex` parameter has a separate grammar engine.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Stop when hitting any of the regex patterns in this list. Like `stop`, with a reasoning parser and thinking enabled the patterns apply only to the text after the reasoning section. Patterns are checked before generation: compounding repetitions, repeated alternatives, excessive repeat counts or nesting, look-around, backreferences, and conditional groups are rejected. Ordinary patterns such as `[.!?]\s*$`, `and|or`, and `\d+` are supported. These checks apply to `stop_regex`; the structured-output `regex` parameter has a separate grammar engine.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>temperature</td>

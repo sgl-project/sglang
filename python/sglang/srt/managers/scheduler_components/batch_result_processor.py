@@ -1971,6 +1971,17 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
+            # A model that opens its own reasoning may also skip it. A reply
+            # not opening with the self-opened think start starts in the
+            # answer, so end the reasoning at index 0: stop strings then apply
+            # from the first token instead of being disabled for the whole
+            # request (the output never contains the end marker).
+            self_opened = self.model_config.self_opened_think_start_ids
+            if self_opened and not req._is_reasoning_over:
+                req.update_self_opened_reasoning_tokens(
+                    next_token_id, self_opened, think_end_ids
+                )
+                return
         req.update_reasoning_tokens(
             next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
         )
@@ -2092,9 +2103,9 @@ class SchedulerBatchResultProcessor:
                 boundary=track_seqlen,
                 last_position=planned_pos,
                 next_position=planned_pos,
-                release_positions=(old_position,)
-                if planned_pos != old_position
-                else (),
+                release_positions=(
+                    (old_position,) if planned_pos != old_position else ()
+                ),
             ),
         )
 

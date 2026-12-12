@@ -72,6 +72,14 @@ class BeamReasoningDetector(ResponseTemplateReasoningDetector):
     # Unheld, Beam's arguments drift from their schemas.
     strict_arguments = True
 
+    def get_self_opened_think_start_token_ids(self, tokenizer) -> list[int] | None:
+        # Output that starts the assistant message may open the answer
+        # (`<|channel|>final<|message|>`) directly, so a reply that thinks is
+        # the one opening with the analysis channel.
+        if not self.think_start_token:
+            return None
+        return tokenizer.encode(self.think_start_token, add_special_tokens=False)
+
     def answer_rest_structural_tag(self, prefix: str) -> dict[str, Any] | None:
         parser = ResponseParser(self.response_template, prefix=prefix)
         regions = [

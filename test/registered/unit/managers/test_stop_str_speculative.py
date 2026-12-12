@@ -7,9 +7,16 @@ a fake tokenizer; pure CPU. Each test guards a distinct branch of
 
 import unittest
 from array import array
+from types import SimpleNamespace
 
 from sglang.srt.managers.req import Req
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
+from sglang.srt.sampling.sampling_params import (
+    REQUEST_REASONING_OVER_AT_START_KEY,
+    SamplingParams,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -20,6 +27,7 @@ STOP_ID = 1
 EOS_ID = 2
 THINK_END_ID = 80
 LOOKAHEAD_ID = 81
+THINK_START_ID = 90
 ID_TO_TEXT = {
     STOP_ID: "STOP",
     EOS_ID: "",
@@ -32,11 +40,20 @@ ID_TO_TEXT = {
     71: "Y",
     THINK_END_ID: "</think>",
     LOOKAHEAD_ID: "<tool>",
+    THINK_START_ID: "<think>",
 }
 
 # "STOP" (index 3) sits 6 tokens back: outside the old (stop_str_max_len + 1)
 # window, inside the one widened by new_accepted_len.
 MIDCHUNK = [10, 11, 12, STOP_ID, 20, 21, 22, 23, 24]
+
+
+_SELF_OPENED_MODEL_CONFIG = SimpleNamespace(
+    think_end_ids=[THINK_END_ID],
+    think_end_lookahead_id=None,
+    self_opened_think_start_ids=[THINK_START_ID],
+    request_selectable_think_end_id_sequences=None,
+)
 
 
 class _FakeTokenizer:
@@ -60,8 +77,18 @@ def _make_req(
     stop_regex=None,
     eos_token_ids=frozenset(),
     require_reasoning=False,
+    reasoning_over_at_start=False,
 ):
-    sp = SamplingParams(max_new_tokens=1000, stop=stop, stop_regex=stop_regex)
+    sp = SamplingParams(
+        max_new_tokens=1000,
+        stop=stop,
+        stop_regex=stop_regex,
+        custom_params=(
+            {REQUEST_REASONING_OVER_AT_START_KEY: True}
+            if reasoning_over_at_start
+            else None
+        ),
+    )
     sp.normalize(tokenizer=_MockTokenizerForNormalize())  # char-based stop_str_max_len
     req = Req(
         rid="t",
@@ -236,6 +263,65 @@ class TestStopStrSkipsReasoning(unittest.TestCase):
                 break
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, "STOP")
+
+
+class TestStopStrReasoningMayBeAbsent(unittest.TestCase):
+    """A reasoning request whose output contains no think-end marker at all:
+    a prompt that already closed the reasoning (continued final message), or
+    a model that may open its own reasoning and skipped it. No marker ever
+    arrives, so waiting for one would disable user stop strings for the whole
+    request (output runs to max_tokens, finish_reason != "stop")."""
+
+    def test_stop_with_prompt_closed_reasoning(self):
+        # The scheduler sees the prompt-closed flag: the output starts in the
+        # answer, so the stop applies from the first token even though the
+        # request is require_reasoning and never hits the marker.
+        req = _make_req(
+            [], stop=["STOP"], require_reasoning=True, reasoning_over_at_start=True
+        )
+        for tok in [10, STOP_ID, 11, 12]:
+            _step(req, [tok])
+            if req.finished():
+                break
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "STOP")
+        self.assertEqual(req.finished_len, 2)
+
+    def _self_opened_step(self, req, token_ids):
+        """One decode step through the real dispatcher: a model with
+        self-opened think start ids whose request is require_reasoning."""
+        req.output_ids.extend(token_ids)
+        SchedulerBatchResultProcessor._maybe_update_reasoning_tokens(
+            SimpleNamespace(model_config=_SELF_OPENED_MODEL_CONFIG),
+            req,
+            list(token_ids),
+        )
+        req.update_finish_state(len(token_ids))
+
+    def test_stop_after_self_opened_reasoning_skipped(self):
+        # The reply does not open with <think>: reasoning is over at index 0
+        # and the stop fires; before the fix it never fired.
+        req = _make_req([], stop=["STOP"], require_reasoning=True)
+        for tok in [10, STOP_ID, 11, 12]:
+            self._self_opened_step(req, [tok])
+            if req.finished():
+                break
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "STOP")
+        self.assertEqual(req.finished_len, 2)
+
+    def test_stop_ignored_in_self_opened_reasoning(self):
+        # The reply opens with <think>: the opener hands tracking to the
+        # matcher path, quoted stops stay ignored until the end marker...
+        req = _make_req([], stop=["STOP"], require_reasoning=True)
+        for tok in [THINK_START_ID, 10, STOP_ID, 11]:
+            self._self_opened_step(req, [tok])
+        self.assertFalse(req.finished())
+        # ...and a stop in the answer still matches.
+        self._self_opened_step(req, [THINK_END_ID, 20, STOP_ID])
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "STOP")
+        self.assertEqual(req.finished_len, 7)
 
 
 if __name__ == "__main__":

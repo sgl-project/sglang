@@ -79,7 +79,10 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    get_request_reasoning_over_at_start,
+)
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -437,6 +440,14 @@ class Req(ReqDllmMixin):
 
         # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
         self._is_reasoning_over = False
+        # The prompt already closed the reasoning (continued final message),
+        # so the output starts in the answer: no end marker will appear, the
+        # request must not be treated as reasoning, and stop strings apply
+        # from the first token.
+        if require_reasoning and get_request_reasoning_over_at_start(
+            sampling_params.custom_params
+        ):
+            self._is_reasoning_over = True
         # Index in output_ids just past the think-end marker; stop strings/regex only match from here on
         self._reasoning_end_idx = 0
         self.reasoning_tokens = 0
