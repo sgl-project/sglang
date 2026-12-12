@@ -167,6 +167,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ready_at = ready_at
         self.ready_batches = deque()
         self.request_receiver = SimpleNamespace(recv_requests=self.recv_requests)
+        self.weight_updater = SimpleNamespace(
+            take_held_control_requests=lambda received: received
+        )
         self._incoming_requests = []
         self.pause_at = pause_at
         self.resume_at = resume_at
@@ -1499,6 +1502,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         bootstrapped_at=None,
     ):
         # Iteration -> (rid, input ids) of the request that arrives in it.
+        self.weight_updater = SimpleNamespace(_pending_session_control=None)
         self.arrivals = dict(arrivals)
         self.chunk_tokens = chunk_tokens
         self.read_done_fastpath = read_done_fastpath

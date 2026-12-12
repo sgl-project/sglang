@@ -306,10 +306,14 @@ control_messages! {
     /// `/begin_weight_update`: Python's `BeginWeightUpdateReqInput`.
     BeginWeightUpdateReqInput {
         selector: String,
+        weight_version: Option<String>,
+        phase: String,
     }
 
     /// `/end_weight_update`: Python's `EndWeightUpdateReqInput`.
-    EndWeightUpdateReqInput {}
+    EndWeightUpdateReqInput {
+        phase: String,
+    }
 
     /// `/plugin_weight_update`: Python's `PluginWeightUpdateReqInput`.
     PluginWeightUpdateReqInput {
@@ -759,14 +763,24 @@ impl UpdateWeightsFromIPCReqInput {
 }
 
 impl BeginWeightUpdateReqInput {
-    pub fn new(rid: String, selector: String) -> Self {
-        Self { rid, selector }
+    pub fn new(
+        rid: String,
+        selector: String,
+        weight_version: Option<String>,
+        phase: String,
+    ) -> Self {
+        Self {
+            rid,
+            selector,
+            weight_version,
+            phase,
+        }
     }
 }
 
 impl EndWeightUpdateReqInput {
-    pub fn new(rid: String) -> Self {
-        Self { rid }
+    pub fn new(rid: String, phase: String) -> Self {
+        Self { rid, phase }
     }
 }
 
