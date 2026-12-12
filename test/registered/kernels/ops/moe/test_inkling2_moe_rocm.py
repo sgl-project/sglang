@@ -288,6 +288,117 @@ def test_router_matches_exact_sigmoid_selection():
         assert (w - w_ref).abs().max().item() < 1e-6
 
 
+_GFX942 = (
+    torch.cuda.is_available()
+    and torch.version.hip is not None
+    and torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
+)
+
+
+@pytest.mark.skipif(not _GFX942, reason="the FNUZ tile is gfx942's path")
+def test_mxfp8_fnuz_tile_matches_software_tile():
+    """For every non-NaN e4m3fn byte under UE8M0 exponents up to 253, the gfx942
+    FNUZ-conversion tile dequantizes to the software tile's value; only 0x80 (-0)
+    reads as +0."""
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+
+    @triton.jit
+    def dump(W, WS, OUT, N, K: tl.constexpr, BN: tl.constexpr, FNUZ: tl.constexpr):
+        cols = tl.program_id(0) * BN + tl.arange(0, BN)
+        mask = cols < N
+        if FNUZ:
+            w = experts_hip._mxfp8_fnuz_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        else:
+            w = experts_hip._mxfp8_weight_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        tl.store(OUT + cols[:, None] * K + tl.arange(0, K)[None, :], w, mask[:, None])
+
+    n, k = 16, 256  # row r: every byte value (NaNs zeroed); scale exponents per row
+    w = torch.arange(256, dtype=torch.uint8, device="cuda")
+    w = torch.where((w & 0x7F) == 0x7F, 0, w).repeat(n, 1)
+    exps = torch.tensor(
+        [0, 1, 100, 117, 126, 127, 128, 140, 200, 250, 251, 252, 253, 253, 127, 127]
+    )
+    s = exps[:, None].repeat(1, k // 32).to(torch.uint8).cuda()
+    assert experts_hip.fnuz_compatible(w, "weight")
+    assert experts_hip.fnuz_compatible(s, "scale")
+    out = [torch.empty(n, k, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
+    for fnuz, o in zip((False, True), out):
+        dump[(1,)](w.view(torch.float8_e4m3fn)[None], s[None], o, n, k, n, fnuz)
+    ref, got = out
+    assert not ref.isnan().any() and torch.equal(ref, got)  # == treats -0 as +0
+    differ = ref.view(torch.int16) != got.view(torch.int16)
+    assert torch.equal(differ, w == 0x80)
+
+
+def test_fnuz_compatible_rejects_nan_bytes_and_top_scales():
+    """The load-time check keeps weights with an e4m3fn NaN byte (0x7F, 0xFF) or a
+    UE8M0 exponent above 253 (whose doubled scale overflows) off the FNUZ tile."""
+    from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
+
+    w = torch.zeros(4, 64, dtype=torch.uint8, device="cuda")
+    s = torch.full((4, 2), 253, dtype=torch.uint8, device="cuda")
+    assert fnuz_compatible(w.view(torch.float8_e4m3fn), "weight")
+    assert fnuz_compatible(s, "scale")
+    for nan in (0x7F, 0xFF):
+        bad = w.clone()
+        bad[3, 63] = nan
+        assert not fnuz_compatible(bad.view(torch.float8_e4m3fn), "weight")
+    s[0, 1] = 254
+    assert not fnuz_compatible(s, "scale")
+
+
+@pytest.mark.skipif(not _GFX942, reason="the FNUZ tile is gfx942's path")
+@pytest.mark.parametrize("tokens", [1, 8, 60, 300])
+def test_expert_gemm_fnuz_matches_software_bitwise(tokens):
+    """On weights fnuz_compatible accepts (with -0 bytes, and a column of only -0), the
+    expert GEMM through the FNUZ tile is bitwise the software dequantization's, at
+    decode and prefill tiles."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    torch.manual_seed(tokens)
+    nexp, num_experts, n, k, top_k, start = 16, 64, 512, 1024, 8, 16
+    w = (torch.randn(nexp, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+    w.view(torch.uint8)[:, :, ::7] = 0x80
+    w.view(torch.uint8)[:, 5] = 0x80  # an output column whose every product is -0
+    s = torch.randint(100, 150, (nexp, n, k // 32), device="cuda", dtype=torch.uint8)
+    assert experts_hip.fnuz_compatible(w, "weight")
+    xq = experts_sm90.fake_quantize_mxfp8(
+        torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16)
+    )
+    ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
+    ).int()
+    ids[0, 0] = start
+    rows = ids.numel()
+    cfg = experts_hip.default_config(rows, num_experts)
+    route = experts_hip.route(ids.flatten(), start, nexp, num_experts, block_m=cfg.bm)
+    out = [
+        _sum_splits(
+            experts_hip.expert_gemm(
+                xq,
+                w,
+                s,
+                route,
+                n,
+                top_k,
+                torch.float32,
+                rows,
+                num_experts=num_experts,
+                fnuz=fnuz,
+            ),
+            torch.float32,
+        )
+        for fnuz in (False, True)
+    ]
+    flat = ids.flatten().long()
+    local = ((flat >= start) & (flat < start + nexp)).nonzero().flatten()
+    assert torch.equal(out[0][local].view(torch.int32), out[1][local].view(torch.int32))
+
+
 def test_dynamic_conv_projection_partials():
     """On ROCm the global layers' dynamic conv projections (4 outputs per rank) take
     the paired split-K partials path, which uses_k_groups otherwise leaves to
