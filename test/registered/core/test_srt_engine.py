@@ -10,9 +10,7 @@ import unittest
 import torch
 
 import sglang as sgl
-from sglang.benchmark.offline_throughput import BenchArgs, throughput_test
 from sglang.srt.hf_transformers import get_tokenizer
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_EMBEDDING_MODEL_NAME_FOR_TEST,
@@ -116,13 +114,22 @@ class TestSRTEngine(CustomTestCase):
         print(out2)
         self.assertEqual(out1, out2)
 
-    def test_7_engine_offline_throughput(self):
-        server_args = ServerArgs(
-            model_path=DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
-        )
-        bench_args = BenchArgs(num_prompts=10)
-        result = throughput_test(server_args=server_args, bench_args=bench_args)
-        self.assertGreater(result["total_throughput"], 3000)
+    def test_7_engine_batch_generate(self):
+        prompts = [f"Write a short story about the number {i}." for i in range(10)]
+        sampling_params = [
+            {"temperature": 0, "max_new_tokens": 4 + i, "ignore_eos": True}
+            for i in range(len(prompts))
+        ]
+
+        engine = sgl.Engine(model_path=DEFAULT_SMALL_MODEL_NAME_FOR_TEST)
+        outputs = engine.generate(prompts, sampling_params)
+        engine.shutdown()
+
+        self.assertEqual(len(outputs), len(prompts))
+        for params, output in zip(sampling_params, outputs):
+            self.assertEqual(
+                output["meta_info"]["completion_tokens"], params["max_new_tokens"]
+            )
 
     def test_8_engine_async_encode_consistency(self):
         prompt = "Today is a sunny day and I like"

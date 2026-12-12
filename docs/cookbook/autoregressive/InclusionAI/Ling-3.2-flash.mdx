@@ -281,7 +281,7 @@ The ShareGPT runs used 4× GB300 at TP4 through the native generate endpoint: 32
 <Accordion title="ShareGPT benchmark command">
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host localhost --port 30000 \
   --model inclusionAI/Ling-3.2-flash \
