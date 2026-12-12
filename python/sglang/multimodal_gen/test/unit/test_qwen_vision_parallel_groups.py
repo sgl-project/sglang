@@ -151,7 +151,28 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
         tp.all_reduce.assert_not_called()
         attn.all_reduce.assert_not_called()
 
-    def test_hopper_runs_whole_image_layers_on_fa3_and_windows_on_varlen(self):
+    def test_qwen25_full_attention_keeps_native_backend(self):
+        from sglang.multimodal_gen.runtime.models.encoders import (
+            qwen2_5vl_vision,
+            qwen_vl_vision,
+        )
+
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=1, attn_dp_size=1)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        initialize_dp_attention_flags(server)
+        config = SimpleNamespace(
+            hidden_size=32, num_heads=8, intermediate_size=64, hidden_act="silu"
+        )
+        # Switching even the full-attention layers changes Qwen-Image-Edit output.
+        with (
+            patch.object(qwen_vl_vision, "_vision_qkv_backend") as select,
+            patch.object(qwen_vl_vision, "VisionAttention"),
+            patch.object(qwen2_5vl_vision, "Qwen2_5_VLMLP"),
+        ):
+            qwen2_5vl_vision.Qwen2_5VLVisionBlock(config, layer_idx=7)
+        self.assertIs(select.call_args.kwargs["allow_fa3"], False)
+
+    def test_hopper_fa3_requires_opt_in_and_supported_dtype(self):
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
             global_force_attn_backend_context_manager,

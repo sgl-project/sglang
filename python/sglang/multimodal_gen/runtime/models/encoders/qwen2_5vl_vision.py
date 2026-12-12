@@ -52,7 +52,7 @@ class Qwen2_5VLVisionRotaryEmbedding(nn.Module):
 
 
 class Qwen2_5VLVisionBlock(nn.Module):
-    def __init__(self, config: Any, layer_idx: int, *, full_attention: bool) -> None:
+    def __init__(self, config: Any, layer_idx: int) -> None:
         super().__init__()
         self.norm1 = RMSNorm(
             config.hidden_size,
@@ -70,7 +70,6 @@ class Qwen2_5VLVisionBlock(nn.Module):
             config,
             prefix=f"visual.blocks.{layer_idx}.attn",
             model_name="Qwen2.5-VL",
-            allow_fa3=full_attention,
         )
         self.mlp = Qwen2_5_VLMLP(
             config.hidden_size,
@@ -202,12 +201,7 @@ class Qwen2_5VLVisionTransformer(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = Qwen2_5VLVisionRotaryEmbedding(head_dim // 2)
         self.blocks = nn.ModuleList(
-            Qwen2_5VLVisionBlock(
-                config,
-                layer_idx,
-                full_attention=layer_idx in self.full_attention_layers,
-            )
-            for layer_idx in range(config.depth)
+            Qwen2_5VLVisionBlock(config, layer_idx) for layer_idx in range(config.depth)
         )
         self.merger = Qwen2_5VLVisionPatchMerger(
             dim=config.out_hidden_size,

@@ -165,7 +165,7 @@ def qwen_vl_vision_attention(
     *,
     prefix: str,
     model_name: str,
-    allow_fa3: bool,
+    allow_fa3: bool = False,
     quant_config: Any = None,
     replicated: bool = False,
 ) -> VisionAttention:
