@@ -14,6 +14,14 @@ from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
     flashindexer_select_heads_fused,
     flashindexer_select_heads_unsupported_reason,
 )
+from sglang.kernels.ops.attention.dsa.flashtopk import (
+    flashtopk_fp8_indexer_topk,
+)
+from sglang.kernels.ops.attention.dsa.flashtopk.prefill import (
+    FLASHTOPK_HEAD_DIM,
+    FLASHTOPK_HEADS,
+    FLASHTOPK_MAX_TOPK,
+)
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
@@ -124,10 +132,11 @@ FLASHINDEXER_TOPK_HEADS = 8
 
 
 class SampledPrefillTopk(Enum):
-    """The sampled-threshold kernel a layer's ragged prefill top-k runs (SGLANG_OPT_USE_PREFILL_LITE_TOPK)."""
+    """The fused prefill top-k kernel a layer's ragged prefill runs (SGLANG_OPT_USE_PREFILL_LITE_TOPK / SGLANG_OPT_USE_PREFILL_FLASHTOPK)."""
 
     LITE_TOPK = "lite_topk"
     HALOPS = "halops"
+    FLASHTOPK = "flashtopk"
 
 
 # Every per-call decline in _gfx950_fused_decode falls through to the standard
@@ -331,6 +340,93 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         "Hidden size must be a power of 2 for Hadamard transform."
     )
     return hadamard_transform(x, scale=hidden_size**-0.5)
+
+
+def resolve_flashtopk_prefill_thresholds(
+    *,
+    n_heads: int,
+    head_dim: int,
+    topk: int,
+    num_init_tokens: int = 0,
+    num_local_tokens: int = 0,
+    fuse_topk: bool = True,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Validate and resolve static FlashTopK prefill thresholds once at indexer init.
+
+    Returns ``(None, None)`` when ``SGLANG_OPT_USE_PREFILL_FLASHTOPK`` is off or
+    when the FlashTopK cost model indicates pruning never pays off on this GPU.
+    Raises ``ValueError`` for structurally incompatible configs when enabled.
+    """
+    if not envs.SGLANG_OPT_USE_PREFILL_FLASHTOPK.get():
+        return None, None
+    if not fuse_topk:
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires SGLANG_DSA_FUSE_TOPK=1."
+        )
+    if torch.version.cuda is None or not torch.cuda.is_available():
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires a CUDA SM90 (Hopper) or "
+            "SM100 (Blackwell) GPU."
+        )
+    dev_idx = torch.cuda.current_device()
+    cap = torch.cuda.get_device_capability(dev_idx)
+    arch_major = cap[0]
+    if arch_major not in (9, 10):
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires CUDA SM90 (Hopper) or "
+            f"SM100 (Blackwell), got SM{cap[0]}{cap[1]}."
+        )
+    if n_heads != FLASHTOPK_HEADS or head_dim != FLASHTOPK_HEAD_DIM:
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires "
+            f"index_n_heads={FLASHTOPK_HEADS} and index_head_dim={FLASHTOPK_HEAD_DIM}, "
+            f"got n_heads={n_heads}, head_dim={head_dim}."
+        )
+    if not (1 <= topk <= FLASHTOPK_MAX_TOPK):
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 requires effective topk in "
+            f"[1, {FLASHTOPK_MAX_TOPK}], got {topk}."
+        )
+    if num_init_tokens != 0 or num_local_tokens != 0:
+        raise ValueError(
+            "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 does not support forced init/local "
+            f"tokens (got num_init_tokens={num_init_tokens}, "
+            f"num_local_tokens={num_local_tokens})."
+        )
+
+    import flashtopk.plan as ftk_plan
+
+    if arch_major >= 10:
+        min_keys = ftk_plan.ADAPTIVE_MIN_KEYS
+        min_rows = ftk_plan.ADAPTIVE_MIN_ROWS
+        p, c, b = ftk_plan.prune_costs(dev_idx, False)
+        max_keys = 1 << 30
+        if b <= 0.0 or ftk_plan.adaptive_threshold(dev_idx, False, max_keys) <= 0.0:
+            logger.warning(
+                "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 is enabled, but the FlashTopK cost "
+                "model indicates pruning never pays off on this GPU (p=%s, c=%s, b=%s); "
+                "FlashTopK prefill pruning will remain disabled.",
+                p,
+                c,
+                b,
+            )
+            return None, None
+        if ftk_plan.adaptive_threshold(dev_idx, False, min_keys) <= 0.0:
+            lo, hi = min_keys + 1, max_keys
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if ftk_plan.adaptive_threshold(dev_idx, False, mid) > 0.0:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            min_keys = lo
+        return min_keys, min_rows
+
+    # SM90 (Hopper): flashtopk.plan only models SM100, and neither SM100 DeepGEMM
+    # nor LiteTopK exists on Hopper; these local constants reflect the empirical
+    # SM90 crossover where FlashTopK beats dense logits + top-k (32K keys for
+    # topk <= 1024, 64K for topk > 1024).
+    return (1 << 16) if topk > 1024 else (1 << 15), 1
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -537,6 +633,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if enable_flashindexer:
             self._init_flashindexer_gate()
         self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
+        # Exact, deterministic FP8 prefill top-k via FlashTopK (SM90 and SM100):
+        # validate structural requirements and resolve static thresholds once at init.
+        self.flashtopk_min_keys, self.flashtopk_min_rows = (
+            resolve_flashtopk_prefill_thresholds(
+                n_heads=(
+                    self.n_heads
+                    if self.linear_gate is None
+                    else FLASHINDEXER_TOPK_HEADS
+                ),
+                head_dim=self.head_dim,
+                topk=self.index_topk,
+                num_init_tokens=self.num_init_tokens,
+                num_local_tokens=self.num_local_tokens,
+                fuse_topk=envs.SGLANG_DSA_FUSE_TOPK.get(),
+            )
+        )
+        if self.flashtopk_min_keys is not None:
+            print_info_once(
+                "Enabled FlashTopK prefill indexer backend "
+                f"(top-k {self.index_topk}, min_keys={self.flashtopk_min_keys}, "
+                f"min_rows={self.flashtopk_min_rows})."
+            )
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -2106,7 +2224,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # Once, before K-axis chunking.
             q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
         if (
-            self.sampled_prefill_topk is not None
+            (
+                self.flashtopk_min_keys is not None
+                or self.sampled_prefill_topk is not None
+            )
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
@@ -2116,7 +2237,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
                 row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
-            if self._sampled_prefill_topk_pays_off(
+            prefill_impl = self._select_prefill_topk_impl(
                 forward_batch,
                 metadata,
                 num_heads=q_fp8.shape[1],
@@ -2125,8 +2246,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 row_lo=row_lo,
                 row_hi=row_hi,
                 num_kv_rows=k_offset,
-            ):
-                self._run_sampled_prefill_topk(
+            )
+            if prefill_impl is not None:
+                self._prefill_fused_topk(
+                    prefill_impl,
                     q_fp8[row_lo:row_hi],
                     weights[row_lo:row_hi],
                     kv_fp8,
@@ -2412,8 +2535,44 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             cp_rank=cp_rank,
         )
 
-    def _run_sampled_prefill_topk(
+    def _select_prefill_topk_impl(
         self,
+        forward_batch: ForwardBatch,
+        metadata: DSAIndexerMetadata,
+        *,
+        num_heads: int,
+        max_seq_len: int,
+        num_rows: int,
+        row_lo: int,
+        row_hi: int,
+        num_kv_rows: int,
+    ) -> Optional[SampledPrefillTopk]:
+        # FlashTopK prefill top-k (SM90 and SM100, exact + deterministic).
+        if (
+            self.flashtopk_min_keys is not None
+            and max_seq_len >= self.flashtopk_min_keys
+            and (row_hi - row_lo) >= self.flashtopk_min_rows
+        ):
+            return SampledPrefillTopk.FLASHTOPK
+        if (
+            self.sampled_prefill_topk is not None
+            and self._sampled_prefill_topk_pays_off(
+                forward_batch,
+                metadata,
+                num_heads=num_heads,
+                max_seq_len=max_seq_len,
+                num_rows=num_rows,
+                row_lo=row_lo,
+                row_hi=row_hi,
+                num_kv_rows=num_kv_rows,
+            )
+        ):
+            return self.sampled_prefill_topk
+        return None
+
+    def _prefill_fused_topk(
+        self,
+        impl: SampledPrefillTopk,
         q: torch.Tensor,
         weights: torch.Tensor,
         kv: Tuple[torch.Tensor, torch.Tensor],
@@ -2421,7 +2580,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
-        row_lo: int,
+        row_lo: int = 0,
     ) -> None:
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
@@ -2429,7 +2588,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         offsets = metadata.attn_metadata.topk_indices_offset
         row_hi = row_lo + out.shape[0]
         out_offsets = None if offsets is None else offsets[row_lo:row_hi]
-        if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
+        if impl is SampledPrefillTopk.FLASHTOPK:
+            flashtopk_fp8_indexer_topk(
+                q,
+                weights,
+                *kv,
+                ks,
+                ke,
+                self.index_topk,
+                out_offsets=out_offsets,
+                out=out,
+            )
+        elif impl is SampledPrefillTopk.LITE_TOPK:
             fp8_indexer_topk(
                 q,
                 weights,
@@ -2440,10 +2610,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 out_offsets=out_offsets,
                 out=out,
             )
-        else:
+        elif impl is SampledPrefillTopk.HALOPS:
             self._halops_prefill_topk(
                 q, weights, kv, ks, ke, out_offsets=out_offsets, out=out
             )
+        else:
+            raise ValueError(f"Unsupported fused prefill top-k impl: {impl}")
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
             # Through the compact page table (as topk v2 PAGED does): no page_size=1 table needed.
             topk_page_table_transform_(
