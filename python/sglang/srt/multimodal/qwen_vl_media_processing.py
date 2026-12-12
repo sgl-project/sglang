@@ -9,6 +9,9 @@ import torchvision
 from torchvision.transforms import InterpolationMode
 
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.serving_preprocessing import (
+    retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
+)
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -150,10 +153,75 @@ def smart_nframes(
     return nframes
 
 
+def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
+    """Decode frames, retrying on CPU after a CUDA failure when enabled.
+
+    RuntimeError is broader than CUDA OOM: the NVDEC failure is a plain
+    RuntimeError from torchcodec's C++ layer.  Only retry when the decoder
+    was configured for CUDA; a non-CUDA failure (corrupted video, decord)
+    re-raises.
+    """
+    try:
+        return vr.get_frames_as_tensor(indices)
+    except RuntimeError as e:
+        if not retry_on_cpu_after_gpu_oom or not vr.decodes_on_cuda:
+            raise
+        logger.warning(
+            "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
+            e,
+            len(indices),
+        )
+        # The traceback pins the failed worker's decoder and the successful
+        # chunks' CUDA tensors in a cycle refcounting cannot break; drop it
+        # so the retry's empty_cache() can reclaim them.
+        e.__traceback__ = None
+    # Outside the except block: the exception's traceback is released,
+    # so the failed attempt's GPU tensors can be freed.
+    torch.cuda.empty_cache()
+    vr = VideoDecoderWrapper(vr._source, device="cpu")
+    return vr.get_frames_as_tensor(indices)
+
+
+def _resize_frames(
+    video, size, retry_on_cpu_after_gpu_oom, frames_per_call=None, **resize_kwargs
+):
+    """Resize frames, retrying on CPU after a GPU OOM when enabled."""
+
+    def run():
+        if frames_per_call is None or frames_per_call >= len(video):
+            return torchvision.transforms.functional.resize(
+                video, size, **resize_kwargs
+            )
+        # Each frame resizes on its own: slices give the same pixels in less memory.
+        return torch.cat(
+            [
+                torchvision.transforms.functional.resize(
+                    video[start : start + frames_per_call], size, **resize_kwargs
+                )
+                for start in range(0, len(video), frames_per_call)
+            ]
+        )
+
+    def run_on_cpu():
+        return torchvision.transforms.functional.resize(
+            video.cpu(), size, **resize_kwargs
+        )
+
+    # retry_on_cpu_after_gpu_oom the function is imported under a different
+    # name: this parameter shadows it otherwise.
+    return retry_preprocess_on_cpu(
+        run,
+        run_on_cpu,
+        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
+        what=f"Video resize {tuple(video.shape)} -> {size}",
+    )
+
+
 def preprocess_video_sync(
     vr,
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
+    retry_on_cpu_after_gpu_oom: bool = False,
 ) -> tuple[torch.Tensor, dict | None]:
     # preprocessed video
     is_video_obj = isinstance(vr, VideoDecoderWrapper)
@@ -169,7 +237,7 @@ def preprocess_video_sync(
     idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
     idx = np.unique(idx)
 
-    video = vr.get_frames_as_tensor(idx.tolist())
+    video = _decode_frames(vr, idx.tolist(), retry_on_cpu_after_gpu_oom)
 
     video = video.permute(0, 3, 1, 2)  # NHWC -> TCHW
 
@@ -208,9 +276,10 @@ def preprocess_video_sync(
             max_pixels=max_pixels,
         )
     smart_resize_time = time.perf_counter()
-    video = torchvision.transforms.functional.resize(
+    video = _resize_frames(
         video,
         [resized_height, resized_width],
+        retry_on_cpu_after_gpu_oom,
         interpolation=InterpolationMode.BILINEAR,
     )
     if not is_cpu() and video.device.type == "cpu":
@@ -259,19 +328,43 @@ def qwen3_vl_video_pixel_limits(image_factor: int) -> dict[str, float]:
 # Adapted from qwen-vl-utils 0.0.14 vision_process.fetch_video (Apache-2.0),
 # decoding with the given VideoDecoderWrapper.
 def preprocess_qwen3_vl_video_sync(
-    vr: VideoDecoderWrapper, image_factor: int, video_config: dict
+    vr: VideoDecoderWrapper,
+    image_factor: int,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Sampled, resized TCHW float frames and their metadata for the Qwen3-VL family.
 
     These models take frames that qwen-vl-utils already sampled and resized;
     ``image_factor`` is the patch size times the spatial merge size.
     """
+    frames, video_metadata, size = sample_qwen3_vl_video(
+        vr,
+        image_factor=image_factor,
+        video_config=video_config,
+        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
+    )
+    video = resize_qwen3_vl_video_frames(
+        frames, size, retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom
+    )
+    return video, video_metadata
+
+
+def sample_qwen3_vl_video(
+    vr: VideoDecoderWrapper,
+    *,
+    image_factor: int,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool = False,
+) -> tuple[torch.Tensor, dict, tuple[int, int]]:
+    """Sampled TCHW uint8 frames, their metadata, and the (height, width) to resize them to."""
     total_frames, video_fps = len(vr), vr.avg_fps
     nframes = smart_nframes(
         video_config, total_frames=total_frames, video_fps=video_fps
     )
     indices = torch.linspace(0, total_frames - 1, nframes).round().long().tolist()
-    video = vr.get_frames_as_tensor(indices).permute(0, 3, 1, 2)
+
+    video = _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom).permute(0, 3, 1, 2)
 
     nframes, _, height, width = video.shape
     factor_area = image_factor * image_factor
@@ -299,16 +392,95 @@ def preprocess_qwen3_vl_video_sync(
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
-    video = torchvision.transforms.functional.resize(
-        video,
-        [resized_height, resized_width],
-        interpolation=InterpolationMode.BICUBIC,
-        antialias=True,
-    ).float()
     video_metadata = {
         "fps": video_fps,
         "frames_indices": indices,
         "total_num_frames": total_frames,
         "video_backend": "torchcodec",
     }
-    return video, video_metadata
+    return video, video_metadata, (resized_height, resized_width)
+
+
+def resize_qwen3_vl_video_frames(
+    frames: torch.Tensor,
+    size: tuple[int, int],
+    *,
+    retry_on_cpu_after_gpu_oom: bool = False,
+    frames_per_call: int | None = None,
+) -> torch.Tensor:
+    """Resize TCHW uint8 frames to float as qwen-vl-utils does, each frame on its own."""
+    video = _resize_frames(
+        frames,
+        list(size),
+        retry_on_cpu_after_gpu_oom,
+        frames_per_call,
+        interpolation=InterpolationMode.BICUBIC,
+        antialias=True,
+    )
+    return retry_preprocess_on_cpu(
+        lambda: video.float(),
+        lambda: video.cpu().float(),
+        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
+        what=f"Video float cast {tuple(video.shape)}",
+    )
+
+
+# GPU memory one resize-and-normalize call may take beyond the decoded frames;
+# the same as _PREPROCESS_GPU_BUDGET_BYTES for images in processors/qwen_vl.py.
+_GPU_VIDEO_CHUNK_BUDGET_BYTES = 512 << 20
+
+
+def qwen3_vl_video_gpu_chunk_frames(
+    *,
+    num_frames: int,
+    source_size: tuple[int, int],
+    target_size: tuple[int, int],
+    temporal_patch_size: int,
+) -> int:
+    """Most frames to resize and normalize on the GPU in one call, in whole temporal patches."""
+    frames = _GPU_VIDEO_CHUNK_BUDGET_BYTES // _gpu_video_bytes_per_frame(
+        source_size, target_size
+    )
+    frames = max(
+        temporal_patch_size, frames // temporal_patch_size * temporal_patch_size
+    )
+    return min(frames, num_frames)
+
+
+def qwen3_vl_video_gpu_resize_frames(
+    *, source_size: tuple[int, int], target_size: tuple[int, int]
+) -> int:
+    """Most frames to resize on the GPU in one call: fewer than a temporal patch
+    once one patch exceeds the budget, as from an 8K source, and at least one."""
+    return max(
+        1,
+        _GPU_VIDEO_CHUNK_BUDGET_BYTES
+        // _gpu_video_bytes_per_frame(source_size, target_size),
+    )
+
+
+def _gpu_video_bytes_per_frame(
+    source_size: tuple[int, int], target_size: tuple[int, int]
+) -> int:
+    # Measured with torchvision 0.29 and Qwen3VLVideoProcessor: four float32 RGB
+    # copies of the target frame, or the antialias pass's buffer when downscaling.
+    return 16 * max(
+        3 * target_size[0] * target_size[1], source_size[0] * source_size[1]
+    )
+
+
+def qwen3_vl_video_gpu_chunks(
+    *, num_frames: int, max_chunk_frames: int, temporal_patch_size: int
+) -> list[tuple[int, int]]:
+    """Frame ranges for the fewest calls of at most `max_chunk_frames`.
+
+    Every range but the last starts and ends on a temporal patch, and the
+    ranges' patch counts differ by at most one, so no call is a small tail.
+    """
+    patches = -(-num_frames // temporal_patch_size)
+    calls = -(-num_frames // max_chunk_frames)
+    bounds = [
+        min(num_frames, index * patches // calls * temporal_patch_size)
+        for index in range(calls + 1)
+    ]
+    return list(zip(bounds, bounds[1:]))
