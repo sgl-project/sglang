@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import Backend
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FluxPipelineConfig,
+    is_flux1_schnell_checkpoint,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     FLUX3_ACTION_HF_PATHS,
     is_flux3_action_package,
@@ -515,6 +519,17 @@ def _get_config_info(
         config = maybe_download_model_index(model_path, revision=revision)
         pipeline_name = config.get("_class_name", "")
     pipeline_name = pipeline_name.lower()
+    # Other families' transformer configs also set guidance_embeds to false, so the
+    # pipeline class has to be FLUX.1's.
+    if pipeline_name == "fluxpipeline" and is_flux1_schnell_checkpoint(model_path):
+        from sglang.multimodal_gen.configs.sample.flux import (
+            FluxSchnellSamplingParams,
+        )
+
+        return ConfigInfo(
+            sampling_param_cls=FluxSchnellSamplingParams,
+            pipeline_config_cls=FluxPipelineConfig,
+        )
     # A local checkpoint that ships modular_model_index.json next to model_index.json
     # may name a finer-grained pipeline there (the Wan-Animate-2 variants);
     # maybe_download_model_index reads the modular file only when model_index.json is
