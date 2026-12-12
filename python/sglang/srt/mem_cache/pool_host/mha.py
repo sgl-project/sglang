@@ -1496,8 +1496,6 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
         if (
             getattr(device_pool, "layer_transfer_counter", None) is None
             and device_pool.end_layer - device_pool.start_layer == self.layer_num
-            and self.device_k_data_ptrs is not None
-            and self.device_v_data_ptrs is not None
             and getattr(device_pool, "k_data_ptrs", None) is self.device_k_data_ptrs
             and getattr(device_pool, "v_data_ptrs", None) is self.device_v_data_ptrs
         ):
