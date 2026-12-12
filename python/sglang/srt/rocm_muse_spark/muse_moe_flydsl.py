@@ -323,6 +323,47 @@ def muse_moe_flydsl(
         hidden_states = hidden_states.contiguous()
     ids32 = topk_ids.to(torch.int32).contiguous()
     scores32 = topk_scores.to(torch.float32).contiguous()
+    if not mxfp4 and topk == 8:
+        from sglang.kernels.ops.moe.bf16_compact_moe import (
+            compact_bf16_applies,
+            compact_bf16_experts,
+        )
+
+        if compact_bf16_applies(M, H, w13, w2):
+            y = compact_bf16_experts(
+                hidden_states, ids32, w13, w2, local_start=int(local_expert_start)
+            )
+            out = torch.empty(
+                (M, H), dtype=hidden_states.dtype, device=hidden_states.device
+            )
+            has_scale = has_norm and post_norm_weight is not None
+            w_arg = post_norm_weight.contiguous() if has_scale else out
+            stream = fx.Stream(
+                torch.cuda.current_stream(hidden_states.device).cuda_stream
+            )
+            weight_dtype = {
+                torch.bfloat16: "bf16",
+                torch.float16: "fp16",
+                torch.float32: "fp32",
+            }[w_arg.dtype]
+            launch = _cached_finalize_launch(
+                int(H), int(topk), bool(has_norm), bool(has_scale), weight_dtype, 1
+            )
+            _run_compiled(
+                launch,
+                y,
+                w_arg,
+                scores32,
+                ids32,
+                out,
+                int(local_expert_start),
+                int(E),
+                float(eps),
+                float(post_norm_gain),
+                int(M),
+                stream,
+            )
+            return out
     sorted_ids, expert_ids, num_post = moe_align_block_size(
         ids32, E, local_expert_start, cfg["BLOCK_M"]
     )

@@ -298,3 +298,36 @@ def run_compact_a4_allreduce(
     return op(
         y, norm_weight, scores, ids, local_start, experts.num_local_experts, eps, gain
     )
+
+
+def run_compact_bf16_allreduce(
+    op: MuseFinalizeAllreduce,
+    x,
+    scores,
+    ids,
+    experts,
+    local_start,
+    norm_weight,
+    eps,
+    gain,
+):
+    """Compact BF16 experts of this rank, then the fused finalize + TP all-reduce: the reduced MoE output."""
+    from sglang.kernels.ops.moe.bf16_compact_moe import compact_bf16_experts
+
+    y = compact_bf16_experts(
+        x,
+        ids,
+        experts.w13_weight,
+        experts.w2_weight,
+        local_start=int(local_start),
+    )
+    return op(
+        y,
+        norm_weight,
+        scores.to(torch.float32).contiguous(),
+        ids.to(torch.int32).contiguous(),
+        local_start,
+        experts.num_local_experts,
+        eps,
+        gain,
+    )
