@@ -436,9 +436,11 @@ def load_llm_encoder_weights(
     stacked_params_mapping: Iterable[tuple[str, str, str | int]],
     *,
     strip_prefix: str = "",
+    require_complete: bool = False,
 ) -> set[str]:
     """Load Llama/Qwen-style encoder weights, excluding rotary cache tensors."""
     loaded_params: set[str] = set()
+    loaded_sources = set()
     for name, loaded_weight in weights:
         if strip_prefix and name.startswith(strip_prefix):
             name = name[len(strip_prefix) :]
@@ -452,11 +454,27 @@ def load_llm_encoder_weights(
             name = maybe_remap_kv_scale_name(name, params_dict)
             if name is None:
                 continue
-        name = load_stacked_weight(
+        loaded_name = load_stacked_weight(
             name, loaded_weight, params_dict, stacked_params_mapping
         )
-        if name is not None:
-            loaded_params.add(name)
+        if loaded_name is not None:
+            loaded_params.add(loaded_name)
+            if require_complete:
+                loaded_sources.add(name)
+    if require_complete:
+        missing = params_dict.keys() - loaded_params
+        # A fused destination can be written by several checkpoint tensors.
+        # Loading just Q, for example, must not count as updating all of QKV.
+        for name in loaded_params - loaded_sources:
+            for fused, part, _ in stacked_params_mapping:
+                if fused in name:
+                    source = name.replace(fused, part)
+                    if source not in loaded_sources:
+                        missing.add(source)
+        if missing:
+            raise ValueError(
+                f"Missing weights for encoder disk refit: {sorted(missing)}"
+            )
     return loaded_params
 
 

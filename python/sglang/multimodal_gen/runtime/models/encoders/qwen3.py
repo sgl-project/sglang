@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
@@ -683,14 +684,43 @@ class Qwen3ForCausalLM(TextEncoder):
             hidden_states=all_hidden_states,
         )
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        require_complete: bool = False,
+    ) -> set[str]:
         """Load weights with support for tensor parallelism and weight remapping."""
         return load_llm_encoder_weights(
             weights,
             dict(self.named_parameters()),
             self.config.arch_config.stacked_params_mapping,
             strip_prefix="model.",
+            require_complete=require_complete,
         )
+
+    def load_weights_for_disk_refit(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> bool:
+        """Return whether the encoder handled this refit in its original checkpoint layout."""
+        group = self._encoder_tp_group
+        if group is None and model_parallel_is_initialized():
+            group = get_tp_group()
+        if (
+            self.quant_config is not None
+            or (group is not None and group.world_size != 1)
+            or any(
+                isinstance(param, DTensor) or isinstance(param.data, DTensor)
+                for param in self.parameters()
+            )
+            or any(
+                getattr(layer, "use_intel_amx_backend", False)
+                for layer in self.modules()
+            )
+        ):
+            return False
+        self.load_weights(weights, require_complete=True)
+        return True
 
 
 EntryClass = Qwen3ForCausalLM
