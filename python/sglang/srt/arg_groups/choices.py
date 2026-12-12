@@ -211,6 +211,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "cutlass",
     "aiter",
     "marlin",
@@ -230,6 +231,7 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "deep_gemm",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
 ]

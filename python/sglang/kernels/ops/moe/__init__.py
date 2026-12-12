@@ -32,6 +32,24 @@ del _ep_op
 
 register_kernel(
     KernelSpec(
+        op="moe.pack_shared_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.expert_rmsnorm_weighted_sum_indexed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:expert_rmsnorm_weighted_sum_indexed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",
@@ -485,3 +503,18 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.prims_ts_routes:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
