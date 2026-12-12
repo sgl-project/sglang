@@ -98,7 +98,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,
-        accept_lens_pool=None,
+        accept_count=None,
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda part: None)
         ),

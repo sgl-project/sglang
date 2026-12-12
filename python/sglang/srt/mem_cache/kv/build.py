@@ -35,7 +35,6 @@ from sglang.srt.mem_cache.kv.layout.mla import (
 )
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
-from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
     PlannedPart,
@@ -141,42 +140,34 @@ def _build_state_storage(
     plan: KVStoragePlan,
     arena: KVArena,
     ctx: UnifiedBuildContext,
-    scratch: FixedMemory,
 ) -> StateStorage:
     """The state sub-pool's storage, without its slots: those come from the
-    chain allocator's state band (`_wire_mamba_slot_allocator`)."""
+    chain allocator's state band (`_wire_mamba_slot_allocator`). Its verify
+    scratch is request parts, addressed by request unit."""
     state = plan.of_lifetime(StateLifetime)
     layer_ids = list(state.layer_ids)
+    request_parts = _request_parts_of(plan, arena, state.name)
+    windows = [
+        request_parts.get(f"intermediate_conv_window.{i}")
+        for i in range(len(state.spec.conv_state_shapes))
+    ]
+    speculative = windows[0] is not None
     pool = StateView(
         arena=arena,
         spec=state.spec,
         mamba_layer_ids=layer_ids,
         enable_memory_saver=ctx.enable_memory_saver,
-        request_parts=_request_parts_of(plan, arena, state.name),
-        intermediate_ssm=scratch.tensors.get(f"{state.name}.intermediate_ssm"),
-        intermediate_conv_window=(
-            [
-                scratch.tensors[f"{state.name}.intermediate_conv_window.{i}"]
-                for i in range(len(state.spec.conv_state_shapes))
-            ]
-            if ctx.speculative_num_draft_tokens is not None and layer_ids
-            else None
-        ),
+        request_parts=request_parts,
+        intermediate_ssm=request_parts.get("intermediate_ssm"),
+        intermediate_conv_window=windows if speculative else None,
     )
-    part_scratch = {
-        name.removeprefix(f"{state.name}."): tensor
-        for name, tensor in scratch.tensors.items()
-        if name.startswith(f"{state.name}.")
-    }
     return StateStorage(
         sub_pool=state.name,
         pool=pool,
         slots=None,
         layer_map={layer_id: i for i, layer_id in enumerate(layer_ids)},
-        short_conv_pool=ShortConvView(
-            state.spec.extra_parts, pool.extra_views, part_scratch
-        ),
-        ngram_pool=NGramView(state.spec.extra_parts, pool.extra_views, part_scratch),
+        short_conv_pool=ShortConvView(state.spec.extra_parts, pool.extra_views, {}),
+        ngram_pool=NGramView(state.spec.extra_parts, pool.extra_views, {}),
     )
 
 
@@ -282,12 +273,6 @@ def build_kv_storage(
         enable_memory_saver=ctx.enable_memory_saver,
         backed_after_capture=ctx.post_capture_active,
     )
-    scratch = FixedMemory(
-        [d.part for d in plan.scratch],
-        rows=sized.scratch_rows,
-        device=ctx.device,
-        enable_memory_saver=ctx.enable_memory_saver,
-    )
     token_sub_pools = [
         s
         for s in plan.owner_first()
@@ -332,7 +317,7 @@ def build_kv_storage(
     req_to_token_pool = _build_request_table(plan, ctx, sized)
     state_storage = None
     if state is not None:
-        state_storage = _build_state_storage(plan, arena, ctx, scratch)
+        state_storage = _build_state_storage(plan, arena, ctx)
         views[state.name] = state_storage.pool
     legacy_capacities = {}
     if window is not None and state is not None:
@@ -394,7 +379,6 @@ def build_kv_storage(
         allocator=allocator,
         start_layer=ctx.start_layer,
         requests=req_to_token_pool,
-        scratch=scratch,
     )
     _log_banner(
         "UNIFIED MEMORY POOL ENABLED -- sub-pools %s"

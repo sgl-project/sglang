@@ -86,6 +86,8 @@ class ShortConvMetadata(NamedTuple):
 class ShortConvAttnBackend(MambaAttnBackendBase):
     """Owns the short-conv per-request state plumbing (see module docstring)."""
 
+    supports_request_scratch: bool = True
+
     # State IO is index-driven; no host seq-lens plumbing required from the
     # runner. (The extend path reads ``extend_*_cpu`` off the batch, which is
     # always populated for extend regardless of this flag.)

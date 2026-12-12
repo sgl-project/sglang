@@ -70,7 +70,7 @@ def fixture():
     full.forward_metadata = None  # Not the TRTLLM decode/verify metadata.
     linear = KDAAttnBackend.__new__(KDAAttnBackend)
     linear.req_to_token_pool, linear.token_to_kv_pool = req, pool
-    linear.accept_lens_pool = None
+    linear.accept_count = None
     linear.verify_intermediate_state_indices = torch.tensor(
         [3, 0, 2, 1], dtype=torch.int32
     )
@@ -205,7 +205,7 @@ class TestHybridVerify(unittest.TestCase):
                 "uniform",
             ),
             (self.f.batch, "input_ids", torch.zeros(11), "request/token"),
-            (self.f.linear, "accept_lens_pool", torch.ones(1), "fused acceptance"),
+            (self.f.linear, "accept_count", torch.zeros(1), "fused acceptance"),
         ):
             with (
                 self.subTest(field=field),

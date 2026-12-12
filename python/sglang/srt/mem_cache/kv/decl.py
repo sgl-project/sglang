@@ -167,9 +167,13 @@ class StateGeometry(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class RequestGeometry(msgspec.Struct, frozen=True, kw_only=True):
-    """One request row's entry: the parts, each over its layers."""
+    """One request row's entry: the parts, each over its layers, with the
+    alignments their consumers need (see ``TensorEntryLayout``)."""
 
     parts: Tuple["TensorPartDecl", ...]
+    row_alignments: Tuple[Tuple[str, int], ...] = ()
+    offset_alignments: Tuple[Tuple[str, int], ...] = ()
+    pitch_multiple: int = 1
 
 
 PartGeometry = Union[
@@ -359,12 +363,6 @@ class TensorPartDecl(msgspec.Struct, frozen=True, kw_only=True):
     def tensor_shape(self, rows: int) -> Tuple[int, ...]:
         prefix = (len(self.layer_ids),) if self.layer_ids else ()
         return (*prefix, rows, *self.shape)
-
-
-class ScratchDecl(msgspec.Struct, frozen=True, kw_only=True):
-    """Captured workspace with one row per active request, outside the chain."""
-
-    part: TensorPartDecl
 
 
 def with_state_replay(

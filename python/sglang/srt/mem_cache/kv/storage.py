@@ -134,7 +134,6 @@ class KVStorage:
         allocator,
         start_layer: int,
         requests=None,
-        scratch=None,
     ):
         self._plan = plan
         self.sized = sized
@@ -144,7 +143,6 @@ class KVStorage:
         self.start_layer = start_layer
         # The request table: rows, who holds each, and the ids they hold.
         self.requests = requests
-        self.scratch = scratch
         # Keyed by request identity (`_lifetime`), never ``rid``: a retry may
         # reuse a ``rid`` while the earlier request is in deferred release.
         # Network transfers in flight, per request, one per send or receive:

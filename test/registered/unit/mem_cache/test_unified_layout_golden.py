@@ -203,6 +203,53 @@ _CONFIGS = {
         full_tokens=64 * 16,
         swa_tokens=64 * 16,
     ),
+    # Speculative verify scratch in the request entries beside each state
+    # sub-pool: per-step SSM states laid out as the committed ones, on the
+    # 4096-byte address granule, plus per-step conv windows and the accept
+    # count. GDN-like: one conv window, fp32 [HV, V, K] states.
+    "gdn_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 48),),
+        temporal_shape=(2, 8, 8),
+        speculative_num_draft_tokens=3,
+        full_tokens=64 * 16,
+    ),
+    # KDA-like: q, k and v conv windows, bf16 states.
+    "kda_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 16), (3, 16), (3, 16)),
+        temporal_shape=(2, 8, 8),
+        temporal_dtype=torch.bfloat16,
+        speculative_num_draft_tokens=4,
+        full_tokens=64 * 16,
+    ),
+    # Mamba2-like: one conv window, fp32 [heads, head_dim, state] states.
+    "mamba2_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 24),),
+        temporal_shape=(2, 4, 8),
+        speculative_num_draft_tokens=2,
+        full_tokens=64 * 16,
+    ),
+    # One state layer with a 96 B SSM step: the granule alone would give an
+    # 8192 B entry; a whole number of steps too takes lcm(4096, 96) = 12288.
+    "pitch_spec_p16": UnifiedGeometry(
+        chain="mamba",
+        full_layer_ids=(0, 1),
+        state_layer_ids=(2,),
+        page_size=16,
+        temporal_shape=(1, 3, 8),
+        speculative_num_draft_tokens=3,
+        full_tokens=64 * 16,
+    ),
+    # A fused draft state band over a state pool that keeps verify scratch.
+    "tri_spec_p16_draft_state": _tri(
+        page_size=16,
+        fused_draft=_draft("mamba"),
+        speculative_num_draft_tokens=3,
+        full_tokens=64 * 16,
+        swa_tokens=64 * 16,
+    ),
     # A pipeline stage holding layers 2 and 3 of a four-layer model.
     "tri_pp_stage": _tri(
         page_size=16,
