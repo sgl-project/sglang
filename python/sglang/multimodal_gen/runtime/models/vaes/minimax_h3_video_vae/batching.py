@@ -63,19 +63,34 @@ def decode_windows(
             value = torch.cat([value, tail], dim=2)
         windows.append(value)
     limit = window_limit or max(1, len(windows))
-    for start, stop in partitions(windows, capacity=limit * int(z.shape[0])):
-        group = windows[start:stop]
-        value = group[0] if len(group) == 1 else torch.cat(group, dim=0)
-        output = vae._adaptive_decode(value)
-        batch = int(group[0].shape[0])
-        if output.shape[0] != len(group) * batch:
-            raise RuntimeError("Window decode changed the sample count")
-        decoded = (
-            [output]
-            if len(group) == 1
-            else output.unflatten(0, (len(group), batch)).unbind(0)
-        )
-        for offset, result in enumerate(decoded):
-            yield start + offset, result
-        # Release the previous output batch before decoding the next group.
-        del decoded, output, result
+    tiled = bool(
+        getattr(vae, "decoder_tiling", False)
+        and hasattr(vae, "decode_schedule")
+        and hasattr(vae, "decode_tile_grid")
+    )
+    if tiled:
+        vae.decode_schedule.begin(vae, [vae.decode_tile_grid(w) for w in windows])
+    try:
+        for start, stop in partitions(windows, capacity=limit * int(z.shape[0])):
+            group = windows[start:stop]
+            value = group[0] if len(group) == 1 else torch.cat(group, dim=0)
+            output = (
+                vae._adaptive_decode(value, window=start)
+                if tiled
+                else vae._adaptive_decode(value)
+            )
+            batch = int(group[0].shape[0])
+            if output.shape[0] != len(group) * batch:
+                raise RuntimeError("Window decode changed the sample count")
+            decoded = (
+                [output]
+                if len(group) == 1
+                else output.unflatten(0, (len(group), batch)).unbind(0)
+            )
+            for offset, result in enumerate(decoded):
+                yield start + offset, result
+            # Release the previous output batch before decoding the next group.
+            del decoded, output, result
+    finally:
+        if tiled:
+            vae.decode_schedule.end(vae)
