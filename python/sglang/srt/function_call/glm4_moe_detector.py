@@ -668,6 +668,17 @@ class Glm4MoeDetector(BaseFormatDetector):
                 # Could be start of tool call, keep buffering
                 return StreamingParseResult(normal_text="", calls=[])
 
+        # Text before the first tool call can share an increment with
+        # <tool_call> (speculative decoding, --stream-interval > 1). Emit it
+        # now: once the call completes the buffer is cut at the call's end,
+        # so text left in front of the marker would be dropped.
+        bot_pos = current_text.find(self.bot_token)
+        if bot_pos > 0 and self.current_tool_id == -1:
+            self._buffer = current_text[bot_pos:]
+            result = self.parse_streaming_increment("", tools)
+            result.normal_text = current_text[:bot_pos] + result.normal_text
+            return result
+
         calls: list[ToolCallItem] = []
         try:
             # Try to match a partial or complete tool call
