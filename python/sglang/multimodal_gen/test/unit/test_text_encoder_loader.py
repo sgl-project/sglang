@@ -1,3 +1,4 @@
+import contextlib
 import json
 import tempfile
 import unittest
@@ -5,8 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import gguf
+import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 import transformers
 from safetensors.torch import save_file
 from torch import nn
@@ -15,6 +19,7 @@ from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
+    ReplicatedLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
@@ -35,7 +40,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_conf
     KitchenW4A8Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+from sglang.multimodal_gen.runtime.layers.quantization.gguf import (
+    GGUFConfig,
+    GGUFLinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.factory import _ROPE_DICT
@@ -1154,6 +1162,236 @@ class TestTextEncoderQuantization(unittest.TestCase):
 
         self.assertIsNone(model_config.quant_config)
         self.get_quant_config.assert_not_called()
+
+
+class _DummyGGUFEncoder(EncoderTensorParallelMixin, nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.proj = ReplicatedLinear(
+            256,
+            4,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=config.quant_config,
+            prefix="proj",
+        )
+
+    def load_weights(self, weights):
+        loaded = set()
+        for name, tensor in weights:
+            if name == "proj.qweight":
+                self.proj.qweight.data.copy_(tensor)
+                loaded.add(name)
+        return loaded
+
+
+class TestNativeGGUFEncoderMPSLoad(unittest.TestCase):
+    @staticmethod
+    def _mps_platform():
+        return SimpleNamespace(
+            is_cuda=lambda: False,
+            is_mps=lambda: True,
+            is_cpu=lambda: False,
+            device_type="mps",
+            device_name="mps",
+        )
+
+    @staticmethod
+    def _write_proj_gguf(
+        path: Path, weight_type: gguf.GGMLQuantizationType, raw: np.ndarray
+    ) -> None:
+        writer = gguf.GGUFWriter(str(path), "test")
+        writer.add_tensor("proj.weight", raw, raw_dtype=weight_type)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+    def test_native_gguf_encoder_load_passes_mps_guard(self):
+        loader = TextEncoderLoader()
+        mps_platform = self._mps_platform()
+        server_args = SimpleNamespace(
+            pipeline_config=None,
+            should_start_component_on_cpu=lambda _name: True,
+        )
+        gen = torch.Generator().manual_seed(17)
+        x = torch.randn(2, 256, generator=gen, dtype=torch.bfloat16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for weight_type in (
+                gguf.GGMLQuantizationType.Q4_0,
+                gguf.GGMLQuantizationType.Q8_0,
+            ):
+                with self.subTest(weight_type=weight_type.name):
+                    block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
+                    raw_weight = torch.randn(4, 256, generator=gen, dtype=torch.float32)
+                    packed_np = gguf.quants.quantize(raw_weight.numpy(), weight_type)
+                    assert packed_np.shape == (4, (256 // block_size) * type_size)
+                    gguf_path = Path(tmp) / f"encoder_{weight_type.name.lower()}.gguf"
+                    self._write_proj_gguf(gguf_path, weight_type, packed_np)
+
+                    with (
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.loader.component_loaders."
+                            "text_encoder_loader.current_platform",
+                            mps_platform,
+                        ),
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.layers.quantization."
+                            "gguf.current_platform",
+                            mps_platform,
+                        ),
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.loader.component_loaders."
+                            "text_encoder_loader.get_local_torch_device",
+                            return_value=torch.device("cpu"),
+                        ),
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.loader.component_loaders."
+                            "text_encoder_loader.get_folding_tp_group",
+                            return_value=None,
+                        ),
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.loader.component_loaders."
+                            "text_encoder_loader.use_tensor_parallel_group",
+                            side_effect=lambda _group: contextlib.nullcontext(),
+                        ),
+                        mock.patch(
+                            "sglang.multimodal_gen.runtime.loader.component_loaders."
+                            "text_encoder_loader.ModelRegistry.resolve_model_cls",
+                            return_value=(_DummyGGUFEncoder, None),
+                        ),
+                    ):
+                        loader.validate_component_weight_override(str(gguf_path))
+                        quant_config = _get_encoder_quant_config(
+                            {},
+                            tmp,
+                            str(gguf_path),
+                            _DummyGGUFEncoder,
+                        )
+                        self.assertIsInstance(quant_config, GGUFConfig)
+                        model_config = SimpleNamespace(
+                            quant_config=quant_config,
+                            arch_config=SimpleNamespace(
+                                architectures=["_DummyGGUFEncoder"]
+                            ),
+                        )
+                        loaded = loader.load_model(
+                            str(gguf_path),
+                            model_config,
+                            server_args,
+                            dtype="bf16",
+                            component_starts_on_cpu=True,
+                        )
+
+                    self.assertIsInstance(loaded.proj.quant_method, GGUFLinearMethod)
+                    expected_packed = torch.from_numpy(packed_np.copy())
+                    self.assertTrue(torch.equal(loaded.proj.qweight, expected_packed))
+                    ref_w = torch.from_numpy(
+                        gguf.dequantize(packed_np, weight_type).copy()
+                    ).to(torch.bfloat16)
+                    actual_out, _ = loaded.proj(x)
+                    torch.testing.assert_close(
+                        actual_out, F.linear(x, ref_w), rtol=1e-2, atol=1e-2
+                    )
+
+    def test_native_gguf_encoder_load_rejects_unsupported_gguf_type_on_mps(self):
+        loader = TextEncoderLoader()
+        mps_platform = self._mps_platform()
+        server_args = SimpleNamespace(
+            pipeline_config=None,
+            should_start_component_on_cpu=lambda _name: True,
+        )
+        weight_type = gguf.GGMLQuantizationType.IQ4_NL
+        block_size, type_size = gguf.GGML_QUANT_SIZES[weight_type]
+        raw = np.zeros((4, (256 // block_size) * type_size), dtype=np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf_path = Path(tmp) / "encoder_iq4nl.gguf"
+            self._write_proj_gguf(gguf_path, weight_type, raw)
+            with (
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.loader.component_loaders."
+                    "text_encoder_loader.current_platform",
+                    mps_platform,
+                ),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.layers.quantization."
+                    "gguf.current_platform",
+                    mps_platform,
+                ),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.loader.component_loaders."
+                    "text_encoder_loader.get_local_torch_device",
+                    return_value=torch.device("cpu"),
+                ),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.loader.component_loaders."
+                    "text_encoder_loader.get_folding_tp_group",
+                    return_value=None,
+                ),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.loader.component_loaders."
+                    "text_encoder_loader.use_tensor_parallel_group",
+                    side_effect=lambda _group: contextlib.nullcontext(),
+                ),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.loader.component_loaders."
+                    "text_encoder_loader.ModelRegistry.resolve_model_cls",
+                    return_value=(_DummyGGUFEncoder, None),
+                ),
+            ):
+                quant_config = _get_encoder_quant_config(
+                    {},
+                    tmp,
+                    str(gguf_path),
+                    _DummyGGUFEncoder,
+                )
+                model_config = SimpleNamespace(
+                    quant_config=quant_config,
+                    arch_config=SimpleNamespace(architectures=["_DummyGGUFEncoder"]),
+                )
+                with self.assertRaisesRegex(ValueError, r"IQ4_NL.*mps"):
+                    loader.load_model(
+                        str(gguf_path),
+                        model_config,
+                        server_args,
+                        dtype="bf16",
+                        component_starts_on_cpu=True,
+                    )
+
+    def test_native_non_gguf_quantizer_remains_rejected_on_mps(self):
+        loader = TextEncoderLoader()
+        mps_platform = self._mps_platform()
+        model_config = SimpleNamespace(
+            quant_config=Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            ),
+            arch_config=SimpleNamespace(architectures=["_DummyGGUFEncoder"]),
+        )
+        with (
+            mock.patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders."
+                "text_encoder_loader.current_platform",
+                mps_platform,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.loader.component_loaders."
+                "text_encoder_loader.get_local_torch_device",
+                return_value=torch.device("cpu"),
+            ),
+            self.assertRaisesRegex(ValueError, r"not supported on MPS"),
+        ):
+            loader.load_model(
+                "/model/text_encoder",
+                model_config,
+                SimpleNamespace(pipeline_config=None),
+                dtype="bf16",
+                component_starts_on_cpu=True,
+            )
 
 
 class _RecordingQuantMethod:
