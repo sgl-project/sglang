@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
     kernel_page_size,
     page_and_row_stride,
     paged_row_offset,
@@ -83,6 +84,7 @@ def _partials(
     maximum = tl.full((BM,), float("-inf"), tl.float32)
     denom = tl.zeros((BM,), tl.float32)
     accum = tl.zeros((BM, 128), tl.float32)
+    k_head, v_head = head_offset(kvh, KBH), head_offset(kvh, VBH)
     for block in range(begin, end):
         pos = block * BN + col
         valid = pos < prefix
@@ -90,10 +92,10 @@ def _partials(
         k_rows = paged_row_offset(loc, KBP, KBS, PAGE_SIZE)
         v_rows = paged_row_offset(loc, VBP, VBS, PAGE_SIZE)
         k = tl.load(
-            KB + k_rows[None, :] + kvh * KBH + d[:, None], valid[None, :], other=0.0
+            KB + k_rows[None, :] + k_head + d[:, None], valid[None, :], other=0.0
         )
         v = tl.load(
-            VB + v_rows[:, None] + kvh * VBH + d[None, :], valid[:, None], other=0.0
+            VB + v_rows[:, None] + v_head + d[None, :], valid[:, None], other=0.0
         )
         score = tl.dot(q.to(k.dtype), k) * (SCALE * 1.4426950408889634) * KS
         allowed = valid_q[:, None] & valid[None, :]

@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.kernels.ops.kvcache.paged_rows import head_offset
 
 LOG2E = 1.4426950408889634
 LOG2E_C = tl.constexpr(LOG2E)
@@ -57,7 +58,7 @@ def _prefix_tile(
         K_Buf
         + page[None, :] * stride_kp
         + slot[None, :] * stride_kt
-        + kvh * stride_kh
+        + head_offset(kvh, stride_kh)
         + d[:, None],
         n_mask[None, :],
         other=0.0,
@@ -66,7 +67,7 @@ def _prefix_tile(
         V_Buf
         + page[:, None] * stride_vp
         + slot[:, None] * stride_vt
-        + kvh * stride_vh
+        + head_offset(kvh, stride_vh)
         + d[None, :],
         n_mask[:, None],
         other=0.0,

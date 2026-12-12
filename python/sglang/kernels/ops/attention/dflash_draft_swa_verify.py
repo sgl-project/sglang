@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
     kernel_page_size,
     page_and_row_stride,
     paged_row_offset,
@@ -148,13 +149,14 @@ def _draft_swa_stage1(
             other=0.0,
         )
         q = q.to(K_Buffer.dtype.element_ty)
+        k_head, v_head = head_offset(kvh, stride_kh), head_offset(kvh, stride_vh)
         for start_n in tl.range(n_lo, n_hi, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             mask_n = offs_n < n_hi
             loc = tl.load(kv_indices + kv_start + offs_n, mask=mask_n, other=0)
             k_rows = paged_row_offset(loc, stride_kpage, stride_kbs, PAGE_SIZE)
             k = tl.load(
-                K_Buffer + k_rows[None, :] + kvh * stride_kh + offs_d[:, None],
+                K_Buffer + k_rows[None, :] + k_head + offs_d[:, None],
                 mask=mask_n[None, :],
                 other=0.0,
             )
@@ -165,7 +167,7 @@ def _draft_swa_stage1(
             qk = tl.where(vis, qk, float("-inf"))
             v_rows = paged_row_offset(loc, stride_vpage, stride_vbs, PAGE_SIZE)
             v = tl.load(
-                V_Buffer + v_rows[:, None] + kvh * stride_vh + offs_dv[None, :],
+                V_Buffer + v_rows[:, None] + v_head + offs_dv[None, :],
                 mask=mask_n[:, None],
                 other=0.0,
             )
