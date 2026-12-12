@@ -439,7 +439,7 @@ class PublisherTests(unittest.TestCase):
 
 
 class SnapshotControllerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_startup_waits_beyond_runtime_bound_then_runtime_still_times_out(
+    async def test_startup_waits_beyond_runtime_bound_then_runtime_holds_role(
         self,
     ):
         from dataclasses import replace
@@ -457,8 +457,11 @@ class SnapshotControllerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.c.state, "running")
             self.c.snapshots.clear()
             self.c.snapshot_event.set()
-            await asyncio.wait_for(task, 0.2)
-            self.assertTrue(self.c.unhealthy)
+            await asyncio.sleep(0.09)  # several runtime observe windows
+            self.assertFalse(self.c.unhealthy)
+            self.assertEqual(self.c.state, "running")
+            self.assertEqual(self.c.switch_count, 0)
+            self.assertFalse(self.sent)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

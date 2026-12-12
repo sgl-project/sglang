@@ -909,6 +909,103 @@ class TestLocalFlushAndWeights(unittest.TestCase):
         self.assertTrue(scheduler.is_fully_idle())
 
 
+class CoordinatorObservationStallTests(CustomTestCase):
+    """A scheduler pause must not permanently disable role switching."""
+
+    @staticmethod
+    def _frame(sequence, *, unhealthy=False):
+        import time
+
+        from sglang.srt.disaggregation.role_switch.local.role_switch_capabilities import (
+            ROLE_SWITCH_WIRE_VERSION,
+        )
+
+        return SimpleNamespace(
+            state={
+                "wire_version": ROLE_SWITCH_WIRE_VERSION,
+                "rank": 0,
+                "role": "prefill",
+                "epoch": 0,
+                "sequence": sequence,
+                "published_at": time.monotonic(),
+                "safe_to_switch": False,
+                "unhealthy": unhealthy,
+                "ready_carry_count": 0,
+                "oldest_ready_age_s": 0.0,
+                "prefill_capacity_blocked": False,
+            }
+        )
+
+    def _coordinator(self, manager=None):
+        from sglang.srt.disaggregation.role_switch.local.role_switch_controller import (
+            RoleSwitchControllerConfig,
+        )
+        from sglang.srt.disaggregation.role_switch.local.role_switch_coordinator import (
+            RoleSwitchCoordinator,
+        )
+
+        return RoleSwitchCoordinator(
+            manager if manager is not None else SimpleNamespace(),
+            RoleSwitchControllerConfig(
+                0,
+                policy="prefill_first",
+                observe_timeout_s=0.1,
+                poll_interval_s=0.01,
+                snapshot_max_age_s=0.1,
+                startup_timeout_s=0.1,
+                min_role_dwell_s=0.0,
+                decode_idle_grace_s=0.0,
+            ),
+            capabilities=SimpleNamespace(snapshot_ranks=(0,)),
+        )
+
+    def test_snapshot_stall_keeps_the_controller_healthy(self):
+        """No frame for several observe windows must not stop the controller."""
+        import asyncio
+
+        async def scenario():
+            coordinator = self._coordinator()
+            coordinator.handle_snapshot(self._frame(1))
+            task = asyncio.create_task(coordinator.run())
+            try:
+                await asyncio.sleep(0.5)
+                self.assertTrue(coordinator.stall_logged)
+                self.assertFalse(coordinator.unhealthy)
+                self.assertEqual(coordinator.state, "running")
+                coordinator.handle_snapshot(self._frame(2))
+                await asyncio.sleep(0.05)
+                self.assertFalse(coordinator.stall_logged)
+                self.assertFalse(coordinator.unhealthy)
+                self.assertEqual(coordinator.state, "running")
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(scenario())
+
+    def test_scheduler_reported_unhealthy_still_disables_switching(self):
+        """Tolerating stalls must not mask a scheduler that reports unhealthy."""
+        import asyncio
+        import contextlib
+
+        async def scenario():
+            coordinator = self._coordinator()
+            coordinator.handle_snapshot(self._frame(1))
+            task = asyncio.create_task(coordinator.run())
+            try:
+                coordinator.handle_snapshot(self._frame(2, unhealthy=True))
+                await asyncio.wait_for(asyncio.shield(task), 2.0)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            self.assertTrue(coordinator.unhealthy)
+            self.assertEqual(coordinator.state, "unhealthy")
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     import sys
 
