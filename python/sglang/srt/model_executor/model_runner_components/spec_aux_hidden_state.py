@@ -210,6 +210,9 @@ def _resolve_dflash_aux_hidden_state(
     spec_algorithm: SpeculativeAlgorithm,
     is_draft_worker: bool,
 ) -> None:
+    # Tether reads the final HC residual directly, without DFlash feature taps.
+    if spec_algorithm.is_tether():
+        return
     if spec_algorithm.is_dflash_family() and not is_draft_worker:
         from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 
