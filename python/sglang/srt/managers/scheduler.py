@@ -7572,6 +7572,11 @@ class Scheduler(
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
                 self._add_request_to_queue(req)
+        # Evict unlocked radix-cache prefixes released by retraction (and any
+        # previously idle prefixes) so retract mode frees the full KV footprint
+        # and cannot serve stale pre-pause prefixes after a weight update.
+        # Entries still locked (e.g., live PD-prefill transfers) stay protected.
+        self.tree_cache.evict_all()
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler

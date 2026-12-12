@@ -939,6 +939,31 @@ class UnifiedRadixCache(BasePrefixCache):
     def evict(self, params: EvictParams) -> EvictResult:
         return self._evict(params)
 
+    def evict_all(self) -> EvictResult:
+        """Evict all currently unlocked device entries across every sub-pool.
+
+        Skipped under HiCache write-back so a retract pause does not spawn new
+        async device-to-host transfers while the scheduler is paused; HiCache
+        callers release both tiers through ``flush_cache()``.
+        """
+        if self.disable or (self.cache_controller is not None and self.is_write_back):
+            return EvictResult()
+        params = EvictParams(
+            num_tokens=self.full_evictable_size(),
+            window_num_tokens={
+                name: n
+                for _, name in self._window_sub_pools_by_slot().items()
+                if (n := self.window_evictable_size(name)) > 0
+            },
+            mamba_num=self.mamba_evictable_size() if self.supports_mamba() else 0,
+        )
+        if not (params.num_tokens or params.window_num_tokens or params.mamba_num):
+            return EvictResult()
+        result = self.evict(params)
+        if self.supports_mamba() and (remaining := self.mamba_evictable_size()) > 0:
+            result.add(self.evict(EvictParams(mamba_num=remaining)))
+        return result
+
     @rank_consensus(same_params=True, same_results=True)
     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
         """Evict so that an allocation of ``demand`` (what it will take, not
