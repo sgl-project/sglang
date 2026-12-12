@@ -117,6 +117,14 @@ class VideoDecoderWrapper:
         else:
             return self._decoder.get_avg_fps()
 
+    @property
+    def decodes_on_cuda(self) -> bool:
+        if _BACKEND != "torchcodec":
+            return False
+        import torch
+
+        return torch.device(self._tc_kwargs.get("device", "cpu")).type == "cuda"
+
     @cached_property
     def frame_shape(self) -> tuple[int, int]:
         if _BACKEND == "torchcodec":
@@ -236,3 +244,10 @@ class VideoDecoderWrapper:
 
     def __exit__(self, *args):
         self.close()
+
+    def on_cpu(self):
+        return VideoDecoderWrapper(
+            self._source,
+            device="cpu",
+            num_decode_threads=self._num_decode_threads,
+        )

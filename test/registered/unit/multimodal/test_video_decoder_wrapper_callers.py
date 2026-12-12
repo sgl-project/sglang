@@ -7,8 +7,11 @@ models raised ``AttributeError``.
 """
 
 import asyncio
+import gc
 import unittest
-from unittest.mock import patch
+import weakref
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -17,6 +20,7 @@ from transformers import Gemma4Processor, Gemma4VideoProcessor
 from sglang.srt.multimodal.processors import ernie45_vl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
+from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -105,6 +109,385 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
                 ["00:00", "00:00", "00:00", "00:00"],
             ],
         )
+
+
+class TestQwenVLCpuFallback(CustomTestCase):
+    """preprocess_video_sync retries decode and resize on CPU after GPU OOM."""
+
+    def setUp(self):
+        self.enterContext(patch.object(video_decoder, "_BACKEND", "torchcodec"))
+
+    def _make_cuda_vr(self, device="cuda"):
+        """A VideoDecoderWrapper-like object configured for CUDA that fails once."""
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        vr._source = b"fake-video-bytes"
+        vr._tc_kwargs = {"dimension_order": "NHWC", "device": device}
+        vr._num_decode_threads = 1
+        return vr
+
+    def _run(self, vr, flag):
+        from sglang.srt.multimodal.qwen_vl_media_processing import (
+            preprocess_video_sync,
+        )
+
+        return preprocess_video_sync(vr, retry_on_cpu_after_gpu_oom=flag)
+
+    def _platforms_with_empty_cache(self, empty_cache):
+        """Patch the module the retry helper reads. Its empty_cache goes
+        through `platforms.current_platform`, whose real implementation is a
+        no-op on CPU runners — the torch patch below it never fires."""
+        return patch(
+            "sglang.srt.multimodal.serving_preprocessing.platforms",
+            SimpleNamespace(current_platform=SimpleNamespace(empty_cache=empty_cache)),
+        )
+
+    def test_decode_error_retries_on_cpu(self):
+        """Retry fires for both OOM spellings and the NVDEC creation failure,
+        on a bare "cuda" decoder and a pinned "cuda:N" one."""
+        errors = (
+            torch.cuda.OutOfMemoryError("CUDA out of memory"),
+            RuntimeError("CUDA error: out of memory"),
+            RuntimeError("Failed to create NVDEC decoder: 2"),
+            RuntimeError("Failed to create video parser: 2"),
+        )
+        for device in ("cuda", "cuda:1"):
+            for error in errors:
+                with self.subTest(device=device, error=str(error)):
+                    self._check_decode_error_retries_on_cpu(device, error)
+
+    def _check_decode_error_retries_on_cpu(self, device, error):
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        vr = self._make_cuda_vr(device)
+        calls = []
+
+        def mock_decode(indices):
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            return torch.from_numpy(_frames(16, 28, 56))
+
+        vr.get_frames_as_tensor = mock_decode
+        vr.on_cpu = Mock(return_value=_InMemoryVideo(_frames(16, 28, 56), fps=8.0))
+
+        with patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"):
+            # Driven directly: the retry only needs the wrapper's on_cpu, so
+            # no factory patch is required here.
+            video = _decode_frames(vr, [0, 1, 2], True)
+
+        self.assertEqual(len(calls), 1)
+        vr.on_cpu.assert_called_once_with()
+        np.testing.assert_array_equal(video.numpy(), _frames(16, 28, 56)[[0, 1, 2]])
+
+    def test_on_cpu_returns_a_new_cpu_wrapper(self):
+        """on_cpu() builds an independent CPU wrapper, keeping the decode
+        thread count; the caller owns and closes the result."""
+        wrapper = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        wrapper._source = b"video-bytes"
+        wrapper._num_decode_threads = 4
+        sentinel = object()
+
+        built = []
+
+        def fake_wrapper(source, device="cpu", num_decode_threads=0):
+            built.append((source, device, num_decode_threads))
+            return sentinel
+
+        with patch.object(video_decoder, "VideoDecoderWrapper", fake_wrapper):
+            result = wrapper.on_cpu()
+
+        self.assertIs(result, sentinel)
+        self.assertIsNot(result, wrapper)
+        self.assertEqual(built, [(b"video-bytes", "cpu", 4)])
+
+    def test_parallel_decode_failure_releases_the_other_chunks(self):
+        """A failed parallel-decode chunk's reference cycle must not keep the
+        successful chunks' results alive past the retry's empty_cache()."""
+        # Automatic collection would eventually free the cycle anyway; keeping
+        # it off makes the assertion pin the traceback release under test.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        vr = self._make_cuda_vr(device="cpu")
+        refs = {}
+
+        class _Frame:
+            def __init__(self, index):
+                self.index = index
+
+        class _FakeDecoder:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get_frames_at(self, chunk):
+                frames = []
+                for index in chunk:
+                    frame = _Frame(int(index))
+                    if int(index) == 3:
+                        raise RuntimeError("Failed to create NVDEC decoder: 2")
+                    refs[int(index)] = weakref.ref(frame)
+                    frames.append(frame)
+                return SimpleNamespace(data=frames)
+
+        def parallel_decode(indices):
+            return VideoDecoderWrapper._parallel_decode(vr, indices, 4)
+
+        vr.get_frames_as_tensor = parallel_decode
+        vr.on_cpu = Mock(return_value=_InMemoryVideo(_frames(16, 28, 56), fps=8.0))
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        with (
+            patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
+            patch.object(video_decoder, "VideoDecoder", _FakeDecoder, create=True),
+            # A MagicMock would record the failed exception in its call args
+            # and pin the very references this test asserts are released.
+            patch(
+                "sglang.srt.multimodal.qwen_vl_media_processing.logger",
+                SimpleNamespace(warning=lambda *args, **kwargs: None),
+            ),
+        ):
+            video = _decode_frames(vr, list(range(8)), True)
+
+        np.testing.assert_array_equal(
+            video.numpy(), _frames(16, 28, 56)[list(range(8))]
+        )
+        self.assertTrue(all(ref() is None for ref in refs.values()))
+
+    def test_decode_error_flag_off(self):
+        vr = self._make_cuda_vr()
+        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
+            RuntimeError("Failed to create NVDEC decoder: 2")
+        )
+        with self.assertRaises(RuntimeError):
+            self._run(vr, False)
+
+    def test_decode_error_non_cuda_decoder(self):
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        vr._tc_kwargs = {"dimension_order": "NHWC"}
+        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
+            RuntimeError("corrupted video")
+        )
+        with self.assertRaises(RuntimeError):
+            self._run(vr, True)
+
+    def test_decode_error_decord_backend(self):
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
+            RuntimeError("corrupted video")
+        )
+        with (
+            patch.object(video_decoder, "_BACKEND", "decord"),
+            self.assertRaises(RuntimeError),
+        ):
+            self._run(vr, True)
+
+    def test_decode_error_non_memory_re_raises(self):
+        """A CUDA decoder's non-memory failure re-raises without the wasted
+        cleanup and CPU decode: a corrupt video fails the same way there."""
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        vr = self._make_cuda_vr()
+        decode_calls = []
+
+        def mock_decode(indices):
+            decode_calls.append(1)
+            raise RuntimeError("Invalid data found when processing input")
+
+        vr.get_frames_as_tensor = mock_decode
+        vr.on_cpu = Mock()
+
+        with patch("torch.cuda.empty_cache") as empty_cache:
+            with self.assertRaises(RuntimeError) as caught:
+                _decode_frames(vr, [0, 1, 2], True)
+
+        self.assertIn("Invalid data", str(caught.exception))
+        self.assertEqual(len(decode_calls), 1)
+        vr.on_cpu.assert_not_called()
+        empty_cache.assert_not_called()
+
+    def test_sticky_cuda_error_keeps_the_decode_failure(self):
+        """When empty_cache raises its own error on a sticky CUDA failure, the
+        decode failure is raised with the cache error as its cause."""
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        vr = self._make_cuda_vr()
+        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
+            RuntimeError("Failed to create NVDEC decoder: 2")
+        )
+
+        with (
+            patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
+            patch(
+                "torch.cuda.empty_cache",
+                side_effect=RuntimeError("CUDA error: unspecified device failure"),
+            ) as empty_cache,
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                _decode_frames(vr, [0, 1, 2], True)
+
+        empty_cache.assert_called_once()
+        self.assertIn("NVDEC", str(caught.exception))
+        self.assertIn("unspecified device failure", str(caught.exception.__cause__))
+
+    def test_multi_video_partial_decode_fallback(self):
+        """One video's CUDA decoder fails once among videos that never fail.
+
+        The fallback must be invisible to the request: the video that fell
+        back produces the same frames and metadata as the videos that never
+        took the CPU path.
+        """
+        from sglang.srt.multimodal.qwen_vl_media_processing import (
+            preprocess_qwen3_vl_video_sync,
+        )
+
+        frames = _frames(16, 28, 56)
+
+        def make_vr(fails_once):
+            vr = _InMemoryVideo(frames, fps=8.0)
+            vr._source = b"fake-video-bytes"
+            vr._tc_kwargs = {"dimension_order": "NHWC", "device": "cuda"}
+            if fails_once:
+                attempts = []
+
+                def get_frames(indices):
+                    if not attempts:
+                        attempts.append(1)
+                        raise RuntimeError("Failed to create NVDEC decoder: 2")
+                    return torch.from_numpy(frames[indices])
+
+                vr.get_frames_as_tensor = get_frames
+                vr.on_cpu = Mock(return_value=_InMemoryVideo(frames, fps=8.0))
+            return vr
+
+        videos = [make_vr(True), make_vr(False), make_vr(False)]
+        with patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"):
+            processed = [
+                preprocess_qwen3_vl_video_sync(
+                    vr,
+                    image_factor=28,
+                    video_config={},
+                    retry_on_cpu_after_gpu_oom=True,
+                )
+                for vr in videos
+            ]
+
+        first_frames, first_metadata = processed[0]
+        for frames_i, metadata_i in processed[1:]:
+            self.assertTrue(torch.equal(first_frames, frames_i))
+            self.assertEqual(first_metadata, metadata_i)
+
+    def test_resize_oom_retries_on_cpu(self):
+        """A GPU resize OOM redoes the already-resized frames on CPU."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        video = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(16, 3, 224, 224),
+        )
+        cpu_video = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+        video.cpu.return_value = cpu_video
+        resized = torch.zeros(16, 3, 224, 224)
+        resize_inputs = []
+
+        def fake_resize(tensor, size, **kw):
+            resize_inputs.append(tensor)
+            if len(resize_inputs) == 1:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return resized
+
+        empty_cache = Mock()
+        with (
+            patch.object(TF, "resize", side_effect=fake_resize),
+            self._platforms_with_empty_cache(empty_cache),
+        ):
+            result = _resize_frames(video, [224, 224], True)
+
+        # The retry reruns the resize on the CPU copy; the helper empties the
+        # platform cache before run_on_cpu.
+        self.assertEqual(resize_inputs, [video, cpu_video])
+        self.assertIs(result, resized)
+        video.cpu.assert_called_once_with()
+        empty_cache.assert_called()
+
+    def test_float_cast_oom_falls_back_to_cpu(self):
+        """A cast OOM redoes the cast on the CPU copy of the resized frames."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import (
+            preprocess_qwen3_vl_video_sync,
+        )
+
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        gpu_resized = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(4, 3, 224, 224),
+        )
+        cpu_frames = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+        gpu_resized.cpu.return_value = cpu_frames
+        gpu_resized.float.side_effect = torch.cuda.OutOfMemoryError(
+            "CUDA out of memory"
+        )
+        final = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
+        cpu_frames.float.return_value = final
+        resize_inputs = []
+
+        def fake_resize(tensor, size, **kw):
+            resize_inputs.append(tensor)
+            return gpu_resized
+
+        empty_cache = Mock()
+        with (
+            patch.object(TF, "resize", side_effect=fake_resize),
+            self._platforms_with_empty_cache(empty_cache),
+        ):
+            video, metadata = preprocess_qwen3_vl_video_sync(
+                vr,
+                image_factor=28,
+                video_config={},
+                retry_on_cpu_after_gpu_oom=True,
+            )
+
+        # The resize ran once on the decoded frames; the float cast
+        # OOM'd on GPU and the helper redid it on the CPU copy of the
+        # resized frames.
+        self.assertEqual(len(resize_inputs), 1)
+        self.assertEqual(resize_inputs[0].device.type, "cpu")
+        gpu_resized.float.assert_called()
+        gpu_resized.cpu.assert_called_once_with()
+        cpu_frames.float.assert_called_once_with()
+        self.assertIs(video, final)
+        self.assertEqual(metadata["fps"], 8.0)
+        self.assertTrue(empty_cache.called)
+
+    def test_resize_oom_flag_off(self):
+        """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        video = Mock(
+            spec=torch.Tensor,
+            device=torch.device("cuda"),
+            shape=(16, 3, 224, 224),
+        )
+
+        def fake_resize(tensor, size, **kw):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+        empty_cache = Mock()
+        with (
+            patch.object(TF, "resize", side_effect=fake_resize),
+            self._platforms_with_empty_cache(empty_cache),
+        ):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                _resize_frames(video, [224, 224], False)
+
+        video.cpu.assert_not_called()
+        empty_cache.assert_not_called()
 
 
 if __name__ == "__main__":

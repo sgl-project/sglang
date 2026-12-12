@@ -147,10 +147,11 @@ def _qwen3_vl_legacy_videos(video_processor):
         preprocess_qwen3_vl_video_sync,
     )
 
-    async def preprocess_video(video, video_config):
+    async def preprocess_video(video, video_config, retry_on_cpu_after_gpu_oom=False):
         return preprocess_qwen3_vl_video_sync(
             video,
             image_factor=video_processor.patch_size * video_processor.merge_size,
+            retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
             video_config={
                 key: value
                 for key, value in video_config.items()

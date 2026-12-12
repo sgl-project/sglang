@@ -20,6 +20,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     preprocess_video_sync,
     qwen3_vl_video_pixel_limits,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
@@ -115,6 +116,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     mm_feature_fields = frozenset(
         {"pixel_values", "pixel_values_videos", "input_features"}
     )
+    # As sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor for the
+    # same family: a video decode or resize that runs out of GPU memory retries
+    # on CPU instead of failing the request.
+    retry_on_cpu_after_gpu_oom = True
 
     # Adapted from sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor.__init__;
     # token IDs go to mm_token_expansion_params instead of MultimodalSpecialTokens.
@@ -191,8 +196,18 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         }
 
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
-        return dict(
-            processor.image_processor([image], **{**kwargs, **preprocess_kwargs})
+        return retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                processor.image_processor([image], **{**kwargs, **preprocess_kwargs})
+            ),
+            lambda: dict(
+                processor.image_processor(
+                    [image],
+                    **{**kwargs, **preprocess_kwargs, "device": "cpu"},
+                )
+            ),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what="Qwen-VL image processing",
         )
 
     # Adapted from the video steps of sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._process_mm_data_uncached;
@@ -249,7 +264,11 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 processor_kwargs,
                 image_factor=image_factor,
             )
-        frames, metadata = preprocess_video_sync(video, video_config=item_video_config)
+        frames, metadata = preprocess_video_sync(
+            video,
+            video_config=item_video_config,
+            retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+        )
         if metadata is None:
             metadata = video_metadata
         if metadata is not None:
@@ -268,12 +287,25 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 }
             )
         processor_kwargs["return_metadata"] = True
-        output = dict(
-            processor.video_processor(
-                [frames],
-                video_metadata=None if metadata is None else [metadata],
-                **processor_kwargs,
-            )
+        output = retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                processor.video_processor(
+                    [frames],
+                    video_metadata=None if metadata is None else [metadata],
+                    **processor_kwargs,
+                )
+            ),
+            lambda: dict(
+                processor.video_processor(
+                    [frames],
+                    video_metadata=None if metadata is None else [metadata],
+                    **{**processor_kwargs, "device": "cpu"},
+                )
+            ),
+            device=processor_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
+            what="Qwen-VL video processing",
         )
         if self.model_type == "qwen2_5_vl":
             # From the sampled fps, as qwen-vl-utils computes it; float32 like HF.
@@ -351,7 +383,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     ):
         video_processor = processor.video_processor
         frames, metadata = preprocess_qwen3_vl_video_sync(
-            video, image_factor=image_factor, video_config=item_video_config
+            video,
+            image_factor=image_factor,
+            video_config=item_video_config,
+            retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
         )
         processor_kwargs = {
             key: value
@@ -362,8 +397,21 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         processor_kwargs.update(
             do_sample_frames=False, do_resize=False, return_metadata=True
         )
-        return dict(
-            video_processor([frames], video_metadata=[metadata], **processor_kwargs)
+        return retry_on_cpu_after_gpu_oom(
+            lambda: dict(
+                video_processor([frames], video_metadata=[metadata], **processor_kwargs)
+            ),
+            lambda: dict(
+                video_processor(
+                    [frames],
+                    video_metadata=[metadata],
+                    **{**processor_kwargs, "device": "cpu"},
+                )
+            ),
+            device=processor_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
+            what="Qwen3-VL video processing",
         )
 
     def process_audio(self, audio, processor, preprocess_kwargs, **kwargs):
