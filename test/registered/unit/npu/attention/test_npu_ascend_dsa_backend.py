@@ -998,6 +998,50 @@ class TestInitAndGetIndexer(CustomTestCase):
         self.assertTrue(torch.equal(metadata.seq_lens, seq_lens))
         self.assertIsNot(metadata.seq_lens, seq_lens)
 
+    def test_bsnd_metadata_depends_on_layout_not_bucket(self):
+        backend = _make_backend(kpool=4, page_size=128, drafts=5)
+        backend.dsa_dcp_target = False
+        backend.qk_rope_head_dim = 0
+        backend.kv_cache_dtype = torch.bfloat16
+        with (
+            patch.object(dsa_mod, "is_npu_arch35", return_value=True),
+            dsa_mod.envs.SGLANG_NPU_DSA_VERIFY_BSND.override(True),
+            dsa_mod.envs.SGLANG_NPU_DSA_DRAFT_BSND.override(True),
+        ):
+            for bucket in (1, 4, 8, 32, 128):
+                for draft, mode, width in (
+                    (False, ForwardMode.TARGET_VERIFY, 5),
+                    (True, ForwardMode.DECODE, 1),
+                    (True, ForwardMode.DRAFT_EXTEND_V2, 5),
+                    (False, ForwardMode.DECODE, None),
+                ):
+                    backend.is_draft_worker = draft
+                    base = AscendDSAForwardMetadata(
+                        actual_seq_lengths_q=torch.arange(
+                            1, bucket + 1, dtype=torch.int32
+                        )
+                    )
+                    with (
+                        self.subTest(bucket=bucket, mode=mode),
+                        patch.object(
+                            AscendAttnBackend,
+                            "_init_cuda_graph_metadata",
+                            return_value=base,
+                        ),
+                    ):
+                        meta = backend._init_cuda_graph_metadata(
+                            bucket, mode, torch.ones(bucket, dtype=torch.int32)
+                        )
+                        if width is None:
+                            self.assertIsNone(meta.dsa_verify_bsnd_query_lengths)
+                        else:
+                            self.assertTrue(
+                                torch.equal(
+                                    meta.dsa_verify_bsnd_query_lengths,
+                                    torch.full((bucket,), width, dtype=torch.int32),
+                                )
+                            )
+
     def test_get_indexer_metadata_returns_adapter(self):
         backend = _make_backend()
         backend.forward_metadata = AscendDSAForwardMetadata(page_size=1)

@@ -203,7 +203,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             envs.SGLANG_NPU_DSA_VERIFY_BSND.get()
             and forward_mode.is_target_verify()
-            and bs >= 8
             and not self.is_draft_worker
             and not self.dsa_dcp_target
             and self.dsa_index_kpool > 1
@@ -221,7 +220,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             envs.SGLANG_NPU_DSA_DRAFT_BSND.get()
             and self.is_draft_worker
-            and bs >= 8
             and not self.dsa_dcp_target
             and self.dsa_index_kpool == 4
             and self.qk_rope_head_dim == 0
