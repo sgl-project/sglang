@@ -1847,6 +1847,16 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     "Shared experts fusion is not supported when Deepep MoE backend "
                     "is enabled."
                 )
+            # ModelOpt FP4 exclusions are checked per layer above.
+            if (
+                quant_config is not None
+                and quant_config.get_name() != "modelopt_fp4"
+                and not quant_config.can_fuse_shared_expert()
+            ):
+                return (
+                    "Shared and routed experts have different quantization and "
+                    "cannot share fused expert buffers."
+                )
         else:
             if not _use_aiter_gfx95:
                 return "HIP shared experts fusion requires AITER on a gfx950 device."
