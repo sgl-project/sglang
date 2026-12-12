@@ -240,6 +240,19 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
+def _aiter_stream_allowed(ca_comm, input: torch.Tensor) -> bool:
+    # Eager collectives share IPC buffers. A side stream can overwrite a
+    # previous collective's input while a peer is still reading it.
+    # All-gather also serves CustomAllReduceV2, which uses _in_capture.
+    if getattr(ca_comm, "_IS_CAPTURING", False) or getattr(
+        ca_comm, "_in_capture", False
+    ):
+        return True
+    return torch.cuda.current_stream(input.device) == torch.cuda.default_stream(
+        input.device
+    )
+
+
 def _aiter_capture_registered(ca_comm) -> bool:
     # Copy-in whenever the communicator was built for it: ranks may replay
     # different graphs (see custom_all_reduce._enable_register_for_capturing).
@@ -1268,11 +1281,16 @@ class GroupCoordinator:
             reg_reduce_scatter_tensor(output, input, group_name=self.unique_name)
 
     def _has_aiter_custom_reduce_scatter(self) -> bool:
+        if self._deterministic_collectives_enabled():
+            return False
         ca_comm = self.ca_comm
         return (
             ca_comm is not None
             and not getattr(ca_comm, "disabled", True)
-            and hasattr(ca_comm, "should_custom_ar")
+            and (
+                hasattr(ca_comm, "should_custom_rs")
+                or hasattr(ca_comm, "should_custom_ar")
+            )
             and hasattr(ca_comm, "reduce_scatter")
         )
 
@@ -1289,18 +1307,24 @@ class GroupCoordinator:
             is_hip()
             and envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
             and self._has_aiter_custom_reduce_scatter()
+            and _aiter_stream_allowed(self.ca_comm, input)
             and input.is_contiguous()
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
         ):
             return False
         ca_comm = self.ca_comm
-        # input is the full (pre-reduce) buffer; should_custom_ar bounds its size.
-        if not ca_comm.should_custom_ar(input):
+        if (
+            input.shape[0] != output.shape[0] * self.world_size
+            or input.numel() != output.numel() * self.world_size
+        ):
             return False
-        # Equal-chunk only: input rows must split evenly into world_size chunks
-        # matching the per-rank output rows.
-        if input.shape[0] != output.shape[0] * self.world_size:
+        # Newer AITER checks the input pool limit and alignment for the
+        # scatter dimension independently of the all-reduce cutoff.
+        if hasattr(ca_comm, "should_custom_rs"):
+            if not ca_comm.should_custom_rs(input, 0):
+                return False
+        elif not ca_comm.should_custom_ar(input):
             return False
         if getattr(ca_comm, "_IS_CAPTURING", False):
             if torch.cuda.is_current_stream_capturing():
@@ -1438,6 +1462,7 @@ class GroupCoordinator:
             is_hip()
             and envs.SGLANG_USE_AITER_AG.get()
             and self._has_aiter_custom_all_gather()
+            and _aiter_stream_allowed(ca_comm, input)
             and input.is_contiguous()
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
@@ -1494,6 +1519,7 @@ class GroupCoordinator:
             is_hip()
             and envs.SGLANG_USE_AITER_AG.get()
             and self._has_aiter_custom_all_gather()
+            and _aiter_stream_allowed(ca_comm, input)
             and input.is_contiguous()
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
