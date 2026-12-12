@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::SamplingParams;
 
 use super::Unsupported;
-use crate::beam_format::{CONTENT_OPEN, START_ANCHOR};
+use crate::beam_format::{BeamStopSettlementConfig, CONTENT_OPEN, START_ANCHOR, settle_beam_stop};
 
 pub(super) enum BeamToolChoice {
     Auto,
@@ -100,6 +102,86 @@ pub(super) struct BeamLowerContext<'a> {
 
 pub(super) struct BeamLowering {
     pub(super) prompt_prefix: String,
+    pub(super) stream_state: BeamStreamState,
+}
+
+pub(super) struct BeamStreamState {
+    prompt_prefix: String,
+    settlement: Option<BeamStopSettlementConfig>,
+    raw_output: HashMap<u64, String>,
+}
+
+impl BeamStreamState {
+    pub(super) fn holds_calls(&self) -> bool {
+        self.settlement
+            .as_ref()
+            .is_some_and(BeamStopSettlementConfig::holds_calls)
+    }
+
+    pub(super) fn prompt_prefix(&self) -> &str {
+        &self.prompt_prefix
+    }
+
+    pub(super) fn settle_unary(
+        &self,
+        text: &mut String,
+        finish_type: Option<&str>,
+        matched_stop: &Value,
+        tool_defs: &[Value],
+    ) {
+        if let Some(cfg) = self.settlement.as_ref().filter(|cfg| cfg.active()) {
+            let full_raw = text.clone();
+            settle_beam_stop(
+                cfg,
+                text,
+                &full_raw,
+                finish_type,
+                matched_stop.as_i64(),
+                tool_defs,
+            );
+        }
+    }
+
+    pub(super) fn settle_stream(
+        &mut self,
+        index: u64,
+        delta: &mut String,
+        finish_type: Option<&str>,
+        matched_stop: &Value,
+        tool_defs: &[Value],
+    ) {
+        let Some(cfg) = self.settlement.as_ref().filter(|cfg| cfg.active()) else {
+            return;
+        };
+        if !cfg.needs_full_output() {
+            if finish_type.is_some() {
+                settle_beam_stop(
+                    cfg,
+                    delta,
+                    "",
+                    finish_type,
+                    matched_stop.as_i64(),
+                    tool_defs,
+                );
+            }
+            return;
+        }
+        let full_raw = {
+            let full = self.raw_output.entry(index).or_default();
+            full.push_str(delta);
+            finish_type.is_some().then(|| full.clone())
+        };
+        if let Some(full_raw) = full_raw {
+            settle_beam_stop(
+                cfg,
+                delta,
+                &full_raw,
+                finish_type,
+                matched_stop.as_i64(),
+                tool_defs,
+            );
+        }
+    }
 }
 
 fn flatten_text_content(content: &Value) -> String {
@@ -170,5 +252,12 @@ pub(super) fn lower(
         ctx.continuation_message,
         ctx.reasoning_parser,
     );
-    Ok(BeamLowering { prompt_prefix })
+    Ok(BeamLowering {
+        prompt_prefix: prompt_prefix.clone(),
+        stream_state: BeamStreamState {
+            prompt_prefix,
+            settlement: None,
+            raw_output: HashMap::new(),
+        },
+    })
 }
