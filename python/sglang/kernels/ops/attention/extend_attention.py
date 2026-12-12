@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.decode_attention import (
 )
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+from sglang.kernels.ops.kvcache.paged_rows import head_offset
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
@@ -625,7 +626,7 @@ def _fwd_kernel(
                 # load k in transposed way
                 offs_buf_k = (
                     offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             else:
@@ -634,7 +635,7 @@ def _fwd_kernel(
                 offs_buf_k = (
                     page_id[None, :] * stride_buf_kpage
                     + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             k = tl.load(
@@ -658,14 +659,14 @@ def _fwd_kernel(
                 if PAGE_SIZE == 1:
                     offs_kpe = (
                         offs_kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 else:
                     offs_kpe = (
                         page_id[None, :] * stride_buf_kpage
                         + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 kpe = tl.load(
@@ -721,14 +722,14 @@ def _fwd_kernel(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(
@@ -1508,7 +1509,7 @@ def _fwd_kernel_unified(
                 # Load K
                 offs_buf_k = (
                     offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             else:
@@ -1517,7 +1518,7 @@ def _fwd_kernel_unified(
                 offs_buf_k = (
                     page_id[None, :] * stride_buf_kpage
                     + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             k = tl.load(
@@ -1541,14 +1542,14 @@ def _fwd_kernel_unified(
                 if PAGE_SIZE == 1:
                     offs_kpe = (
                         offs_kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 else:
                     offs_kpe = (
                         page_id[None, :] * stride_buf_kpage
                         + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 kpe = tl.load(
@@ -1598,14 +1599,14 @@ def _fwd_kernel_unified(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(

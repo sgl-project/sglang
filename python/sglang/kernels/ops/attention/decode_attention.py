@@ -32,7 +32,7 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
-from sglang.kernels.ops.kvcache.paged_rows import paged_rows
+from sglang.kernels.ops.kvcache.paged_rows import head_offset, paged_rows
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -374,7 +374,7 @@ def _fwd_kernel_stage1(
             if PAGE_SIZE == 1:
                 offs_buf_k = (
                     kv_loc[:, None] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[None, :]
                 )
             else:
@@ -383,7 +383,7 @@ def _fwd_kernel_stage1(
                 offs_buf_k = (
                     page_id[:, None] * stride_buf_kpage
                     + tok_in_p[:, None] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[None, :]
                 )
             k = tl.load(
@@ -421,14 +421,14 @@ def _fwd_kernel_stage1(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(
@@ -689,16 +689,16 @@ def _fwd_grouped_kernel_stage1(
     )
 
     # Hoist loop-invariant base offsets
-    base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
+    base_offs_k = head_offset(cur_kv_head, stride_buf_kh) + offs_d[:, None]
     if BLOCK_DPE > 0:
-        base_offs_kpe = cur_kv_head * stride_buf_kh + offs_dpe[:, None]
+        base_offs_kpe = head_offset(cur_kv_head, stride_buf_kh) + offs_dpe[:, None]
     if not HAS_MLA:
         # V_TOKENS_LAST addresses V as [BLOCK_DV, BLOCK_N] like K: kv_indices is then
         # loaded once per tile and Q.K waits for K only, at the cost of more registers.
         if V_TOKENS_LAST:
-            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[:, None]
+            base_offs_v = head_offset(cur_kv_head, stride_buf_vh) + offs_dv[:, None]
         else:
-            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+            base_offs_v = head_offset(cur_kv_head, stride_buf_vh) + offs_dv[None, :]
 
     # With SPLIT_STRIDE > 0 the grid has SPLIT_STRIDE programs per (request, head
     # tile) instead of one per split, and each takes the splits split_kv_id,
@@ -1845,7 +1845,7 @@ def _lean_attention_decode_kernel(
             if PAGE_SIZE == 1:
                 offs_buf_k = (
                     kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             else:
@@ -1854,7 +1854,7 @@ def _lean_attention_decode_kernel(
                 offs_buf_k = (
                     page_id[None, :] * stride_buf_kpage
                     + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             k = tl.load(
@@ -1868,14 +1868,14 @@ def _lean_attention_decode_kernel(
                 if PAGE_SIZE == 1:
                     offs_buf_kpe = (
                         kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 else:
                     offs_buf_kpe = (
                         page_id[None, :] * stride_buf_kpage
                         + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 kpe = tl.load(
@@ -1899,14 +1899,14 @@ def _lean_attention_decode_kernel(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(

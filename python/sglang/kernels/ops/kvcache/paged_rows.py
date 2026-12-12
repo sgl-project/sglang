@@ -92,3 +92,10 @@ def paged_row_offset(
     if PAGE_SIZE == 1:
         return loc * row_stride
     return (loc // PAGE_SIZE) * page_stride + (loc % PAGE_SIZE) * row_stride
+
+
+@triton.jit
+def head_offset(head, head_stride):
+    """Element offset of KV head ``head`` within a row, as int64: a strided view's
+    head stride can carry the product past 2**31 on its own."""
+    return head.to(tl.int64) * head_stride

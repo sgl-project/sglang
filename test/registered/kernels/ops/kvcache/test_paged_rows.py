@@ -9,6 +9,7 @@ import triton.language as tl
 from sglang.kernels.ops.kvcache.paged_rows import (
     PagedRows,
     flat_row_view,
+    head_offset,
     paged_row_offset,
     paged_rows,
     rows_fit_int32,
@@ -130,6 +131,40 @@ def test_row_offsets_stay_exact_past_2_31_elements(pages, dtype):
             for slot in slots
         ]
     assert out.tolist() == expected
+
+
+@triton.jit
+def _element_offsets_kernel(
+    loc_ptr,
+    head_ptr,
+    out_ptr,
+    page_stride,
+    row_stride,
+    head_stride,
+    PAGE_SIZE: tl.constexpr,
+):
+    i = tl.program_id(0)
+    row = paged_row_offset(tl.load(loc_ptr + i), page_stride, row_stride, PAGE_SIZE)
+    tl.store(out_ptr + i, row + head_offset(tl.load(head_ptr + i), head_stride))
+
+
+def test_head_offsets_stay_exact_past_2_31_elements():
+    """A reader's KV head offset stays exact past 2**31 elements: in this legal
+    strided view head 2 starts at element 2**31, which a 32-bit product wraps."""
+    view = torch.empty_strided((1, 2, 3, 16), (32, 16, 2**30, 1), device="meta")
+    page_size, page_stride, row_stride = paged_rows(view).kernel_args()
+    tokens, heads = [0, 1, 0, 1], [1, 1, 2, 2]
+    out = torch.empty(len(tokens), dtype=torch.int64, device=_DEVICE)
+    _element_offsets_kernel[(len(tokens),)](
+        torch.tensor(tokens, dtype=torch.int32, device=_DEVICE),
+        torch.tensor(heads, dtype=torch.int32, device=_DEVICE),
+        out,
+        page_stride,
+        row_stride,
+        view.stride(-2),
+        PAGE_SIZE=page_size,
+    )
+    assert out.tolist() == [t * 16 + h * 2**30 for t, h in zip(tokens, heads)]
 
 
 def test_layout_of_flat_packed_and_paged_buffers():
