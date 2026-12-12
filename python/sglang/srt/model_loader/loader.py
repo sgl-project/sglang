@@ -379,6 +379,17 @@ def _should_skip_vision_weights(
     )
 
 
+def _raise_on_missing_state_keys(
+    model: nn.Module, state_dict: Dict[str, torch.Tensor]
+) -> None:
+    # Keys a model added after older snapshots were saved keep their initialized
+    # value, which the model declares to be the right default.
+    optional_keys = getattr(model, "optional_state_dict_keys", ())
+    missing_keys = tuple(key for key in state_dict if key not in optional_keys)
+    if missing_keys:
+        raise ValueError(f"Missing keys {missing_keys} in loaded state!")
+
+
 def post_load_weights(model: nn.Module) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
@@ -1860,8 +1871,7 @@ class ShardedStateLoader(BaseModelLoader):
                             )
                         param_data.copy_(tensor)
                         state_dict.pop(key)
-            if state_dict:
-                raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+            _raise_on_missing_state_keys(model, state_dict)
 
             post_load_weights(model)
 
@@ -3714,8 +3724,7 @@ class RemoteModelLoader(BaseModelLoader):
                 )
             param_data.copy_(tensor)
             state_dict.pop(key)
-        if state_dict:
-            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+        _raise_on_missing_state_keys(model, state_dict)
 
         post_load_weights(model)
 

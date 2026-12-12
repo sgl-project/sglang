@@ -34,6 +34,7 @@ def test_eagle_mm_embeddings_survive_in_place_target_updates(algorithm):
         extend_prefix_lens_cpu=[0],
         extend_seq_lens_cpu=[4],
         input_embeds=None,
+        replace_embeds=None,
         spec_algorithm=SpeculativeAlgorithm.from_string(algorithm),
     )
 
