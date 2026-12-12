@@ -64,6 +64,11 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+def _leaf_rows(rows: Any, key: Any) -> Any:
+    """One leaf's rows from ``_output_rows``: a single count covers every leaf."""
+    return rows if isinstance(rows, int) else rows[key]
+
+
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
     """Segmented capture: graphs break at attention / mamba boundaries;
     attention metadata is recomputed at replay outside captured segments.
@@ -204,11 +209,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
 
-    def _output_rows(self, output: Any, cap: int) -> int:
-        """Leading-dim row count actually produced by the body, clamped to ``cap``.
+    def _output_rows(self, output: Any, cap: int) -> Any:
+        """Leading-dim rows each output leaf holds, clamped to ``cap``: an int for
+        a tensor, and the same structure of ints for a tuple, list or
+        PPProxyTensors.
 
         A body that shards or prunes its output along dim 0 returns fewer than
-        ``cap`` rows; everything else returns exactly ``cap``.
+        ``cap`` rows, and the leaves of one output can differ: a sequence-parallel
+        body returns its hidden states on this rank's shard of the rows and the
+        aux hidden states it gathered on every row. Each leaf keeps its own
+        count. A runner that reports a count applies it to every leaf.
         """
         runner_rows = self._cuda_graph_runner.cuda_graph_output_rows(output)
         if runner_rows is not None:
@@ -216,10 +226,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if torch.is_tensor(output):
             return min(cap, output.shape[0])
         if isinstance(output, PPProxyTensors):
-            rows = [t.shape[0] for t in output.tensors.values()]
-            return min([cap, *rows])
-        if isinstance(output, (list, tuple)) and output:
-            return min(self._output_rows(o, cap) for o in output if o is not None)
+            return {key: min(cap, t.shape[0]) for key, t in output.tensors.items()}
+        if isinstance(output, (list, tuple)):
+            return type(output)(self._output_rows(o, cap) for o in output)
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -241,21 +250,29 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: int) -> Any:
+    def _slice_output(self, output: Any, num_tokens: Any) -> Any:
+        """``output`` cut to ``num_tokens``: an int for every leaf, or the
+        per-leaf structure ``_output_rows`` returns."""
         if output is None:
             return None
         if torch.is_tensor(output):
             return output[:num_tokens]
         if isinstance(output, PPProxyTensors):
-            return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
-        if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
+            return PPProxyTensors(
+                {
+                    key: t[: _leaf_rows(num_tokens, key)]
+                    for key, t in output.tensors.items()
+                }
+            )
+        if isinstance(output, (list, tuple)):
+            return type(output)(
+                self._slice_output(item, _leaf_rows(num_tokens, i))
+                for i, item in enumerate(output)
+            )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
-        self, output: Any, output_buffer: Any, num_tokens: int
+        self, output: Any, output_buffer: Any, num_tokens: Any
     ) -> None:
         if output is None or output_buffer is None:
             if output is None and output_buffer is None:
@@ -277,7 +294,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 )
             for key, tensor in output.tensors.items():
                 self._copy_output_to_buffer(
-                    tensor, output_buffer.tensors[key], num_tokens
+                    tensor, output_buffer.tensors[key], _leaf_rows(num_tokens, key)
                 )
             return
         if (isinstance(output, list) and isinstance(output_buffer, list)) or (
@@ -288,8 +305,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output sequence structure changed between capture sizes: "
                     f"{len(output)} != {len(output_buffer)}"
                 )
-            for item, buffer in zip(output, output_buffer):
-                self._copy_output_to_buffer(item, buffer, num_tokens)
+            for i, (item, buffer) in enumerate(zip(output, output_buffer)):
+                self._copy_output_to_buffer(item, buffer, _leaf_rows(num_tokens, i))
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "
