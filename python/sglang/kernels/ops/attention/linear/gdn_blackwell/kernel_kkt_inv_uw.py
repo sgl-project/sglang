@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.linear.tma import (
     make_chunk_tma_args,
 )
 
+from ._cache import get_gdn_blackwell_jit_cache
+
 
 class Sm100ChunkUWKernel:
     """Compute per-chunk KKT inverse preprocessing and U/W tiles.
@@ -732,40 +734,44 @@ class Sm100ChunkUWKernel:
     @cache
     @staticmethod
     def compile(H: int, Hv: int, K_dim: int, V_dim: int, num_stages: int = 2):
-        total_t = cute.sym_int()
-        pad_t = cute.sym_int()
-        total_chunks_n = cute.sym_int()
-        num_sequences = cute.sym_int()
+        jit_cache = get_gdn_blackwell_jit_cache("kkt_inv_uw")
+        key = (H, Hv, K_dim, V_dim, num_stages)
+        if key not in jit_cache:
+            total_t = cute.sym_int()
+            pad_t = cute.sym_int()
+            total_chunks_n = cute.sym_int()
+            num_sequences = cute.sym_int()
 
-        K = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
-        V = make_fake_tensor(BFloat16, (total_t, Hv, V_dim), divisibility=16)
-        U = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
-        W = make_fake_tensor(BFloat16, (pad_t, Hv, K_dim), divisibility=16)
-        g = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
-        beta = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
-        g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
-        cu_seqlens = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
-        chunk_indices = make_fake_tensor(Int32, (total_chunks_n, 2), divisibility=2)
-        total_chunks = make_fake_tensor(Int32, (1,), divisibility=1)
+            K = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
+            V = make_fake_tensor(BFloat16, (total_t, Hv, V_dim), divisibility=16)
+            U = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
+            W = make_fake_tensor(BFloat16, (pad_t, Hv, K_dim), divisibility=16)
+            g = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
+            beta = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
+            g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
+            cu_seqlens = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
+            chunk_indices = make_fake_tensor(Int32, (total_chunks_n, 2), divisibility=2)
+            total_chunks = make_fake_tensor(Int32, (1,), divisibility=1)
 
-        kernel = Sm100ChunkUWKernel(H, Hv, K_dim, V_dim, num_stages)
-        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
-            kernel,
-            K,
-            V,
-            U,
-            W,
-            g,
-            beta,
-            g_cu,
-            cu_seqlens,
-            chunk_indices,
-            total_chunks,
-            Int32(148),
-            stream,
-            options="--enable-tvm-ffi",
-        )
+            kernel = Sm100ChunkUWKernel(H, Hv, K_dim, V_dim, num_stages)
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            jit_cache[key] = cute.compile(
+                kernel,
+                K,
+                V,
+                U,
+                W,
+                g,
+                beta,
+                g_cu,
+                cu_seqlens,
+                chunk_indices,
+                total_chunks,
+                Int32(148),
+                stream,
+                options="--enable-tvm-ffi",
+            )
+        return jit_cache[key]
 
 
 def kkt_inv_uw_cutedsl(

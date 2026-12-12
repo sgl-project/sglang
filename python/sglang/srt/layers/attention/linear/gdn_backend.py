@@ -785,6 +785,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"{time.perf_counter() - tic:.1f} s."
             )
 
+    def prewarm_cutedsl_extend(self, model: torch.nn.Module) -> None:
+        """Compile or load from CuTe AOT cache all CuTeDSL GDN prefill kernels."""
+        kernel = self.kernel_dispatcher.extend_kernel
+        if type(kernel).__name__ != "CuteDSLGDNKernel":
+            return
+        geometries = {
+            (layer.num_q_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
+            for layer in model.modules()
+            if isinstance(layer, RadixLinearAttention)
+        }
+        tic = time.perf_counter()
+        num_kernels = sum(
+            kernel.prewarm_extend(
+                num_qk_heads=num_qk_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            )
+            for num_qk_heads, num_v_heads, head_k_dim, head_v_dim in geometries
+        )
+        if num_kernels:
+            rank0_log(
+                f"Prewarmed CuTeDSL GDN prefill ({num_kernels} kernels) in "
+                f"{time.perf_counter() - tic:.1f} s."
+            )
+
     def supports_prefill_graph_extend(self) -> bool:
         # Read here, not in __init__: the support check reads model_config.
         return (
@@ -2208,3 +2235,4 @@ def prewarm_gdn_prefill_kernels(
         attn_backend.linear_attn_backend, GDNAttnBackend
     ):
         attn_backend.linear_attn_backend.prewarm_flashinfer_extend(model)
+        attn_backend.linear_attn_backend.prewarm_cutedsl_extend(model)

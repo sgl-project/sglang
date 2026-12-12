@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.linear.tma import (
     make_output_state_tma_args,
 )
 
+from ._cache import get_gdn_blackwell_jit_cache
+
 
 class Sm100ChunkOKernel:
     """Compute per-token output from recurrent and intra-chunk terms.
@@ -519,47 +521,53 @@ class Sm100ChunkOKernel:
         BT: int = 64,
         num_stages: int = 2,
     ):
-        total_t = cute.sym_int()
-        pad_t = cute.sym_int()
-        total_chunks_n = cute.sym_int()
-        h_outer_n = cute.sym_int()
-        cu_entries = cute.sym_int()
+        jit_cache = get_gdn_blackwell_jit_cache("o")
+        key = (H, Hv, K_dim, V_dim, BT, num_stages)
+        if key not in jit_cache:
+            total_t = cute.sym_int()
+            pad_t = cute.sym_int()
+            total_chunks_n = cute.sym_int()
+            h_outer_n = cute.sym_int()
+            cu_entries = cute.sym_int()
 
-        q = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
-        k = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
-        v_new = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
-        h_flat = make_fake_tensor(BFloat16, (h_outer_n, V_dim, K_dim), divisibility=16)
-        g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
-        o = make_fake_tensor(BFloat16, (total_t, Hv, V_dim), divisibility=16)
-        cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
-        chunk_indices = make_fake_tensor(Int32, (total_chunks_n, 2), divisibility=2)
-        total_chunks = make_fake_tensor(Int32, (1,), divisibility=1)
+            q = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
+            k = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
+            v_new = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
+            h_flat = make_fake_tensor(
+                BFloat16, (h_outer_n, V_dim, K_dim), divisibility=16
+            )
+            g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
+            o = make_fake_tensor(BFloat16, (total_t, Hv, V_dim), divisibility=16)
+            cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+            chunk_indices = make_fake_tensor(Int32, (total_chunks_n, 2), divisibility=2)
+            total_chunks = make_fake_tensor(Int32, (1,), divisibility=1)
 
-        kernel = Sm100ChunkOKernel(
-            H,
-            Hv,
-            K_dim,
-            V_dim,
-            BT,
-            num_stages,
-        )
-        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
-            kernel,
-            q,
-            k,
-            v_new,
-            h_flat,
-            g_cu,
-            o,
-            cu_seqlens,
-            chunk_indices,
-            total_chunks,
-            Float32(1.0),
-            Int32(148),
-            stream,
-            options="--enable-tvm-ffi",
-        )
+            kernel = Sm100ChunkOKernel(
+                H,
+                Hv,
+                K_dim,
+                V_dim,
+                BT,
+                num_stages,
+            )
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            jit_cache[key] = cute.compile(
+                kernel,
+                q,
+                k,
+                v_new,
+                h_flat,
+                g_cu,
+                o,
+                cu_seqlens,
+                chunk_indices,
+                total_chunks,
+                Float32(1.0),
+                Int32(148),
+                stream,
+                options="--enable-tvm-ffi",
+            )
+        return jit_cache[key]
 
 
 def o_cutedsl(
