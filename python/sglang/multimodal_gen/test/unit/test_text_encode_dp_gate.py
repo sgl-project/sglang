@@ -42,10 +42,17 @@ def _gate(
 ):
     group = SimpleNamespace(world_size=world_size) if group_available else None
     monkeypatch.setattr(_te_mod, "get_encoder_data_parallel_group", lambda: group)
-    monkeypatch.setattr(_te_mod, "group_has_measured_topology", lambda group: measured)
+    monkeypatch.setattr(
+        _te_mod, "group_has_measured_topology", lambda group, workers_per_node: measured
+    )
     encoder = Mock(spec=TextEncoder)
     encoder.supports_dp_encode = supports_dp
-    server_args = SimpleNamespace(encoder_parallel=policy, tp_size=tp, dp_size=dp)
+    server_args = SimpleNamespace(
+        encoder_parallel=policy,
+        tp_size=tp,
+        dp_size=dp,
+        node_local_gpu_worker_count=world_size,
+    )
     self = SimpleNamespace(_log_dp_choice=lambda batch, world: None)
     return _te_mod.TextEncodingStage._text_encode_dp_group(
         self, server_args, _enc(folding_mode=folding_mode), batch_size, encoder
