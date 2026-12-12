@@ -1,10 +1,15 @@
-"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking), the pixel transport dtype
+and where the prompt of an image request is tokenized."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
+import asyncio
+import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -353,6 +358,127 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         sees only cuda:0, whatever --base-gpu-id says."""
         proc = self._bind(base_gpu_id=1, device_sms=[90])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+
+IMAGE_TOKEN = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+class TestImagePromptTokenization(CustomTestCase):
+    @staticmethod
+    def _make(encode):
+        processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+        processor.uses_media_artifacts_without_cache = True
+        processor._image_prompt_tokenizer = SimpleNamespace(encode=encode)
+        processor.mm_tokens = SimpleNamespace(
+            image_token=IMAGE_TOKEN,
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+        )
+        processor.io_executor = ThreadPoolExecutor(max_workers=1)
+        return processor
+
+    @staticmethod
+    def _process(processor):
+        return processor.process_mm_data_async(
+            image_data=["image"],
+            input_text=f"look {IMAGE_TOKEN}",
+            request_obj=SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            ),
+        )
+
+    def _encodes_after_request_ends_early(self, prepare, expected_error, cancel):
+        """Run one request whose tokenization is still queued behind other work
+        when the request ends, and return the prompts encoded afterwards."""
+        encoded = []
+        pool_released = threading.Event()
+
+        async def run():
+            processor = self._make(lambda text: encoded.append(text) or [7])
+            processor.io_executor.submit(pool_released.wait, 5)
+            try:
+                with patch.object(
+                    processor, "prepare_media_artifacts_without_cache", prepare
+                ):
+                    request = asyncio.ensure_future(self._process(processor))
+                    if cancel:
+                        await asyncio.sleep(0)
+                        request.cancel()
+                    with self.assertRaises(expected_error):
+                        await request
+            finally:
+                pool_released.set()
+                processor.io_executor.shutdown(wait=True)
+
+        asyncio.run(run())
+        return encoded
+
+    def test_queued_tokenization_is_dropped_when_image_preparation_fails(self):
+        async def prepare(image_data, *, content_hashes=None):
+            raise ValueError("bad image")
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(prepare, ValueError, cancel=False),
+            [],
+        )
+
+    def test_queued_tokenization_is_dropped_when_the_request_is_cancelled(self):
+        async def prepare(image_data, *, content_hashes=None):
+            await asyncio.Event().wait()
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(
+                prepare, asyncio.CancelledError, cancel=True
+            ),
+            [],
+        )
+
+    def test_prompt_is_tokenized_in_a_thread_while_images_are_prepared(self):
+        """A long prompt takes tens of milliseconds to tokenize:
+        on the event loop, after the image work, every request waits that long."""
+        loop_threads = []
+        encode_threads = []
+        encoded_during_image_work = []
+        composed_prompts = []
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            loop_threads.append(threading.current_thread())
+            encode_started = asyncio.Event()
+            image_work_running = threading.Event()
+
+            def encode(text):
+                encode_threads.append(threading.current_thread())
+                loop.call_soon_threadsafe(encode_started.set)
+                encoded_during_image_work.append(image_work_running.wait(timeout=5))
+                return [7, 8, 9]
+
+            async def prepare(image_data, *, content_hashes=None):
+                await asyncio.wait_for(encode_started.wait(), timeout=5)
+                image_work_running.set()
+                return ["artifact"]
+
+            def compose(prompt, artifacts):
+                composed_prompts.append(prompt)
+                return "composed"
+
+            processor = self._make(encode)
+            try:
+                with (
+                    patch.object(
+                        processor, "prepare_media_artifacts_without_cache", prepare
+                    ),
+                    patch.object(processor, "compose_image_artifacts", compose),
+                ):
+                    return await self._process(processor)
+            finally:
+                processor.io_executor.shutdown(wait=False)
+
+        self.assertEqual(asyncio.run(run()), "composed")
+        self.assertEqual(len(encode_threads), 1)
+        self.assertIsNot(encode_threads[0], loop_threads[0])
+        self.assertEqual(encoded_during_image_work, [True])
+        self.assertEqual(composed_prompts, [[7, 8, 9]])
 
 
 if __name__ == "__main__":
