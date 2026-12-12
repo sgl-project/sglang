@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
-import io
-import json
 import logging
 import threading
 import time
 from collections import defaultdict
 from contextlib import nullcontext
+from functools import partial
 from typing import (
     Dict,
     List,
@@ -27,6 +26,8 @@ import requests
 import torch.distributed as dist
 import zmq
 from aiohttp import web
+from urllib3.connection import HTTPConnection
+from urllib3.connectionpool import HTTPConnectionPool
 
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
@@ -124,14 +125,66 @@ logger = logging.getLogger(__name__)
 # but an unreachable prefill has to surface in seconds, not minutes. The
 # effective budget is ``min(...)``-capped at ``waiting_timeout`` so an operator
 # who sets a tighter ``SGLANG_DISAGGREGATION_WAITING_TIMEOUT`` keeps their
-# bound. On a fresh connection the socket stays at the connect timeout while
-# the request body is sent, and ``sendall`` gives one overall deadline per
-# call, so the body is wrapped in ``BytesIO``: urllib3/http.client then send
-# it in blocks, each block gets its own connect-sized deadline, a slow but
-# draining upload of a long prefix is never cut short, and a prefill that
-# stops reading for this long still fails fast instead of holding an executor
-# worker for the whole waiting timeout.
+# bound. urllib3 also uses its connect timeout for request writes, so the
+# dedicated connection below restores ``waiting_timeout`` immediately after
+# connection establishment and before any headers or body bytes are sent.
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
+
+
+class _RebootstrapHTTPConnection(HTTPConnection):
+    """Use the short timeout for dialing, not for request body writes."""
+
+    connected_timeout: Optional[float] = None
+
+    def request(self, *args, **kwargs):
+        # Establish a new connection while self.timeout still holds the connect
+        # budget. Reused connections skip this step. In either case, restore the
+        # normal I/O budget before urllib3 sends request headers or body data.
+        if self.sock is None:
+            self.connect()
+        if self.connected_timeout is not None:
+            self.timeout = self.connected_timeout
+            self.sock.settimeout(self.connected_timeout)
+        return super().request(*args, **kwargs)
+
+
+class _RebootstrapHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _RebootstrapHTTPConnection
+
+    def __init__(self, *args, connected_timeout=None, **kwargs):
+        self.connected_timeout = connected_timeout
+        super().__init__(*args, **kwargs)
+
+    def _new_conn(self):
+        conn = super()._new_conn()
+        conn.connected_timeout = self.connected_timeout
+        return conn
+
+
+class _RebootstrapHTTPAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, connected_timeout, *args, **kwargs):
+        self.connected_timeout = connected_timeout
+        super().__init__(*args, **kwargs)
+
+    def _configure_pool_manager(self, manager):
+        # Copy the scheme map rather than mutating urllib3's global default.
+        manager.pool_classes_by_scheme = {
+            **manager.pool_classes_by_scheme,
+            "http": partial(
+                _RebootstrapHTTPConnectionPool,
+                connected_timeout=self.connected_timeout,
+            ),
+        }
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self._configure_pool_manager(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        self._configure_pool_manager(manager)
+        return manager
+
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -1709,6 +1762,7 @@ class CommonKVManager(BaseKVManager):
         session = getattr(self._prefill_recompute_sessions, "session", None)
         if session is None:
             session = requests.Session()
+            session.mount("http://", _RebootstrapHTTPAdapter(self.waiting_timeout))
             self._prefill_recompute_sessions.session = session
         return session
 
@@ -1815,11 +1869,7 @@ class CommonKVManager(BaseKVManager):
         try:
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
-                # A file-like body is sent in blocks, giving each block its own
-                # connect-sized deadline instead of one ``sendall`` deadline
-                # for the whole upload; see REBOOTSTRAP_CONNECT_TIMEOUT_S.
-                data=io.BytesIO(json.dumps(payload).encode()),
-                headers={"Content-Type": "application/json"},
+                json=payload,
                 timeout=(connect_timeout, self.waiting_timeout),
             )
             if response.status_code >= 400:

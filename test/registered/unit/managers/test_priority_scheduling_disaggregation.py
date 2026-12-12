@@ -914,13 +914,11 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
         )
         self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
-        # The body must be file-like so it is sent in blocks, each with its
-        # own connect-sized deadline, instead of one sendall deadline for the
-        # whole upload (which would cut short a slow but draining upload of a
-        # long prefix).
-        self.assertTrue(hasattr(kwargs["data"], "read"))
-        self.assertEqual(json.loads(kwargs["data"].read()), self._payload())
-        self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
+        # Keep the original one-shot JSON body: the dedicated connection
+        # restores waiting_timeout before urllib3 writes it, rather than
+        # splitting the body into blocks that each retain the connect timeout.
+        self.assertEqual(kwargs["json"], self._payload())
+        self.assertNotIn("data", kwargs)
 
     def test_run_connect_budget_never_exceeds_waiting_timeout(self):
         # SGLANG_DISAGGREGATION_WAITING_TIMEOUT tighter than the connect
@@ -944,6 +942,66 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             session.post.call_args.kwargs["timeout"],
             (mgr.waiting_timeout, mgr.waiting_timeout),
         )
+
+    def test_session_uses_rebootstrap_timeout_adapter(self):
+        from sglang.srt.disaggregation.common.conn import (
+            _RebootstrapHTTPAdapter,
+            _RebootstrapHTTPConnectionPool,
+        )
+
+        mgr = self._new_manager()
+        session = mgr._get_prefill_recompute_session()
+        self.addCleanup(session.close)
+
+        adapter = session.get_adapter("http://prefill/generate")
+        self.assertIsInstance(adapter, _RebootstrapHTTPAdapter)
+        self.assertEqual(adapter.connected_timeout, mgr.waiting_timeout)
+        pool = adapter.poolmanager.connection_from_host("prefill", 80, scheme="http")
+        self.addCleanup(pool.close)
+        self.assertIsInstance(pool, _RebootstrapHTTPConnectionPool)
+        self.assertEqual(pool.connected_timeout, mgr.waiting_timeout)
+
+    def test_connection_restores_waiting_timeout_before_writes(self):
+        from urllib3.connection import HTTPConnection
+
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+            _RebootstrapHTTPConnection,
+        )
+
+        for reuse_connection in (False, True):
+            with self.subTest(reuse_connection=reuse_connection):
+                connection = _RebootstrapHTTPConnection("prefill")
+                connection.timeout = REBOOTSTRAP_CONNECT_TIMEOUT_S
+                connection.connected_timeout = 300
+                sock = MagicMock()
+                connection.sock = sock if reuse_connection else None
+                observed_timeouts = {}
+
+                def connect():
+                    observed_timeouts["connect"] = connection.timeout
+                    connection.sock = sock
+
+                def request(*args, **kwargs):
+                    observed_timeouts["request"] = connection.timeout
+
+                with (
+                    patch.object(
+                        connection, "connect", side_effect=connect
+                    ) as mock_connect,
+                    patch.object(HTTPConnection, "request", side_effect=request),
+                ):
+                    connection.request("POST", "/generate", body=b"{}")
+
+                self.assertEqual(observed_timeouts["request"], 300)
+                sock.settimeout.assert_called_once_with(300)
+                if reuse_connection:
+                    mock_connect.assert_not_called()
+                else:
+                    mock_connect.assert_called_once_with()
+                    self.assertEqual(
+                        observed_timeouts["connect"], REBOOTSTRAP_CONNECT_TIMEOUT_S
+                    )
 
 
 class TestDecodePrebuilt(unittest.TestCase):
