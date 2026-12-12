@@ -24,6 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm,
@@ -308,7 +309,9 @@ class AutoWeightsLoader:
         return set(self._load_module("", self.module, weights))
 
 
-def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
+def enable_fused_set_kv_buffer(
+    forward_batch: ForwardBatch, *, rotary_emb: torch.nn.Module
+) -> bool:
     """Enable fused set_kv_buffer on CUDA with bfloat16 KV cache and HIP with bf16/fp16/fp8 KV cache.
 
     SHUFFLE 5D pools on HIP also work — the underlying triton kernel
@@ -318,6 +321,9 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     `.view(-> 4D NHD)` reshape, and let the rotary forward pass
     `flash_layout=False`. See `create_fused_set_kv_buffer_arg` below.
     """
+    # In-tree RoPE uses the native forward during model compilation.
+    if isinstance(rotary_emb, BaseFusedOp) and rotary_emb.is_torch_compile:
+        return False
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
     if get_parallel().dcp_enabled:
         return False

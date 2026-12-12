@@ -103,7 +103,7 @@ def _hip_gate(pool, dcp_kv_mask=None) -> bool:
         patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
     ):
         return model_utils.enable_fused_set_kv_buffer(
-            SimpleNamespace(dcp_kv_mask=dcp_kv_mask)
+            SimpleNamespace(dcp_kv_mask=dcp_kv_mask), rotary_emb=torch.nn.Identity()
         )
 
 
@@ -185,7 +185,8 @@ class TestDcpFusedStoreGate(CustomTestCase):
                 ):
                     self.assertEqual(
                         model_utils.enable_fused_set_kv_buffer(
-                            SimpleNamespace(dcp_kv_mask=None)
+                            SimpleNamespace(dcp_kv_mask=None),
+                            rotary_emb=torch.nn.Identity(),
                         ),
                         dcp_size == 1,
                     )
