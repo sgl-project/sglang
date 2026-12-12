@@ -220,5 +220,229 @@ class TestRDMAViewDtype(CustomTestCase):
         self.assertEqual(request._view_dtype(), torch.bfloat16)
 
 
+class TestReceiverDPShardAndPP0(CustomTestCase):
+    """Verify MMReceiverBase scopes receive_count and collectives to a single
+    DP shard, and Scheduler/MetricsReporter skip mm_receiver on pp_rank > 0."""
+
+    def _make_receiver(self, parallel, *, scheduler=True):
+        disagg = SimpleNamespace(
+            encoder_transfer_backend="zmq_to_scheduler",
+            encoder_urls=["http://encoder:30010"],
+        )
+        serving = SimpleNamespace(host="127.0.0.1")
+        device = SimpleNamespace(device="cpu", gpu_id=0)
+        fake_sock = Mock()
+        with (
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_disagg",
+                return_value=disagg,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_serving",
+                return_value=serving,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_device",
+                return_value=device,
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_local_ip_auto",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver.get_zmq_socket_on_host",
+                return_value=(12345, fake_sock),
+            ),
+            patch(
+                "sglang.srt.disaggregation.encoder.receiver._ReceiveRegistrationRunner",
+                return_value=Mock(),
+            ),
+            patch("sglang.srt.disaggregation.encoder.receiver.zmq.asyncio.Context"),
+            patch("sglang.srt.disaggregation.encoder.receiver.zmq.Context"),
+        ):
+            receiver = MMReceiverHTTP(
+                server_args=SimpleNamespace(),
+                scheduler=SimpleNamespace() if scheduler else None,
+            )
+        receiver._drain_scheduler_embeddings = Mock()
+        receiver.mm_processor = None
+        receiver.model_type = None
+        return receiver
+
+    def _run_one_mm_req(self, receiver):
+        recv_req = Mock(
+            spec=TokenizedGenerateReqInput,
+            rid="r-dp",
+            need_wait_for_mm_inputs=True,
+            encoder_urls=["http://encoder:30010"],
+        )
+        captured = {}
+
+        def waiting_cls(*, rid, recv_req, receive_count, **kwargs):
+            captured["receive_count"] = receive_count
+            waiting_req = _completing_waiting_req(recv_req)
+            waiting_req.send_encode_request = Mock()
+            return waiting_req
+
+        with patch("torch.distributed.all_reduce") as mock_all_reduce:
+            new_reqs, aborts = receiver._process_waiting_requests(
+                [recv_req], waiting_cls
+            )
+        return captured["receive_count"], new_reqs, aborts, mock_all_reduce
+
+    def test_attn_dp_scopes_receive_count_and_collectives_to_attn_tp_group(self):
+        tp_group = Mock(cpu_group="tp_cpu")
+        attn_tp_group = Mock(cpu_group="attn_tp_cpu")
+        attn_tp_group.all_gather_object.return_value = [None, None, None, None]
+        parallel = SimpleNamespace(
+            tp_rank=0,
+            tp_size=16,
+            tp_group=tp_group,
+            attn_dp_enabled=True,
+            attn_tp_size=4,
+            attn_tp_group=attn_tp_group,
+            attn_cp_size=1,
+            attn_cp_group=None,
+        )
+        receiver = self._make_receiver(parallel)
+        receive_count, new_reqs, aborts, mock_all_reduce = self._run_one_mm_req(
+            receiver
+        )
+
+        self.assertEqual(receive_count, 4)
+        self.assertEqual(len(new_reqs), 1)
+        self.assertEqual(aborts, [])
+        attn_tp_group.all_gather_object.assert_called_once_with(None)
+        tp_group.all_gather_object.assert_not_called()
+        mock_all_reduce.assert_called_once()
+        self.assertEqual(mock_all_reduce.call_args.kwargs["group"], "attn_tp_cpu")
+
+    def test_attn_dp_equal_tp_skips_collectives_and_sets_receive_count_one(self):
+        tp_group = Mock(cpu_group="tp_cpu")
+        attn_tp_group = Mock(cpu_group="attn_tp_cpu")
+        parallel = SimpleNamespace(
+            tp_rank=1,
+            tp_size=2,
+            tp_group=tp_group,
+            attn_dp_enabled=True,
+            attn_tp_size=1,
+            attn_tp_group=attn_tp_group,
+            attn_cp_size=1,
+            attn_cp_group=None,
+        )
+        receiver = self._make_receiver(parallel)
+        receive_count, new_reqs, aborts, mock_all_reduce = self._run_one_mm_req(
+            receiver
+        )
+
+        self.assertEqual(receive_count, 1)
+        self.assertEqual(len(new_reqs), 1)
+        self.assertEqual(aborts, [])
+        tp_group.all_gather_object.assert_not_called()
+        attn_tp_group.all_gather_object.assert_not_called()
+        mock_all_reduce.assert_not_called()
+
+    def test_attn_dp_with_cp_syncs_across_both_attn_tp_and_attn_cp_groups(self):
+        tp_group = Mock(cpu_group="tp_cpu")
+        attn_tp_group = Mock(cpu_group="attn_tp_cpu")
+        attn_cp_group = Mock(cpu_group="attn_cp_cpu")
+        attn_tp_group.all_gather_object.side_effect = lambda x: [x, x]
+        attn_cp_group.all_gather_object.side_effect = lambda x: [x, x]
+        parallel = SimpleNamespace(
+            tp_rank=0,
+            tp_size=8,
+            tp_group=tp_group,
+            attn_dp_enabled=True,
+            attn_tp_size=2,
+            attn_tp_group=attn_tp_group,
+            attn_cp_size=2,
+            attn_cp_group=attn_cp_group,
+        )
+        receiver = self._make_receiver(parallel)
+        receive_count, new_reqs, aborts, mock_all_reduce = self._run_one_mm_req(
+            receiver
+        )
+
+        self.assertEqual(receive_count, 4)
+        self.assertEqual(len(new_reqs), 1)
+        self.assertEqual(aborts, [])
+        tp_group.all_gather_object.assert_not_called()
+        attn_tp_group.all_gather_object.assert_called_once()
+        attn_cp_group.all_gather_object.assert_called_once()
+        groups_called = [
+            call.kwargs["group"] for call in mock_all_reduce.call_args_list
+        ]
+        self.assertEqual(groups_called, ["attn_tp_cpu", "attn_cp_cpu"])
+
+    def test_non_dp_keeps_full_tp_group(self):
+        tp_group = Mock(cpu_group="tp_cpu")
+        tp_group.all_gather_object.return_value = [None] * 8
+        parallel = SimpleNamespace(
+            tp_rank=0,
+            tp_size=8,
+            tp_group=tp_group,
+            attn_dp_enabled=False,
+            attn_tp_size=1,
+            attn_tp_group=Mock(cpu_group="attn_tp_cpu"),
+            attn_cp_size=8,
+            attn_cp_group=Mock(cpu_group="attn_cp_cpu"),
+        )
+        receiver = self._make_receiver(parallel)
+        receive_count, new_reqs, aborts, mock_all_reduce = self._run_one_mm_req(
+            receiver
+        )
+
+        self.assertEqual(receive_count, 8)
+        self.assertEqual(len(new_reqs), 1)
+        self.assertEqual(aborts, [])
+        tp_group.all_gather_object.assert_called_once_with(None)
+        mock_all_reduce.assert_called_once()
+        self.assertEqual(mock_all_reduce.call_args.kwargs["group"], "tp_cpu")
+
+    def test_scheduler_init_disaggregation_only_creates_mm_receiver_on_pp0(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+
+        for pp_rank, should_create in ((0, True), (1, False)):
+            sched = SimpleNamespace(
+                disaggregation_mode=DisaggregationMode.NULL,
+                server_args=SimpleNamespace(),
+                model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=None),
+                _abort_prefill_transfer=Mock(),
+                _abort_decode_prealloc=Mock(),
+                _abort_decode_transfer=Mock(),
+                draft_worker=None,
+                spec_algorithm=SimpleNamespace(
+                    carries_draft_hidden_states=lambda: False
+                ),
+            )
+            disagg = SimpleNamespace(
+                language_only=True,
+                encoder_transfer_backend="zmq_to_scheduler",
+                disaggregation_transfer_backend="mooncake",
+            )
+            parallel = SimpleNamespace(pp_rank=pp_rank)
+            with (
+                patch("sglang.srt.managers.scheduler.get_disagg", return_value=disagg),
+                patch(
+                    "sglang.srt.managers.scheduler.get_parallel", return_value=parallel
+                ),
+                patch(
+                    "sglang.srt.managers.scheduler.create_mm_receiver",
+                    return_value="fake_receiver",
+                ) as mock_create,
+            ):
+                Scheduler.init_disaggregation(sched)
+            if should_create:
+                mock_create.assert_called_once()
+                self.assertEqual(sched.mm_receiver, "fake_receiver")
+            else:
+                mock_create.assert_not_called()
+                self.assertIsNone(sched.mm_receiver)
+
+
 if __name__ == "__main__":
     unittest.main()
