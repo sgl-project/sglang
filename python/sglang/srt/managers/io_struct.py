@@ -2899,7 +2899,11 @@ class OpenSessionReqOutput(BaseReq, kw_only=True):
 
 
 class HealthCheckOutput(BaseReq, kw_only=True):
-    pass
+    # A PD prefill scheduler's own verdict on one probe: its DP rank, and why
+    # its transfer workers cannot serve every request (None when they can).
+    # Both stay None on the acknowledgement a busy scheduler sends instead.
+    dp_rank: Optional[int] = None
+    unhealthy_reason: Optional[str] = None
 
 
 class ExpertDistributionReqType(Enum):

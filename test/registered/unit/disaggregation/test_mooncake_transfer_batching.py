@@ -869,6 +869,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             _maybe_ack_drained_abort=MagicMock(),
             validate_aux_buffers=MagicMock(),
             bootstrap_port=8998,
+            transfer_worker_health=None,
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]

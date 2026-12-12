@@ -23,6 +23,7 @@ import dataclasses
 import errno
 import inspect
 import ipaddress
+import itertools
 import logging
 import os
 import signal
@@ -781,6 +782,11 @@ async def ready() -> Response:
     return Response(status_code=status_code)
 
 
+# PD prefill dispatches DP ranks by bootstrap_room: rotating the probe's fake
+# room spreads probes over every DP rank instead of always reaching rank 0.
+_health_check_rooms = itertools.count()
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate(request: Request) -> Response:
@@ -825,7 +831,7 @@ async def health_generate(request: Request) -> Response:
         )
         if get_disagg().disaggregation_mode != DisaggregationMode.NULL.value:
             gri.bootstrap_host = FAKE_BOOTSTRAP_HOST
-            gri.bootstrap_room = 0
+            gri.bootstrap_room = next(_health_check_rooms)
     else:
         gri = EmbeddingReqInput(
             rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
@@ -838,16 +844,38 @@ async def health_generate(request: Request) -> Response:
     task = asyncio.create_task(gen())
 
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
+    tm = _global_state.tokenizer_manager
     tic = time.time()
     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
         await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
+        # A PD prefill scheduler answers the probe itself. A rank that reported
+        # unhealthy is cleared only by a later verdict of its own, so other
+        # requests' output does not pass the probe meanwhile.
+        if rid in tm.health_check_verdicts:
+            tm.health_check_verdicts.pop(rid)
             task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            tm.rid_to_state.pop(rid, None)
+            if tm.unhealthy_dp_ranks:
+                return Response(status_code=503)
+            tm.server_status = ServerStatus.Up
+            return Response(status_code=200)
+        if tm.unhealthy_dp_ranks:
+            continue
+        if tm.last_receive_tstamp > tic:
+            task.cancel()
+            tm.rid_to_state.pop(rid, None)
+            tm.server_status = ServerStatus.Up
             return Response(status_code=200)
 
     task.cancel()
+    if tm.unhealthy_dp_ranks:
+        tm.rid_to_state.pop(rid, None)
+        logger.error(
+            f"Health check failed: KV transfer unhealthy on DP ranks "
+            f"{tm.unhealthy_dp_ranks} and the probed rank gave no verdict within "
+            f"{HEALTH_CHECK_TIMEOUT} seconds"
+        )
+        return Response(status_code=503)
     tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
     last_receive_time = time.strftime(
         "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
@@ -858,6 +886,7 @@ async def health_generate(request: Request) -> Response:
         f"last_heartbeat time: {last_receive_time}"
     )
     _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+    _global_state.tokenizer_manager.health_check_verdicts.pop(rid, None)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 

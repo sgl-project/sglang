@@ -2681,6 +2681,18 @@ class Scheduler(
             # Anything but a plain generate request is an ordering barrier.
             self._flush_linker_ingress_batch()
 
+        # A dead or stuck PD transfer worker strands its queue while other
+        # requests still finish, so a prefill scheduler answers the probe
+        # itself; answering it from traffic would hide the worker.
+        if (
+            is_health_check_generate_req(recv_req)
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
+            unhealthy_reason = self.disagg_prefill_unhealthy_reason()
+            self.send_health_check_verdict(recv_req, unhealthy_reason)
+            if unhealthy_reason is not None:
+                return
+
         # Skip health check when server is busy — ongoing requests already carry health info.
         if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
             for_health_check=True
@@ -6756,6 +6768,23 @@ class Scheduler(
                 self.release_prefill_sender(probe, abort_sender=True)
             probe.finish_outside_step(FINISH_ABORT())
             self.request_retirer.release(probe, checkpoint=False)
+
+    def send_health_check_verdict(
+        self, recv_req, unhealthy_reason: Optional[str]
+    ) -> None:
+        if self.rust_server is not None:
+            # The Rust heartbeat carries no verdict: an unhealthy probe is left
+            # unanswered and a healthy one is acknowledged as usual.
+            return
+        dp_rank = get_parallel().dp_rank
+        self.ipc_channels.send_to_tokenizer.send_output(
+            HealthCheckOutput(
+                rid=recv_req.rid,
+                dp_rank=0 if dp_rank is None else dp_rank,
+                unhealthy_reason=unhealthy_reason,
+            ),
+            recv_req,
+        )
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:
