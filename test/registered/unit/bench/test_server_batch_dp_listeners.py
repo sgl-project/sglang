@@ -1,7 +1,10 @@
-"""Unit tests for spreading a one-batch /generate over per-DP-rank listeners."""
+"""Unit tests for server_batch against fake servers: spreading a /generate over
+per-DP-rank listeners, and connecting with --base-url alone."""
 
+import io
 import json
 import os
+import sys
 import threading
 import time
 import unittest
@@ -11,8 +14,9 @@ from unittest.mock import patch
 
 import requests
 
-from sglang.benchmark import one_batch_server
+from sglang.benchmark import server_batch
 from sglang.benchmark.endpoint import BenchEndpoint
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -163,7 +167,7 @@ class _FakeListener:
         ]
 
 
-class _IndexRecorder(one_batch_server.BatchStreamRecorder):
+class _IndexRecorder(server_batch.BatchStreamRecorder):
     """Also keeps each batch index's last completion token count."""
 
     def __init__(self, batch_size):
@@ -222,10 +226,11 @@ class TestDpListenerSplit(CustomTestCase):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
         # A retried test method runs again without setUp.
         self.recorders = []
+        self.dataset_args = []
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
-        bench_args = one_batch_server.BenchArgs(
+        bench_args = server_batch.ServerBatchArgs(
             base_url=base.url,
             batch_size=(BATCH_SIZE,),
             input_len=(INPUT_LEN,),
@@ -236,17 +241,19 @@ class TestDpListenerSplit(CustomTestCase):
         )
         with (
             patch.object(
-                one_batch_server,
+                server_batch,
                 "acquire_endpoint",
                 lambda *args: BenchEndpoint(base_url=base.url),
             ),
+            patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
             patch.object(
-                one_batch_server, "get_tokenizer", lambda path: SimpleNamespace()
+                server_batch,
+                "get_dataset",
+                lambda args, *a, **k: self.dataset_args.append(args) or prompts,
             ),
-            patch.object(one_batch_server, "get_dataset", lambda *a, **k: prompts),
-            patch.object(one_batch_server, "BatchStreamRecorder", self._make_recorder),
+            patch.object(server_batch, "BatchStreamRecorder", self._make_recorder),
         ):
-            results, _ = one_batch_server.run_benchmark_internal(
+            results, _ = server_batch.run_benchmark_internal(
                 SimpleNamespace(admin_api_key=None), bench_args
             )
         return results
@@ -276,7 +283,7 @@ class TestDpListenerSplit(CustomTestCase):
         proxy_env.update({k.upper(): v for k, v in proxy_env.items()})
 
         snapshots = []
-        original_metrics = one_batch_server.get_cache_tokens_from_metrics
+        original_metrics = server_batch.get_cache_tokens_from_metrics
 
         def metrics_snapshot(url):
             snapshots.append(original_metrics(url))
@@ -284,7 +291,7 @@ class TestDpListenerSplit(CustomTestCase):
 
         with (
             patch.object(
-                one_batch_server, "get_cache_tokens_from_metrics", metrics_snapshot
+                server_batch, "get_cache_tokens_from_metrics", metrics_snapshot
             ),
             patch.dict(os.environ, proxy_env),
         ):
@@ -327,6 +334,14 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(result.total_output_tokens, 15)
         self.assertEqual(result.cache_hit_rate, 0.5)
 
+    def test_dataset_uses_the_parsed_seed(self):
+        base = self._listener(serves_metrics=True)
+        base.server_info = _server_info([])
+
+        self._run(base, seed=7)
+
+        self.assertEqual(self.dataset_args[-1].seed, 7)
+
     def test_failed_sub_batch_fails_the_batch(self):
         # Rank 0 alone would stream for about 30 s.
         rank0 = self._listener(chunk_delay=0.2, keepalives=150)
@@ -339,6 +354,69 @@ class TestDpListenerSplit(CustomTestCase):
             self._run(rank0)
         # The failure stopped rank 0's stream instead of waiting for its end.
         self.assertEqual(rank0.completed_streams, 0)
+
+
+class TestConnectWithBaseUrl(CustomTestCase):
+    def setUp(self):
+        self.server = _FakeListener(_Counters(), serves_metrics=True)
+        self.server.server_info = {**_server_info([]), "model_path": "served-model"}
+
+    def tearDown(self):
+        self.server.close()
+
+    def _cli_main(self, *model_args):
+        """cli_main against the fake server; the model path saved with the results."""
+        argv = [
+            "server_batch",
+            *model_args,
+            "--base-url",
+            self.server.url,
+            "--batch-size",
+            str(BATCH_SIZE),
+            "--input-len",
+            str(INPUT_LEN),
+            "--skip-warmup",
+            "--result-filename",
+            "",
+            "--pydantic-result-filename",
+            "unused.json",
+        ]
+        prompts = [
+            SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
+        ]
+        saved = {}
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
+            patch.object(server_batch, "get_dataset", lambda *a, **k: prompts),
+            patch.object(
+                server_batch,
+                "save_results_as_pydantic_models",
+                lambda results, **kwargs: saved.update(kwargs),
+            ),
+        ):
+            server_batch.cli_main()
+        return saved["model_path"]
+
+    def test_base_url_alone_takes_the_server_model(self):
+        self.assertEqual(self._cli_main(), "served-model")
+        (sent,) = self.server.generate_bodies(stream=True)
+        self.assertEqual(len(sent["input_ids"]), BATCH_SIZE)
+
+    def test_explicit_model_path_wins(self):
+        # Resolving a model path would look it up on the Hugging Face Hub.
+        with patch.object(ServerArgs, "resolve_once", lambda self: None):
+            self.assertEqual(self._cli_main("--model-path", "given"), "given")
+
+    def test_launch_still_requires_a_model(self):
+        with (
+            patch.object(sys, "argv", ["server_batch", "--batch-size", "1"]),
+            patch.object(sys, "stderr", io.StringIO()) as stderr,
+            self.assertRaises(SystemExit) as raised,
+        ):
+            server_batch.cli_main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--model-path is required unless --base-url", stderr.getvalue())
 
 
 if __name__ == "__main__":
