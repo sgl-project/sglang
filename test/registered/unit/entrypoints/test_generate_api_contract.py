@@ -94,6 +94,35 @@ class TestGenerateRouteGate(CustomTestCase):
         finally:
             http_server._global_state = prior_state
 
+    def test_route_takes_every_batch_label_shape(self):
+        """A batch label entry may be a list, one label or null on the route, as
+        the dataclass and the Rust server take it; FastAPI used to return 422."""
+        served = []
+
+        class FakeTokenizerManager:
+            async def generate_request(self, obj, request):
+                served.append(obj.mm_routing_labels)
+                yield {"text": "ok"}
+
+        app = FastAPI()
+        app.add_api_route("/generate", http_server.generate_request, methods=["POST"])
+        prior_state = http_server.get_global_state()
+        http_server.set_global_state(
+            SimpleNamespace(tokenizer_manager=FakeTokenizerManager())
+        )
+        shapes = ([["x"], None], [None, ["x"]], ["x", ["y"]], [["x"], "y"])
+        try:
+            client = TestClient(app)
+            for labels in shapes:
+                body = {"text": ["a", "b"], "image_data": ["u", "v"]}
+                response = client.post(
+                    "/generate", json={**body, "mm_routing_labels": labels}
+                )
+                self.assertEqual(response.status_code, 200, (labels, response.text))
+            self.assertEqual(served, list(shapes))
+        finally:
+            http_server._global_state = prior_state
+
     def test_route_drops_the_parsed_body_before_serving(self):
         """The stream holds `request` to the end; its cached body must not
         keep the prompt list alive."""

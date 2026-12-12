@@ -280,11 +280,11 @@ class GenerateReqInput:
     # order; a type whose processing does not yield one item per input stays
     # unlabeled. Each label is at most
     # MAX_MM_ROUTING_LABEL_BYTES in UTF-8. Batch request: one list per request,
-    # or one string for a request with one input. Routing metadata only: they
-    # never affect identity, caching or reuse. KV events in the "dynamo"
-    # format report them back as `mm_routing_spans` on BlockStored; other
-    # formats ignore them.
-    mm_routing_labels: Optional[Union[List[str], List[List[str]]]] = None
+    # one string for a request with one input, or None for none. Routing
+    # metadata only: they never affect identity, caching or reuse. KV events
+    # in the "dynamo" format report them back as `mm_routing_spans` on
+    # BlockStored; other formats ignore them.
+    mm_routing_labels: Optional[List[Optional[Union[str, List[str]]]]] = None
     # Optional `sha256:<64-hex>` identities verified against original media
     # contents. They do not replace the embedding/prefix-cache identity.
     mm_content_hashes: Optional[
@@ -1358,9 +1358,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[str] = None
 
-    # See GenerateReqInput.kv_hints. A defaulted tail field: the Rust server
-    # stops emitting at disagg_prefill_dp_rank, so this slot decodes as None
-    # from its shorter arrays.
+    # See GenerateReqInput.kv_hints.
     kv_hints: Optional[KvHintsEnvelope] = None
 
     # Internal PP control bit, set by PP0 before forwarding the request.
@@ -1373,8 +1371,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
     # GenerateReqInput.mm_routing_labels split by media type ("image",
     # "video", "audio"). Carried for multimodal inputs assembled in the
-    # scheduler (encoder disaggregation). A defaulted tail field, so older
-    # IPC senders decode as None.
+    # scheduler (encoder disaggregation, the Rust server). A defaulted tail
+    # field, so older IPC senders decode as None.
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
     # See GenerateReqInput.token_ids_logprob_rows.
     token_ids_logprob_rows: Optional[List[List[int]]] = None

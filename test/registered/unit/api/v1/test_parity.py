@@ -138,14 +138,6 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         f"Read only by the MiniCPM-V and Unlimited-OCR {_NO_RUST_PIPELINE}.",
     ),
-    "mm_routing_labels": (
-        RustServer.KNOWN_GAP,
-        "Python reports them as `mm_routing_spans` in dynamo-format KV events; "
-        "Rust's events carry no spans, so a label-aware router reads those "
-        "tokens as unmapped. Not refused, as the response does not depend on "
-        "them. Known difference: Python 400s labels that do not match the "
-        "media inputs; Rust accepts them.",
-    ),
     "multi_item_delimiter_indices": (
         RustServer.IGNORED_BY_DESIGN,
         "Read only under --enable-mis, refused at startup.",

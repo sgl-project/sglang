@@ -1232,6 +1232,12 @@ pub struct GenerateRequest {
     /// flat list for one request (the batch form is rejected downstream).
     #[prost(message, optional, tag = "20")]
     pub mm_hashes: ::core::option::Option<StringListOrList>,
+    /// One label per image, video and audio input, in that modality order; "" leaves
+    /// an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
+    /// never part of cache identity. A batch takes one entry per request: a list, one
+    /// label, or null for none. Not accepted with `encoder_handoff`.
+    #[prost(message, optional, tag = "42")]
+    pub mm_routing_labels: ::core::option::Option<MmRoutingLabelsList>,
     #[prost(message, optional, tag = "21")]
     pub video_data: ::core::option::Option<MediaInput>,
     #[prost(message, optional, tag = "22")]
@@ -1602,6 +1608,18 @@ pub mod media_item {
         #[prost(message, tag = "2")]
         Ref(super::MediaRef),
     }
+}
+/// A batch entry of `mm_routing_labels`: a list, one label, or JSON null.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OptionalMmRoutingLabels {
+    #[prost(message, optional, tag = "1")]
+    pub labels: ::core::option::Option<StringOrList>,
+}
+/// One request's labels (all strings), or one entry per batch request.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MmRoutingLabelsList {
+    #[prost(message, repeated, tag = "1")]
+    pub items: ::prost::alloc::vec::Vec<OptionalMmRoutingLabels>,
 }
 /// A list element that may be JSON null (Python's `\[img, None\]`).
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3952,6 +3970,10 @@ pub struct GetServerInfoResponse {
     /// cluster-wide epoch, health check, or request-cleanup proof.
     #[prost(string, tag = "16")]
     pub instance_id: ::prost::alloc::string::String,
+    /// Optional GenerateRequest fields this server honors, such as
+    /// "mm_routing_labels"; an older peer drops unknown fields silently.
+    #[prost(string, repeated, tag = "17")]
+    pub supported_generate_fields: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentInfo {
@@ -4028,4 +4050,7 @@ pub struct KvEventSource {
     pub topic: ::prost::alloc::string::String,
     #[prost(uint32, tag = "4")]
     pub block_size: u32,
+    /// The `--kv-events-config` "format", such as "dynamo"; empty from older peers.
+    #[prost(string, tag = "5")]
+    pub format: ::prost::alloc::string::String,
 }

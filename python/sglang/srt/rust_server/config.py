@@ -13,7 +13,10 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
+from sglang.srt.disaggregation.kv_events import (
+    KVEventsConfig,
+    select_kv_publisher_dp_rank,
+)
 from sglang.srt.entrypoints.server_utils import (
     build_model_info_fields,
     build_server_info,
@@ -128,9 +131,7 @@ def _build_server_args(
         # to serve the disaggregation bootstrap registry. Read the already-
         # initialized KV publisher directly instead of calling get_init_info()
         # on a partially initialized scheduler.
-        "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
-            scheduler.page_size * get_parallel().dcp_size
-        ),
+        "kv_event_sources": _kv_event_sources(scheduler),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
         "node_listeners": _node_listeners(grpc_port=get_serving().grpc_port),
@@ -467,6 +468,19 @@ def _build_metrics_config(ext: ModuleType):
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
     )
+
+
+def _kv_event_sources(scheduler: Scheduler) -> List[Dict[str, Any]]:
+    """This rank's KV event sources, each naming the configured event format."""
+    sources = scheduler.kv_events_publisher.local_kv_event_sources(
+        scheduler.page_size * get_parallel().dcp_size
+    )
+    config = get_observability().kv_events_config
+    if sources and config:
+        event_format = KVEventsConfig.from_cli(config).format
+        for source in sources:
+            source["format"] = event_format
+    return sources
 
 
 def _hicache_host_total_tokens(tree_cache: BasePrefixCache) -> Optional[int]:

@@ -455,6 +455,10 @@ impl RequestLog {
         );
         item.insert("extra_key".into(), request.extra_key.clone().into());
         item.insert("cache_salt".into(), request.cache_salt.clone().into());
+        // A batch's bare label is that request's one-label list.
+        if let Some(entry @ Value::String(_)) = item.get_mut("mm_routing_labels") {
+            *entry = Value::Array(vec![std::mem::take(entry)]);
+        }
         item.insert(
             "priority".into(),
             request.priority.or(self.default_priority).into(),
@@ -799,6 +803,11 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
                 set(name, items.iter().map(media_item).collect());
             }
         }
+    }
+    if keep("mm_routing_labels")
+        && let Some(labels) = &request.mm_routing_labels
+    {
+        set("mm_routing_labels", labels.labels().into());
     }
     set(
         "sampling_params",
