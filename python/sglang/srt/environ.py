@@ -2695,6 +2695,8 @@ class Envs:
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
+    # Coalesced single-pass gfx950 HIP segmented reduce for balanced full-layer verify; =0 falls back to Triton.
+    SGLANG_ROCM_MUSE_HIP_SEG_REDUCE = EnvBool(True)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
     SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL = EnvBool(True)

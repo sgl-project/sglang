@@ -13,7 +13,7 @@ Transposed form per wave: S^T = K Q^T (keys x query columns) and O^T = V^T P^T o
     contiguous ds_write_b128 and read back as the V^T A operand with ds_read_b64_tr_b8 (16-byte chunks XOR-swizzled
     by row so the transposed reads are bank-conflict free).
   * Page ids are loaded one pair ahead of use (vector loads in order with K / V by default, or SMEM).
-  * K / V go through buffer loads (32-bit byte offsets), or 64-bit global loads when a layer's pool reaches 2^31
+  * K / V go through buffer loads (32-bit byte offsets), or 64-bit global loads when a layer's pool reaches ~2^32
     bytes (``addr64``: 3-7% slower, so only where the offsets would overflow).
   * NS register load slots refilled right after use keep ~NS chunks in flight per wave.
 """
@@ -164,6 +164,7 @@ def _launcher(
     spw=1,
     window=0,
     physical_page=PAGE,
+    hoist4=True,
 ):
     # physical pages of 32-128 tokens: the kernel keeps its 16-token pages and maps each to its physical page and
     # the 16-row block inside it (kv_s0 becomes the stride of one 16-row block)
@@ -186,7 +187,12 @@ def _launcher(
         # that; when registers allow 2 waves / SIMD the dispatcher otherwise stacks workgroups unevenly)
         v: fx.Array[
             fx.Int8,
-            max(W * lds_wave, (LDS_CU // wg_per_cu - 1024) if wg_per_cu else 0),
+            max(
+                W * lds_wave,
+                (LDS_CU // wg_per_cu - (W * q_wave if q_lds else 0) - 1024)
+                if wg_per_cu
+                else 0,
+            ),
             16,
         ]
         q: fx.Array[fx.Int8, W * q_wave if q_lds else 16, 16]
@@ -288,7 +294,16 @@ def _launcher(
             end = (begin + cps < nchunks).select(begin + cps, nchunks)
             begin = (begin < end).select(begin, end)
         else:
-            cps = ((nchunks + work_splits - 1) // work_splits + NS - 1) // NS * NS
+            _step = (
+                4
+                if (hoist4 and pages_per_block == 8 and NS == 2 and window == 0)
+                else NS
+            )
+            cps = (
+                ((nchunks + work_splits - 1) // work_splits + _step - 1)
+                // _step
+                * _step
+            )
             begin = split * cps
             end = (begin + cps < nchunks).select(begin + cps, nchunks)
             begin = (begin < end).select(begin, end)
@@ -688,24 +703,100 @@ def _launcher(
         t0 = [arith.mulf(_f32(M_INIT + rescale), inv_c[nt]) for nt in range(4)]
         l0 = [_to_raw(fx.full(2, 0.0, fx.Float32)) for _ in range(4)]
 
-        # unmasked chunk groups, then the rest masked (chunks past the split end are fully masked dummies); every
-        # group prefetches the next one, so the masked loop starts from the interior loop's slots
-        ngroups = (interior - begin) // NS
-        mid = begin + ngroups * NS
-        tail_groups = (end - mid + NS - 1) // NS
-        slots0 = []
-        ids0 = []
-        for j in range_constexpr(NS):
-            slots0.extend(issue(page_ids(clamp(begin + j))))
-        for j in range_constexpr(NS):
-            ids0.extend(_to_raw(x) for x in page_ids(clamp(begin + NS + j)))
-        for gi, st in range(0, ngroups, 1, init=o0 + n0 + t0 + l0 + slots0 + ids0):
-            c0 = begin + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * NS
-            fin = yield group_step(c0, st, False)
-        for gi, st in range(0, tail_groups, 1, init=list(fin)):
-            c0 = mid + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * NS
-            fin2 = yield group_step(c0, st, True)
-        o_acc, n_run, l_run = list(fin2[:16]), list(fin2[16:20]), list(fin2[24:28])
+        if fx.const_expr(hoist4 and pages_per_block == 8 and NS == 2 and window == 0):
+            # page_size=128: 4 chunks (128 tokens) live in 1 physical page (8 x 16-row blocks).
+            # Hoist 1 page-table load per 4 chunks (eliminates 3/4 of page-table loads and all per-chunk
+            # div/mod/clamp math) while keeping NS=2 register load slots (zero extra VGPRs).
+            def phys_page_id(chunk):
+                idx = row_base + (clamp(chunk) * 2) // pages_per_block
+                if fx.const_expr(vec_ids):
+                    return fx.Int32(
+                        buffer_ops.buffer_load(tb_r, idx, vec_width=1, dtype=T.i32)
+                    )
+                return fx.Int32(
+                    buffer_ops.buffer_load(
+                        tb_r, idx, vec_width=1, dtype=T.i32, is_scalar=True
+                    )
+                )
+
+            def group_step4(c0, st, masked):
+                o_a, n_a, t_a, l_a = (
+                    list(st[:16]),
+                    list(st[16:20]),
+                    list(st[20:24]),
+                    list(st[24:28]),
+                )
+                s0_buf = list(st[28:32])
+                s1_buf = list(st[32:36])
+                phys_cur = fx.Int32(st[36])
+                base_cur = phys_cur * pages_per_block
+                phys_nxt = phys_page_id(c0 + 4)
+
+                # j = 0: consume c0+0, refill with c0+2 (blocks 4, 5 of phys_cur)
+                ka, vb = prepare(c0, s0_buf, 0, masked)
+                s0_buf = issue((base_cur + 4, base_cur + 5))
+                _fence(fence_vmem)
+                o_a, n_a, t_a, l_a = finish(c0, ka, vb, o_a, n_a, t_a, l_a, masked)
+                _fence(fence_vmem)
+
+                # j = 1: consume c0+1, refill with c0+3 (blocks 6, 7 of phys_cur)
+                ka, vb = prepare(c0 + 1, s1_buf, 1, masked)
+                s1_buf = issue((base_cur + 6, base_cur + 7))
+                _fence(fence_vmem)
+                o_a, n_a, t_a, l_a = finish(c0 + 1, ka, vb, o_a, n_a, t_a, l_a, masked)
+                _fence(fence_vmem)
+
+                # j = 2: consume c0+2, refill with c0+4 (blocks 0, 1 of phys_nxt)
+                base_nxt = phys_nxt * pages_per_block
+                ka, vb = prepare(c0 + 2, s0_buf, 0, masked)
+                s0_buf = issue((base_nxt, base_nxt + 1))
+                _fence(fence_vmem)
+                o_a, n_a, t_a, l_a = finish(c0 + 2, ka, vb, o_a, n_a, t_a, l_a, masked)
+                _fence(fence_vmem)
+
+                # j = 3: consume c0+3, refill with c0+5 (blocks 2, 3 of phys_nxt)
+                ka, vb = prepare(c0 + 3, s1_buf, 1, masked)
+                s1_buf = issue((base_nxt + 2, base_nxt + 3))
+                _fence(fence_vmem)
+                o_a, n_a, t_a, l_a = finish(c0 + 3, ka, vb, o_a, n_a, t_a, l_a, masked)
+                _fence(fence_vmem)
+
+                return o_a + n_a + t_a + l_a + s0_buf + s1_buf + [_to_raw(phys_nxt)]
+
+            ngroups = (interior - begin) // 4
+            mid = begin + ngroups * 4
+            tail_groups = (end - mid + 3) // 4
+            phys0 = phys_page_id(begin)
+            base0 = phys0 * pages_per_block
+            slots0 = issue((base0, base0 + 1)) + issue((base0 + 2, base0 + 3))
+            for gi, st in range(
+                0, ngroups, 1, init=o0 + n0 + t0 + l0 + slots0 + [_to_raw(phys0)]
+            ):
+                c0 = begin + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * 4
+                fin = yield group_step4(c0, st, False)
+            for gi, st in range(0, tail_groups, 1, init=list(fin)):
+                c0 = mid + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * 4
+                fin2 = yield group_step4(c0, st, True)
+            o_acc, n_run, l_run = list(fin2[:16]), list(fin2[16:20]), list(fin2[24:28])
+        else:
+            # unmasked chunk groups, then the rest masked (chunks past the split end are fully masked dummies); every
+            # group prefetches the next one, so the masked loop starts from the interior loop's slots
+            ngroups = (interior - begin) // NS
+            mid = begin + ngroups * NS
+            tail_groups = (end - mid + NS - 1) // NS
+            slots0 = []
+            ids0 = []
+            for j in range_constexpr(NS):
+                slots0.extend(issue(page_ids(clamp(begin + j))))
+            for j in range_constexpr(NS):
+                ids0.extend(_to_raw(x) for x in page_ids(clamp(begin + NS + j)))
+            for gi, st in range(0, ngroups, 1, init=o0 + n0 + t0 + l0 + slots0 + ids0):
+                c0 = begin + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * NS
+                fin = yield group_step(c0, st, False)
+            for gi, st in range(0, tail_groups, 1, init=list(fin)):
+                c0 = mid + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * NS
+                fin2 = yield group_step(c0, st, True)
+            o_acc, n_run, l_run = list(fin2[:16]), list(fin2[16:20]), list(fin2[24:28])
 
         # epilogue: denominators summed over the four lane groups; all four groups hold the same max / denom and
         # store them unmasked (a masked buffer store relies on the OOB check, off for max_size resources)
@@ -824,8 +915,12 @@ def verify_fly_partials(
     assert k.stride() == v.stride() and k.stride(2) == HD and k.stride(3) == 1
     assert q.stride(2) == 1 and q.stride(1) == HD
     assert work_splits is None or splits <= 2 * work_splits <= 2 * splits
-    # buffer offsets are 32-bit byte offsets: a pool past them takes the 64-bit loads
-    addr64 = max(k.numel(), v.numel()) * k.element_size() >= 2**31
+    # raw buffer offsets are unsigned 32-bit byte offsets (num_records = 0xFFFFFFFF -> 4 GiB);
+    # keep a 4 KiB safety margin and check full byte span (handles strided pools)
+    addr64 = (
+        max(k.shape[0] * k.stride(0), v.shape[0] * v.stride(0)) * k.element_size()
+        >= (1 << 32) - 4096
+    )
     st = (q.shape[0], heads, splits)
     part = torch.empty((*st, HD), dtype=torch.float32, device=q.device)
     maxi = torch.empty(st, dtype=torch.float32, device=q.device)
@@ -915,7 +1010,7 @@ def gqa_verify_flydsl(
     splits, work = pick_splits_flydsl(num_seqs, k.shape[2])
     partial, maximum, denom = verify_fly_partials(
         q, k, v, seqused_k, block_table, softmax_scale, k_descale, splits,
-        waves_per_eu=1, fence_vmem=True, wg_per_cu=1, work_splits=work,
+        waves_per_eu=1, vec_ids=False, fence_vmem=True, wg_per_cu=1, work_splits=work,
     )  # fmt: skip
     if defer_reduce:
         return partial, maximum, denom
