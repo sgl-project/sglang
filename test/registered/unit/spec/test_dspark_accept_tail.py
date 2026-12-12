@@ -1,10 +1,13 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import msgspec
 import torch
 
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.kernels.ops.speculative.dspark import dspark_accept
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
@@ -136,6 +139,94 @@ class TestAcceptTailParity(CustomTestCase):
                         None if simulated is None else torch.tensor([simulated])
                     )
                     self._run(simulated_num_correct_drafts, verify_lens)
+
+
+class TestSimulatedBonusReusesAcceptProbs(CustomTestCase):
+    """SGLANG_SIMULATE_ACC_LEN with truncating sampling: the simulated bonus is drawn
+    from the rows the eager accept built; a served step never asks for them."""
+
+    def _run(self, simulated, facts=SamplingFacts(need_top_p=True)):
+        candidates, logits, prefix_lens = _greedy_inputs()
+        draft_tokens = candidates[:, 1:].contiguous()
+        hot = torch.randint(0, VOCAB, (BS, STRIDE))
+        self.asked = asked = []
+
+        def core(*, return_target_probs, **_):
+            asked.append(return_target_probs)
+            target_probs = None
+            if return_target_probs:
+                # One-hot rows: a draw from row r can only be hot[:, r].
+                target_probs = torch.zeros(BS, STRIDE, VOCAB)
+                target_probs.scatter_(-1, hot.unsqueeze(-1), 1.0)
+            zeros = torch.zeros(BS, dtype=torch.int32)
+            accept_index = torch.zeros(BS, STRIDE, dtype=torch.int64)
+            predicts = torch.full((BS * STRIDE,), VOCAB - 1, dtype=torch.int32)
+            return zeros, zeros, accept_index, predicts, target_probs
+
+        executor = TargetVerifyExecutor(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        hf_text_config=SimpleNamespace(model_type="test")
+                    )
+                ),
+                random_seed=0,
+            ),
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
+            tp_sync=_RecordingTpSync(),
+            simulated_num_correct_drafts=simulated,
+        )
+        executor._simulated_bonus_seed = 0
+        sampling_info = SimpleNamespace(temperatures=torch.ones(BS), facts=facts)
+        with (
+            mock.patch.object(dspark_accept, "_accept_sampling_core", core),
+            mock.patch.object(
+                dspark_verify,
+                "build_speculative_verify_target_probs",
+                side_effect=AssertionError("the simulated row was rebuilt"),
+            ),
+        ):
+            accept = executor.accept_and_finalize(
+                folded_accept=False,
+                bs=BS,
+                verify_ids_2d=candidates,
+                target_logits=logits,
+                draft_block=DraftBlockResult(
+                    draft_tokens=draft_tokens,
+                    corrected_logits=None,
+                    greedy_mask=torch.zeros(BS, dtype=torch.bool),
+                    temperatures=torch.ones(BS),
+                    greedy_draft=True,
+                ),
+                sampling_info=sampling_info,
+                draft_input=None,
+                layout=None,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=(
+                    None if simulated is None else sampling_info
+                ),
+            )
+        return accept.bonus_tokens.long(), hot
+
+    def test_simulated_bonus_is_drawn_from_the_accept_rows(self):
+        bonus, hot = self._run(torch.tensor([2]))
+        self.assertEqual(self.asked, [True])
+        self.assertTrue(torch.equal(bonus, hot[:, 2]))
+
+    def test_served_accept_does_not_ask_for_the_probs(self):
+        bonus, _ = self._run(None)
+        self.assertEqual(self.asked, [False])
+        self.assertTrue(torch.equal(bonus, torch.full((BS,), VOCAB - 1)))
+
+    def test_min_p_rebuilds_the_simulated_row(self):
+        facts = SamplingFacts(need_top_p=True, need_min_p=True)
+        with self.assertRaisesRegex(AssertionError, "rebuilt"):
+            self._run(torch.tensor([2]), facts)
+        self.assertEqual(self.asked, [False])
 
 
 class _NoSiteTpSync(_RecordingTpSync):
