@@ -969,6 +969,9 @@ sgl-eval run mmmu_pro \\
     // ----- Card 6: "Hierarchical KV Cache" -----
     hicache: {
       excludesHw: ["rtxpro6000"],
+      // Decode-side radix cache rejects HiCache on SWA models
+      // (validate_decode_radix_cache), so the card is prefill and aggregated only.
+      excludesPdModes: ["decode"],
       // AMD ROCm (MI300X/MI325X/MI350X/MI355X): page_first_direct + direct io.
       amdIo: { memLayout: "page_first_direct", ioBackend: "direct", ratio: 4 },
       roleOverrides: [
@@ -1002,26 +1005,6 @@ sgl-eval run mmmu_pro \\
           ratio: 2.5,
           writePolicy: "write_through",
           prefetchPolicy: "best_effort",
-        },
-      ],
-      notices: [
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro"], quant: ["fp4"],
-            strategy: ["low-latency"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
-        },
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
-            strategy: ["balanced"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
         },
       ],
       amdStorageFileOnly: true,
