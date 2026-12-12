@@ -964,25 +964,11 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self._insert(cache, allocator, req_to_token_pool, idle)
         self._insert(cache, allocator, req_to_token_pool, busy)
 
-        cache.evict(
-            EvictParams(
-                window_num_tokens={
-                    cache.window_sub_pool_of_slot(ComponentType.SWA): 2
-                    * self._swa_head_len(idle)
-                }
-            )
-        )
+        self._swa_evict(cache, 2 * self._swa_head_len(idle))
         self.assertEqual(self._swa_match_len(cache, idle), len(idle))
         self.assertEqual(self._swa_match_len(cache, busy), len(busy))
 
-        cache.evict(
-            EvictParams(
-                window_num_tokens={
-                    cache.window_sub_pool_of_slot(ComponentType.SWA): len(idle)
-                    + len(busy)
-                }
-            )
-        )
+        self._swa_evict(cache, len(idle) + len(busy))
         self.assertEqual(self._swa_match_len(cache, idle), 0)
         self.assertEqual(self._swa_match_len(cache, busy), 0)
         cache.sanity_check()
@@ -999,14 +985,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             branch = shared + self._make_seq(start, n_pages)
             self._insert(cache, allocator, req_to_token_pool, branch)
 
-        cache.evict(
-            EvictParams(
-                window_num_tokens={
-                    cache.window_sub_pool_of_slot(ComponentType.SWA): 2
-                    * self._swa_head_len(shared)
-                }
-            )
-        )
+        self._swa_evict(cache, 2 * self._swa_head_len(shared))
         third = shared + self._make_seq(7000, 1)
         self.assertEqual(self._swa_match_len(cache, third), len(shared))
         cache.sanity_check()
