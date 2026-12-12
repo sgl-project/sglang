@@ -434,6 +434,10 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     n = weight.shape[0]
     bm = _bm(m)
     bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
+    # gfx94 has 64 KiB LDS; the gfx950 three-stage pipelines can need 96 KiB.
+    target = triton.runtime.driver.active.get_current_target()
+    if target.backend == "hip" and str(target.arch).startswith("gfx94"):
+        stages = min(stages, 2)
     p = (
         torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
         if sk == 1
