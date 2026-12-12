@@ -123,8 +123,10 @@ def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     if not _stages_to_device(dst=dst, src=src):
         dst.copy_(src, non_blocking=True)
         return
-    # Later copies, as for each prefill chunk, find the pages resident.
-    _shm_mappings.pop(src.untyped_storage().data_ptr(), None)
+    # A slice faults in only its own pages. Other video chunks can still be cold.
+    storage = src.untyped_storage()
+    if src.nbytes == storage.nbytes():
+        _shm_mappings.pop(storage.data_ptr(), None)
     buffers = _pinned_buffers()
     if buffers is None:
         dst.copy_(src, non_blocking=True)

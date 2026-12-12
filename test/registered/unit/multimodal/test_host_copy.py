@@ -246,6 +246,20 @@ class TestCopyToDevice(CustomTestCase):
         )
 
     @_nvidia_only
+    def test_partial_copies_keep_remaining_chunks_eligible_for_staging(self):
+        src = self._tracked(torch.randn(1024))
+        with patch.object(
+            host_copy, "_copy_bytes", wraps=host_copy._copy_bytes
+        ) as copies:
+            for chunk in src.chunk(2):
+                copies.reset_mock()
+                self._assert_same_as_copy(chunk, src.dtype)
+                self.assertGreater(copies.call_count, 0)
+                self.assertIn(src.data_ptr(), host_copy._shm_mappings)
+        self._assert_same_as_copy(src, src.dtype)
+        self.assertNotIn(src.data_ptr(), host_copy._shm_mappings)
+
+    @_nvidia_only
     def test_matches_copy_across_staging_chunks(self):
         """Every byte must land once, at its offset, converted as copy_ converts it."""
         cases = {
