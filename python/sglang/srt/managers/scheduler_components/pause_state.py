@@ -4,21 +4,76 @@ import time
 from collections import deque
 from typing import Deque, List, Optional, Tuple
 
-from sglang.srt.managers.io_struct import PauseGenerationReqInput
+from sglang.srt.managers.io_struct import (
+    AttachHiCacheStorageReqInput,
+    ContinueGenerationReqInput,
+    DetachHiCacheStorageReqInput,
+    EndWeightUpdateReqInput,
+    FlushCacheReqInput,
+    PauseGenerationReqInput,
+    PluginWeightUpdateReqInput,
+    UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput,
+    UpdateWeightsFromIPCReqInput,
+    UpdateWeightsFromTensorReqInput,
+)
+
+# A later PP stage can still need the next output relay from PP0,
+# even after abort. Drain those sends before a cross-stage control vote.
+_PP_DRAIN_REQUESTS = (
+    PauseGenerationReqInput,
+    AttachHiCacheStorageReqInput,
+    DetachHiCacheStorageReqInput,
+    EndWeightUpdateReqInput,
+    PluginWeightUpdateReqInput,
+    UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput,
+    UpdateWeightsFromIPCReqInput,
+    UpdateWeightsFromTensorReqInput,
+)
+
+_PP_FANOUT_CONTROLS = _PP_DRAIN_REQUESTS + (FlushCacheReqInput,)
 
 # Pause windows kept for prefill busy accounting.
 PAUSE_WINDOWS_MAX = 1024
 
 
+class PPControlQueue:
+    """Align a fan-out control at PP0 without replacing each DP replica's RID."""
+
+    def __init__(self):
+        self.waiting: List = []
+        self.ready = False
+
+    def take(self, inputs: List, *, paused: bool) -> List:
+        if self.waiting:
+            self.waiting.extend(inputs)
+            if not (self.ready or paused):
+                return []
+            inputs, self.waiting = self.waiting, []
+        # Each vote releases the first control, never a later one received
+        # in the same poll. Paused pipelines are drained and run no gather.
+        start = 1 if self.ready else 0
+        self.ready = False
+        for i in range(start, len(inputs)):
+            if paused:
+                # A resume and the next control can arrive in a single poll.
+                paused = not isinstance(inputs[i], ContinueGenerationReqInput)
+            elif isinstance(inputs[i], _PP_FANOUT_CONTROLS):
+                self.waiting = inputs[i:]
+                return inputs[:i]
+        return inputs
+
+
 class PauseState:
     """The state of the engine's pause: whether it is paused (`pause_generation`
-    until `continue_generation`), the inputs held behind a pause until the loop
-    reaches a point where it can apply it, and the pause windows that step timing
-    leaves out. The event loops ask it whether they may launch."""
+    until `continue_generation`), the inputs held while a pipeline drains,
+    and the pause windows that step timing leaves out."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, align_pp_controls: bool = False) -> None:
+        self.pp_controls = PPControlQueue() if align_pp_controls else None
         self._paused = False
-        # Received inputs not yet dispatched, in order: a held pause and all after it.
+        # Retain the complete suffix so later requests cannot overtake a control.
         self._held_inputs: List = []
         # Closed pause windows a later prefill step may still overlap; not busy time.
         self._windows: Deque[Tuple[float, float]] = deque(maxlen=PAUSE_WINDOWS_MAX)
@@ -29,21 +84,21 @@ class PauseState:
         return self._paused
 
     def holds_inputs(self) -> bool:
-        return bool(self._held_inputs)
+        return bool(self._held_inputs) or (
+            self.pp_controls is not None and bool(self.pp_controls.waiting)
+        )
 
     def may_launch(self) -> bool:
-        """No new batch while paused or while a pause is held."""
+        """Start no new batch while paused or draining the pipeline."""
         return not (self._paused or self._held_inputs)
 
     def take_inputs(self, received: List, *, stop_at_pause: bool) -> List:
-        """Queue `received` after the held inputs and return the ones to dispatch
-        now: all of them, or with `stop_at_pause` those before the first pause,
-        which stays held with everything after it."""
+        """Hold control requests that need a drained pipeline, preserving FIFO order."""
         self._held_inputs.extend(received)
         num_to_dispatch = len(self._held_inputs)
         if stop_at_pause:
             for index, req in enumerate(self._held_inputs):
-                if isinstance(req, PauseGenerationReqInput):
+                if isinstance(req, _PP_DRAIN_REQUESTS):
                     num_to_dispatch = index
                     break
         to_dispatch = self._held_inputs[:num_to_dispatch]

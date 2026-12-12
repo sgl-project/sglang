@@ -275,6 +275,7 @@ def _loop_worker(rank, path, level, drift_round):
     os.environ["SGLANG_INVARIANT_CHECK"] = str(level)
     from sglang.srt.managers import scheduler_pp_mixin
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.pause_state import PauseState
     from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
     from sglang.srt.runtime_context import get_parallel
 
@@ -310,11 +311,7 @@ def _loop_worker(rank, path, level, drift_round):
                 cpu_group=dist.group.WORLD,
             )
             self.world_group = NS(cpu_group=dist.group.WORLD)
-            self.pause_state = NS(
-                holds_inputs=lambda: False,
-                take_inputs=lambda reqs, stop_at_pause: list(reqs),
-                may_launch=lambda: True,
-            )
+            self.pause_state = PauseState()
             self.request_receiver = NS(recv_requests=self._recv_requests)
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: None)
             self.checkpoint_manager = NS(pp_step=lambda **kwargs: None)
