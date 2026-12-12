@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -538,6 +539,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
+        self.should_use_torch_scaled_mm: Callable[[], bool] | None = None
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -659,7 +661,12 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
             )
-        if self.use_sm120_fp8:
+        use_torch_scaled_mm = (
+            self.should_use_torch_scaled_mm is not None
+            and layer.use_flashinfer_bmm
+            and self.should_use_torch_scaled_mm()
+        )
+        if self.use_sm120_fp8 and not use_torch_scaled_mm:
             from sglang.kernels.ops.gemm import try_sm120_fp8_linear
 
             output = try_sm120_fp8_linear(
@@ -679,6 +686,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
                 pre_quant_output_dtype=layer.orig_dtype,
+                use_torch_scaled_mm=use_torch_scaled_mm,
             )
         return apply_fp8_linear(
             input=x,
@@ -3285,6 +3293,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         layer.w2_weight_scale, (0, intermediate_size_pad // 16)
                     ),
                 )
+                # The padded copies are larger than the blocks they replace, so
+                # the caching allocator cannot reuse those blocks for the next
+                # layer's padded copies. Without a release the reserved pool grows
+                # by the whole MoE weight footprint while weights are processed.
+                torch.cuda.empty_cache()
 
             # Process w2 weights
             w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)

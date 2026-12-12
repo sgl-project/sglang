@@ -21,10 +21,13 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
     MHAGeometry,
     StateGeometry,
+    StateLifetime,
     StateReplay,
     TensorPartDecl,
+    WindowLifetime,
     kv_layer_decls,
     with_state_ple,
     with_state_replay,
@@ -1746,10 +1749,11 @@ class TestDeclaredParts(CustomTestCase):
                         ),
                         num_runners=1,
                         ctx=PlacementContext(
-                            host_names=("full", "window_16", "mamba")
-                            if target_state
-                            else ("full", "window_16"),
-                            target_windows=(16,),
+                            target_lifetimes=(
+                                FullLifetime(),
+                                WindowLifetime(window=16),
+                            )
+                            + ((StateLifetime(),) if target_state else ()),
                         ),
                         store_dtype=torch.bfloat16,
                     ).placement
@@ -2680,7 +2684,11 @@ class TestDeclaredParts(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", "window_16", "mamba"), target_windows=(16,)
+                target_lifetimes=(
+                    FullLifetime(),
+                    WindowLifetime(window=16),
+                    StateLifetime(),
+                )
             ),
             store_dtype=torch.bfloat16,
         ).placement
@@ -2999,7 +3007,10 @@ class TestDeclaredParts(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=factor),
+                    ctx=PlacementContext(
+                        target_lifetimes=(FullLifetime(), StateLifetime()),
+                        dcp_size=factor,
+                    ),
                     store_dtype=torch.bfloat16,
                 ).placement
                 storage, plan, _ = _build(
@@ -3105,7 +3116,9 @@ class TestDeclaredParts(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "window_16")),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=16))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         storage, plan, _ = _build(fused_draft=placement)
