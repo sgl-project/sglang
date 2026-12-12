@@ -7,6 +7,7 @@ so these tests check what lands in the reader's page blocks, not just keys.
 import ctypes
 import types
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
@@ -14,7 +15,11 @@ import torch
 from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    HiCacheStorageExtraInfo,
+    PoolName,
+    PoolTransfer,
 )
+from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -81,6 +86,7 @@ def _fake_store_class(cluster):
 class _ReplicateConfig:
     def __init__(self):
         self.group_ids = None
+        self.session_ids = None
 
 
 def _fake_mooncake_modules(cluster):
@@ -382,6 +388,241 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
                 len(short_chunks) * rank.layout.layer_bytes / (1 << 30),
             ],
         )
+
+
+class _RecordingMultiBufRPC:
+    def __init__(self, existing=(), *, exist_response=None, put_results=None):
+        self.existing, self.calls = set(existing), []
+        self.exist_response, self.put_results = exist_response, put_results
+
+    def batch_is_exist(self, keys):
+        self.calls.append(("exist", list(keys)))
+        if self.exist_response is not None:
+            return list(self.exist_response)
+        return [1 if k in self.existing else 0 for k in keys]
+
+    def batch_put_from_multi_buffers(self, keys, ptrs, sizes, config):
+        self.calls.append(
+            (
+                "put",
+                list(keys),
+                [list(p) for p in ptrs],
+                [list(s) for s in sizes],
+                config.group_ids,
+                config.session_ids,
+            )
+        )
+        if self.put_results is not None:
+            return list(self.put_results)
+        self.existing.update(keys)
+        return [0] * len(keys)
+
+    def batch_get_into_multi_buffers(self, keys, ptrs, sizes):
+        self.calls.append(
+            ("get", list(keys), [list(p) for p in ptrs], [list(s) for s in sizes])
+        )
+        return [sum(s) for s in sizes]
+
+
+class TestMooncakeVectorizedBatchMeta(CustomTestCase):
+    @staticmethod
+    def _make_pool(name, num_bufs, base_ptrs=None):
+        bufs = [torch.zeros((8, 16), dtype=torch.uint8) for _ in range(num_bufs)]
+        pool = DevicePoolEntry(
+            name=name,
+            indices_from_pool=name,
+            device_pool=object(),
+            components=[bufs],
+            layer_mapping={i: i for i in range(num_bufs)},
+            page_size=1,
+            rows_are_pages=True,
+        )
+        if base_ptrs is not None:
+            pool.buffer_meta = [
+                [(b, 4096, 4096 + i * 64) for i, b in enumerate(base_ptrs)]
+            ]
+        return pool
+
+    @staticmethod
+    def _make_store(pools, rpc, *, group_semantics=False):
+        extra = {
+            "master_server_address": "127.0.0.1:50051",
+            "check_server": False,
+            "global_segment_size": 0,
+            "enable_group_semantics": group_semantics,
+        }
+        cfg = HiCacheStorageConfig(
+            0, 1, 0, 2, 0, 1, True, False, False, "m", extra_config=extra
+        )
+        with patch.dict("sys.modules", _fake_mooncake_modules(_FakeCluster())):
+            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                MooncakeStore,
+            )
+
+            store = MooncakeStore(cfg)
+        store.store, store.registered_pools = rpc, pools
+        return store
+
+    def _make_4pool_fixture(self):
+        pools = {
+            PoolName.KV: self._make_pool(PoolName.KV, 4),
+            PoolName.SWA: self._make_pool(PoolName.SWA, 2),
+            PoolName.INDEXER: self._make_pool(PoolName.INDEXER, 1),
+            PoolName.DRAFT: self._make_pool(
+                PoolName.DRAFT, 2, base_ptrs=[0x7F8012345678, 0x8000000012345678]
+            ),
+        }
+        idx = torch.tensor([5, 1, 7], dtype=torch.int64)
+        transfers = [
+            PoolTransfer(name=n, keys=["k0", "k1", "k2"], host_indices=idx)
+            for n in (PoolName.KV, PoolName.SWA, PoolName.INDEXER, PoolName.DRAFT)
+        ]
+        return pools, transfers
+
+    def test_4pool_rpc_parity_and_all_hit_short_circuit(self):
+        extra = HiCacheStorageExtraInfo(extra_info={"session_id": "sess-1"})
+        pool_order = [
+            (PoolName.KV, "k"),
+            (PoolName.SWA, PoolName.SWA),
+            (PoolName.INDEXER, PoolName.INDEXER),
+            (PoolName.DRAFT, PoolName.DRAFT),
+        ]
+        rows = [5, 1, 7]
+        pools, transfers = self._make_4pool_fixture()
+        all_keys, all_groups, exp_ptrs, exp_sizes = [], [], [], []
+        for pool_name, obj_name in pool_order:
+            flat = [e for comp in pools[pool_name].buffer_meta for e in comp]
+            for ki, r in enumerate(rows):
+                all_keys.append(f"m_k{ki}_0_{obj_name}")
+                all_groups.append(f"sglang-hicache:m_k{ki}")
+                exp_ptrs.append([b + r * s for b, s, _ in flat])
+                exp_sizes.append([sz for _, _, sz in flat])
+        self.assertEqual(
+            exp_ptrs[-3:],
+            [[0x7F8012345678 + r * 4096, 0x8000000012345678 + r * 4096] for r in rows],
+        )
+
+        for group_sem in (False, True):
+            for existing in (
+                set(),
+                {all_keys[0], all_keys[4], all_keys[7], all_keys[10]},
+                set(all_keys),
+            ):
+                rpc = _RecordingMultiBufRPC(existing)
+                store = self._make_store(pools, rpc, group_semantics=group_sem)
+                missing = [i for i, k in enumerate(all_keys) if k not in existing]
+                ctx = (
+                    nullcontext()
+                    if missing
+                    else patch.object(
+                        store,
+                        "_build_pool_buffer_meta",
+                        side_effect=AssertionError("must skip"),
+                    )
+                )
+                with ctx:
+                    res = store.batch_set_v2(transfers, extra_info=extra)
+                self.assertEqual(res, {t.name: [True] * 3 for t in transfers})
+                calls = [("exist", all_keys)]
+                if missing:
+                    calls.append(
+                        (
+                            "put",
+                            [all_keys[i] for i in missing],
+                            [exp_ptrs[i] for i in missing],
+                            [exp_sizes[i] for i in missing],
+                            [all_groups[i] for i in missing] if group_sem else None,
+                            ["sess-1"] * len(missing),
+                        )
+                    )
+                self.assertEqual(rpc.calls, calls)
+
+                rpc.calls.clear()
+                self.assertEqual(
+                    store.batch_get_v2(transfers),
+                    {t.name: [True] * 3 for t in transfers},
+                )
+                self.assertEqual(rpc.calls, [("get", all_keys, exp_ptrs, exp_sizes)])
+
+    def test_batch_set_v2_exist_length_mismatch_falls_back_to_put_all(self):
+        pool = self._make_pool(PoolName.KV, 2, base_ptrs=[0x10000, 0x20000])
+        rows, keys = [0, 2, 4, 6], ["k0", "k1", "k2", "k3"]
+        transfers = [
+            PoolTransfer(
+                name=PoolName.KV,
+                keys=keys,
+                host_indices=torch.tensor(rows, dtype=torch.int64),
+            )
+        ]
+        exp_keys = [f"m_{k}_0_k" for k in keys]
+        exp_ptrs = [[0x10000 + r * 4096, 0x20000 + r * 4096] for r in rows]
+        exp_sizes = [[4096, 4160] for _ in rows]
+
+        for exist_resp, put_res, want in (
+            ([1], [0, -1, 0, -1], [True, False, True, False]),
+            ([], [-1, -1, -1, -1], [False, False, False, False]),
+        ):
+            rpc = _RecordingMultiBufRPC(exist_response=exist_resp, put_results=put_res)
+            store = self._make_store({PoolName.KV: pool}, rpc)
+            self.assertEqual(store.batch_set_v2(transfers), {PoolName.KV: want})
+            self.assertEqual(
+                rpc.calls,
+                [
+                    ("exist", exp_keys),
+                    ("put", exp_keys, exp_ptrs, exp_sizes, None, None),
+                ],
+            )
+
+    def test_fast_path_contracts_and_helpers(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        pools, transfers = self._make_4pool_fixture()
+        store = self._make_store(pools, _RecordingMultiBufRPC())
+        idx, keys = transfers[0].host_indices, ["k0", "k1", "k2"]
+
+        _, kv_sizes = store._build_pool_buffer_meta(
+            pools[PoolName.KV], idx, keys, 1, None
+        )
+        self.assertIs(kv_sizes[0], kv_sizes[1])
+        ix_ptrs, ix_sizes = store._build_pool_buffer_meta(
+            pools[PoolName.INDEXER], idx, keys, 1, None
+        )
+        self.assertTrue(all(isinstance(x, int) for x in ix_ptrs + ix_sizes))
+
+        pools[PoolName.KV].get_page_buffer_meta = lambda i: ([10, 20, 30], [4, 4, 4])
+        with patch.object(
+            MooncakeStore,
+            "_device_pool_buffer_meta",
+            side_effect=AssertionError("must bypass"),
+        ):
+            self.assertEqual(
+                store._build_pool_buffer_meta(pools[PoolName.KV], idx, keys, 1, None),
+                ([10, 20, 30], [4, 4, 4]),
+            )
+
+        unit = [1024, 2048]
+        self.assertEqual(
+            MooncakeStore._transfer_gb([unit, unit, (512, 512), 256]),
+            (3072 + 3072 + 1024 + 256) / (1 << 30),
+        )
+        _, packed_sz = MooncakeStore._pack_multi_buffer_meta(
+            ["a", "b"], [1, 2, 3, 4], [16, 32, 16, 32]
+        )
+        self.assertIs(packed_sz[0], packed_sz[1])
+        for vals, is_set, km, want in (
+            ([0, -1, 0], True, 1, [True, False, True]),
+            ([64, 0, -1], False, 1, [True, False, False]),
+            ([0, 0, 0, -1], True, 2, [True, False]),
+            ([16, 16, 16, 0], False, 2, [True, False]),
+        ):
+            self.assertEqual(
+                store._batch_postprocess(
+                    vals, is_set_operate=is_set, key_multiplier=km
+                ),
+                want,
+            )
 
 
 if __name__ == "__main__":

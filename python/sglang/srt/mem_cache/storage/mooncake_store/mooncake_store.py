@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, List, Mapping, Optional, Tuple
 
+import numpy as np
 import requests
 import torch
 
@@ -1657,7 +1658,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             assert len(keys) > 0
             assert len(keys) == len(host_indices) // page_size
 
-            tagged_keys = self._tag_keys(keys)
             key_strs, key_multiplier = self._get_hybrid_page_component_keys(
                 keys, transfer
             )
@@ -1668,6 +1668,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 (host_pool, host_indices, key_strs, key_multiplier, start)
             )
             if is_set and self._can_use_group_semantics():
+                tagged_keys = self._tag_keys(keys)
                 all_group_ids.extend(
                     self._expand_group_ids(tagged_keys, key_multiplier)
                 )
@@ -1676,7 +1677,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not prepared:
             return {}
 
-        exist_result = self._batch_exist(all_key_strs) if is_set else None
+        exist_result = None
+        missing_idx = None
+        if is_set:
+            exist_result = self._batch_exist(all_key_strs)
+            if len(exist_result) != len(all_key_strs):
+                exist_result = [0] * len(all_key_strs)
+                missing_idx = list(range(len(all_key_strs)))
+            else:
+                missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
+                if not missing_idx:
+                    return {
+                        name: [True] * ((end - start) // key_multiplier)
+                        for name, key_multiplier, start, end in prepared
+                    }
+
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
@@ -1692,36 +1707,42 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             all_ptrs.extend(pool_ptrs)
             all_sizes.extend(pool_sizes)
 
-        if any(isinstance(ptr, Sequence) for ptr in all_ptrs):
-            all_ptrs = [
-                list(ptr) if isinstance(ptr, Sequence) else [ptr] for ptr in all_ptrs
-            ]
-            all_sizes = [
-                list(size) if isinstance(size, Sequence) else [size]
-                for size in all_sizes
-            ]
-
         if is_set:
-            assert exist_result is not None
-            io_results = [0 if state == 1 else -1 for state in exist_result]
-            missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
-            if missing_idx:
-                put_results = self._put_batch_zero_copy_impl(
-                    [all_key_strs[i] for i in missing_idx],
+            assert exist_result is not None and missing_idx is not None
+            if len(missing_idx) == len(all_key_strs):
+                put_keys = all_key_strs
+                put_ptrs, put_sizes = self._normalize_batch_buffers(all_ptrs, all_sizes)
+                put_group_ids = all_group_ids if all_group_ids else None
+            else:
+                put_keys = [all_key_strs[i] for i in missing_idx]
+                put_ptrs, put_sizes = self._normalize_batch_buffers(
                     [all_ptrs[i] for i in missing_idx],
                     [all_sizes[i] for i in missing_idx],
-                    self._filter_group_ids(
-                        all_group_ids if all_group_ids else None, missing_idx
-                    ),
-                    session_ids=(
-                        [session_id] * len(missing_idx)
-                        if session_id and self._supports_session_ids
-                        else None
-                    ),
                 )
+                put_group_ids = self._filter_group_ids(
+                    all_group_ids if all_group_ids else None, missing_idx
+                )
+            put_results = self._put_batch_zero_copy_impl(
+                put_keys,
+                put_ptrs,
+                put_sizes,
+                put_group_ids,
+                session_ids=(
+                    [session_id] * len(missing_idx)
+                    if session_id and self._supports_session_ids
+                    else None
+                ),
+            )
+            if len(missing_idx) == len(all_key_strs) and len(put_results) == len(
+                all_key_strs
+            ):
+                io_results = put_results
+            else:
+                io_results = [0 if state == 1 else -1 for state in exist_result]
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
         else:
+            all_ptrs, all_sizes = self._normalize_batch_buffers(all_ptrs, all_sizes)
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
             )
@@ -1735,6 +1756,53 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
         return results
 
+    @staticmethod
+    def _normalize_batch_buffers(
+        ptrs: List[Any], sizes: List[Any]
+    ) -> Tuple[List[Any], List[Any]]:
+        if not any(isinstance(ptr, (list, tuple)) for ptr in ptrs):
+            return ptrs, sizes
+        if not all(isinstance(ptr, list) for ptr in ptrs):
+            ptrs = [
+                p if isinstance(p, list) else (list(p) if isinstance(p, tuple) else [p])
+                for p in ptrs
+            ]
+        if not all(isinstance(size, list) for size in sizes):
+            sizes = [
+                s if isinstance(s, list) else (list(s) if isinstance(s, tuple) else [s])
+                for s in sizes
+            ]
+        return ptrs, sizes
+
+    @staticmethod
+    def _device_pool_buffer_meta(
+        host_pool: DevicePoolEntry,
+        host_indices: torch.Tensor,
+        num_objs: int,
+    ) -> Tuple[List[Any], List[Any]]:
+        cached = getattr(host_pool, "_mooncake_flat_meta", None)
+        if cached is None:
+            flat = [item for component in host_pool.buffer_meta for item in component]
+            cached = (
+                np.array([b for b, _, _ in flat], dtype=np.uint64),
+                np.array([s for _, s, _ in flat], dtype=np.uint64),
+                [sz for _, _, sz in flat],
+            )
+            host_pool._mooncake_flat_meta = cached
+        bases_u64, strides_u64, flat_sizes = cached
+
+        rows = host_pool._rows(host_indices)
+        num_rows = len(rows)
+        if num_rows == 0 and num_objs == 0:
+            return [], []
+        nbuf = len(flat_sizes)
+        assert num_rows > 0 and num_objs == num_rows and nbuf > 0
+
+        ptrs = np.asarray(rows, dtype=np.uint64)[:, None] * strides_u64 + bases_u64
+        if nbuf == 1:
+            return ptrs.reshape(-1).tolist(), flat_sizes * num_rows
+        return ptrs.reshape(-1, nbuf).tolist(), [flat_sizes] * num_rows
+
     def _build_pool_buffer_meta(
         self,
         host_pool: HostKVCache,
@@ -1745,21 +1813,27 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     ) -> Tuple[List[Any], List[Any]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
-        object_indices = list(range(len(key_strs)))
+        num_keys = len(key_strs)
+        object_indices: Optional[List[int]] = None
         if exist_states is not None:
-            missing_pages = [
-                page
-                for page in range(len(key_strs) // key_multiplier)
-                if any(
-                    state != 1
-                    for state in exist_states[
-                        page * key_multiplier : (page + 1) * key_multiplier
-                    ]
-                )
-            ]
+            if key_multiplier == 1:
+                missing_pages = [
+                    i for i, state in enumerate(exist_states) if state != 1
+                ]
+            else:
+                missing_pages = [
+                    page
+                    for page in range(num_keys // key_multiplier)
+                    if any(
+                        state != 1
+                        for state in exist_states[
+                            page * key_multiplier : (page + 1) * key_multiplier
+                        ]
+                    )
+                ]
             if not missing_pages:
-                return [0] * len(key_strs), [0] * len(key_strs)
-            if len(missing_pages) * key_multiplier < len(key_strs):
+                return [0] * num_keys, [0] * num_keys
+            if len(missing_pages) * key_multiplier < num_keys:
                 # Metadata generation consumes CPU indices anyway, so select
                 # the logical pages there rather than uploading a new index.
                 page_size = l3_page_span(host_pool)
@@ -1767,20 +1841,41 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 host_indices = host_indices.reshape(-1, page_size)[
                     missing_pages
                 ].reshape(-1)
-                object_indices = [
-                    page * key_multiplier + component
-                    for page in missing_pages
-                    for component in range(key_multiplier)
-                ]
+                if key_multiplier == 1:
+                    object_indices = missing_pages
+                else:
+                    object_indices = [
+                        page * key_multiplier + component
+                        for page in missing_pages
+                        for component in range(key_multiplier)
+                    ]
 
-        selected_keys = [key_strs[i] for i in object_indices]
-        ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
-        if len(ptr_list) != len(selected_keys):
-            ptr_list, element_size_list = self._pack_multi_buffer_meta(
-                selected_keys, ptr_list, element_size_list
+        num_selected = num_keys if object_indices is None else len(object_indices)
+        if (
+            isinstance(host_pool, DevicePoolEntry)
+            and key_multiplier == 1
+            and "get_page_buffer_meta" not in host_pool.__dict__
+        ):
+            ptr_list, element_size_list = self._device_pool_buffer_meta(
+                host_pool, host_indices, num_selected
             )
-        pool_ptrs = [0] * len(key_strs)
-        pool_sizes = [0] * len(key_strs)
+        else:
+            ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
+            if len(ptr_list) != num_selected:
+                selected_keys = (
+                    key_strs
+                    if object_indices is None
+                    else [key_strs[i] for i in object_indices]
+                )
+                ptr_list, element_size_list = self._pack_multi_buffer_meta(
+                    selected_keys, ptr_list, element_size_list
+                )
+
+        if object_indices is None:
+            return ptr_list, element_size_list
+
+        pool_ptrs = [0] * num_keys
+        pool_sizes = [0] * num_keys
         for index, ptr, size in zip(object_indices, ptr_list, element_size_list):
             pool_ptrs[index] = ptr
             pool_sizes[index] = size
@@ -1824,13 +1919,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     @staticmethod
     def _transfer_gb(sizes: List[Any]) -> float:
-        return sum(
-            sum(size) if isinstance(size, Sequence) else size for size in sizes
-        ) / (1 << 30)
+        total = 0
+        last_seq = None
+        last_sum = 0
+        for size in sizes:
+            if isinstance(size, (list, tuple)):
+                if size is not last_seq:
+                    last_seq = size
+                    last_sum = sum(size)
+                total += last_sum
+            else:
+                total += size
+        return total / (1 << 30)
 
     @staticmethod
     def _uses_multi_buffer(buffer_ptrs: List[Any]) -> bool:
-        return bool(buffer_ptrs) and isinstance(buffer_ptrs[0], Sequence)
+        return bool(buffer_ptrs) and isinstance(buffer_ptrs[0], (list, tuple))
 
     @staticmethod
     def _pack_multi_buffer_meta(
@@ -1838,18 +1942,25 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         ptr_list: List[int],
         element_size_list: List[int],
     ) -> Tuple[List[Any], List[Any]]:
-        if len(ptr_list) == len(key_strs):
+        num_keys = len(key_strs)
+        if len(ptr_list) == num_keys:
             return ptr_list, element_size_list
 
-        assert len(key_strs) > 0
+        assert num_keys > 0
         assert len(ptr_list) == len(element_size_list)
-        assert len(ptr_list) % len(key_strs) == 0
+        assert len(ptr_list) % num_keys == 0
 
-        nbuf = len(ptr_list) // len(key_strs)
-        return [ptr_list[i : i + nbuf] for i in range(0, len(ptr_list), nbuf)], [
-            element_size_list[i : i + nbuf]
-            for i in range(0, len(element_size_list), nbuf)
-        ]
+        nbuf = len(ptr_list) // num_keys
+        packed_ptrs = [ptr_list[i : i + nbuf] for i in range(0, len(ptr_list), nbuf)]
+        unit = element_size_list[:nbuf]
+        if num_keys > 1 and element_size_list == unit * num_keys:
+            packed_sizes = [unit] * num_keys
+        else:
+            packed_sizes = [
+                element_size_list[i : i + nbuf]
+                for i in range(0, len(element_size_list), nbuf)
+            ]
+        return packed_ptrs, packed_sizes
 
     def _get_mha_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = self.mem_pool_host.get_page_buffer_meta(indices)
@@ -1931,6 +2042,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier = 2
                 if self.should_split_heads:
                     key_multiplier *= self.split_factor
+
+        if key_multiplier == 1:
+            return (
+                [res == 0 for res in results]
+                if is_set_operate
+                else [res > 0 for res in results]
+            )
 
         result_groups = [
             results[i : i + key_multiplier]
