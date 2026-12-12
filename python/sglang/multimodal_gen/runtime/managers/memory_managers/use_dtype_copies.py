@@ -8,6 +8,8 @@ decode rounds the weights every later encode reads.
 import torch
 from torch import nn
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
 _COPIES_ATTR = "_use_dtype_copies"
 
 
@@ -21,13 +23,15 @@ def enter_use_dtype(
     dtype: torch.dtype,
     *,
     device: torch.device | None = None,
+    originals_device: torch.device | None = None,
     skip: frozenset[str] = frozenset(),
 ) -> None:
     """Point the module's tensors at ``dtype`` copies, on ``device`` when given.
 
     Floating tensors are cast and others only moved, as ``module.to`` would. The
-    originals stay referenced wherever they live until ``leave_use_dtype``.
-    ``skip`` names parameters something else places, such as streamed layers.
+    originals stay referenced until ``leave_use_dtype``, where they live or,
+    once copied, on ``originals_device``. ``skip`` names parameters something
+    else places, such as streamed layers.
     """
     leave_use_dtype(module)
     originals = []
@@ -51,14 +55,30 @@ def enter_use_dtype(
                     copy = tensor.detach().to(
                         target_device, dtype=target_dtype, non_blocking=True
                     )
+                    original = tensor.data if kind == "param" else tensor
+                    if (
+                        originals_device is not None
+                        and original.device != originals_device
+                    ):
+                        original = _move_original(original, originals_device)
+                    originals.append((owner, kind, name, original))
                     if kind == "param":
-                        originals.append((owner, kind, name, tensor.data))
                         tensor.data = copy
                     else:
-                        originals.append((owner, kind, name, tensor))
                         owner._buffers[name] = copy
     if originals:
         module.__dict__[_COPIES_ATTR] = (dtype, originals)
+
+
+def _move_original(original: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if original.is_cuda:
+        # its storage is freed on return; a side stream's copy must finish first
+        original.record_stream(torch.cuda.current_stream(original.device))
+    # pinned and async, as finishing the use would have moved it; on a shared
+    # pool that pins a second copy, so take the synchronous pageable path there
+    return original.to(
+        device, non_blocking=not current_platform.device_shares_host_memory()
+    )
 
 
 def leave_use_dtype(module: nn.Module) -> bool:

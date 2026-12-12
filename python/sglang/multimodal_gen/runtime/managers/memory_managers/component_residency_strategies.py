@@ -72,7 +72,11 @@ def _module_reference_tensor(module: nn.Module) -> torch.Tensor | None:
 
 
 def _run_on_use_dtype_copies(
-    module: nn.Module, dtype: torch.dtype | None, *, device: torch.device | None = None
+    module: nn.Module,
+    dtype: torch.dtype | None,
+    *,
+    device: torch.device | None = None,
+    originals_device: torch.device | None = None,
 ) -> bool:
     """Point a keep-load-dtype module at copies for a use; False if it reads the originals."""
     if dtype is not None and use_dtype_copies_dtype(module) == dtype:
@@ -86,7 +90,7 @@ def _run_on_use_dtype_copies(
         or reference.dtype == dtype
     ):
         return False
-    enter_use_dtype(module, dtype, device=device)
+    enter_use_dtype(module, dtype, device=device, originals_device=originals_device)
     return True
 
 
@@ -267,9 +271,13 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
     def _load_component(self, module: nn.Module, use: ComponentUse) -> None:
         target_dtype = use.target_dtype
         if self.keep_load_dtype:
-            # The originals stay on the host, so finishing this use needs no D2H.
+            # The use holds only the copies: originals a previous use left on the
+            # device go to the host now rather than when this use finishes.
             if _run_on_use_dtype_copies(
-                module, target_dtype, device=get_local_torch_device()
+                module,
+                target_dtype,
+                device=get_local_torch_device(),
+                originals_device=torch.device("cpu"),
             ):
                 return
             target_dtype = None

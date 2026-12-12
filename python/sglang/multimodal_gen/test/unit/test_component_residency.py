@@ -1195,6 +1195,35 @@ def test_mixed_dtype_uses_never_round_the_load_dtype_weights(residency):
         assert module.weight.dtype == torch.float32
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_component_offload_decode_holds_only_the_dtype_copies():
+    """A decode that starts while the fp32 VAE is still on the device holds only
+    its bf16 copies there, as the in-place cast did."""
+    module = torch.nn.Linear(256, 256, bias=False)
+    original = module.weight.detach().clone()
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, "component-offload"
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated() - original.numel() * 4
+
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    torch.cuda.synchronize()
+
+    assert torch.cuda.memory_allocated() - baseline == original.numel() * 2
+    assert module.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        module.weight.cpu(), original.to(torch.bfloat16), rtol=0, atol=0
+    )
+    strategy.finish_use(module, _DECODE_BF16, state)
+    assert module.weight.device.type == "cpu"
+    assert module.weight.dtype == torch.float32
+    torch.testing.assert_close(module.weight, original, rtol=0, atol=0)
+
+
 def test_weight_update_and_sleep_reach_the_load_dtype_weights():
     module = torch.nn.Linear(4, 4, bias=False)
     manager = _dtype_manager(_Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module})
