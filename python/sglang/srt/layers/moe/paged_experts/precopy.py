@@ -11,7 +11,8 @@ side stream before it routes (``join``), so its decide sees the copied experts a
 prediction takes a page-in off the critical path; a wrong one costs its copy and its victim slot.
 
 Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
-top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
+top-k on a single-stream residual (the routers it was measured on: Qwen3-Next, Qwen3-30B;
+hyper-connection layers with ``hc_count > 1`` and other routers are skipped and logged).
 Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
 segments could split the fork from its join.
 """
@@ -220,8 +221,8 @@ def install(model) -> int:
             and method.device_executor is not None
             and hasattr(getattr(m, "gate", None), "weight")
         ):
-            moes.append((m, method))
-    if moes and any(m.device_executor.precopy_next is not None for _, m in moes):
+            moes.append((m, method, getattr(layer, "hc_count", 1)))
+    if moes and any(m.device_executor.precopy_next is not None for _, m, _ in moes):
         return len(
             precopies
         )  # linked by an earlier capture (recapture keeps the links)
@@ -230,8 +231,10 @@ def install(model) -> int:
         return 0
     stream = None
     skipped = {}
-    for (_, method), (nxt, nxt_method) in zip(moes, moes[1:]):
+    for (_, method, _), (nxt, nxt_method, hc_count) in zip(moes, moes[1:]):
         why = _routing_ok(nxt)
+        if why is None and isinstance(hc_count, int) and hc_count > 1:
+            why = "a hyper-connection residual"
         if why is None and not _copies_ahead(nxt_method.device_executor.store):
             why = "a store that plans its own copies"
         weight = nxt.gate.weight
