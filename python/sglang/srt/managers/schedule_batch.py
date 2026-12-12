@@ -797,11 +797,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def add_inflight_step(self) -> None:
         self.launched_reqs = tuple(self.reqs)
         for req in self.launched_reqs:
-            req.inflight_steps += 1
+            req.inflight_forward_iters = (
+                *req.inflight_forward_iters,
+                self.forward_iter,
+            )
 
     def drop_inflight_step(self) -> None:
+        # Every event loop processes its steps in launch order, so this step is
+        # the oldest of each request it carries.
         for req in self.launched_reqs:
-            req.inflight_steps -= 1
+            oldest = req.inflight_forward_iters[0]
+            assert oldest == self.forward_iter, (
+                f"Request {req.rid}: processed step {self.forward_iter}, "
+                f"oldest in flight {oldest}"
+            )
+            req.inflight_forward_iters = req.inflight_forward_iters[1:]
 
     def is_dllm(self):
         return self.dllm_config is not None

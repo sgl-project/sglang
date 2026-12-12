@@ -425,12 +425,12 @@ class TestSessionTeardown(CustomTestCase):
         the session until that step is processed."""
         parent = self._create("parent", image=b"A")
         [item] = parent.multimodal_inputs.mm_items
-        parent.inflight_steps = 1
+        parent.inflight_forward_iters = (1,)
         self._finish(parent)
         self._close()
         self.assertIn("s", self.controller)
         self.assertIsNotNone(item.feature)
-        parent.inflight_steps = 0
+        parent.inflight_forward_iters = ()
         self._reap()
         self.assertNotIn("s", self.controller)
         self.assertIsNone(item.feature)

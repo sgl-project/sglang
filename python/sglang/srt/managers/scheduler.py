@@ -5913,7 +5913,7 @@ class Scheduler(
         return [
             req
             for req in batch.reqs
-            if req.inflight_steps > 0
+            if req.has_inflight_step()
             and req.beam_group is None
             and req.next_output_finishes_by_length()
         ]

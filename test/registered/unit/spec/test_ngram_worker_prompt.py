@@ -43,9 +43,10 @@ class TestNgramWorkerPrompt(CustomTestCase):
                         req.origin_input_ids = array("q", [1] + [1 << 60] * 16 + [2, 3])
                     req.output_ids = array("q", [4])
                     # This launch, plus the unprocessed last round when pending.
-                    req.inflight_steps = 2 if last_round_pending else 1
+                    req.inflight_forward_iters = (1, 2) if last_round_pending else (2,)
                     batch = SimpleNamespace(
                         reqs=[req],
+                        forward_iter=2,
                         spec_info=SimpleNamespace(
                             accept_tokens=torch.tensor([5, 0, 0, 0]),
                             accept_lens=torch.tensor([1]),
