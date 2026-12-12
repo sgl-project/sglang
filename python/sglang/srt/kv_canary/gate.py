@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -28,6 +29,7 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.config import CanaryConfig
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 # The speculative algorithms whose draft forwards run inside the canary bracket.
@@ -38,6 +40,7 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     enable_unified_memory: bool = False
     enable_hierarchical_cache: bool = False
     dcp_size: int = 1
+    pp_size: int = 1
     enable_kv_cache_sharding: bool = False
     enable_nvidia_megakernel: bool = False
     speculative_algorithm: Optional[str] = None
@@ -47,15 +50,18 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     decode_retraction_backup: Optional[str] = None
     decode_host_receive_threshold: float = 1.0
     disagg_staging_buffer: bool = False
+    # What the labels' fingerprints cover (--kv-canary-real-data).
+    real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE
 
     @classmethod
-    def from_runtime(cls) -> CanaryGateConfig:
+    def from_runtime(cls, *, canary: CanaryConfig) -> CanaryGateConfig:
         spec = get_spec()
         disagg = get_disagg()
         return cls(
             enable_unified_memory=get_memory().enable_unified_memory,
             enable_hierarchical_cache=get_memory().enable_hierarchical_cache,
             dcp_size=get_parallel().dcp_size,
+            pp_size=get_parallel().pp_size,
             enable_kv_cache_sharding=get_parallel().enable_kv_cache_sharding,
             enable_nvidia_megakernel=get_exec().kernel.enable_nvidia_megakernel,
             speculative_algorithm=spec.speculative_algorithm,
@@ -65,6 +71,7 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             decode_retraction_backup=disagg.disaggregation_decode_retraction_backup,
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
             disagg_staging_buffer=envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
+            real_kv_hash_mode=canary.real_kv_hash_mode,
         )
 
 
@@ -192,7 +199,7 @@ def _pool_name(pool: object) -> str:
 
 def _family_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
     if isinstance(pool, DeepSeekV4TokenToKVPool):
-        return []
+        return _deepseek_v4_refusals(pool, config=config)
     if isinstance(pool, SWAKVPool):
         if pool.swa_req_ring_size is not None or pool.request_window is not None:
             return ["a per-request sliding-window ring"]
@@ -203,6 +210,25 @@ def _family_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
     if isinstance(pool, MHATokenToKVPool):
         return _layout_refusals(pool)
     return []
+
+
+def _deepseek_v4_refusals(
+    pool: DeepSeekV4TokenToKVPool, *, config: CanaryGateConfig
+) -> list[str]:
+    """Only a paged window sub-pool is labelled, by identity alone."""
+    if pool.swa_kv_pool is None or pool.swa_req_ring_size is not None:
+        return ["DeepSeek-V4 without a paged window pool (a request window or a ring)"]
+    reasons = []
+    if config.real_kv_hash_mode is not RealKvHashMode.NONE:
+        reasons.append(
+            f"--kv-canary-real-data {config.real_kv_hash_mode.name.lower()} with "
+            "DeepSeek-V4: its window rows are not fingerprinted"
+        )
+    if config.pp_size > 1:
+        reasons.append("DeepSeek-V4 with --pp-size > 1")
+    if config.speculative_algorithm is not None:
+        reasons.append("DeepSeek-V4 with speculative decoding")
+    return reasons
 
 
 def _window_sub_pool_refusals(sub_pool: object) -> list[str]:

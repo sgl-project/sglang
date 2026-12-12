@@ -195,9 +195,14 @@ def _dsv4_window_band(
     """Only the window sub-pool is labelled, and without a fingerprint: its
     584-byte rows are not a multiple of the fold's 16-byte loads. The c4,
     c128, indexer and compress-state sub-pools are not covered."""
+    window = pool.swa_kv_pool
     return CanaryBand(
         kind=PoolKind.SWA,
-        labels=alloc_canary_buf(num_slots=int(pool.swa_kv_pool.size), device=device),
+        # The window allocator reserves one more logical page, so its highest
+        # slot is size + logical page size - 1; the physical page may be smaller.
+        labels=alloc_canary_buf(
+            num_slots=int(window.size + window.global_page_size), device=device
+        ),
         real_kv_sources=(),
         swa_index_lut=pool.full_to_swa_index_mapping,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,

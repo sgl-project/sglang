@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.kv_canary.gate import (
     CanaryGateConfig,
     refuse_unsupported_at_install,
@@ -139,6 +140,39 @@ class TestInstallGate(CustomTestCase):
         refuse_unsupported_at_install(
             pool=_deepseek_v4_pool(), config=CanaryGateConfig()
         )
+
+    def test_deepseek_v4_is_refused_where_its_window_labels_do_not_reach(self):
+        """Only DeepSeek-V4's paged window sub-pool is labelled, by identity
+        alone: a pool without one, byte hashing, pipeline stages, drafts and
+        PD are each refused by name."""
+        cases = (
+            (_deepseek_v4_pool(swa_kv_pool=None), {}, "without a paged window pool"),
+            (_deepseek_v4_pool(ring_size=256), {}, "without a paged window pool"),
+            (
+                _deepseek_v4_pool(),
+                dict(real_kv_hash_mode=RealKvHashMode.PARTIAL),
+                "--kv-canary-real-data partial with DeepSeek-V4",
+            ),
+            (
+                _deepseek_v4_pool(),
+                dict(real_kv_hash_mode=RealKvHashMode.ALL),
+                "--kv-canary-real-data all with DeepSeek-V4",
+            ),
+            (_deepseek_v4_pool(), dict(pp_size=2), "DeepSeek-V4 with --pp-size > 1"),
+            (
+                _deepseek_v4_pool(),
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                "DeepSeek-V4 with speculative decoding",
+            ),
+            (
+                _deepseek_v4_pool(),
+                dict(disaggregation_mode="decode"),
+                "DeepSeek-V4 with PD disaggregation",
+            ),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
 
     def test_a_pd_decode_refuses_a_pool_whose_backup_drops_labels(self):
         """A PD decode backs a retracted request's KV up through the pool's CPU

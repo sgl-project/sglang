@@ -60,7 +60,8 @@ def install_canary(
         return None
 
     refuse_unsupported_at_install(
-        pool=model_runner.token_to_kv_pool, config=CanaryGateConfig.from_runtime()
+        pool=model_runner.token_to_kv_pool,
+        config=CanaryGateConfig.from_runtime(canary=config),
     )
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
