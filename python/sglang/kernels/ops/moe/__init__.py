@@ -485,3 +485,12 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="moe.map_topk_ids_to_local_experts",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.map_local_experts:map_topk_ids_to_local_experts",
+        capabilities=CUDA_ONLY,
+    )
+)
