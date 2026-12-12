@@ -416,10 +416,15 @@ class EngramHasher(nn.Module):
             layout = forward_batch.ragged_verify_layout
             if layout is None:
                 block = int(forward_batch.spec_info.draft_token_num)
-                assert num_tokens == bs * block, (
-                    "engram target-verify expects one equal block per request, got "
+                expected_real = bs * block
+                assert num_tokens >= expected_real, (
+                    "engram target-verify expects at least one equal block per request, got "
                     f"{num_tokens} tokens for {bs} requests of {block}"
                 )
+                # Graph-tier token alignment can append padding past bs * block;
+                # keep num_real at expected_real so tail rows hash as PAD without
+                # out-of-bounds req_slots indexing.
+                num_real = expected_real
                 kmode = MODE_VERIFY
             else:
                 # Packed (compact) verify: a token belongs to the last run starting
