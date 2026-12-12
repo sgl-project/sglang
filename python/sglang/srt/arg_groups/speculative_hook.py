@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 def _should_auto_enable_hip_rejection_sampling(
     *,
     is_hip: bool,
-    use_rejection_sampling: bool,
+    use_rejection_sampling: Optional[bool],
     algorithm: Optional[str],
     token_map: Optional[str],
     eagle_topk: int,
@@ -53,8 +53,8 @@ def _should_auto_enable_hip_rejection_sampling(
     Rejection sampling can now consume a reduced / hot draft vocab --
     ``eagle_worker_v2`` scatters ``q`` onto the target vocab through the d2t map
     -- but that path is not validated on ROCm, so auto-enabling is still withheld
-    for EAGLE3 and for any EAGLE run that already has a token map. Passing the
-    flag explicitly works.
+    for EAGLE3 and for any EAGLE run that already has a token map. An explicit
+    enable or disable is not a platform default.
 
     Also skip when ``SGLANG_SIMULATE_ACC_LEN`` is on: AgentX throughput still
     runs the real EAGLE verify then overwrites accept length, so the Triton
@@ -62,7 +62,7 @@ def _should_auto_enable_hip_rejection_sampling(
     """
     return (
         is_hip
-        and not use_rejection_sampling
+        and use_rejection_sampling is None
         and algorithm == "EAGLE"
         and token_map is None
         and eagle_topk == 1
@@ -239,15 +239,18 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             )
         # Block verification needs sampled proposals and their full distributions.
         # The DFLASH family's sampled drafts always carry them.
-        if (
-            cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
-            and not cfg.speculative_use_rejection_sampling
-        ):
-            declare_resolution(
-                server_args,
-                "handle_speculative_decoding",
-                speculative_use_rejection_sampling=True,
-            )
+        if cfg.speculative_algorithm in ("EAGLE", "EAGLE3"):
+            if cfg.speculative_use_rejection_sampling is False:
+                raise ValueError(
+                    "--speculative-use-block-verification cannot be combined with "
+                    "--no-speculative-use-rejection-sampling for EAGLE or EAGLE3."
+                )
+            if cfg.speculative_use_rejection_sampling is None:
+                declare_resolution(
+                    server_args,
+                    "handle_speculative_decoding",
+                    speculative_use_rejection_sampling=True,
+                )
 
     # Validate --speculative-draft-window-size / --speculative-draft-sink-size once,
     # regardless of algorithm. Consumed by DFLASH (compact draft KV cache), Llama
