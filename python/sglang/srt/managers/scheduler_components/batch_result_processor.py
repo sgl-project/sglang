@@ -1071,19 +1071,25 @@ class SchedulerBatchResultProcessor:
         that terminates it.
 
         Returns the retained prefix, never committed past grammar completion or
-        a rejected token, and whether a token was rejected. Advances the grammar
-        FSM only -- ``grammar.finished`` is
+        a rejected token, and whether a token was rejected. Under ignore_eos the
+        request keeps decoding past grammar completion, so the whole run is
+        retained. Advances the grammar FSM only -- ``grammar.finished`` is
         synced by the caller once the finish state is updated.
         """
         if isinstance(tokens, int):
             tokens = [tokens]
+        # Under ignore_eos grammar termination does not finish the request (see
+        # Req.update_finish_state): keep the whole run and stop feeding tokens to
+        # the terminated grammar.
+        ignore_eos = req.sampling_params.ignore_eos
         retained = []
         rejected = False
         try:
             for token_id in tokens:
-                req.grammar.accept_token(token_id)
+                if not (ignore_eos and req.grammar.is_terminated()):
+                    req.grammar.accept_token(token_id)
                 retained.append(token_id)
-                if req.grammar.is_terminated():
+                if not ignore_eos and req.grammar.is_terminated():
                     break
         except ValueError as e:
             rejected = True
