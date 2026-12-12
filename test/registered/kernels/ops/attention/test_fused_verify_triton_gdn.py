@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
+from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -32,6 +32,7 @@ try:
 except ImportError:
     KERNELS_AVAILABLE = False
 
+register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 # backend-specific: the gfx95 TP4 launch config only applies on MI35x.
@@ -119,6 +120,9 @@ def run_fused_mtp(
     intermediate_state_indices=None,
     cache_steps=None,
     retrieve_parent_token=None,
+    u_states_buffer=None,
+    k_states_buffer=None,
+    g_states_buffer=None,
 ):
     """Fused: fused_sigmoid_gating_delta_rule_update."""
     return fused_sigmoid_gating_delta_rule_update(
@@ -141,6 +145,9 @@ def run_fused_mtp(
         intermediate_state_indices=intermediate_state_indices,
         cache_steps=cache_steps,
         retrieve_parent_token=retrieve_parent_token,
+        u_states_buffer=u_states_buffer,
+        k_states_buffer=k_states_buffer,
+        g_states_buffer=g_states_buffer,
     )
 
 
@@ -305,6 +312,128 @@ def test_sm90_verify_launch_is_bit_exact(
     assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
+
+
+_requires_sm120 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 120,
+    reason="requires SM120",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm120_verify_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm120 == (
+        torch.version.hip is None and get_device_sm() == 120
+    )
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm120", True)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(16, 16, 48, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(17, 16, 32, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (16, 1)
+    assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+
+@_requires_sm120
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 16, 64])
+@pytest.mark.parametrize("T", [4, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
+@pytest.mark.parametrize("tree", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_sm120_verify_launch_is_bit_exact(
+    N: int,
+    T: int,
+    H: int,
+    HV: int,
+    tree: bool,
+    state_dtype: torch.dtype,
+    monkeypatch,
+):
+    """The tuned SM120 verify launch matches BV=32 bit for bit on FP32 and BF16."""
+    K = V = 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    state = state.to(state_dtype)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run(launch_config, *, tuple_cache=False):
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        if tuple_cache:
+            u_buf = torch.zeros(N, T, HV, V, dtype=torch.float32, device="cuda")
+            k_buf = torch.zeros(N, T, HV, K, dtype=torch.float32, device="cuda")
+            g_buf = torch.zeros(N, T, HV, dtype=torch.float32, device="cuda")
+            out = run_fused_mtp(
+                A_log,
+                dt_bias,
+                q,
+                k,
+                v,
+                a,
+                b,
+                state.clone(),
+                indices,
+                cu_seqlens,
+                disable_state_update=True,
+                intermediate_state_indices=indices,
+                cache_steps=T,
+                u_states_buffer=u_buf,
+                k_states_buffer=k_buf,
+                g_states_buffer=g_buf,
+            )
+            return out, (u_buf, k_buf, g_buf)
+        buffer = torch.zeros(N, T, HV, V, K, dtype=state_dtype, device="cuda")
+        out = run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state.clone(),
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=indices,
+            cache_steps=T,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return out, buffer
+
+    out_tuned, states_tuned = run(_select_recurrent_launch_config)
+    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
+
+    expected_bv = 8 if N <= 16 else 16
+    assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (
+        expected_bv,
+        1,
+    )
+    assert torch.equal(out_tuned, out_default)
+    assert torch.equal(states_tuned, states_default)
+
+    if not tree:
+        out_u_tuned, tuples_tuned = run(
+            _select_recurrent_launch_config, tuple_cache=True
+        )
+        out_u_default, tuples_default = run(
+            lambda *args, **kwargs: (32, 1), tuple_cache=True
+        )
+        assert torch.equal(out_u_tuned, out_u_default)
+        for a_buf, b_buf in zip(tuples_tuned, tuples_default):
+            assert torch.equal(a_buf, b_buf)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
