@@ -354,3 +354,20 @@ class Schedule(msgspec.Struct):
             "pipeline parallelism."
         ),
     ] = None
+    idle_prefill_coalesce_ms: A[
+        float,
+        (
+            "Maximum wall-clock window (ms) to coalesce incoming tokenized "
+            "generation requests on a fully idle scheduler before launching a "
+            "prefill pass. Useful when each prefill pass carries a high fixed "
+            "overhead (e.g., streaming or CPU-offloaded MoE weights) and "
+            "concurrent arrivals span a few milliseconds of tokenizer IPC. "
+            "Polling uses integer-millisecond ZMQ timeouts (sub-millisecond "
+            "remainders round up to 1 ms), and waiting exits early on reaching "
+            "--prefill-max-requests / --max-running-requests, "
+            "max_recv_per_poll, a health check, or any control/abort/flush "
+            "message. 0 (default) disables coalescing. "
+            "Currently supported on the ZMQ Python ingress path without "
+            "pipeline parallelism or DP attention."
+        ),
+    ] = 0.0
