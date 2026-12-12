@@ -24,7 +24,7 @@ Columns are runner modes; rows are attention backends. Cells use:
 - No-prefix lengths below / equal / above the configured `sliding_window_size`.
 - For `triton`: matching prefix-length cases.
 - For `torch_native`: extra MHA + GQA decode cases at the window edge.
-- CG decode covers both within-window (`min(seq_lens, window)` clipped) and
+- CG decode covers both within-window (`min(seq_lens, window + 1)` clipped) and
   above-window (full window clip) for `triton`.
 
 ## Notes on the "—" cells

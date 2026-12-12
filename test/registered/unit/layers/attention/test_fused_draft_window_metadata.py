@@ -216,6 +216,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         runner = SimpleNamespace(
             req_to_token_pool=req,
             device="cuda",
+            model=SimpleNamespace(modules=lambda: layers),
             model_config=SimpleNamespace(get_max_num_attention_heads=lambda: 1),
             server_args=self.args,
             sliding_window_size=window,
@@ -288,7 +289,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             with self.subTest(window=window, target_window=target_window):
                 backend, batch, physical, _ = self._fixture(window, target_window)
                 full_ids = torch.empty((3, 512), dtype=torch.int64, device="cuda")
-                window_ids = torch.zeros((3, window), dtype=torch.int64, device="cuda")
+                window_ids = torch.zeros(
+                    (3, window + 1), dtype=torch.int64, device="cuda"
+                )
                 observed = []
 
                 def collect(step, fb):
@@ -305,15 +308,15 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                     backend.common_template(batch, full_ids, collect, window_ids)
 
                 def check(length):
+                    # A step reads the window before its query and the query.
+                    span = window + 1
                     for step, indptr, indices in observed:
                         end = length + step + 1
                         torch.testing.assert_close(
                             indptr,
-                            torch.tensor([0, window], dtype=torch.int32, device="cuda"),
+                            torch.tensor([0, span], dtype=torch.int32, device="cuda"),
                         )
-                        torch.testing.assert_close(
-                            indices, physical[end - window : end]
-                        )
+                        torch.testing.assert_close(indices, physical[end - span : end])
 
                 gather()
                 check(300)
