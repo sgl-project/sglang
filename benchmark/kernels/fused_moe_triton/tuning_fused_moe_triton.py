@@ -467,8 +467,13 @@ def main(args: argparse.Namespace):
         model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
     )
 
+    use_int4_w4a16 = args.dtype == "int4_w4a16"
     model_config = get_model_config(
-        args.model, args.tp_size, args.ep_size, args.disable_shared_experts_fusion
+        args.model,
+        args.tp_size,
+        args.ep_size,
+        args.disable_shared_experts_fusion,
+        use_int4_w4a16=use_int4_w4a16,
     )
 
     E = model_config["num_experts"]
@@ -483,7 +488,6 @@ def main(args: argparse.Namespace):
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a8 = args.dtype == "int8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
-    use_int4_w4a16 = args.dtype == "int4_w4a16"
     per_channel_quant = args.per_channel_quant
 
     if args.batch_sizes is not None:
