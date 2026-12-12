@@ -5,12 +5,17 @@ can disagree in the last bits on identical logits; a shared sampling coin that
 lands in that gap commits different tokens on different ranks and the ranks
 later wedge in a collective. The deterministic variants (flashinfer
 ``is_deterministic=True``: integer-histogram AIR top-p, fixed-point sum radix
-top-k) close that, at no measurable end-to-end cost. Policy: deterministic
-whenever more than one rank samples the same batch, on every path (plain
-sampler and speculative verify alike), and under
---enable-deterministic-inference; fast where each rank samples a batch of its
-own (a single rank, or attention DP with one attention TP and CP rank per DP
-group), since there is nobody to agree with.
+top-k) close that.
+
+Top-p always takes the deterministic AIR search on CUDA: on the pinned
+flashinfer it is also the faster of the two at every row count and vocabulary
+size measured, so there is nothing to trade.
+
+Top-k follows the rank layout: deterministic whenever more than one rank
+samples the same batch, on every path (plain sampler and speculative verify
+alike), and under --enable-deterministic-inference; fast where each rank
+samples a batch of its own (a single rank, or attention DP with one attention
+TP and CP rank per DP group), since there is nobody to agree with.
 
 The fast kernels come from the per-platform table in
 ``sglang.kernels.ops.sampling.renorm``; this module keeps that table's
@@ -65,19 +70,16 @@ def renorm_deterministic() -> bool:
 
 
 def _top_p_renorm_prob(
-    probs: torch.Tensor,
-    top_p: Union[torch.Tensor, float],
-    deterministic: Optional[bool] = None,
+    probs: torch.Tensor, top_p: Union[torch.Tensor, float]
 ) -> torch.Tensor:
-    if deterministic is None:
-        deterministic = renorm_deterministic()
-    if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
+    if _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
-    # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
-    # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
-    # reductions, deterministic already).
+    # The platform's kernel: flashinfer's default on CUDA builds whose
+    # flashinfer predates is_deterministic, Triton on HIP, sgl_kernel's
+    # single-CTA kernel on MUSA / XPU (fixed-order block reductions,
+    # deterministic already).
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
