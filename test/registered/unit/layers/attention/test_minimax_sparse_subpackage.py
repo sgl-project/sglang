@@ -49,13 +49,18 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         subprocess.run([sys.executable, "-c", code], check=True)
 
     def test_prefill_layers_share_one_plan_and_one_block_layout(self):
-        """One prefill plans its SM90 batch once for all layers; a batch without a
-        plan builds the generic block layout once and passes it to every layer."""
+        """One prefill plans its SM90 batch once for all layers. A batch without a
+        plan, or whose layers the plan does not admit (non-unit KV scales), builds
+        the generic block layout once and passes it to every such layer."""
         ops = "sglang.kernels.ops.attention.minimax_sparse.common.utils"
         layers = "sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse"
         lens = torch.tensor([3, 5], dtype=torch.int32)
         layout = (torch.tensor([0, 3, 8]), 5, 8)
-        for plan, layouts in ((object(), 0), (None, 1)):
+        for plan, admitted, layouts in (
+            (object(), True, 0),
+            (None, True, 1),
+            (object(), False, 1),
+        ):
             backend = object.__new__(MiniMaxBF16SparseAttnBackend)
             workspace = MagicMock()
             workspace.plan.return_value = plan
@@ -103,6 +108,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                     f"{layers}.minimax_sparse_prefill", return_value=(None, q)
                 ) as prefill,
                 patch(f"{ops}.get_cu_seqblocks", return_value=layout * 2) as build,
+                patch(f"{layers}.sm90_prefill_admits", return_value=admitted),
             ):
                 for layer_id in range(3):
                     backend.forward_extend(
@@ -118,10 +124,11 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             workspace.plan.assert_called_once()
             self.assertEqual(workspace.plan.call_args.kwargs["num_tokens"], 8)
             self.assertEqual(build.call_count, layouts)
+            fused = plan is not None and admitted
             for call in prefill.call_args_list:
-                self.assertIs(call.kwargs["sm90_prefill_plan"], plan)
+                self.assertIs(call.kwargs["sm90_prefill_plan"], plan if fused else None)
                 passed = call.kwargs["cu_seqblocks_q"]
-                self.assertIs(passed, None if plan is not None else layout[0])
+                self.assertIs(passed, None if fused else layout[0])
 
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,
