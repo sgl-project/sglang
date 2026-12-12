@@ -20,6 +20,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget i
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    enter_use_dtype,
+    leave_use_dtype,
+    use_dtype_copies_dtype,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     capture_weight_snapshot,
     restore_weight_snapshot,
@@ -64,6 +69,42 @@ def _module_reference_tensor(module: nn.Module) -> torch.Tensor | None:
     if tensor is None:
         tensor = next(module.buffers(), None)
     return tensor
+
+
+def _run_on_use_dtype_copies(
+    module: nn.Module,
+    dtype: torch.dtype | None,
+    *,
+    device: torch.device | None = None,
+    originals_device: torch.device | None = None,
+) -> bool:
+    """Point a keep-load-dtype module at copies for a use; False if it reads the originals."""
+    if dtype is not None and use_dtype_copies_dtype(module) == dtype:
+        return True
+    leave_use_dtype(module)
+    reference = _module_reference_tensor(module)
+    if (
+        dtype is None
+        or reference is None
+        or not reference.is_floating_point()
+        or reference.dtype == dtype
+    ):
+        return False
+    enter_use_dtype(module, dtype, device=device, originals_device=originals_device)
+    return True
+
+
+def _stream_layerwise_use_in_dtype(
+    module: nn.Module, dtype: torch.dtype | None
+) -> None:
+    """Cast streamed layers as they load and point the rest of the module at copies."""
+    leave_use_dtype(module)
+    if dtype is not None:
+        enter_use_dtype(
+            module, dtype, skip=frozenset(module._managed_layer_parameter_names())
+        )
+    for manager in module.layerwise_offload_managers:
+        manager.set_use_dtype(dtype)
 
 
 def _module_ready_on_local_device(
@@ -154,6 +195,10 @@ def is_fsdp_managed_module(module: nn.Module) -> bool:
 class ComponentResidencyStrategy:
     """Controls one component's device placement around declared use intervals."""
 
+    # Set when the component's uses declare different dtypes: a use whose dtype
+    # differs from the load dtype runs on copies instead of casting in place.
+    keep_load_dtype: bool = False
+
     def prepare_for_use(
         self,
         module: nn.Module,
@@ -208,7 +253,12 @@ class ResidentStrategy(ComponentResidencyStrategy):
     ) -> None:
         if is_fsdp_managed_module(module):
             return
-        _module_to_local_device(module, dtype=use.target_dtype)
+        if not self.keep_load_dtype:
+            _module_to_local_device(module, dtype=use.target_dtype)
+            return
+        # Copies outlive the use, so consecutive uses in their dtype cast once.
+        _module_to_local_device(module)
+        _run_on_use_dtype_copies(module, use.target_dtype)
 
 
 class ComponentOffloadStrategy(ComponentResidencyStrategy):
@@ -219,6 +269,18 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         self._ready_events: dict[str, object] = {}
 
     def _load_component(self, module: nn.Module, use: ComponentUse) -> None:
+        target_dtype = use.target_dtype
+        if self.keep_load_dtype:
+            # The use holds only the copies: originals a previous use left on the
+            # device go to the host now rather than when this use finishes.
+            if _run_on_use_dtype_copies(
+                module,
+                target_dtype,
+                device=get_local_torch_device(),
+                originals_device=torch.device("cpu"),
+            ):
+                return
+            target_dtype = None
         if (
             current_platform.is_cuda()
             and not current_platform.device_shares_host_memory()
@@ -229,9 +291,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 p.device.type == "cpu"
                 and not p.is_pinned()
                 and (
-                    use.target_dtype is None
+                    target_dtype is None
                     or not p.is_floating_point()
-                    or p.dtype == use.target_dtype
+                    or p.dtype == target_dtype
                 )
                 for p in parameters
             ):
@@ -242,7 +304,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                     # preserve reclaimable mappings under host pressure; with
                     # room, the normal swap-out yields faster pinned H2D next time
                     capture_weight_snapshot(module)
-        _module_to_local_device(module, dtype=use.target_dtype)
+        _module_to_local_device(module, dtype=target_dtype)
 
     def prepare_for_use(
         self,
@@ -294,6 +356,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
     ) -> None:
         self.wait_for_use(module, use, state)
+        leave_use_dtype(module)
         if restore_weight_snapshot(module):
             self._ready_events.pop(use.component_name, None)
             return
@@ -369,9 +432,10 @@ class SnapshotOffloadStrategy(ComponentOffloadStrategy):
         if weight_snapshot(module) is not None and not _module_ready_on_local_device(
             module, dtype=use.target_dtype
         ):
+            leave_use_dtype(module)
             restore_weight_snapshot(module)
         if weight_snapshot(module) is None:
-            if use.target_dtype is not None:
+            if use.target_dtype is not None and not self.keep_load_dtype:
                 module.to(dtype=use.target_dtype)
             capture_weight_snapshot(
                 module, pin_budget=self._pin_budget, component_name=use.component_name
@@ -398,6 +462,8 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
                 _module_to_local_device(module, dtype=use.target_dtype)
                 return
             module.restore_non_layer_weights()
+            if self.keep_load_dtype:
+                _stream_layerwise_use_in_dtype(module, use.target_dtype)
             module.prepare_for_next_req()
 
     def finish_use(
@@ -415,6 +481,9 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
         keep_resident = use.retain_resident_layers
         for manager in module.layerwise_offload_managers:
             manager.release_after_use(keep_resident=keep_resident)
+        if self.keep_load_dtype:
+            # parking keeps host copies, which must be of the originals
+            leave_use_dtype(module)
         # The layers are gone; the rest of this component is dead weight on the
         # device until it is used again, and the stage that follows may be the
         # one that needs the room. That reasoning does not hold when the room
