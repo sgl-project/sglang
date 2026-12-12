@@ -14,15 +14,17 @@ External models can register themselves without modifying SGLang core files:
         support_mamba_cache=True,
     ))
 
-Prefix caching of the linear attention state has two strategies:
+Prefix caching of the linear attention state (``--mamba-radix-cache-strategy``):
 
-- ``no_buffer`` (default): needs nothing from the backend, but SGLang turns
-  overlap scheduling off, since the cache copies a slot the next batch may
-  already be advancing.
-- ``extra_buffer`` (``support_mamba_cache_extra_buffer=True``): keeps overlap
-  scheduling. For each row of ``forward_batch.mamba_track_mask``, the backend
-  must write the state at the tracked position into the row's track slot, in
-  the same forward. ``MambaAttnBackendBase`` provides the hooks:
+- ``no_buffer``: needs nothing from the backend, but not overlap scheduling,
+  since the cache copies a slot the next batch may already be advancing. An
+  explicit ``no_buffer`` requires ``--disable-overlap-schedule``; ``auto`` turns
+  overlap off when it picks ``no_buffer``.
+- ``extra_buffer`` and ``extra_buffer_lazy`` (``support_mamba_cache_extra_buffer=True``):
+  keep overlap scheduling and use the same hooks. For each row of
+  ``forward_batch.mamba_track_mask``, the backend must write the state at the
+  tracked position into the row's track slot, in the same forward.
+  ``MambaAttnBackendBase`` provides the hooks:
 
   - Extend: ``track_conv_states_extend`` copies the conv state (set
     ``conv_states_shape`` with the conv window length last). The recurrent
