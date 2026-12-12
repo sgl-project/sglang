@@ -10,8 +10,9 @@ use super::glm53::valid_documents;
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
-use super::qwen38::{prints_unlike_python, template_tools};
+use super::qwen38::prints_unlike_python;
 use super::template_context::PreservedRequest;
+use super::template_tools;
 use crate::py::{py_truthy, python_float, python_json_compact};
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};

@@ -99,6 +99,41 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// `_process_messages`: the request tools as `Tool.model_dump()` gives them after
+/// schema-type normalization; only the named tool for a named `tool_choice`, and
+/// none for `"none"`.
+pub fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+    let choice = &request["tool_choice"];
+    let Some(tools) = request["tools"]
+        .as_array()
+        .filter(|tools| !tools.is_empty())
+    else {
+        return Ok(None);
+    };
+    if choice == "none" {
+        return Ok(None);
+    }
+    let mut tools = normalize_tools(tools)?
+        .into_iter()
+        .zip(tools)
+        .map(|(mut dump, tool)| {
+            // `Tool._serialize` drops an unset `defer_loading`, null included.
+            if let Some(defer) = tool.get("defer_loading").filter(|v| !v.is_null()) {
+                dump["defer_loading"] = pydantic_bool(defer)?.into();
+            }
+            // `Tool.type` is any string, dumped as sent.
+            if let Some(kind) = tool.get("type").filter(|kind| kind.is_string()) {
+                dump["type"] = kind.clone();
+            }
+            Ok(dump)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if choice.is_object() {
+        tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
+    }
+    Ok((!tools.is_empty()).then_some(tools))
+}
+
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
 /// parse to a JSON object. Nesting beyond serde_json's recursion limit, which
 /// orjson parses, is left to the engine.
@@ -185,4 +220,105 @@ pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
         _ => None,
     };
     parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::template_tools;
+
+    fn request(tools: Value) -> Value {
+        json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": tools,
+        })
+    }
+
+    fn tools(request: &Value) -> Vec<Value> {
+        template_tools(request).unwrap().unwrap()
+    }
+
+    /// These fields are the differences the router used to introduce by
+    /// passing tools through Dynamo's schema fixer.
+    #[test]
+    fn template_tools_matches_pydantic_dump() {
+        assert_eq!(
+            tools(&request(json!([{
+                "type": "function",
+                "function": {"name": "empty", "parameters": {}}
+            }]))),
+            vec![json!({
+                "type": "function",
+                "function": {"name": "empty", "parameters": {}, "description": null}
+            })]
+        );
+        assert_eq!(
+            tools(&request(json!([{
+                "type": "function",
+                "function": {"name": "null_description", "description": null}
+            }]))),
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "null_description",
+                    "description": null,
+                    "parameters": null
+                }
+            })]
+        );
+        assert_eq!(
+            tools(&request(json!([{
+                "type": "function",
+                "function": {
+                    "name": "schema_alias",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "varchar"}}
+                    }
+                }
+            }]))),
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "schema_alias",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}}
+                    },
+                    "description": null
+                }
+            })]
+        );
+    }
+
+    #[test]
+    fn template_tools_follows_tool_choice() {
+        let mut request = request(json!([
+            {"type": "function", "function": {"name": "get_time"}},
+            {"type": "function", "function": {"name": "get_date"}}
+        ]));
+        assert_eq!(tools(&request).len(), 2);
+
+        request["tool_choice"] = json!("none");
+        assert_eq!(template_tools(&request).unwrap(), None);
+
+        request["tool_choice"] = json!({"type": "function", "function": {"name": "get_time"}});
+        assert_eq!(tools(&request)[0]["function"]["name"], "get_time");
+
+        request["tool_choice"] = json!({"type": "function", "function": {"name": "missing"}});
+        assert_eq!(template_tools(&request).unwrap(), None);
+    }
+
+    #[test]
+    fn template_tools_rejects_a_function_without_a_name() {
+        let request = request(json!([{
+            "type": "function",
+            "function": {"parameters": {}}
+        }]));
+        assert_eq!(
+            template_tools(&request).unwrap_err(),
+            "tool function requires name"
+        );
+    }
 }

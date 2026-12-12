@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dynamo_renderer::{
-    deepseek_formatter_for, kimi_k3_formatter_for, may_be_fix_tool_schema, ChatTemplate,
-    ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt,
+    deepseek_formatter_for, kimi_k3_formatter_for, ChatTemplate, ContextMixins, OAIChatLikeRequest,
+    OAIPromptFormatter, PromptFormatter, RenderedPrompt,
 };
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use minijinja::Value;
 use serde_json::Value as JsonValue;
-use sglang_processor::ChatFormatter as ProcessorFormatter;
+use sglang_processor::{template_tools, ChatFormatter as ProcessorFormatter};
 
 pub type ChatTemplateKwargs = HashMap<String, JsonValue>;
 
@@ -543,12 +543,17 @@ impl ChatFormatter {
                 }
             }
         }
+        let tools = template_tools(request)
+            .map_err(anyhow::Error::msg)
+            .context("normalize tools")?
+            .map(|tools| Value::from_serialize(&tools));
         let prompt = self
             .formatter
             .render_prompt(&ChatRequest {
                 request,
                 messages,
                 kwargs,
+                tools,
             })
             .context("render chat template")?;
         Ok((prompt, prefix))
@@ -830,6 +835,7 @@ struct ChatRequest<'a> {
     /// Normalized copy of `request["messages"]`.
     messages: Vec<JsonValue>,
     kwargs: ChatTemplateKwargs,
+    tools: Option<Value>,
 }
 
 impl OAIChatLikeRequest for ChatRequest<'_> {
@@ -843,21 +849,7 @@ impl OAIChatLikeRequest for ChatRequest<'_> {
         Value::from_serialize(&self.messages)
     }
     fn tools(&self) -> Option<Value> {
-        let tools = self.request.get("tools")?;
-        // HF and the engine treat an empty list as "no tools"; dynamo-render's schema
-        // fixer would hand the template `[]`, which tools-branching templates
-        // render as a tool preamble.
-        if tools.as_array().is_none_or(|t| t.is_empty()) {
-            return None;
-        }
-        let mut tools = tools.clone();
-        // SGLang renders only the named tool for a function `tool_choice`.
-        if let Some(name) = self.request["tool_choice"]["function"]["name"].as_str() {
-            tools
-                .as_array_mut()?
-                .retain(|tool| tool["function"]["name"] == name);
-        }
-        may_be_fix_tool_schema(tools)
+        self.tools.clone()
     }
     fn tool_choice(&self) -> Option<Value> {
         self.request.get("tool_choice").map(Value::from_serialize)
@@ -1069,6 +1061,48 @@ mod tests {
         assert_eq!(enc.render(&req).unwrap(), "X");
         req["tools"] = json!([{"type": "function", "function": {"name": "f"}}]);
         assert_eq!(enc.render(&req).unwrap(), "T:1X");
+    }
+
+    /// The generic Jinja path hands the template the same tool dump as SGLang's
+    /// Python serving path, including defaults and schema type normalization.
+    #[test]
+    fn tools_match_pydantic_dump() {
+        let enc = jinja(json!({"chat_template": "{{ tools | tojson }}"}));
+        let mut req = request(json!([{"role": "user", "content": "hi"}]));
+        req["tools"] = json!([
+            {"type": "function", "function": {"name": "empty", "parameters": {}}},
+            {"type": "function", "function": {
+                "name": "schema",
+                "description": null,
+                "parameters": {"type": "object", "properties": {"city": {"type": "varchar"}}}
+            }}
+        ]);
+        let rendered: JsonValue = serde_json::from_str(&enc.render(&req).unwrap()).unwrap();
+        assert_eq!(
+            rendered,
+            json!([
+                {"type": "function", "function": {
+                    "name": "empty", "parameters": {}, "description": null
+                }},
+                {"type": "function", "function": {
+                    "name": "schema",
+                    "description": null,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}}
+                    }
+                }}
+            ])
+        );
+    }
+
+    #[test]
+    fn invalid_tools_fail_to_render() {
+        let enc = jinja(json!({"chat_template": "{{ tools | tojson }}"}));
+        let mut req = request(json!([{"role": "user", "content": "hi"}]));
+        req["tools"] = json!([{"type": "function", "function": {"parameters": {}}}]);
+        let error = format!("{:#}", enc.render(&req).unwrap_err());
+        assert!(error.contains("tool function requires name"), "{error}");
     }
 
     /// GLM-5.3, known by its template, renders every text chat through `sglang_processor`,
