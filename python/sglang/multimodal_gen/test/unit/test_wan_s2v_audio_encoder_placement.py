@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
     RESIDENT,
     SNAPSHOT_OFFLOAD,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+    StageParallelismType,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
     wan_s2v as stage_module,
 )
@@ -237,6 +240,13 @@ def test_encoder_failure_releases_owned_inputs_only(tmp_path, monkeypatch):
         stage.forward(batch, SimpleNamespace())
     assert list(tmp_path.iterdir()) == [local]
     assert local.read_bytes() == b"caller owned"
+
+
+def test_stage_runs_on_every_rank():
+    """Each rank encodes its own conditions, so no device tensor is ever sent between
+    ranks; unpickled on a receiver, they land on the sender's device."""
+    stage = object.__new__(stage_module.WanS2VBeforeDenoisingStage)
+    assert stage.parallelism_type == StageParallelismType.REPLICATED
 
 
 class _T5Stub(torch.nn.Module):
