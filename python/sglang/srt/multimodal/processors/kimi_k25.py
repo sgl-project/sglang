@@ -11,6 +11,7 @@ from sglang.kernels.ops.mm.process import resize_rgb
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
+from sglang.srt.multimodal import kimi_float_image_preprocess
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -22,7 +23,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 
@@ -226,6 +227,7 @@ class KimiGPUProcessorWrapper:
         fixed_output_tokens,
         image_mean,
         image_std,
+        device=None,
     ):
         self._hf_processor = hf_processor
         self._image_token = image_token
@@ -237,6 +239,9 @@ class KimiGPUProcessorWrapper:
         self._fixed_output_tokens = fixed_output_tokens
         self._image_mean = image_mean
         self._image_std = image_std
+        # The engine's device for the float path, which runs on processor
+        # worker threads whose current device is GPU 0.
+        self._device = device
 
         # Explicitly expose attributes that base class process_mm_data needs:
         # - image_processor: checked via isinstance(..., BaseImageProcessor)
@@ -247,7 +252,7 @@ class KimiGPUProcessorWrapper:
         self.media_processor = hf_processor.media_processor
 
     def preprocess_fingerprint_payload(self):
-        return {
+        payload = {
             "patch_size": self._patch_size,
             "merge_kernel_size": self._merge_kernel_size,
             "in_patch_limit": self._in_patch_limit,
@@ -257,15 +262,19 @@ class KimiGPUProcessorWrapper:
             "image_std": self._image_std,
             "hf_media_config": self.media_processor.media_proc_cfg,
             "force_cpu": _FORCE_CPU_IMAGE_PREPROCESSING,
-            "cuda_available": is_cuda(),
+            "cuda_available": is_cuda() or is_hip(),
         }
+        if is_hip() and not _FORCE_CPU_IMAGE_PREPROCESSING:
+            # The float path's patches differ from the exact path's.
+            payload["image_preprocessing"] = "float"
+        return payload
 
     def __call__(self, text=None, images=None, **kwargs):
         # process_mm_data passes images via kwargs["images"]
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
-        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and is_cuda():
+        if images and not _FORCE_CPU_IMAGE_PREPROCESSING and (is_cuda() or is_hip()):
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -313,14 +322,24 @@ class KimiGPUProcessorWrapper:
             input_text, resize_configs, original_input_ids
         )
 
-        # 3. GPU image preprocessing
-        pixel_values, grid_thws = _gpu_preprocess_images(
-            images,
-            resize_configs,
-            image_mean=self._image_mean,
-            image_std=self._image_std,
-            patch_size=self._patch_size,
-        )
+        # 3. GPU image preprocessing; mm.resize_rgb runs on NVIDIA CUDA only.
+        if is_cuda():
+            pixel_values, grid_thws = _gpu_preprocess_images(
+                images,
+                resize_configs,
+                image_mean=self._image_mean,
+                image_std=self._image_std,
+                patch_size=self._patch_size,
+            )
+        else:
+            pixel_values, grid_thws = kimi_float_image_preprocess.preprocess_images(
+                images,
+                resize_configs,
+                image_mean=self._image_mean,
+                image_std=self._image_std,
+                patch_size=self._patch_size,
+                device=self._device,
+            )
 
         return {
             "input_ids": input_ids,
@@ -404,6 +423,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
             fixed_output_tokens=media_proc_cfg.get("fixed_output_tokens"),
             image_mean=media_proc_cfg["image_mean"],
             image_std=media_proc_cfg["image_std"],
+            device=torch.device("cuda", server_args.base_gpu_id),
         )
         # Initialize the executor from the final GPU wrapper. Cloning the raw
         # HF processor here would silently bypass Kimi's GPU preprocessing.

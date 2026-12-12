@@ -162,7 +162,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
@@ -4825,22 +4825,42 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     global_indices = [image_indices[index] for index in indices]
                     first_config = group_configs[0]
                     if backend == "gpu":
-                        from sglang.srt.multimodal.processors.kimi_k25 import (
-                            _gpu_preprocess_images,
-                        )
+                        features = [item.feature for item in group_items]
+                        resize_configs = [
+                            config.resize_config for config in group_configs
+                        ]
+                        if is_cuda():
+                            from sglang.srt.multimodal.processors.kimi_k25 import (
+                                _gpu_preprocess_images,
+                            )
 
-                        pixel_values, produced_grids = _gpu_preprocess_images(
-                            [item.feature for item in group_items],
-                            [config.resize_config for config in group_configs],
-                            image_mean=first_config.image_mean,
-                            image_std=first_config.image_std,
-                            patch_size=self.vision_tower.patch_size,
-                            device=device,
-                            to_hwc=k3_source_hwc,
-                            composite=lambda rgba: composite_transparent_bg(
-                                rgba, first_config.transparent_bg_config
-                            ),
-                        )
+                            pixel_values, produced_grids = _gpu_preprocess_images(
+                                features,
+                                resize_configs,
+                                image_mean=first_config.image_mean,
+                                image_std=first_config.image_std,
+                                patch_size=self.vision_tower.patch_size,
+                                device=device,
+                                to_hwc=k3_source_hwc,
+                                composite=lambda rgba: composite_transparent_bg(
+                                    rgba, first_config.transparent_bg_config
+                                ),
+                            )
+                        else:
+                            # mm.resize_rgb runs on NVIDIA CUDA only.
+                            from sglang.srt.multimodal.kimi_float_image_preprocess import (
+                                preprocess_k3_images,
+                            )
+
+                            pixel_values, produced_grids = preprocess_k3_images(
+                                features,
+                                resize_configs,
+                                image_mean=first_config.image_mean,
+                                image_std=first_config.image_std,
+                                patch_size=self.vision_tower.patch_size,
+                                transparent_bg_config=first_config.transparent_bg_config,
+                                device=device,
+                            )
                         expected_grids = grid_thws_host[global_indices]
                         if not torch.equal(produced_grids.cpu(), expected_grids):
                             raise ValueError(

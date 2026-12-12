@@ -7,12 +7,14 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 DEFERRED_PREPROCESSING_KEY = "kimi_k3_deferred_preprocessing"
 # Part of each deferred item's cache identity: bump it when the owner-side
 # preprocessing output changes for the same staged pixels and config.
 DEFERRED_PREPROCESSING_VERSION = 2
+# Where mm.resize_rgb does not run, the owner runs the float path instead.
+FLOAT_PREPROCESSING_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -53,9 +55,9 @@ def prepare_kimi_k3_encoder_inputs(
         navit_resize_config,
     )
 
-    # The deferred GPU arm resizes with a CUDA-only kernel; elsewhere the
-    # checkpoint processor runs on the owner's CPU.
-    use_gpu_preprocessing = use_gpu_preprocessing and is_cuda()
+    # The deferred GPU arm runs mm.resize_rgb on NVIDIA CUDA and the float path
+    # on ROCm; elsewhere the checkpoint processor runs on the owner's CPU.
+    use_gpu_preprocessing = use_gpu_preprocessing and (is_cuda() or is_hip())
     try:
         media_proc_cfg = image_processor.media_proc_cfg
     except AttributeError as exc:
@@ -101,6 +103,11 @@ def prepare_kimi_k3_encoder_inputs(
     deferred_preprocessing = functools.partial(
         KimiK3DeferredPreprocessing,
         backend="gpu" if use_gpu_preprocessing else "cpu",
+        version=(
+            FLOAT_PREPROCESSING_VERSION
+            if use_gpu_preprocessing and not is_cuda()
+            else DEFERRED_PREPROCESSING_VERSION
+        ),
         image_mean=list(media_proc_cfg["image_mean"]),
         image_std=list(media_proc_cfg["image_std"]),
         transparent_bg_config=media_proc_cfg.get("transparent_bg_config"),
