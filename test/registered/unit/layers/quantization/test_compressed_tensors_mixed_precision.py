@@ -540,5 +540,127 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
                 mixed.get_scheme_dict(linear, layer)
 
 
+class TestGetQuantMethodHonorsIgnore(CustomTestCase):
+    """linear_fp8_config and MXFP4 MoE shortcuts must still honor self.ignore."""
+
+    def test_linear_fp8_config_honors_ignore_and_fp8_ignored_layers(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        cfg = {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "ignore": [
+                "model.layers.0.mlp.gate_proj",
+                "re:.*lm_head$",
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.k_proj",
+                "model.layers.0.self_attn.v_proj",
+            ],
+            "config_groups": {
+                "group_0": {**WNA16_GROUP, "targets": ["Linear"]},
+            },
+            "linear_fp8_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "ignored_layers": ["model.layers.2.mlp.down_proj"],
+            },
+        }
+        qcfg = CompressedTensorsConfig.from_config(cfg)
+        qcfg.update_packed_modules_mapping({"qkv_proj": ["q_proj", "k_proj", "v_proj"]})
+
+        layer = LinearBase.__new__(LinearBase)
+        torch.nn.Module.__init__(layer)
+
+        for ignored_prefix in (
+            "model.layers.0.mlp.gate_proj",
+            "model.lm_head",
+            "model.layers.0.self_attn.qkv_proj",
+            "model.layers.2.mlp.down_proj",
+        ):
+            with self.subTest(prefix=ignored_prefix):
+                method = qcfg.get_quant_method(layer, ignored_prefix)
+                self.assertIsInstance(method, UnquantizedLinearMethod)
+
+        kept_method = qcfg.get_quant_method(layer, "model.layers.1.mlp.gate_proj")
+        self.assertIsInstance(kept_method, Fp8LinearMethod)
+
+    def test_mxfp4_moe_honors_ignore(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+        from sglang.srt.runtime_context import get_context
+
+        mxfp4_group = {
+            "format": "mxfp4-pack-quantized",
+            "targets": ["Linear"],
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "strategy": "group",
+                "group_size": 32,
+                "dynamic": False,
+            },
+            "input_activations": None,
+        }
+
+        layer = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(layer)
+        layer.serves_fused_mxfp4 = True
+
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            patch(
+                "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors._is_npu",
+                False,
+            ),
+        ):
+            for name, ignore in (
+                ("exact_moe_prefix", ["model.layers.0.mlp.experts"]),
+                ("regex_moe_prefix", ["re:.*layers\\.0\\.mlp\\.experts.*"]),
+                (
+                    "unfused_expert_projections",
+                    [
+                        "model.layers.0.mlp.experts.0.gate_proj",
+                        "model.layers.0.mlp.experts.0.up_proj",
+                        "model.layers.0.mlp.experts.0.down_proj",
+                    ],
+                ),
+            ):
+                with self.subTest(case=name):
+                    qcfg = CompressedTensorsConfig.from_config(
+                        {
+                            "quant_method": "compressed-tensors",
+                            "format": "mxfp4-pack-quantized",
+                            "ignore": ignore,
+                            "config_groups": {"group_0": mxfp4_group},
+                        }
+                    )
+                    ignored_method = qcfg.get_quant_method(
+                        layer, "model.layers.0.mlp.experts"
+                    )
+                    self.assertIsInstance(ignored_method, UnquantizedFusedMoEMethod)
+                    kept_method = qcfg.get_quant_method(
+                        layer, "model.layers.1.mlp.experts"
+                    )
+                    self.assertIsInstance(kept_method, Mxfp4MoEMethod)
+
+            partial_qcfg = CompressedTensorsConfig.from_config(
+                {
+                    "quant_method": "compressed-tensors",
+                    "format": "mxfp4-pack-quantized",
+                    "ignore": ["model.layers.0.mlp.experts.0.gate_proj"],
+                    "config_groups": {"group_0": mxfp4_group},
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "same quantization scheme"):
+                partial_qcfg.get_quant_method(layer, "model.layers.0.mlp.experts")
+
+
 if __name__ == "__main__":
     unittest.main()
