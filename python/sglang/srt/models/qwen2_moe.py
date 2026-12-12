@@ -539,6 +539,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
+        self._mrg = os.environ.get("SGLANG_Q38_MERGE_ROUTER_GATEUP", "0") == "1"
+        self._mrg_built = False
+        self._mrg_logits = None
+        self._mrg_gu = None
         self._q38_router_hybrid = envs.SGLANG_Q38_ROUTER_NATIVE_REDUCE.get()
         if envs.SGLANG_Q38_ROUTER_HYBRID.get():
             raise ValueError("Use isolated native-reduce switch in this source")
@@ -708,12 +712,43 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             router_logits=topk_output.router_logits,
         )
 
+    def _mrg_try(self, hidden_states: torch.Tensor) -> bool:
+        if self.shared_expert is None:
+            return False
+        g, gu = self.gate.weight, self.shared_expert.gate_up_proj.weight
+        if (
+            self.tp_size != 1
+            or hidden_states.dtype != torch.bfloat16
+            or g.dtype != torch.bfloat16
+            or gu.dtype != torch.bfloat16
+            or tuple(g.shape) != (512, 2560)
+            or tuple(gu.shape) != (1280, 2560)
+        ):
+            return False
+        if not self._mrg_built:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            w = torch.cat([g.data, gu.data])
+            self.gate.weight.data = w[:512]
+            self.shared_expert.gate_up_proj.weight.data = w[512:]
+            self._mrg_w = w
+            self._mrg_built = True
+            logger.info("SGLANG_Q38_MERGE_ROUTER_GATEUP engaged layer=%s rows=%d", getattr(self, "layer_id", "?"), hidden_states.shape[0])
+        return True
+
     def _forward_shared_experts(
         self, hidden_states: torch.Tensor, apply_gate: bool = True
     ):
         shared_output = None
         if self.shared_expert is not None:
-            shared_output = self.shared_expert(hidden_states)
+            if self._mrg_gu is not None:
+                # Strided slice of the merged router+gate_up GEMM; act needs contiguous.
+                gu, self._mrg_gu = self._mrg_gu.contiguous(), None
+                shared_output, _ = self.shared_expert.down_proj(
+                    self.shared_expert.act_fn(gu)
+                )
+            else:
+                shared_output = self.shared_expert(hidden_states)
             if self.shared_expert_gate is not None and apply_gate:
                 if use_intel_amx_backend(self.shared_expert_gate):
                     shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
@@ -957,6 +992,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 ksplit=self._q38_router_hybrid_splits.get(hidden_states.shape[0], 2),
             )
             pre_quant_input = Nvfp4RouterInput(packed, scales)
+        elif self._mrg_logits is not None:
+            router_logits, self._mrg_logits = self._mrg_logits, None
         elif defer_finalize and is_sm103_tep() and _decode_front_wants(
             hidden_states, self.gate.weight, self.experts
         ):
@@ -1389,6 +1426,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 # Static router weights may load during the previous main-stream
                 # kernel. Keep the real alt-stream event and all shared/gate joins.
                 precomputed_router = produce(self, hidden_states)
+
+            if self._mrg and 16 < num_tokens <= 512 and self._mrg_try(hidden_states):
+                merged = F.linear(hidden_states, self._mrg_w)
+                self._mrg_logits = merged[:, :512]
+                self._mrg_gu = merged[:, 512:]
 
             if hidden_states.shape[0] == 0:
                 # M=0 guard for idle DP ranks: skip shared_experts and gate

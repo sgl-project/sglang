@@ -183,6 +183,7 @@ _GB300_ENV_DEFAULTS = (
     # The aggregated single-GPU server (PD prefill matched the scored runs without pins).
     ((_TP1,), {
         "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _MOE_TACTIC_PIN_FILE,
+        "SGLANG_Q38_MERGE_ROUTER_GATEUP": "1",
     }),
     # Single-GPU servers that run prefill.
     ((_TP1, _PREFILL), {
