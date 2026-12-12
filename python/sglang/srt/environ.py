@@ -952,6 +952,7 @@ class Envs:
     # Longest the prefill release waits of one scheduler pass last together. Under
     # 20 s of SGLANG_HEALTH_CHECK_TIMEOUT: a waiting scheduler answers no probe.
     SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT = EnvFloat(5.0)
+    SGLANG_ENABLE_DISAGG_PREFILL_RETRACT_PAUSE = EnvBool(False)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
