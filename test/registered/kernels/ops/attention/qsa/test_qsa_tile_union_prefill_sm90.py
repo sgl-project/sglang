@@ -112,6 +112,18 @@ def test_short_extend_over_a_long_prefix_splits_the_union_walk(prefill, q_len):
     _check(prefill, _batch(2, [(q_len, 32768)]), attn="triton_split")
 
 
+@pytest.mark.parametrize(
+    "reqs",
+    [[(1, 9000)] * 48, [(1, 30000)] * 16 + [(2048, 2048)]],
+    ids=["one_token_extends", "one_token_extends_beside_a_chunk"],
+)
+def test_one_token_extends_on_long_contexts(prefill, reqs):
+    """Decode rows relabelled as one-token extends (DP attention) or mixed into a
+    prefill chunk: one-row tiles on long contexts, whichever path the plan picks."""
+    b = _batch(7, reqs)
+    _check(prefill, b, attn=_plan(prefill, b).attn or "direct")
+
+
 def test_extend_of_a_few_hundred_tiles_runs_the_triton_union(prefill):
     _check(prefill, _batch(3, [(1024, 1024)]), attn="triton")
     _check(prefill, _batch(3, [(1200, 9000)]), attn="triton")
