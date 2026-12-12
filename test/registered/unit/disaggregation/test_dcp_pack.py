@@ -48,69 +48,6 @@ class TestDcpCollapsedDraftPlan(CustomTestCase):
         self.assertEqual(plan.draft_dst_token_indices.tolist(), [14, 15])
 
 
-class TestDcpPackWindows(CustomTestCase):
-    def test_windows_split_the_chunk_from_its_first_token(self):
-        page_size, dcp_size, max_tokens, prefix = 64, 4, 256, 256
-        # Not the first send: tokens [prefix + 128, prefix + 828), last page partial.
-        src_page_offset, num_kv_tokens = 2, 700
-        src = np.arange(100, 111)
-        dst = np.arange(500, 504)
-        windows = dcp_pack_windows(
-            src_page_offset,
-            num_kv_tokens,
-            page_size=page_size,
-            max_tokens=max_tokens,
-        )
-        self.assertEqual(
-            windows,
-            [
-                (slice(0, 4), 2, 256),
-                (slice(4, 8), 6, 256),
-                (slice(8, 11), 10, 188),
-            ],
-        )
-        for dcp_rank in range(dcp_size):
-            with self.subTest(dcp_rank=dcp_rank):
-                kwargs = dict(
-                    dst=dst,
-                    page_size=page_size,
-                    dcp_size=dcp_size,
-                    dcp_rank=dcp_rank,
-                    decode_prefix_len=prefix,
-                )
-                whole = _plan(
-                    src=src,
-                    src_page_offset=src_page_offset,
-                    num_kv_tokens=num_kv_tokens,
-                    **kwargs,
-                )
-                parts = [
-                    _plan(
-                        src=src[pages],
-                        src_page_offset=offset,
-                        num_kv_tokens=tokens,
-                        **kwargs,
-                    )
-                    for pages, offset, tokens in windows
-                ]
-                for field in (
-                    "target_src_token_indices",
-                    "target_dst_token_indices",
-                    "draft_src_token_indices",
-                    "draft_dst_token_indices",
-                ):
-                    np.testing.assert_array_equal(
-                        np.concatenate([getattr(p, field) for p in parts]),
-                        getattr(whole, field),
-                    )
-
-    def test_no_limit_is_one_window(self):
-        self.assertEqual(
-            dcp_pack_windows(3, 700, page_size=64, max_tokens=None),
-            [(slice(None), 3, 700)],
-        )
-
-
 class TestHostTensorIndicesEvent(CustomTestCase):
     def test_sharded_sender_gets_completed_indices_before_filtering(self):
         # CP-TP sharing does not set enable_all_cp_ranks_for_transfer. Shard
@@ -212,6 +149,279 @@ class TestTryDcpPack(CustomTestCase):
         pack_view = copy_mock.call_args.args[2]
         self.assertEqual(pack_view.storage_offset(), pack_offset)
         self.assertEqual(pack_view.numel(), src.size * item_len)
+
+
+class TestDcpMToNRelayout(CustomTestCase):
+    """Core invariants for DCP-M -> DCP-N topology, planning, and state routing."""
+
+    def test_topology_invariants_across_m_to_n(self):
+        from sglang.srt.disaggregation.common.dcp_topology import DcpTopology
+        from sglang.srt.disaggregation.utils import (
+            compute_mamba_state_slice_byte_blocks,
+        )
+
+        # Covers fan-in hybrid merge, fan-out hybrid split (with KV-only /
+        # state-only peers), and pure MLA with attn_tp > dcp.
+        for src_tp, src_dcp, dst_tp, dst_dcp, is_hybrid in (
+            (2, 2, 1, 1, True),
+            (2, 2, 8, 8, True),
+            (4, 2, 8, 2, False),
+        ):
+            with self.subTest(
+                src=(src_tp, src_dcp), dst=(dst_tp, dst_dcp), is_hybrid=is_hybrid
+            ):
+                topo = DcpTopology(
+                    src_tp, src_dcp, dst_tp, dst_dcp, is_hybrid_mla=is_hybrid
+                )
+                mappings = [topo.decode_mapping(d) for d in range(dst_tp)]
+                edges = {p: 0 for p in range(src_tp)}
+                for m in mappings:
+                    for p in m.target_tp_ranks:
+                        edges[p] += 1
+                for m in mappings:
+                    for p, count in m.required_dst_info_num_by_tp.items():
+                        self.assertEqual(count, edges[p])
+
+                outer, heads, eb = 2, 8, 4
+                s_dim, d_dim = heads // src_tp, heads // dst_tp
+                full = np.arange(outer * heads * eb, dtype=np.uint8).reshape(
+                    outer, heads, eb
+                )
+                s_bufs = [
+                    full[:, p * s_dim : (p + 1) * s_dim, :].reshape(-1)
+                    for p in range(src_tp)
+                ]
+                for d, m in enumerate(mappings):
+                    roles = {p: topo.roles(p, d) for p in m.real_tp_ranks}
+                    self.assertEqual(
+                        sum(r.sends_replicated_kv for r in roles.values()), 1
+                    )
+                    self.assertEqual(
+                        sum(r.sends_replicated_state for r in roles.values()), 1
+                    )
+                    kv_p = [p for p, r in roles.items() if r.sends_kv]
+                    exp_parities = (
+                        {d % src_dcp}
+                        if src_dcp <= dst_dcp
+                        else set(range(d % dst_dcp, src_dcp, dst_dcp))
+                    )
+                    self.assertEqual({p % src_dcp for p in kv_p}, exp_parities)
+                    self.assertEqual(len(kv_p), len(exp_parities))
+                    if is_hybrid:
+                        d_buf = np.zeros(outer * d_dim * eb, dtype=np.uint8)
+                        writes = np.zeros(outer * d_dim * eb, dtype=np.int32)
+                        for p, r in roles.items():
+                            blocks = compute_mamba_state_slice_byte_blocks(
+                                src_item_len=outer * s_dim * eb,
+                                dst_item_len=outer * d_dim * eb,
+                                src_dim=s_dim,
+                                dst_dim=d_dim,
+                                outer_count=outer,
+                                src_attn_tp_size=src_tp,
+                                dst_attn_tp_size=dst_tp,
+                                dst_tp_rank_in_group=d,
+                                local_tp_rank_in_group=p,
+                            )
+                            self.assertEqual(bool(blocks), r.sends_state)
+                            for so, do, nb in blocks:
+                                d_buf[do : do + nb] = s_bufs[p][so : so + nb]
+                                writes[do : do + nb] += 1
+                        np.testing.assert_array_equal(
+                            d_buf, full[:, d * d_dim : (d + 1) * d_dim, :].reshape(-1)
+                        )
+                        np.testing.assert_array_equal(writes, 1)
+
+        with self.assertRaisesRegex(RuntimeError, "Unsupported PD DCP topology"):
+            DcpTopology(2, 2, 3, 3).validate()
+        with self.assertRaisesRegex(RuntimeError, "divisible"):
+            DcpTopology(2, 2, 3, 1).validate()
+
+    def test_plan_and_pack_windows_roundtrip(self):
+        from sglang.srt.disaggregation.common.dcp_topology import DcpTopology
+
+        self.assertEqual(
+            dcp_pack_windows(3, 700, page_size=64, max_tokens=None),
+            [(slice(None), 3, 700)],
+        )
+        for src_dcp, dst_dcp, page_size, prefix_len, total_len, win_pages in (
+            (1, 4, 4, 16, 45, 2),
+            (2, 1, 4, 8, 35, 1),
+            (2, 8, 4, 32, 83, 2),
+        ):
+            with self.subTest(src_dcp=src_dcp, dst_dcp=dst_dcp, prefix_len=prefix_len):
+                topo = DcpTopology(src_dcp, src_dcp, dst_dcp, dst_dcp)
+                sv, dv = page_size * src_dcp, page_size * dst_dcp
+                delta = total_len - prefix_len
+                sp = np.array(
+                    [10 + 3 * i for i in range((delta + sv - 1) // sv)], dtype=np.int32
+                )
+                dp = np.array(
+                    [5 + 2 * i for i in range((delta + dv - 1) // dv)], dtype=np.int32
+                )
+                sn, dn = int(sp.max()) + 1, int(dp.max()) + 1
+                s_kv = [np.full(sn * page_size, -1) for _ in range(src_dcp)]
+                d_kv = [np.full(dn * page_size, -1) for _ in range(dst_dcp)]
+                d_kw = [np.zeros(dn * page_size, int) for _ in range(dst_dcp)]
+                s_dr = np.full(sn * sv, -1)
+                d_dr = [np.full(dn * dv, -1) for _ in range(dst_dcp)]
+                d_dw = [np.zeros(dn * dv, int) for _ in range(dst_dcp)]
+
+                for off in range(delta):
+                    pos = prefix_len + off
+                    loc = off // src_dcp
+                    s_kv[pos % src_dcp][
+                        sp[loc // page_size] * page_size + loc % page_size
+                    ] = pos
+                    s_dr[sp[off // sv] * sv + off % sv] = pos
+
+                for pages, page_off, seg_tokens in dcp_pack_windows(
+                    0, delta, page_size=sv, max_tokens=win_pages * sv
+                ):
+                    for rs in range(src_dcp):
+                        for rd in range(dst_dcp):
+                            roles = topo.roles(rs, rd)
+                            plan = build_dcp_token_transfer_plan(
+                                sp[pages],
+                                dp,
+                                physical_page_size=page_size,
+                                dcp_size=dst_dcp,
+                                dcp_rank=rd,
+                                src_page_offset=page_off,
+                                decode_prefix_len=prefix_len,
+                                num_kv_tokens=seg_tokens,
+                                src_dcp_size=src_dcp,
+                                src_dcp_rank=rs,
+                                send_target_kv=roles.sends_kv,
+                                send_replicated_draft=roles.sends_replicated_kv,
+                            )
+                            d_kv[rd][plan.target_dst_token_indices] = s_kv[rs][
+                                plan.target_src_token_indices
+                            ]
+                            np.add.at(d_kw[rd], plan.target_dst_token_indices, 1)
+                            d_dr[rd][plan.draft_dst_token_indices] = s_dr[
+                                plan.draft_src_token_indices
+                            ]
+                            np.add.at(d_dw[rd], plan.draft_dst_token_indices, 1)
+
+                for off in range(delta):
+                    pos = prefix_len + off
+                    rd, loc = pos % dst_dcp, off // dst_dcp
+                    row = dp[loc // page_size] * page_size + loc % page_size
+                    self.assertEqual((d_kv[rd][row], d_kw[rd][row]), (pos, 1))
+                    d_row = dp[off // dv] * dv + off % dv
+                    for r in range(dst_dcp):
+                        self.assertEqual((d_dr[r][d_row], d_dw[r][d_row]), (pos, 1))
+
+    def test_aux_replicated_state_and_backend_wiring(self):
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.mooncake.buffers import MooncakeBufferKey
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+
+        # Pure MLA vs hybrid-MLA DCP2 -> DCP8 aux & replicated-state routing.
+        for is_hybrid, p_rank, exp_aux, exp_ring in (
+            (False, 1, True, True),
+            (True, 0, True, False),
+            (True, 1, False, True),
+        ):
+            mgr = object.__new__(CommonKVManager)
+            mgr.attn_tp_size = mgr.dcp_size = 2
+            mgr.dcp_rank = p_rank
+            mgr.is_mla_backend, mgr.is_hybrid_mla_backend = not is_hybrid, is_hybrid
+            mgr.aux_writer_tp = (2, p_rank)
+            mgr.kv_args = SimpleNamespace(engine_rank=p_rank, draft_kv_ring_paged=False)
+            self.assertEqual(
+                mgr._is_aux_writer(dst_tp_rank=1, dst_attn_tp_size=8, dst_dcp_size=8),
+                exp_aux,
+            )
+            self.assertEqual(
+                mgr._should_send_dcp_replicated_state(
+                    StateType.CORRECTOR_RING,
+                    dst_tp_rank=1,
+                    dst_attn_tp_size=8,
+                    dst_dcp_size=8,
+                ),
+                exp_aux,
+            )
+            self.assertEqual(
+                mgr._should_send_dcp_replicated_state(
+                    StateType.DRAFT_RING,
+                    dst_tp_rank=1,
+                    dst_attn_tp_size=8,
+                    dst_dcp_size=8,
+                ),
+                exp_ring,
+            )
+
+        # Backends opting out (e.g. MoriKVManager) reject prefill DCP relayout.
+        no_relayout = object.__new__(CommonKVManager)
+        no_relayout.supports_prefill_dcp_relayout = False
+        no_relayout.dcp_size, no_relayout.dcp_rank = 2, 0
+        no_relayout.is_mla_backend, no_relayout.is_hybrid_mla_backend = True, False
+        with self.assertRaisesRegex(RuntimeError, "does not support PD DCP relayout"):
+            no_relayout.requires_dcp_relayout(8, 0)
+
+        # Mooncake _dcp_draft_plan: d=1 in (2/2 -> 8/8) sliced from p0, replicated from p1.
+        plan = _plan(
+            src=[0],
+            dst=[0],
+            page_size=2,
+            dcp_size=8,
+            dcp_rank=1,
+            src_dcp_size=2,
+            src_dcp_rank=0,
+            num_kv_tokens=4,
+        )
+        key = MooncakeBufferKey(0, 0)
+        for p_rank, exp_sliced, exp_rep in ((0, 1, 0), (1, 0, 1)):
+            mc = object.__new__(MooncakeKVManager)
+            mc.attn_tp_size = mc.dcp_size = 2
+            mc.dcp_rank = p_rank
+            mc.is_mla_backend, mc.is_hybrid_mla_backend = False, True
+            mc.kv_args = SimpleNamespace(
+                engine_rank=p_rank, page_size=2, draft_rows_dcp_collapsed=False
+            )
+            kw = dict(
+                plan=plan,
+                draft_entries=[0],
+                token_bytes=[64],
+                dst_dcp_size=8,
+                dst_dcp_rank=1,
+                dst_tp_rank=1,
+                dst_attn_tp_size=8,
+                draft_rows_collapsed=False,
+                src_keys=[key],
+                dst_keys=[key],
+            )
+            c_sl, s_sl = mc._dcp_draft_plan(dst_kv_item_lens=[2 * 8 * 16], **kw)
+            c_rp, s_rp = mc._dcp_draft_plan(dst_kv_item_lens=[2 * 8 * 64], **kw)
+            self.assertEqual((len(c_sl), len(s_sl)), (0, exp_sliced))
+            self.assertEqual((len(c_rp), len(s_rp)), (exp_rep, 0))
+
+        # NIXL _send_mamba_state_slice is a no-op for KV-only rank p1 -> d1.
+        nixl = object.__new__(NixlKVManager)
+        nixl.state_tp_size, nixl.pp_size = 2, 1
+        nixl.kv_args = SimpleNamespace(engine_rank=1)
+        nixl._transfer_copies = Mock()
+        self.assertEqual(
+            nixl._send_mamba_state_slice(
+                peer_name="d1",
+                prefill_state_indices=[0],
+                src_state_data_ptrs=[0x1000],
+                src_state_item_lens=[32],
+                src_state_dim_per_tensor=[8],
+                dst_state_data_ptrs=[0x2000],
+                dst_state_indices=[0],
+                dst_state_item_lens=[8],
+                dst_state_dim_per_tensor=[2],
+                decode_tp_size=8,
+                decode_tp_rank=1,
+                src_keys=[Mock()],
+                dst_keys=[Mock()],
+            ),
+            [],
+        )
+        nixl._transfer_copies.assert_not_called()
 
 
 if __name__ == "__main__":

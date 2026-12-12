@@ -1137,6 +1137,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
             pp_size=1,
+            dcp_size=1,
             enable_kv_cache_sharding=True,
         )
         decode._resolve_rank_mapping(info)
@@ -1364,6 +1365,7 @@ class TestAuxRowSingleWriter(unittest.TestCase):
             attn_tp_size=prefill_tp,
             attn_cp_size=prefill_cp,
             pp_size=1,
+            dcp_size=1,
             enable_kv_cache_sharding=sharded,
             enable_dsa_cache_layer_split=False,
         )
@@ -1971,6 +1973,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
             pp_size=1,
+            dcp_size=1,
             enable_kv_cache_sharding=False,
         )
         decode._resolve_rank_mapping(info)

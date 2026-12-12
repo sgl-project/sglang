@@ -370,6 +370,7 @@ class MoriKVManager(CommonKVManager):
     supports_role_switch = True
     # The ABORT ack is held until the transfer worker or drainer quiesces the room.
     supports_deferred_decode_kv_release = True
+    supports_prefill_dcp_relayout = False
 
     # The bootstrap socket carries several message kinds, so the status message
     # is tagged. Mori has always shipped the failure reason with it.
