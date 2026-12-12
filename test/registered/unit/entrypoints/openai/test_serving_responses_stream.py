@@ -422,6 +422,19 @@ class WhitespaceBeforeToolCallTestCase(CustomTestCase):
                 )
                 self.assertEqual(deltas, answer)
 
+    def test_whitespace_streams_at_once_without_tools(self):
+        """Without tools no call can follow, so leading whitespace is streamed
+        as it arrives instead of being held until the next text."""
+        self.request.tools = []
+        events, streamed, _ = self._run(["Think.\n", "</think>", "\n\n", "Hi"])
+        deltas = [
+            p["delta"]
+            for p in event_payloads(events)
+            if p["type"] == "response.output_text.delta"
+        ]
+        self.assertEqual(deltas, ["\n\n", "Hi"])
+        self.assertEqual(streamed[-1]["content"][0]["text"], "\n\nHi")
+
     def test_unstripped_detector_drops_whitespace_before_call(self):
         """qwen3_coder keeps the text before a call as-is, so the full response
         path must skip a whitespace-only message the same way streaming does."""

@@ -2857,8 +2857,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             "text": "",
         }
         tool_call_states: dict[int, dict[str, Any]] = {}
-        # Whitespace-only text not yet given a message item.
+        # Whitespace-only text not yet given a message item; only held when
+        # the request can produce a tool call that would make it a separator.
         held_whitespace = ""
+        hold_leading_whitespace = required_json or self._tool_call_parsing_enabled(
+            request, chat_tools
+        )
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
         emitted_items: list = []
@@ -3034,51 +3038,59 @@ class OpenAIServingResponses(OpenAIServingChat):
             message_state["open"] = False
             return events
 
-        def _emit_message_text(text: str):
+        def _emit_message_text(text: str) -> list:
+            events = []
             if not message_state["open"]:
                 item_id = _open_message_item()
-                yield _send_event(
-                    openai_responses_types.ResponseOutputItemAddedEvent(
-                        type="response.output_item.added",
-                        sequence_number=-1,
-                        output_index=message_state["output_index"],
-                        item=ResponseOutputMessage(
-                            id=item_id,
-                            type="message",
-                            role="assistant",
-                            content=[],
-                            status="in_progress",
-                            phase="final_answer",
-                        ),
+                events.append(
+                    _send_event(
+                        openai_responses_types.ResponseOutputItemAddedEvent(
+                            type="response.output_item.added",
+                            sequence_number=-1,
+                            output_index=message_state["output_index"],
+                            item=ResponseOutputMessage(
+                                id=item_id,
+                                type="message",
+                                role="assistant",
+                                content=[],
+                                status="in_progress",
+                                phase="final_answer",
+                            ),
+                        )
                     )
                 )
-                yield _send_event(
-                    openai_responses_types.ResponseContentPartAddedEvent(
-                        type="response.content_part.added",
-                        sequence_number=-1,
-                        output_index=message_state["output_index"],
-                        item_id=message_state["item_id"],
-                        content_index=0,
-                        part=openai_responses_types.ResponseOutputText(
-                            type="output_text",
-                            text="",
-                            annotations=[],
-                            logprobs=None,
-                        ),
+                events.append(
+                    _send_event(
+                        openai_responses_types.ResponseContentPartAddedEvent(
+                            type="response.content_part.added",
+                            sequence_number=-1,
+                            output_index=message_state["output_index"],
+                            item_id=message_state["item_id"],
+                            content_index=0,
+                            part=openai_responses_types.ResponseOutputText(
+                                type="output_text",
+                                text="",
+                                annotations=[],
+                                logprobs=None,
+                            ),
+                        )
                     )
                 )
             message_state["text"] += text
-            yield _send_event(
-                openai_responses_types.ResponseTextDeltaEvent(
-                    type="response.output_text.delta",
-                    sequence_number=-1,
-                    content_index=0,
-                    output_index=message_state["output_index"],
-                    item_id=message_state["item_id"],
-                    delta=text,
-                    logprobs=[],
+            events.append(
+                _send_event(
+                    openai_responses_types.ResponseTextDeltaEvent(
+                        type="response.output_text.delta",
+                        sequence_number=-1,
+                        content_index=0,
+                        output_index=message_state["output_index"],
+                        item_id=message_state["item_id"],
+                        delta=text,
+                        logprobs=[],
+                    )
                 )
             )
+            return events
 
         def _namespace_field(state: dict) -> dict:
             return {"namespace": state["namespace"]} if state["namespace"] else {}
@@ -3475,7 +3487,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                     ):
                         # Whitespace before any visible text may only separate
                         # </think> from a call; hold it until text follows.
-                        if not message_state["open"] and not normal_text.strip():
+                        if message_state["open"]:
+                            yield from _emit_message_text(normal_text)
+                            return
+                        if hold_leading_whitespace and not normal_text.strip():
                             held_whitespace += normal_text
                             return
                         text, held_whitespace = held_whitespace + normal_text, ""
@@ -3485,8 +3500,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         for tool_index in list(tool_call_states):
                             for ev in _close_tool_call_state(tool_index):
                                 yield ev
-                        for ev in _emit_message_text(text):
-                            yield ev
+                        yield from _emit_message_text(text)
 
                 # The parser's (text, calls) tuple is unordered, but positions
                 # are recoverable: continuing arguments precede this segment's
