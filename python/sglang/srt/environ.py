@@ -1175,6 +1175,11 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # User policy: off keeps the in-tree HC mix (BLAS + Triton, or the FlyDSL fused site).
+    # Set 1 when serving a Qwen4-Exp model (Qwen3.8-Flash-Next, HC = 4) on gfx950 and you
+    # accept mix outputs that differ from that path by bf16 rounding, for the gfx950 Gluon
+    # mix kernels on decode rows past the fused site and on prefill rows. The default stays off.
+    SGLANG_ROCM_GFX950_HC = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint

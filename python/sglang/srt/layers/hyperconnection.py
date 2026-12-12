@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import msgspec
 import torch
@@ -37,6 +37,18 @@ _HIP_PREFILL_MIX_MIN_ROWS = 2048
 @lru_cache(None)
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
+
+
+class _Gfx950Inject(NamedTuple):
+    """FP32 inject logits [M, HC] from the gfx950 Gluon mix, for the elementwise combine."""
+
+    logits: torch.Tensor
+
+
+class _Gfx950Combine(NamedTuple):
+    """Prefill inject logits [M, HC] (normed . inject / HC) for the gfx950 combine."""
+
+    logits: torch.Tensor
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -189,6 +201,15 @@ class GatedResidual(nn.Module):
             )
         self._fused_hc_weights = None
         self._fused_hc_weight_key = None
+        self._gfx950_hc_ok = (
+            use_mix
+            and envs.SGLANG_ROCM_GFX950_HC.get()
+            and self.hc_count == 4
+            and self.config.hc_per_branch_norm
+            and is_gfx95_supported()
+        )
+        self._gfx950_hc_proj = None
+        self._gfx950_hc_proj_key = None
 
         self._gate_stream = None
         if use_combine:
@@ -321,6 +342,85 @@ class GatedResidual(nn.Module):
         # The fused combine never reads the normed slot.
         return mixed_input, (hyper_input, hyper_input, inject_logits)
 
+    def _gfx950_projection(self) -> torch.Tensor:
+        """Mix-down rows, then the inject rows times HC (exact for HC = 4), zero-padded to 16
+        rows: the gfx950 decode kernel reads the rows rounded up to 8 and scales them by
+        1 / HC, which leaves raw inject logits; hipBLASLt tiles 336 prefill rows like 320."""
+        down = self.input_mix_weight_down.weight
+        inject = (
+            None
+            if self.block_inject_weight is None
+            else self.block_inject_weight.weight
+        )
+        key = weight_cache_key(down, down if inject is None else inject)
+        if self._gfx950_hc_proj_key != key:
+            rows = down.shape[0] + (0 if inject is None else self.hc_count)
+            proj = down.new_zeros((-(-rows // 16) * 16, down.shape[1]))
+            proj[: down.shape[0]] = down
+            if inject is not None:
+                proj[down.shape[0] : rows] = inject * self.hc_count
+            self._gfx950_hc_proj = proj
+            self._gfx950_hc_proj_key = key
+        return self._gfx950_hc_proj
+
+    def _gfx950_mix(self, hyper_input, prepared_norm):
+        """gfx950 Gluon mix, or None when this row count stays on another path."""
+        from sglang.kernels.ops.gemm import hc_mix_gluon_gfx950 as gfx950_hc
+
+        rows = hyper_input.shape[0]
+        lowrank = self.config.hc_lowrank
+        if hyper_input.dtype != torch.bfloat16 or torch.compiler.is_compiling():
+            return None
+        decode = gfx950_hc.supports_gluon_hyperconnection_mix_gfx950(
+            rows, self.hc_count, self.hidden_size, lowrank
+        )
+        if decode and self._fused_hc_ok and rows <= 64:
+            return None  # the fused FlyDSL site is faster for small batches
+        prefill = rows > gfx950_hc.MAX_ROWS and (
+            gfx950_hc.supports_gluon_hyperconnection_mix_up_prefill_gfx950(
+                self.hc_count, self.hidden_size, lowrank
+            )
+        )
+        if not (decode or prefill):
+            return None
+        if prepared_norm is not None and prepared_norm.dtype == hyper_input.dtype:
+            normed = prepared_norm
+        else:
+            normed = self.hc_norm(hyper_input)
+        up = self.input_mix_weight_up.weight
+        has_inject = self.block_inject_weight is not None
+        if decode:
+            projection_rows = lowrank + (self.hc_count if has_inject else 0)
+            mixed, inject = gfx950_hc.launch_gluon_hyperconnection_mix_gfx950(
+                normed,
+                self._gfx950_projection()[: -(-projection_rows // 8) * 8],
+                up,
+                self.hc_count,
+                self.hidden_size,
+                lowrank,
+                projection_rows,
+                1.0 / self.hc_count,
+            )
+            partials = None if inject is None else _Gfx950Inject(inject)
+            return mixed, (hyper_input, normed, partials)
+        from sglang.kernels.ops.elementwise.hc_residual_gfx950 import (
+            launch_hyperconnection_projection_epilogue,
+        )
+
+        activated, inject = launch_hyperconnection_projection_epilogue(
+            F.linear(normed, self._gfx950_projection()),
+            lowrank,
+            self.hc_count,
+            1.0 / self.hc_count,
+            1.0 / (self.hc_count * self.hc_count),
+            has_inject,
+        )
+        mixed = gfx950_hc.launch_gluon_hyperconnection_mix_up_prefill_gfx950(
+            activated, up, normed, self.hc_count, self.hidden_size, lowrank
+        )
+        partials = None if inject is None else _Gfx950Combine(inject)
+        return mixed, (hyper_input, normed, partials)
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -337,6 +437,10 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+        if self._gfx950_hc_ok:
+            gfx950_result = self._gfx950_mix(hyper_input, prepared_norm)
+            if gfx950_result is not None:
+                return gfx950_result
         if (
             self._fused_hc_ok
             and not torch.compiler.is_compiling()
@@ -468,6 +572,8 @@ class GatedResidual(nn.Module):
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
         hyper_input, _, partials = residuals
+        if isinstance(partials, (_Gfx950Inject, _Gfx950Combine)):
+            return self.combine(block_output, residuals), None
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -527,6 +633,24 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if isinstance(partials, _Gfx950Inject):
+            from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
+
+            return hc_apply_inject(
+                h=hyper_input, y=block_output.contiguous(), g=partials.logits
+            )[0]
+        if isinstance(partials, _Gfx950Combine):
+            from sglang.kernels.ops.elementwise.hc_residual_gfx950 import (
+                launch_hyperconnection_combine,
+            )
+
+            return launch_hyperconnection_combine(
+                block_output.contiguous(),
+                hyper_input,
+                partials.logits,
+                self.hc_count,
+                self.hidden_size,
+            )
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
