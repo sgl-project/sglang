@@ -98,6 +98,7 @@ class TestWaitingHealthCheckAck(CustomTestCase):
 
     def _scheduler(self, waiting, disaggregation_mode=DisaggregationMode.NULL):
         s = Scheduler.__new__(Scheduler)
+        s.inflight_prompt_cache = None
         enter_scope(
             self,
             get_context().override_server_args(
