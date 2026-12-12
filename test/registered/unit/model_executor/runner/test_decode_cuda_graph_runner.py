@@ -498,5 +498,35 @@ class TestMetadataGluePrecapture(CustomTestCase):
         self.assertEqual(runner.device_module.synchronize.call_count, 2)
 
 
+class TestEagerFallbackWarning(CustomTestCase):
+    """One-time warning when a decode batch crosses the graph ceiling
+    (#33483, #53431)."""
+
+    def _runner(self):
+        # Built without __init__, as some runners are; the once-only flag
+        # must still behave via its class default.
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.max_bs = 256
+        return runner
+
+    def test_crossing_warns_exactly_once(self):
+        runner = self._runner()
+        with self.assertLogs(mod.logger, level="WARNING") as logs:
+            runner._warn_eager_fallback_once(425)
+            runner._warn_eager_fallback_once(512)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("425", logs.output[0])
+        self.assertIn("256", logs.output[0])
+        self.assertIn("--cuda-graph-max-bs-decode", logs.output[0])
+
+    def test_no_warning_at_or_below_ceiling(self):
+        runner = self._runner()
+        with mock.patch.object(mod.logger, "warning") as warning:
+            runner._warn_eager_fallback_once(128)
+            runner._warn_eager_fallback_once(256)
+        warning.assert_not_called()
+        self.assertFalse(runner._eager_fallback_warned)
+
+
 if __name__ == "__main__":
     unittest.main()
