@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import os
+import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
@@ -552,6 +553,7 @@ class Envs:
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
+    SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
@@ -760,6 +762,9 @@ class Envs:
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
     SGLANG_RETRACT_DECODE_STEPS = EnvInt(20)
     SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Scales the projected decode peak that admits an ignore_eos request; values
+    # below 1 count as 1, which admits by the projection as is.
+    SGLANG_DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
     SGLANG_MAX_NEW_TOKENS_LIMIT = EnvInt(None)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
     # Window for the token-weighted recent cache-hit rate used to estimate
@@ -898,9 +903,6 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
-    # Seconds a unified-memory page move waits for network transfers before it
-    # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
-    SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
     SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT = EnvInt(60)
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
@@ -1172,6 +1174,12 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
+    # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
+    # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
+    # stores kv_b_proj in BF16; one already stored as mxfp4 stays mxfp4, with
+    # a warning.
+    SGLANG_USE_MLA_ABSORB_BF16 = EnvBool(False)
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
@@ -1534,6 +1542,9 @@ class Envs:
     # traffic with a small accuracy tradeoff and require FC2 reduce outside the
     # kernel.
     SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE = EnvStr("bf16")
+    # Peer transport table of the SM120 MegaMOE kernel (FlashInfer cake config);
+    # the default needs a GIN-capable NIC only between GPUs without a peer path.
+    SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE = EnvStr("lsa_where_reachable")
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
@@ -2832,7 +2843,7 @@ class Envs:
     # small messages and in-place NVLS 2shot on symmetric-memory tensors for
     # large ones, with an optional fused residual add. Covers the KDA o_proj
     # output and the latent|shared MoE reduce; everything else falls back to
-    # the regular all-reduce path. Auto-enabled on SM100/SM103 when
+    # the regular all-reduce path. Auto-enabled on SM100/SM103/SM107 when
     # CustomAllReduceV2 with multicast is available; set 0/1 to override in
     # either direction. See srt/layers/communication/k3_ar_fusion.py.
     SGLANG_K3_AR_FUSION = EnvBool(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get)
@@ -3033,6 +3044,10 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
     ),
+    "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
+        note="A unified-memory page move waits for its transfers' own timeouts; "
+        "it has no deadline of its own."
+    ),
 }
 
 
@@ -3141,3 +3156,31 @@ _handle_deprecated_envs()
 # module free of non-stdlib side effects.
 if envs.SGLANG_CUDA_COREDUMP.get():
     import sglang.srt.debug_utils.cuda_coredump  # noqa: F401, E402  # isort: skip
+
+
+def disable_thp_if_requested() -> None:
+    """prctl(PR_SET_THP_DISABLE) when SGLANG_DISABLE_THP is set; no torch import.
+
+    Runs at import time, below. sglang/__init__.py imports this module first,
+    so the call happens in the launcher before it starts any process, and
+    PR_SET_THP_DISABLE is inherited across fork and exec: the DP controller,
+    schedulers and detokenizer all get THP off too. Setting it only in the
+    scheduler left the launcher and the DP controller with khugepaged-collapsed
+    huge pages, and on GB300 a node whose processes hold them reads pinned host
+    memory several times slower from every GPU, which stalls host-memory-heavy
+    paths such as HiSparse decode.
+    """
+    if sys.platform != "linux" or not envs.SGLANG_DISABLE_THP.get():
+        return
+    import ctypes
+
+    PR_SET_THP_DISABLE = 41
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        args = [ctypes.c_ulong(value) for value in (PR_SET_THP_DISABLE, 1, 0, 0, 0)]
+        libc.prctl(*args)
+    except (OSError, AttributeError):
+        pass
+
+
+disable_thp_if_requested()

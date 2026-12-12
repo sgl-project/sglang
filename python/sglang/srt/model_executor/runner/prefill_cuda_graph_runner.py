@@ -684,6 +684,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     if self._is_full_backend
                     else min(self.max_num_tokens, self.max_bs)
                 ),
+                decode_max_num_tokens=self._widest_decode_rows(),
             )
         self._full_cg_seq_lens_cpu = (
             torch.zeros((self._capture_req_slots,), dtype=torch.int64, device="cpu")
@@ -2537,9 +2538,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "slot, and the model exposes no get_input_embeddings()"
             )
             ie = embed()(input_ids)
-        self.buffer_registry.get_slot("input_embeds").slice_for(1, static_num_tokens)[
-            : ie.shape[0]
-        ].copy_(ie)
+        slot_slice = self.buffer_registry.get_slot("input_embeds").slice_for(
+            1, static_num_tokens
+        )[: ie.shape[0]]
+        if slot_slice.data_ptr() != ie.data_ptr():
+            slot_slice.copy_(ie)
 
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:

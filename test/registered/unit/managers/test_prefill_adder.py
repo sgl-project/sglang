@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -259,23 +260,32 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_capped_chunk_holds_its_rest_from_later_requests(self):
         """A request admitted beside a capped chunk may not take the KV the
-        chunk's rest needs next pass; an uncapped chunk holds only itself."""
+        chunk's rest needs next pass, whether its decode is projected or not;
+        an uncapped chunk holds only itself."""
         self.create_shortest_prefill_adder()
         # Capped, the chunk and its rest hold 5185 tokens and the short request
         # needs 321 more, so it fits 5600 but not 5400. Uncapped, the spent
         # chunk budget turns it away.
-        for cap, available, admitted in (
-            (512, 5400, ["long"]),
-            (512, 5600, ["long", "short"]),
-            (None, 5400, ["long"]),
+        for (cap, available, admitted), ignore_eos in itertools.product(
+            (
+                (512, 5400, ["long"]),
+                (512, 5600, ["long", "short"]),
+                (None, 5400, ["long"]),
+            ),
+            (False, True),
         ):
-            with self.subTest(cap=cap, available=available):
+            with self.subTest(cap=cap, available=available, ignore_eos=ignore_eos):
                 self.mock_token_allocator.available_size.return_value = available
                 long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
-                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.origin_input_ids = long_req.full_untruncated_fill_ids = list(
+                    range(6100)
+                )
                 long_req.prefix_len = 1024
                 short = self.create_mock_req("short", priority=0, max_new_tokens=1)
-                short.full_untruncated_fill_ids = list(range(256))
+                short.origin_input_ids = short.full_untruncated_fill_ids = list(
+                    range(256)
+                )
+                short.sampling_params.ignore_eos = ignore_eos
                 adder = self.create_adder(
                     self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
                 )
@@ -660,44 +670,82 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
-    def test_ignore_eos_chunks_a_streaming_session_turn_after_its_prefix(self):
-        self.mock_tree_cache.disable = True
+    def test_a_later_admitted_request_is_in_the_next_projection(self):
+        """An ignore-EOS request's decode projection counts every request
+        admitted before it in the pass, one of an estimated length whole."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_token_allocator.available_size.return_value = 4096
-        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
-
-        req = self.create_mock_req("session-turn", priority=0, max_new_tokens=8)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(512))
-        req.full_untruncated_fill_ids = list(range(512))
-        req.prefix_len = 64
-
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
-
-        self.assertEqual(adder.can_run_list, [req])
-        self.assertIs(adder.new_chunked_req, req)
-        self.assertEqual(req.extend_end, 64 + 128)
-        self.assertEqual(adder.rem_chunk_tokens, 0)
-
-    def test_ignore_eos_refuses_a_second_unfinished_chunk(self):
-        """As on the selection path, a request that needs a chunk while another
-        chunked request is unfinished is refused: only one is tracked."""
-        self.mock_tree_cache.disable = True
-        self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_token_allocator.available_size.return_value = 4096
-        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
-
-        req = self.create_mock_req("second-chunk", priority=0, max_new_tokens=8)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(512))
-        req.full_untruncated_fill_ids = list(range(512))
-
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(self.create_running_batch(), new_token_ratio=0.3)
+        reqs = []
+        for rid, max_new_tokens, ignore_eos in (
+            ("first", 10, True),
+            ("second", 400, False),
+            ("third", 398, True),
+        ):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
+            req.sampling_params.ignore_eos = ignore_eos
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
+            reqs.append(req)
+        first, second, third = reqs
+        for req in (first, second):
+            self.assertEqual(
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                ),
+                AddReqResult.CONTINUE,
+            )
         self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
+            adder.add_one_req(third, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.NO_TOKEN,
         )
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(adder.new_chunked_req)
+        self.assertEqual(adder.can_run_list, [first, second])
+
+    def test_only_exact_length_decodes_are_projected(self):
+        """A decode of an estimated length is charged from the start as the
+        total budget charges it, and frees nothing; a beam request is not
+        projected."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+
+        def req(rid, max_new_tokens, ignore_eos, output_len=0, beam=False):
+            r = self.create_mock_req(
+                rid, priority=0, max_new_tokens=max_new_tokens, output_len=output_len
+            )
+            r.sampling_params.ignore_eos = ignore_eos
+            r.origin_input_ids = r.full_untruncated_fill_ids = list(range(100))
+            if beam:
+                r.beam_group = MagicMock()
+                r.beam_group.decode_slot_budget.return_value = None
+            return r
+
+        def admits(available, running, candidate, new_token_ratio):
+            self.mock_token_allocator.available_size.return_value = available
+            adder = self.create_adder(
+                self.create_running_batch([running]), new_token_ratio=new_token_ratio
+            )
+            adder.add_one_req(
+                candidate, has_chunked_req=False, truncation_align_size=None
+            )
+            return candidate in adder.can_run_list
+
+        # Its 600 tokens left at ratio 0.3 are charged 180, though its output
+        # already passes 1000 * 0.3.
+        for available, admitted in ((292, False), (293, True)):
+            with self.subTest("estimated", available=available):
+                running = req("running", 1000, False, output_len=400)
+                self.assertEqual(
+                    admits(available, running, req("c", 10, True), 0.3), admitted
+                )
+        # The projection admits the exact request where the total check turns
+        # the beam one away.
+        for candidate, admitted in (
+            (req("exact", 10, True), True),
+            (req("beam", 10, True, beam=True), False),
+        ):
+            with self.subTest(candidate.rid):
+                running = req("running", 1000, True)
+                self.assertEqual(admits(1003, running, candidate, 1.0), admitted)
 
     def create_sharded_adder(
         self,
@@ -795,8 +843,8 @@ class TestPrefillAdder(CustomTestCase):
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
             limit = queue.max_input_len
-            # Both admission paths fit the limit; the stricter ignore_eos path
-            # (radix cache disabled) refuses one token more.
+            # Every request fits the limit; an ignore_eos request's decode
+            # projection, the strictest check, refuses one token more.
             for prompt_len, ignore_eos, fits in (
                 (limit, False, True),
                 (limit, True, True),

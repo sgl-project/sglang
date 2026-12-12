@@ -1,4 +1,4 @@
-"""Utilities for running stress tests with bench_serving."""
+"""Utilities for running stress tests with server_traffic."""
 
 import subprocess
 from typing import List, Optional
@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
 
 
 class StressTestRunner:
-    """Helper class for running stress tests with bench_serving.
+    """Helper class for running stress tests with server_traffic.
 
     This class encapsulates common patterns for stress testing, including:
     - Server launch and cleanup
@@ -51,7 +51,7 @@ class StressTestRunner:
         random_range_ratio: float = 0.2,
         extra_args: Optional[List[str]] = None,
     ) -> List[str]:
-        """Build the bench_serving stress test command.
+        """Build the server_traffic stress test command.
 
         Args:
             model_path: Path to the model
@@ -67,7 +67,7 @@ class StressTestRunner:
         command = [
             "python3",
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--backend",
             "sglang-oai",
             "--base-url",
@@ -143,7 +143,7 @@ class StressTestRunner:
             random_output_len: Random output length
             output_file: Output JSONL file path
             server_args: Arguments to pass to server launch
-            extra_bench_args: Extra arguments for bench_serving
+            extra_bench_args: Extra arguments for server_traffic
             timeout_minutes: Timeout in minutes (uses class default if None)
 
         Returns:
