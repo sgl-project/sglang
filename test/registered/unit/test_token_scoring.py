@@ -17,6 +17,7 @@ from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerSc
 from sglang.srt.runtime_context import publish, restore_context, snapshot_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -24,12 +25,17 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class ScoringManager(TokenizerManagerScoreMixin):
     """Replace only model execution; keep request construction and score extraction real."""
 
-    def __init__(self, enable_mis=False, generation=True):
+    def __init__(self, enable_mis=False, generation=True, token_id_vocab_size=None):
         self.server_args = ServerArgs(model_path="dummy", enable_mis=enable_mis)
         publish(self.server_args, role="test")
         self.is_generation = generation
         self.tokenizer = SimpleNamespace(vocab_size=8)
         self.logits = torch.tensor([-1000.0, -999.0, -997.0, -996.0, 0, 1, 2, 3])
+        self.model_config = SimpleNamespace(
+            token_id_vocab_size=(
+                len(self.logits) if token_id_vocab_size is None else token_id_vocab_size
+            )
+        )
         self.requests = []
 
     async def generate_request(self, request, raw_request):
@@ -113,16 +119,8 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.token_logprobs)
 
     async def test_mis_text_items_do_not_add_special_tokens(self):
-        vocab = {"[UNK]": 0, "[BOS]": 1, "Rate": 2, ":": 3, "Option": 4, "A": 5, "B": 6}
-        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = Whitespace()
-        tokenizer.post_processor = TemplateProcessing(
-            single="[BOS] $A", special_tokens=[("[BOS]", vocab["[BOS]"])]
-        )
         manager = ScoringManager(enable_mis=True)
-        manager.tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=tokenizer, bos_token="[BOS]", unk_token="[UNK]"
-        )
+        manager.tokenizer = _make_word_tokenizer()
         items = [" Option A", " Option B"]
         for query in ("Rate:", ""):
             with self.subTest(query=query):
@@ -224,6 +222,111 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertEqual(manager.requests, [])
 
+    async def test_http_allows_added_special_and_model_vocab_tokens(self):
+        base_vocab = {"[UNK]": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+        raw_tokenizer = Tokenizer(WordLevel(base_vocab, unk_token="[UNK]"))
+        raw_tokenizer.pre_tokenizer = Whitespace()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=raw_tokenizer, unk_token="[UNK]"
+        )
+        tokenizer.add_special_tokens(
+            {"eos_token": "<|im_end|>", "additional_special_tokens": ["<think>"]}
+        )
+        eos_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        think_id = tokenizer.convert_tokens_to_ids("<think>")
+        self.assertEqual(tokenizer.vocab_size, 6)
+        self.assertEqual(len(tokenizer), 8)
+        self.assertGreaterEqual(eos_id, tokenizer.vocab_size)
+        self.assertGreaterEqual(think_id, tokenizer.vocab_size)
+
+        model_vocab_size = 10
+        logits = torch.arange(model_vocab_size, dtype=torch.float32)
+
+        for enable_mis in (False, True):
+            for with_tokenizer in (True, False):
+                with self.subTest(enable_mis=enable_mis, with_tokenizer=with_tokenizer):
+                    manager = ScoringManager(
+                        enable_mis=enable_mis,
+                        token_id_vocab_size=model_vocab_size,
+                    )
+                    manager.tokenizer = tokenizer if with_tokenizer else None
+                    manager.logits = logits
+                    handler = OpenAIServingScore(manager)
+
+                    single_req = ScoringRequest(
+                        query=[],
+                        items=[[1]],
+                        label_token_ids=[eos_id],
+                        apply_softmax=True,
+                    )
+                    single_resp = await handler._handle_non_streaming_request(
+                        single_req, single_req, None
+                    )
+                    self.assertEqual(single_resp.status_code, 200)
+                    self.assertEqual(json.loads(single_resp.body)["scores"], [[1.0]])
+
+                    ragged_req = ScoringRequest(
+                        query=[],
+                        items=[[1], [2]],
+                        label_token_ids=[[eos_id, think_id], [5, model_vocab_size - 1]],
+                        apply_softmax=True,
+                    )
+                    ragged_resp = await handler._handle_non_streaming_request(
+                        ragged_req, ragged_req, None
+                    )
+                    self.assertEqual(ragged_resp.status_code, 200)
+                    ragged_body = json.loads(ragged_resp.body)
+                    for labels, scores in zip(
+                        ragged_req.label_token_ids, ragged_body["scores"]
+                    ):
+                        torch.testing.assert_close(
+                            torch.tensor(scores),
+                            torch.softmax(logits[labels], dim=0),
+                        )
+
+                    manager.requests.clear()
+                    oob_req = ScoringRequest(
+                        query=[],
+                        items=[[1]],
+                        label_token_ids=[model_vocab_size],
+                        apply_softmax=True,
+                    )
+                    oob_resp = await handler._handle_non_streaming_request(
+                        oob_req, oob_req, None
+                    )
+                    self.assertEqual(oob_resp.status_code, 400)
+                    oob_body = json.loads(oob_resp.body)
+                    self.assertEqual(oob_body["type"], "BadRequestError")
+                    self.assertEqual(
+                        oob_body["message"],
+                        f"Token ID {model_vocab_size} is out of vocabulary (vocab size: {model_vocab_size})",
+                    )
+                    self.assertEqual(manager.requests, [])
+
+    async def test_http_enforces_tighter_model_token_id_vocab_size(self):
+        manager = ScoringManager(token_id_vocab_size=6)
+        handler = OpenAIServingScore(manager)
+
+        ok_req = ScoringRequest(
+            query=[], items=[[1]], label_token_ids=[5], apply_softmax=True
+        )
+        ok_resp = await handler._handle_non_streaming_request(ok_req, ok_req, None)
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(json.loads(ok_resp.body)["scores"], [[1.0]])
+
+        manager.requests.clear()
+        oob_req = ScoringRequest(
+            query=[], items=[[1]], label_token_ids=[6], apply_softmax=True
+        )
+        oob_resp = await handler._handle_non_streaming_request(oob_req, oob_req, None)
+        self.assertEqual(oob_resp.status_code, 400)
+        oob_body = json.loads(oob_resp.body)
+        self.assertEqual(
+            oob_body["message"],
+            "Token ID 6 is out of vocabulary (vocab size: 6)",
+        )
+        self.assertEqual(manager.requests, [])
+
     async def test_small_temperature_is_finite(self):
         for enable_mis in (False, True):
             for generation in (False, True):
@@ -269,6 +372,126 @@ class TestSyncTokenScoring(unittest.TestCase):
         finally:
             engine.loop.run_until_complete(engine.loop.shutdown_asyncgens())
             engine.loop.close()
+
+
+class TestMisEmptyItemRejection(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(restore_context, snapshot_context())
+
+    def test_mis_rejects_empty_items(self):
+        asyncio.run(self._check_mis_rejects_empty_items())
+
+    async def _check_mis_rejects_empty_items(self):
+        for bad_items in ([[]], [[4], []]):
+            with self.subTest(bad_items=bad_items):
+                manager = ScoringManager(enable_mis=True)
+                with self.assertRaisesRegex(ValueError, "empty items"):
+                    await manager.score_request(
+                        query=[4], items=bad_items, label_token_ids=[1, 3]
+                    )
+                self.assertEqual(manager.requests, [])
+
+        for bad_text_items in ("", [""], [" Option A", ""]):
+            with self.subTest(bad_text_items=bad_text_items):
+                manager = ScoringManager(enable_mis=True)
+                manager.tokenizer = _make_word_tokenizer()
+                with self.assertRaisesRegex(ValueError, "empty items"):
+                    await manager.score_request(
+                        query="Rate:", items=bad_text_items, label_token_ids=[5, 6]
+                    )
+                self.assertEqual(manager.requests, [])
+
+        for bad_request in (
+            ScoringRequest(
+                query=[4],
+                items=[[]],
+                label_token_ids=[1, 3],
+                apply_softmax=True,
+            ),
+            ScoringRequest(
+                query="Rate:",
+                items="",
+                label_token_ids=[5, 6],
+                apply_softmax=True,
+            ),
+        ):
+            with self.subTest(bad_http_items=bad_request.items):
+                manager = ScoringManager(enable_mis=True)
+                if isinstance(bad_request.items, str):
+                    manager.tokenizer = _make_word_tokenizer()
+                response = await OpenAIServingScore(
+                    manager
+                )._handle_non_streaming_request(
+                    adapted_request=bad_request,
+                    request=bad_request,
+                    raw_request=None,
+                )
+                self.assertEqual(response.status_code, 400)
+                body = json.loads(response.body)
+                self.assertEqual(body["type"], "BadRequestError")
+                self.assertIn("empty items", body["message"])
+                self.assertEqual(manager.requests, [])
+
+        manager = ScoringManager(enable_mis=True)
+        empty_batch_req = ScoringRequest(
+            query="Rate:",
+            items=[],
+            label_token_ids=[5, 6],
+            apply_softmax=True,
+        )
+        empty_http_resp = await OpenAIServingScore(
+            manager
+        )._handle_non_streaming_request(
+            adapted_request=empty_batch_req,
+            request=empty_batch_req,
+            raw_request=None,
+        )
+        self.assertEqual(empty_http_resp.status_code, 200)
+        self.assertEqual(json.loads(empty_http_resp.body)["scores"], [])
+        self.assertEqual(manager.requests, [])
+
+        empty_result = await manager.score_request(
+            query=[4], items=[], label_token_ids=[1, 3]
+        )
+        self.assertEqual(empty_result.scores, [])
+        self.assertEqual(manager.requests, [])
+
+        default_manager = ScoringManager(enable_mis=False)
+        default_manager.tokenizer = _make_word_tokenizer()
+        default_scalar_empty_req = ScoringRequest(
+            query="Rate:",
+            items="",
+            label_token_ids=[5, 6],
+            apply_softmax=True,
+        )
+        default_http_resp = await OpenAIServingScore(
+            default_manager
+        )._handle_non_streaming_request(
+            adapted_request=default_scalar_empty_req,
+            request=default_scalar_empty_req,
+            raw_request=None,
+        )
+        self.assertEqual(default_http_resp.status_code, 200)
+        self.assertEqual(json.loads(default_http_resp.body)["scores"], [])
+        self.assertEqual(default_manager.requests, [])
+
+        default_scalar_result = await default_manager.score_request(
+            query="Rate:", items="", label_token_ids=[5, 6]
+        )
+        self.assertEqual(default_scalar_result.scores, [])
+        self.assertEqual(default_manager.requests, [])
+
+
+def _make_word_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {"[UNK]": 0, "[BOS]": 1, "Rate": 2, ":": 3, "Option": 4, "A": 5, "B": 6}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer.post_processor = TemplateProcessing(
+        single="[BOS] $A", special_tokens=[("[BOS]", vocab["[BOS]"])]
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, bos_token="[BOS]", unk_token="[UNK]"
+    )
 
 
 if __name__ == "__main__":

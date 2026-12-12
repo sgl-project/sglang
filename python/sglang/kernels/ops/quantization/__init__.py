@@ -59,6 +59,17 @@ register_kernel(
     )
 )
 
+for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.moe_fp8_packet:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name
+
 
 def sgl_per_token_quant_fp8(
     input: torch.Tensor,

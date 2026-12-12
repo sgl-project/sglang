@@ -68,13 +68,10 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
-from sglang.srt.models.utils import (
-    RotaryPosMixin,
-    WeightsMapper,
-    compute_cu_seqlens_from_grid_numpy,
-)
+from sglang.srt.models.utils import RotaryPosMixin, compute_cu_seqlens_from_grid_numpy
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
     run_dp_sharded_mrope_vision_model,
@@ -971,9 +968,14 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         else:
             cu_seqlens = cu_seqlens.to("cpu")
 
+        # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
+        actual_seq_lengths_cpu = None
+        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+            actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=self.device,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
             packed_indptrs=packed_indptrs,
             sequence_lengths=flashinfer_sequence_lengths,
             flashinfer_max_seqlen=flashinfer_max_seqlen,

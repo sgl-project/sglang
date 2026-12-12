@@ -66,8 +66,9 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
+    RustMmAudioSpec,
+    RustMmModelSpec,
     RustMmProcessor,
-    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -227,7 +228,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[RustMmModelSpec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -328,7 +329,7 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmModelSpec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
         ``None`` to serve it with the Python processor (no pipeline, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
@@ -989,6 +990,9 @@ class RustServer:
             raise
         try:
             self._attach_buffers(obj, buffers)
+            ext = buffers.get("ext")
+            if ext is not None:
+                obj = self._admit_ext(obj, ext.tobytes())
         except Exception as e:
             logger.warning(
                 "rust ingress: rejecting request %s: %s: %s",
@@ -1017,6 +1021,16 @@ class RustServer:
                 self.server.push_error(obj.rid, f"invalid request: {e}")
             raise
         return obj
+
+    def _admit_ext(self, obj, ext: bytes):
+        """The request to admit for one with an ``ext`` buffer, once its other
+        buffers are attached: the msgpack map an embedding package's HTTP
+        layer or body hook set (``sglang-server`` ``GenerateExt``), which only
+        that package's subclass reads. Here nothing set it to be read, so the
+        request fails."""
+        raise RuntimeError(
+            "the request carries an ext buffer this server does not read"
+        )
 
     def _attach_buffers(self, obj, buffers: dict) -> None:
         """Attach one drained request's named buffers to its decoded header."""
@@ -1200,9 +1214,10 @@ class RustServer:
             tiers than the device), for the whole frame, the attached
             ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are), and the element counts of the
+            frontend reports as they are), the element counts of the
             requests' input candidate weights (``None`` for a request without
-            a selector).
+            a selector), and each request's ``spec_verify_ct`` so far (empty
+            without speculative decoding).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1344,8 +1359,8 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
-            # An input candidate selector's weights: their header column comes
-            # last (below), their bytes after the extras'.
+            # An input candidate selector's weights: their header column is a
+            # trailing one (below), their bytes after the extras'.
             weights = OptionalArrayColumn(
                 "input_top_logprobs_weights", payload.input_top_logprobs_weights
             )
@@ -1385,6 +1400,7 @@ class RustServer:
             storage_backend,
             stats,
             weights_lens,
+            payload.spec_verify_ct or [],
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
@@ -1427,13 +1443,21 @@ class RustServer:
             return b""
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmModelSpec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if isinstance(spec, RustMmAudioSpec):
+            return ext.MmSpec.qwen3_asr(
+                audio_token_id=spec.audio_token_id,
+                audio_start_id=spec.audio_start_id,
+                audio_end_id=spec.audio_end_id,
+                max_bytes=spec.max_bytes,
+                max_frames=spec.max_frames,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample

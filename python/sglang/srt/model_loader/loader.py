@@ -28,6 +28,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -123,6 +124,7 @@ from sglang.srt.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_weight_name,
     get_gguf_extra_tensor_names,
     get_quant_config,
     gguf_quant_weights_iterator,
@@ -369,6 +371,14 @@ def _initialize_model(
     return model
 
 
+def _should_skip_vision_weights(
+    model_config: ModelConfig, state_dict: Dict[str, torch.Tensor]
+) -> bool:
+    return model_config.is_lm_only and not any(
+        key.startswith("vision_tower.") for key in state_dict
+    )
+
+
 def post_load_weights(model: nn.Module) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
@@ -502,6 +512,13 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        is_unused_weight: Optional[Callable[[str], bool]] = None
+        """Optional model rule over original checkpoint names, before remapping.
+
+        True must mean the weight is unused. False may conservatively retain
+        extra weights; the model's load_weights still owns mapping and loading.
+        """
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -516,6 +533,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -567,6 +585,8 @@ class DefaultModelLoader(BaseModelLoader):
         fall_back_to_pt: bool,
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -622,8 +642,11 @@ class DefaultModelLoader(BaseModelLoader):
         else:
             hf_folder = model_name_or_path
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -685,6 +708,15 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+        # Prefixing and draft layer remapping happen after file iteration.
+        if source.prefix or self.load_config.draft_model_idx is not None:
+            return files
+        return filter_safetensors_files_by_weight_name(
+            hf_weights_files=files,
+            is_unused_weight=source.is_unused_weight,
+        )
+
     def _get_weights_iterator(
         self,
         source: Source,
@@ -711,6 +743,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                hf_weights_files = self._select_safetensors_files(
+                    source=source, files=hf_weights_files
                 )
         else:
             hf_folder = resolved_source.hf_folder
@@ -899,6 +935,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                weight_files = self._select_safetensors_files(
+                    source=source, files=weight_files
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
@@ -1724,6 +1764,8 @@ class ShardedStateLoader(BaseModelLoader):
     ) -> nn.Module:
         from safetensors.torch import safe_open
 
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
+
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
@@ -1733,10 +1775,39 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
-                for _, module in model.named_modules():
+                padded_weights = {}
+                for module_name, module in model.named_modules():
                     quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
+                    if quant_method is None:
+                        continue
+                    modelopt_fp8_triton = (
+                        isinstance(quant_method, ModelOptFp8MoEMethod)
+                        and quant_method.get_moe_runner_backend(module).is_triton()
+                    )
+                    if modelopt_fp8_triton:
+                        original_shapes = {
+                            name: module.get_parameter(name).shape
+                            for name in ("w13_weight", "w2_weight")
+                        }
+                    quant_method.process_weights_after_loading(module)
+                    if modelopt_fp8_triton:
+                        # Old Triton shards have no intermediate padding. Only
+                        # record weights whose physical layout actually changed.
+                        num_parts = 2 if module.moe_runner_config.is_gated else 1
+                        for name, split_dim, parts in (
+                            ("w13_weight", 1, num_parts),
+                            ("w2_weight", 2, 1),
+                        ):
+                            if (
+                                module.get_parameter(name).shape
+                                != original_shapes[name]
+                            ):
+                                key = f"{module_name}.{name}" if module_name else name
+                                padded_weights[key] = (
+                                    original_shapes[name],
+                                    split_dim,
+                                    parts,
+                                )
             rank = _checkpoint_shard_rank()
             pattern = os.path.join(
                 local_model_path,
@@ -1750,10 +1821,27 @@ class ShardedStateLoader(BaseModelLoader):
                     f"pre-sharded checkpoints are currently supported!"
                 )
             state_dict = self._filter_subtensors(model.state_dict())
+            skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
             for path in filepaths:
                 with safe_open(path, framework="pt") as f:
                     for key in f.keys():  # noqa: SIM118
+                        if skip_vision_weights and key.startswith("vision_tower."):
+                            continue
                         tensor = f.get_tensor(key)
+                        if (
+                            key in padded_weights
+                            and tensor.shape != state_dict[key].shape
+                        ):
+                            original_shape, split_dim, num_parts = padded_weights[key]
+                            self._copy_padded_shard(
+                                destination=state_dict[key],
+                                source=tensor,
+                                original_shape=original_shape,
+                                split_dim=split_dim,
+                                num_parts=num_parts,
+                            )
+                            state_dict.pop(key)
+                            continue
                         # If loading with LoRA enabled, additional padding may
                         # be added to certain parameters. We only load into a
                         # narrowed view of the parameter data.
@@ -1778,6 +1866,28 @@ class ShardedStateLoader(BaseModelLoader):
             post_load_weights(model)
 
         return model.eval()
+
+    @staticmethod
+    def _copy_padded_shard(
+        destination: torch.Tensor,
+        source: torch.Tensor,
+        *,
+        original_shape: torch.Size,
+        split_dim: int,
+        num_parts: int,
+    ) -> None:
+        """Restore projections independently into a post-load-padded buffer."""
+        if source.shape != original_shape:
+            raise ValueError(
+                f"Unexpected processed shard shape {tuple(source.shape)}; "
+                f"expected {tuple(original_shape)} or {tuple(destination.shape)}"
+            )
+        destination.zero_()
+        for src, dst in zip(
+            source.chunk(num_parts, dim=split_dim),
+            destination.chunk(num_parts, dim=split_dim),
+        ):
+            dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
 
     @staticmethod
     def save_model(
@@ -1911,6 +2021,7 @@ class PreshardedModelLoader(DefaultModelLoader):
 
         from sglang.srt.layers.dp_attention import get_moe_cp_size
         from sglang.srt.layers.moe.utils import (
+            MoeRunnerBackend,
             get_moe_a2a_backend,
             get_moe_runner_backend,
         )
@@ -1934,8 +2045,13 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
+            # The meta-model signature precedes post-load padding. Include the
+            # layout revision even when Triton is selected via a backend fallback.
+            shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
-        if get_moe_runner_backend().is_flashinfer_cutedsl() and (
+        runner_backend = get_moe_runner_backend()
+        if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
@@ -1947,6 +2063,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
+        elif runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+            # Presharded files store post-processed scales; equal shapes do not
+            # distinguish raw canonical scales from in-place swizzled atoms.
+            # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
+            shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
         return shard_config
 
     @staticmethod
@@ -3185,6 +3306,8 @@ class GGUFModelLoader(BaseModelLoader):
         # hack: ggufs have a different name than transformers
         if model_type == "cohere":
             model_type = "command-r"
+        elif model_type == "gemma4_text":
+            model_type = "gemma4"
         elif model_type == "qwen3_moe":
             model_type = "qwen3moe"
         arch = None
@@ -3196,13 +3319,20 @@ class GGUFModelLoader(BaseModelLoader):
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
+        dummy_config = config
+        if model_type == "gemma4":
+            dummy_config = copy.deepcopy(config)
+            # SGLang keeps K/V projections in shared-KV layers.
+            dummy_config.num_kv_shared_layers = 0
         with torch.device("meta"):
-            dummy_model = AutoModelForCausalLM.from_config(config)
+            dummy_model = AutoModelForCausalLM.from_config(dummy_config)
         state_dict = dummy_model.state_dict()
 
         gguf_to_hf_name_map = {}
         for hf_name in state_dict:
             name, suffix = hf_name.rsplit(".", 1)
+            if model_type == "gemma4" and suffix == "layer_scalar":
+                name, suffix = hf_name, "weight"
             gguf_name = name_map.get_name(name)
             gguf_to_hf_name_map[f"{gguf_name}.{suffix}"] = hf_name
         return gguf_to_hf_name_map
@@ -3309,6 +3439,16 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
+
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+        if get_moe_runner_backend() == MoeRunnerBackend.LORA_CUTEDSL:
+            # A receiver skips weight prep; its parameters must match the seed's.
+            from sglang.srt.lora.moe.quant_info import (
+                bind_swizzled_blockscales_on_receiver,
+            )
+
+            bind_swizzled_blockscales_on_receiver(model)
 
         if (
             load_config.remote_instance_weight_loader_backend
@@ -3553,7 +3693,10 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
         for key, tensor in weights_iterator:
+            if skip_vision_weights and key.startswith("vision_tower."):
+                continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a
             # narrowed view of the parameter data.
@@ -4103,6 +4246,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         revision: Optional[str],
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str]]:
         """Resolve weight files, preserving object-storage URIs for streaming."""
         from sglang.srt.utils.runai_utils import (
@@ -4140,8 +4285,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             )
         )
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -4380,8 +4528,18 @@ def get_model_loader(
         )
 
     if model_optloader_allowed and modelopt_quantization:
-        logger.info("Using ModelOptModelLoader due to ModelOpt quantization config.")
-        return ModelOptModelLoader(load_config)
+        # Only serialized checkpoints can bypass ModelOpt for a shard loader.
+        # Raw checkpoints still need calibration/checkpoint restore/export, even
+        # when the caller specifies a shard load format.
+        is_processed_shard = (
+            load_config.load_format in (LoadFormat.SHARDED_STATE, LoadFormat.PRESHARDED)
+            and model_config._is_already_quantized()
+        )
+        if not is_processed_shard:
+            logger.info(
+                "Using ModelOptModelLoader due to ModelOpt quantization config."
+            )
+            return ModelOptModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)

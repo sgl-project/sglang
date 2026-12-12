@@ -405,7 +405,13 @@ class FlashinferDispatcher(BaseDispatcher):
             if x.shape[0] > 0:
                 from flashinfer import mxfp8_quantize
 
-                x, x_sf = mxfp8_quantize(x, False)
+                from sglang.srt.layers.quantization.batch_invariant_quant import (
+                    use_flashinfer_bi_quantizers,
+                )
+
+                x, x_sf = mxfp8_quantize(
+                    x, False, batch_invariant=use_flashinfer_bi_quantizers(x.device)
+                )
                 x_sf = x_sf.view(torch.uint8).reshape(
                     x.shape[0], self.hidden_size // 32
                 )

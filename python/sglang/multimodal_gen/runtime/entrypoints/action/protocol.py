@@ -315,6 +315,7 @@ def _resolve_action_sampling_params_cls_cached(
     backend: str | None,
     model_id: str | None,
     pipeline_class_name: str | None,
+    revision: str | None = None,
 ) -> type[SamplingParams] | type[ActionSamplingParams]:
     if pipeline_class_name:
         from sglang.multimodal_gen.registry import get_pipeline_config_classes
@@ -331,6 +332,7 @@ def _resolve_action_sampling_params_cls_cached(
         model_path,
         backend=backend,
         model_id=model_id,
+        revision=revision,
     )
     sampling_params_cls = model_info.sampling_param_cls
     if not issubclass(sampling_params_cls, (SamplingParams, ActionSamplingParams)):
@@ -349,6 +351,7 @@ def _resolve_action_sampling_params_cls(
         getattr(server_args, "backend", None),
         getattr(server_args, "model_id", None),
         getattr(server_args, "pipeline_class_name", None),
+        getattr(server_args, "revision", None),
     )
 
 

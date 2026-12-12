@@ -28,11 +28,12 @@ from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import LoRAType
-from sglang.srt.managers.schedule_policy import AddReqResult, SchedulePolicy
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -132,7 +133,10 @@ class TestAllPPLoras(CustomTestCase):
 
         # Stop after LoRA admission setup, before allocating or running a prefill.
         adder = SimpleNamespace(
-            can_run_list=[], preempt_list=[], budget_state=lambda: AddReqResult.OTHER
+            can_run_list=[],
+            preempt_list=[],
+            budget_state=lambda: AddReqResult.OTHER,
+            memory_budget=SimpleNamespace(has_state_slots=False),
         )
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.__dict__.update(
@@ -150,13 +154,12 @@ class TestAllPPLoras(CustomTestCase):
             is_mixed_chunk=False,
             dllm_config=None,
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
-            policy=mock.Mock(
-                spec=SchedulePolicy,
-                _bounded_active=bounded_active,
+            schedule_planner=mock.Mock(
+                spec=SchedulePlanner,
+                bounded_lpm_active=bounded_active,
                 calc_priority=lambda waiting, *args, **kwargs: list(waiting),
                 admission_candidates=mock.Mock(side_effect=iter),
                 allows_admission=mock.Mock(return_value=True),
-                prefill_token_budget=lambda **kwargs: None,
             ),
             processed_tokens_counter=0,
             disagg_prefill_bootstrap_queue=None,
@@ -204,13 +207,15 @@ class TestAllPPLoras(CustomTestCase):
             )
 
         if bounded_active:
-            self.assertEqual(scheduler.policy.admission_candidates.call_count, 4)
-            self.assertEqual(scheduler.policy.allows_admission.call_count, 4)
+            self.assertEqual(
+                scheduler.schedule_planner.admission_candidates.call_count, 4
+            )
+            self.assertEqual(scheduler.schedule_planner.allows_admission.call_count, 4)
         else:
-            scheduler.policy.admission_candidates.assert_not_called()
-            scheduler.policy.allows_admission.assert_not_called()
+            scheduler.schedule_planner.admission_candidates.assert_not_called()
+            scheduler.schedule_planner.allows_admission.assert_not_called()
         # The exhausted pass budget stops before any temporary LoRA skip.
-        scheduler.policy.mark_admission_skipped.assert_not_called()
+        scheduler.schedule_planner.mark_admission_skipped.assert_not_called()
 
 
 class TestFetchKeepsLiveAdapters(CustomTestCase):
