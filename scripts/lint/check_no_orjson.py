@@ -17,10 +17,12 @@ It reads the syntax tree, so comments and strings never match. It rejects:
     `responses.ORJSONResponse` after `from fastapi import responses`.
 
 Names resolve through Python's scopes: an import inside one function does not
-reach another, a parameter or assignment shadows an outer import, and a class
-body is not visible from its methods. Within one scope an import wins over any
-other binding of the same name, so rebinding a FastAPI import is still flagged.
-Dynamic imports such as `importlib.import_module("orjson")` are not checked.
+reach another, a parameter or assignment shadows an outer import, a
+comprehension's loop variable stays inside the comprehension, and a class body
+is not visible from its methods. Within one scope a name counts as FastAPI's
+if any import there binds it to `fastapi.responses`, whatever else binds it and
+in whatever order. Dynamic imports such as `importlib.import_module("orjson")`
+are not checked.
 """
 
 import ast
@@ -51,24 +53,26 @@ class _Scope:
     def __init__(self, parent, is_class: bool = False):
         self.parent = parent
         self.is_class = is_class
-        # name -> what an import binds it to, or None for any other binding.
-        self.names = {}
+        self.bound = set()  # every name any statement binds here
+        self.imports = {}  # name -> everything an import here binds it to
 
     def bind_import(self, name: str, target: str) -> None:
-        self.names[name] = target
+        self.bound.add(name)
+        self.imports.setdefault(name, set()).add(target)
 
     def bind_other(self, name: str) -> None:
-        self.names.setdefault(name, None)
+        self.bound.add(name)
 
-    def lookup(self, name: str):
-        """What `name` imports here, or None. An enclosing class body is
-        skipped, as Python skips it for the functions nested in it."""
+    def lookup(self, name: str) -> set:
+        """What `name` may import here, from the innermost scope binding it.
+        An enclosing class body is skipped, as Python skips it for the
+        functions and comprehensions nested in it."""
         scope, innermost = self, True
         while scope is not None:
-            if (innermost or not scope.is_class) and name in scope.names:
-                return scope.names[name]
+            if (innermost or not scope.is_class) and name in scope.bound:
+                return scope.imports.get(name, set())
             scope, innermost = scope.parent, False
-        return None
+        return set()
 
 
 class _Checker(ast.NodeVisitor):
@@ -113,6 +117,31 @@ class _Checker(ast.NodeVisitor):
             self.visit(expr)
         self.scope.bind_other(node.name)
         self._visit_in(_Scope(self.scope, is_class=True), node.body)
+
+    def _visit_comprehension(self, node, elements) -> None:
+        # The first iterable runs in the enclosing scope; loop variables,
+        # conditions, later iterables and the elements run in the
+        # comprehension's own.
+        generators = node.generators
+        self.visit(generators[0].iter)
+        outer, self.scope = self.scope, _Scope(self.scope)
+        for index, generator in enumerate(generators):
+            self.visit(generator.target)
+            if index:
+                self.visit(generator.iter)
+            for condition in generator.ifs:
+                self.visit(condition)
+        for element in elements:
+            self.visit(element)
+        self.scope = outer
+
+    def visit_ListComp(self, node) -> None:
+        self._visit_comprehension(node, [node.elt])
+
+    visit_SetComp = visit_GeneratorExp = visit_ListComp
+
+    def visit_DictComp(self, node) -> None:
+        self._visit_comprehension(node, [node.key, node.value])
 
     def visit_Import(self, node) -> None:
         for alias in node.names:
@@ -176,10 +205,8 @@ def check_source(source: str, path: str = "<string>") -> list[tuple[int, str]]:
         if base is None:
             continue
         head, _, rest = base.partition(".")
-        target = scope.lookup(head)
-        if target is None:
-            continue
-        if target + ("." + rest if rest else "") == FASTAPI_RESPONSES:
+        suffix = "." + rest if rest else ""
+        if any(target + suffix == FASTAPI_RESPONSES for target in scope.lookup(head)):
             errors.append(
                 (
                     node.lineno,

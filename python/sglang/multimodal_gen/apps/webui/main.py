@@ -38,8 +38,8 @@ def require_gradio_json_redirect() -> None:
         ) from error
     if not orjson_import_is_safe():
         raise RuntimeError(
-            "--webui needs the meteorjson[orjson] extra: Gradio renders every "
-            "response with orjson, which has unpatched code-execution bugs. Run "
+            "--webui needs the meteorjson[orjson] extra: Gradio renders its JSON "
+            "responses with orjson, which has unpatched code-execution bugs. Run "
             f"{WEBUI_INSTALL_COMMAND} and start the server again."
         )
 
