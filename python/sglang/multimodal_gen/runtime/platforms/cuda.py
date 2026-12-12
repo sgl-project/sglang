@@ -264,12 +264,8 @@ class _VideoSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
             raise ImportError("Video Sparse Attention backend is not installed.") from e
 
 
-# The vendored Triton tile-64 kernel is written against Hopper and Blackwell
-# block-sparse geometry. sm80 (A100) is supported too: there the kernel selects
-# a raw-pointer load path, because Triton does not lower TMA descriptor loads
-# natively before Hopper (see vsa_h3_kernels.py). Older architectures still
-# fail closed.
-VSA_H3_CAPABILITIES = frozenset({(8, 0), (9, 0), (10, 0), (10, 3)})
+# Shared by the explicit backend resolver and FastH3's default selection.
+VSA_H3_CAPABILITIES = frozenset({(8, 0), (9, 0), (10, 0), (10, 3), (12, 0)})
 
 
 class _VideoSparseAttentionH3BackendResolver(_CudaAttentionBackendResolver):
@@ -286,8 +282,17 @@ class _VideoSparseAttentionH3BackendResolver(_CudaAttentionBackendResolver):
             found = capability.as_version_str() if capability else "unknown"
             raise ValueError(
                 "VSA-H3 (video_sparse_attn_h3) needs compute capability 8.0 "
-                "(A100), 9.0 (Hopper), 10.0 (B200 / GB200) or 10.3 "
-                f"(B300 / GB300); this device reports {found}."
+                "(A100), 9.0 (Hopper), 10.0 (B200 / GB200), 10.3 "
+                f"(B300 / GB300) or 12.0 (RTX Blackwell); this device reports {found}."
+            )
+        # H3's text refiner still calls FlashAttentionImpl.forward_varlen.
+        # SM120 defaults to SDPA, so no earlier FA selection sets up FA4.
+        if (
+            capability_tuple == (12, 0)
+            and not platform._prepare_flash_attention_for_blackwell()
+        ):
+            raise RuntimeError(
+                "VSA-H3 requires FlashAttention for its dense paths on SM120"
             )
         try:
             from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (  # noqa: F401

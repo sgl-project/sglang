@@ -460,8 +460,7 @@ def test_metadata_tile_geometry_accounts_every_row() -> None:
 
 
 def test_pointer_load_path_selection() -> None:
-    """sm80 (A100) takes the raw-pointer kernel; Hopper and newer take the TMA
-    descriptor kernel."""
+    """SM80 and the SM120 fallback use the raw-pointer Triton kernel."""
     from sglang.multimodal_gen.runtime.layers.attention.backends.vsa_h3_kernels import (
         _use_pointer_loads,
     )
@@ -470,7 +469,30 @@ def test_pointer_load_path_selection() -> None:
     assert not _use_pointer_loads((9, 0))
     assert not _use_pointer_loads((10, 0))
     assert not _use_pointer_loads((10, 3))
-    assert not _use_pointer_loads((12, 0))
+    assert _use_pointer_loads((12, 0))
+
+
+def test_sm120_kernel_eligibility_and_jit_fallback() -> None:
+    from sglang.kernels.ops.diffusion.attention import vsa_block_sparse_sm120_jit
+
+    # Keep the mocked capability and JIT failure out of the process-wide cache.
+    eligible = vsa_block_sparse_sm120_jit.can_use_vsa_block_sparse_sm120.__wrapped__
+    with (
+        mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(12, 0)
+        ) as cap,
+        mock.patch.object(vsa_block_sparse_sm120_jit, "_module") as load,
+    ):
+        assert not eligible(0, torch.float16, 128)
+        assert not eligible(0, torch.bfloat16, 64)
+        cap.return_value = (12, 1)
+        assert not eligible(0, torch.bfloat16, 128)
+        load.assert_not_called()
+
+        cap.return_value = (12, 0)
+        assert eligible(0, torch.bfloat16, 128)
+        load.side_effect = RuntimeError("JIT unavailable")
+        assert not eligible(0, torch.bfloat16, 128)
 
 
 def test_vsa_h3_module_imports_without_sm100_symbol() -> None:

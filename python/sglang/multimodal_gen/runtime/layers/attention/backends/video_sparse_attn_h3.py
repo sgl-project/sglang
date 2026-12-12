@@ -37,7 +37,10 @@ from typing import Any
 
 import torch
 
-from sglang.kernels.ops.diffusion import can_use_vsa_block_sparse_sm100
+from sglang.kernels.ops.diffusion import (
+    can_use_vsa_block_sparse_sm100,
+    can_use_vsa_block_sparse_sm120,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
     AttentionImpl,
@@ -408,7 +411,7 @@ class _Workspace:
     """Per-geometry scratch: tiled q/k/v(/gate) [3|4, H, S_pad, D], pooled fp32
     block means [3, H, n_blocks, D], and the kernel index lists (prefix rows
     and prefix columns are static; only the top-k video columns change per
-    layer). All of it is at kernel-block granularity. The native kernel pairs
+    layer). All of it is at kernel-block granularity. The SM100 kernel pairs
     query blocks, so the block axis is padded to an even count with one empty
     block.
     """
@@ -425,6 +428,9 @@ class _Workspace:
         n_tiles = int(meta.variable_block_sizes.numel())
         self.n_tiles = n_tiles
         self.use_sm100_kernel = can_use_vsa_block_sparse_sm100(
+            device.index, dtype, head_dim
+        )
+        self.use_sm120_kernel = can_use_vsa_block_sparse_sm120(
             device.index, dtype, head_dim
         )
         n_tiles_padded = n_tiles + (n_tiles % 2 if self.use_sm100_kernel else 0)
@@ -705,6 +711,8 @@ class VideoSparseAttentionH3Impl(AttentionImpl):
             ws.block_sizes,
             out=ws.out_tiled[None],
             use_sm100_kernel=ws.use_sm100_kernel,
+            use_sm120_kernel=ws.use_sm120_kernel,
+            num_prefix_blocks=meta.num_prefix_tiles * meta.blocks_per_tile,
         )
 
         out_compress = None

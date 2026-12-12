@@ -469,7 +469,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             )
 
     def test_fasth3_selects_vsa_h3_for_the_transformer(self):
-        for capability in ((8, 0), (9, 0), (10, 0), (10, 3)):
+        for capability in ((8, 0), (9, 0), (10, 0), (10, 3), (12, 0)):
             # Check configuration selection without importing a GPU backend.
             with (
                 self.subTest(capability=capability),
@@ -501,8 +501,11 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             ({"component_attention_backends": {"transformer": "fa"}}, (8, 0)),
             ({"attention_backend": "fa"}, (8, 0)),
             ({"enable_torch_compile": True}, (8, 0)),
+            ({"component_attention_backends": {"transformer": "fa"}}, (12, 0)),
+            ({"enable_torch_compile": True}, (12, 0)),
             ({}, (8, 6)),
             ({}, (8, 9)),
+            ({}, (12, 1)),
         )
         for kwargs, capability in cases:
             with self.subTest(kwargs=kwargs, capability=capability):

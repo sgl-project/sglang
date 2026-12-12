@@ -429,6 +429,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}),
     ),
     (
+        "diffusion.vsa_block_sparse_sm120",
+        KernelBackend.JIT,
+        "attention.vsa_block_sparse_sm120_jit:vsa_block_sparse_sm120",
+        frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+    ),
+    (
         "diffusion.h3_vae_rmsnorm",
         KernelBackend.TRITON,
         "norm.h3_vae_fused_norm:h3_vae_rmsnorm",
@@ -1000,6 +1006,8 @@ _EXPORTS: dict[str, str] = {
     "get_block_map": "attention.sparse_linear_attn_triton",
     "can_use_vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
     "vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
+    "can_use_vsa_block_sparse_sm120": "attention.vsa_block_sparse_sm120_jit",
+    "vsa_block_sparse_sm120": "attention.vsa_block_sparse_sm120_jit",
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
