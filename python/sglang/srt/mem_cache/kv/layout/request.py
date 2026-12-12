@@ -19,8 +19,6 @@ class RequestSubPoolSpec(SubPoolSpec):
     """Per-row layout of the request sub-pool: every part over its layers."""
 
     _allowed_grow_directions: ClassVar[Tuple[str, ...]] = ("float",)
-    # A row's new owner starts from the parts' reset values, all zero.
-    zero_units_on_handout: ClassVar[bool] = True
 
     parts: Tuple[TensorPartDecl, ...] = ()
     # Bytes the entry pitch must be a whole multiple of (see TensorEntryLayout).

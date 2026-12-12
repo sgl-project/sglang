@@ -40,8 +40,6 @@ class UnitPart(ABC):
     """One part of a composite unit, ``layer_num`` layers of it."""
 
     placement: ClassVar[str]
-    # Whether the part's readers want its unit zeroed when handed out.
-    zero_on_handout: ClassVar[bool] = False
 
     name: str
     layer_num: int
@@ -74,7 +72,6 @@ class LayerMajorRows(UnitPart):
     a row-sized token stride inside a page."""
 
     placement: ClassVar[str] = PER_PAGE
-    zero_on_handout: ClassVar[bool] = True
 
     row_bytes: int
     # What a row holds: row_bytes // itemsize elements of it.
@@ -249,15 +246,6 @@ class CompositeSubPoolSpec(SubPoolSpec):
         """Whether a page is exactly its token entries, so every per-token
         part reads at one token stride across pages."""
         return self.page_bytes() == self.page_size * self.token_bytes()
-
-    @property
-    def zero_units_on_handout(self) -> bool:
-        return any(p.zero_on_handout for p in self.parts)
-
-    @property
-    def copies_whole_units(self) -> bool:
-        # Per-page bytes past the token entries move only with their page.
-        return not self.uniform()
 
     def offsets(self) -> Dict[str, int]:
         """Each part's byte offset in page 0: per-token parts within the first

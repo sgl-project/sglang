@@ -286,7 +286,6 @@ class StateView:
         intermediate_conv_window: Optional[List[torch.Tensor]] = None,
     ):
         assert spec.layer_num == len(mamba_layer_ids)
-        self._has_draft_parts = spec.draft_region is not None
         self._arena = arena
         self._sub_pool_name = spec.name
         self._entry_bytes = spec.entry_bytes()
@@ -432,17 +431,7 @@ class StateView:
     # -- host transfer and PD --
 
     def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        if self._has_draft_parts:
-            return page_envelope_host_layout(
-                self._arena,
-                self._sub_pool_name,
-                self.size
-                if self.host_capacity_tokens is None
-                else self.host_capacity_tokens,
-                1,
-            )
+        """The per-layer host projection: the slot's checkpoint buffers."""
         (info,) = self.get_device_pool_infos()
         return StateHostLayout(
             buffer_info=info.buffer_info,

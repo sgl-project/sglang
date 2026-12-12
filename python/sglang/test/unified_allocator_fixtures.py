@@ -323,7 +323,8 @@ def arena_of(
             entry_bytes=s.entry_bytes(),
             unit_entries=1 if isinstance(s, MambaSubPoolSpec) else page_size,
             grow_direction=s.grow_direction,
-            zero_on_handout=s.zero_units_on_handout,
+            # Token units are handed out zeroed, state slots as they are.
+            zero_on_handout=not isinstance(s, MambaSubPoolSpec),
         )
         for s in sub_pool_specs
     ]

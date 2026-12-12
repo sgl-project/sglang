@@ -268,7 +268,8 @@ class SchedulerWeightUpdaterManager:
         if not self._select_runners(selector):
             return None
         storage = self.scheduler.token_to_kv_pool_allocator.storage
-        if storage is None or not storage.draft_hosting_sub_pools():
+        placement = None if storage is None else storage.plan.fused_draft
+        if placement is None or not placement.hosts():
             return None
         if self.scheduler.enable_hicache_storage:
             return (

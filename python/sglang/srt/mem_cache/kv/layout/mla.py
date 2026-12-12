@@ -3,7 +3,7 @@ typed view that reads and stores it over a band of a `KVArena`."""
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import msgspec
 import torch
@@ -58,8 +58,6 @@ class MLASubPoolSpec(SubPoolSpec):
     invariant there do not apply. With `draft_region` set, the draft's K and V
     parts follow the latent rows inside every slot's entry, as on an MHA host.
     """
-
-    zero_units_on_handout: ClassVar[bool] = True
 
     kv_lora_rank: int
     qk_rope_head_dim: int
@@ -175,6 +173,8 @@ class MLAView(MLAKVView):
     use_dsa = False
     dsa_kv_cache_store_fp8 = False
     kv_scale_buffer = None
+    # A latent row is one span; it has no head layout for PD peers to match.
+    kv_cache_layout = None
     layer_shard_enabled = False
     hicache_write_back_staging = None
     post_capture_active = False
@@ -206,7 +206,6 @@ class MLAView(MLAKVView):
         self.storage_rank_replicated = spec.draft_region is None or isinstance(
             spec.draft_region, MLADraftRegion
         )
-        self._has_draft_parts = spec.draft_region is not None
         self._arena = arena
         self._sub_pool_name = spec.name
         page_size = layout.page_size
@@ -407,17 +406,7 @@ class MLAView(MLAKVView):
     # -- host transfer and PD --
 
     def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        if self._has_draft_parts:
-            return page_envelope_host_layout(
-                self._arena,
-                self._sub_pool_name,
-                self.size
-                if self.host_capacity_tokens is None
-                else self.host_capacity_tokens,
-                self.page_size,
-            )
+        """The per-layer host projection: the target's latent rows."""
         (info,) = self.get_device_pool_infos()
         return MLAHostLayout(
             buffer_info=info.buffer_info,
@@ -491,7 +480,6 @@ class LayerMajorMLAView(MLAView):
                 f"{FP8_DS_MLA!r} row format; got "
                 f"{'plain rows' if row_format is None else repr(row_format.name)}"
             )
-        self._has_draft_parts = False
         self.storage_rank_replicated = True
         self._arena = arena
         self._sub_pool_name = sub_pool
@@ -575,18 +563,6 @@ class LayerMajorMLAView(MLAView):
 
     # -- whole units --
 
-    def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        return page_envelope_host_layout(
-            self._arena,
-            self._sub_pool_name,
-            self.size
-            if self.host_capacity_tokens is None
-            else self.host_capacity_tokens,
-            self.page_size,
-        )
-
     def get_device_pool_infos(self):
         raise NotImplementedError(
             "a composite unit is moved whole: use its page envelope"
@@ -606,7 +582,6 @@ class DraftMLAView(MLAView):
         assert layer_ids == list(range(len(layer_ids)))
         lanes = [layer_lanes[i] for i in layer_ids]
         assert len(set(lanes)) == len(lanes)
-        self._has_draft_parts = True
         self._arena = arena
         self._sub_pool_name = host_spec.name
         self.layer_lanes = dict(layer_lanes)

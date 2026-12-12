@@ -52,7 +52,9 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     identity,
     rows_view,
 )
+from sglang.srt.mem_cache.kv.memory.arena import plan_bands
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan, plan_kv_storage
+from sglang.srt.mem_cache.kv.storage import host_projects
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -977,8 +979,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         the pinned view facts above say where those rows lie. A slot's row
         types, read through `rows_view` by the layer (or draft lane) each
         serves, are the tensors the slot's own entry layout gives: first byte,
-        shape, strides and dtype. A page its band copies whole is one the
-        planner laid out layer by layer."""
+        shape, strides and dtype."""
         cases = [(n, lambda g=g: build_unified_bundle(g)) for n, g in _CONFIGS.items()]
         cases += [(n, lambda n=n: build_fused_case(n)[0]) for n in _FUSED]
         for name, build in cases:
@@ -989,11 +990,6 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 router = bundle.token_to_kv_pool.layer_router
                 for sub_pool in plan.sub_pools:
                     layout = plan.unit_layout(sub_pool.name)
-                    self.assertEqual(
-                        layout.whole_pages,
-                        arena.band(sub_pool.name).copies_whole_units,
-                        sub_pool.name,
-                    )
                     for rows in layout.types:
                         where = (
                             f"{sub_pool.name} {rows.owner} {rows.part}.{rows.family}"
@@ -1342,9 +1338,10 @@ class TestUnifiedLayoutGolden(CustomTestCase):
     def test_copies_follow_the_strategy_not_the_packing(self):
         """Packing says only whether a family's rows flatten across units. A
         page holding one layer of layer-major rows (64 x 656 B) packs like
-        token entries, yet its pages are copied whole and a peer must state
-        its identity; MXFP8 entries pack and are copied by token, yet their
-        host copies carry whole envelopes, scale rows included."""
+        token entries, yet its pages are copied whole, host copies take whole
+        envelopes and a peer must state its identity; MXFP8 entries pack and
+        are copied by token, yet their host copies carry whole envelopes,
+        scale rows included."""
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -1363,7 +1360,8 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         self.assertEqual((layout.strategy, layout.page_bytes), (LAYER_MAJOR, 41984))
         self.assertTrue(layout.packed(rows))
         self.assertTrue(layout.whole_pages)
-        self.assertTrue(plan.sub_pool("full").spec.copies_whole_units)
+        self.assertTrue(plan_bands(plan)[0].copies_whole_units)
+        self.assertFalse(host_projects(layout))
         self.assertTrue(plan.requires_layout_identity())
 
         bundle, _, _ = build_fused_case("plain_mxfp8")

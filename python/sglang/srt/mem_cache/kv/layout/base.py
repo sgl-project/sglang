@@ -96,13 +96,6 @@ class SubPoolSpec(ABC):
     # Grow directions this subclass accepts. Scratch-class specs (e.g. the
     # spec-decode band) narrow this to ("float",).
     _allowed_grow_directions: ClassVar[Tuple[str, ...]] = ("up", "down", "float")
-    # Whether units of this layout are zeroed when handed out: readers that load
-    # whole pages give rows past the sequence a zero weight, so a NaN left there
-    # by another band's bytes would still reach the output.
-    zero_units_on_handout: ClassVar[bool] = False
-    # Whether a unit's bytes are laid out per unit rather than as one entry per
-    # token, so that copying a request's tokens must take their whole units.
-    copies_whole_units: ClassVar[bool] = False
 
     name: str
     layer_num: int

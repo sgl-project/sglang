@@ -40,17 +40,26 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
 )
+from sglang.srt.mem_cache.layout.fused_draft import (
+    DenseDraftRegion,
+    FusedDraftPlacement,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
+from sglang.test.unified_allocator_fixtures import (
+    UnifiedGeometry,
+    build_unified_bundle,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -394,6 +403,30 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, ["v2"])
 
 
+def _unified_storage(*, fused: bool):
+    """A small unified plan's own storage: a window model whose full sub-pool
+    hosts one fused draft runner's rows, or no draft at all."""
+    placement = None
+    if fused:
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]},
+            regions={
+                "full": DenseDraftRegion(
+                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+                )
+            },
+        )
+    bundle = build_unified_bundle(
+        UnifiedGeometry(
+            chain="swa",
+            full_layer_ids=(0, 1),
+            swa_layer_ids=(2, 3),
+            fused_draft=placement,
+        )
+    )
+    return bundle.token_to_kv_pool_allocator.storage
+
+
 class TestFusedDraftWeightUpdate(_WeightUpdaterManagerTestBase):
     """A draft fused into the target's pool has its KV pages, written from the
     target's hidden states, filed in HiCache storage (L3) under the weights
@@ -402,11 +435,23 @@ class TestFusedDraftWeightUpdate(_WeightUpdaterManagerTestBase):
     storage_attached = False
     fused = True
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Built once, under the allocator tests' context, which is reset after
+        # so that every other test finds the context it expects.
+        setup_allocator_context()
+        try:
+            cls._storages = {
+                fused: _unified_storage(fused=fused) for fused in (True, False)
+            }
+        finally:
+            reset_context()
+
     def _build_manager(self, target, draft):
         manager = super()._build_manager(target, draft)
-        hosts = ("full",) if self.fused else ()
         manager.scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            storage=SimpleNamespace(draft_hosting_sub_pools=lambda: hosts)
+            storage=self._storages[self.fused]
         )
         manager.scheduler.enable_hicache_storage = self.storage_attached
         manager.flush_cache = Mock(return_value=True)
@@ -424,6 +469,12 @@ class TestFusedDraftWeightUpdate(_WeightUpdaterManagerTestBase):
             AttachHiCacheStorageReqInput(hicache_storage_backend="file")
         )
         return out, scheduler.tree_cache.attach_storage_backend
+
+    def test_the_guard_reads_real_storages(self):
+        """The fused plan's draft has hosts, its full sub-pool; the other
+        plan holds no fused draft."""
+        self.assertEqual(self._storages[True].plan.fused_draft.hosts(), ("full",))
+        self.assertIsNone(self._storages[False].plan.fused_draft)
 
     def test_attached_storage_refuses_updates_of_either_model_before_any_write(self):
         """With storage attached, an update of the draft or of the target, whose

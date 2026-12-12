@@ -27,6 +27,9 @@ SLOTS = "slots"
 # The identity encoding's version; persisted namespaces name it (`ul1-`).
 IDENTITY_VERSION = 1
 
+# The families of a target's K, V and latent rows.
+KV_FAMILIES = ("k", "v", "kv")
+
 
 class TypeRows(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """One family of one part: row ``r`` of layer ``layer_ids[i]`` in physical

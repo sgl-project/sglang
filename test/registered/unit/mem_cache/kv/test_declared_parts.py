@@ -268,7 +268,7 @@ class TestDeclaredParts(CustomTestCase):
                     patch.object(controller, "_build_unified_plan", return_value=None),
                 ):
                     config = controller._generate_storage_config("ranked-model")
-                page = view.host_layout().get_page_envelope_buffer()[1]
+                page = storage.host_layout("full").get_page_envelope_buffer()[1]
                 page.fill_(23)
                 entry = plan.owner().spec
                 rows = page.view(4, entry.entry_bytes())

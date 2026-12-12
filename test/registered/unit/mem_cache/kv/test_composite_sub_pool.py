@@ -215,12 +215,12 @@ class TestComposition(CustomTestCase):
         self.assertEqual(paged.offsets(), {KV_PART: 0, "draft": 32, "blobs": 256})
         self.assertEqual(paged.page_bytes(), 272)
         self.assertFalse(paged.uniform())
-        self.assertTrue(paged.copies_whole_units)
+        self.assertTrue(paged.unit_layout(page_size=_PAGE).whole_pages)
 
         uniform = spec(*token_parts)
         self.assertTrue(uniform.uniform())
         self.assertEqual(uniform.page_bytes(), _PAGE * uniform.token_bytes())
-        self.assertFalse(uniform.copies_whole_units)
+        self.assertFalse(uniform.unit_layout(page_size=_PAGE).whole_pages)
 
     def test_a_part_name_names_one_part_in_the_plan(self):
         """Two sub-pools keeping a part of one name are refused at planning."""
@@ -273,8 +273,8 @@ class TestViewsOverTheArena(CustomTestCase):
         plan = plan_kv_storage(_composite_decls(), page_size=_PAGE)
         owner = plan.owner()
         self.assertEqual(owner.spec.entry_bytes(), 120)
-        self.assertTrue(owner.spec.zero_units_on_handout)
         arena = _arena(plan)
+        self.assertTrue(arena.band(owner.name).zero_on_handout)
         rows, blobs = (
             _PartView(
                 arena=arena,

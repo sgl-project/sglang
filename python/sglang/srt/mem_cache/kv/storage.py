@@ -37,10 +37,15 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
     NetworkWaiter,
     ReceiveHold,
 )
-from sglang.srt.mem_cache.kv.decl import Region, StateLifetime, WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import (
+    STATE_PART,
+    Region,
+    StateLifetime,
+    WindowLifetime,
+)
 from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
-from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
+from sglang.srt.mem_cache.kv.layout.unit import KV_FAMILIES, LAYER_MAJOR, UnitLayout
 from sglang.srt.mem_cache.kv.memory.host import page_envelope_pair
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
@@ -120,6 +125,19 @@ def _consumer(receive: bool) -> Consumer:
     return Consumer.NETWORK_RECEIVE if receive else Consumer.FORWARD
 
 
+def host_projects(layout: UnitLayout) -> bool:
+    """Whether host copies of a sub-pool's units may take its view's
+    per-layer projection: every row the units hold is one it copies, the
+    target's K, V or latent rows of a token entry or a state slot's rows. Any
+    other row (a fused draft's, a scale) or a page laid out layer by layer
+    needs whole page envelopes."""
+    return layout.strategy != LAYER_MAJOR and all(
+        rows.owner == "target"
+        and (rows.part == STATE_PART or rows.family in KV_FAMILIES)
+        for rows in layout.types
+    )
+
+
 class KVStorage:
     """The plan's sub-pools over one unified buffer, their views and the chain
     allocator that hands out their ids. Token KV views and layer indices come
@@ -169,7 +187,7 @@ class KVStorage:
         # Request sub-pools are reached through the views that read them.
         cached = {s.name for s in plan.cached_sub_pools()}
         for s in (s for s in plan.owner_first() if s.name in cached):
-            holds_state = isinstance(s.spec, MambaSubPoolSpec)
+            holds_state = isinstance(s.lifetime, StateLifetime)
             if holds_state:
                 self._views[s.name] = state.pool
                 layer_indices = dict(state.layer_map)
@@ -198,10 +216,22 @@ class KVStorage:
             allocator.retained_windows = self.retained_window_lengths()
 
     def host_layout(self, name: str):
-        """The sub-pool's host layout and persistent device buffers."""
-        layout = self.view(name).host_layout()
+        """The sub-pool's host layout and persistent device buffers: its
+        view's per-layer projection when that copies every row its units hold
+        (`host_projects`), else whole page envelopes."""
+        view = self.view(name)
+        capacity = (
+            view.size
+            if view.host_capacity_tokens is None
+            else view.host_capacity_tokens
+        )
+        if host_projects(self._plan.unit_layout(name)):
+            layout = view.host_layout()
+        else:
+            layout = page_envelope_host_layout(
+                self._allocator.arena, name, capacity, self._plan.sub_pool(name).unit
+            )
         # Native MLA hosts already translate widened DCP ids to rank-local rows.
-        # Fused entries select an envelope in the view and still need its page span.
         if name == self._allocator.roles.state or isinstance(layout, MLAHostLayout):
             return layout
         band = (
@@ -211,14 +241,6 @@ class KVStorage:
         )
         factor = band.page_size // band.pool_page_size
         if factor != 1:
-            from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-            view = self.view(name)
-            capacity = (
-                view.size
-                if view.host_capacity_tokens is None
-                else view.host_capacity_tokens
-            )
             return page_envelope_host_layout(
                 self._allocator.arena,
                 name,
@@ -833,12 +855,15 @@ class KVStorage:
         it, cannot pair (`KVStoragePlan.requires_peer_layout_identity`)."""
         return self._plan.requires_peer_layout_identity()
 
-    def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
-        """The sub-pools whose entries also hold a fused draft's parts, draft-only
-        bands included."""
-        placement = self._plan.fused_draft
-        parts = {} if placement is None else placement.parts
-        return tuple(s.name for s in self._plan.sub_pools if s.name in parts)
+    def envelope_sub_pools(self) -> Tuple[str, ...]:
+        """The sub-pools whose host copies must take whole page envelopes,
+        their units holding rows the view's projection would drop
+        (`host_projects`)."""
+        return tuple(
+            s.name
+            for s in self._sub_pools
+            if not host_projects(self._plan.unit_layout(s.name))
+        )
 
     def holds_view(self, pool) -> bool:
         """Whether ``pool`` views this storage's own memory."""
@@ -955,7 +980,7 @@ class KVStorage:
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]
         ptrs, lens, item_lens = view.get_contiguous_buf_infos()
-        if isinstance(self._plan.sub_pool(sub_pool).spec, MambaSubPoolSpec):
+        if isinstance(self._plan.sub_pool(sub_pool).lifetime, StateLifetime):
             return Region(
                 ptrs=tuple(ptrs),
                 lens=tuple(lens),
@@ -965,14 +990,11 @@ class KVStorage:
                 slice_outer_counts=tuple(view.get_state_slice_outer_counts()),
                 layer_ids=tuple(view.get_state_layer_ids()),
             )
-        spec = self._plan.sub_pool(sub_pool).spec
         return Region(
             ptrs=tuple(ptrs),
             lens=tuple(lens),
             item_lens=tuple(item_lens),
-            kv_layout=(
-                view.kv_cache_layout if isinstance(spec, MHASubPoolSpec) else None
-            ),
+            kv_layout=view.kv_cache_layout,
         )
 
     def host_ids(
