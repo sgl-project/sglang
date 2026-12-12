@@ -4042,11 +4042,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
@@ -4375,6 +4375,111 @@ class TestDeepEPv2Args(CustomTestCase):
         args._resolved_overrides = [("test", {"moe_a2a_backend": "deepep"})]
         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(1):
             validate_deepep_v2_dispatch_token_budget(args)
+
+    def test_breakable_prefill_graph_bucket_included_in_budget(self):
+        for prefill_cfg in (
+            PhaseConfig(backend=Backend.BREAKABLE, bs=[64, 2048], max_bs=2048),
+            PhaseConfig(backend=Backend.BREAKABLE, bs=None, max_bs=2048),
+        ):
+            with self.subTest(bs=prefill_cfg.bs):
+                args = self._args(
+                    tp_size=8,
+                    ep_size=8,
+                    attn_dp_size=1,
+                    chunked_prefill_size=1024,
+                    max_prefill_tokens=1024,
+                    max_running_requests=32,
+                )
+                args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+                args.cuda_graph_config = CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=32),
+                    prefill=prefill_cfg,
+                )
+                with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
+                    128
+                ):
+                    with self.assertRaisesRegex(ValueError, "required=256"):
+                        validate_deepep_v2_dispatch_token_budget(args)
+                with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
+                    256
+                ):
+                    validate_deepep_v2_dispatch_token_budget(args)
+
+        disabled_args = self._args(
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+            chunked_prefill_size=1024,
+            max_prefill_tokens=1024,
+            max_running_requests=32,
+        )
+        disabled_args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        disabled_args.cuda_graph_config = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, max_bs=32),
+            prefill=PhaseConfig(backend=Backend.DISABLED, bs=[64, 2048], max_bs=2048),
+        )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
+            validate_deepep_v2_dispatch_token_budget(disabled_args)
+
+    def test_breakable_prefill_graph_filters_unreachable_buckets(self):
+        # 1 request slot * 1024 context_len discards 2048, leaving only 512 (64/rank).
+        args = self._args(
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+            chunked_prefill_size=1024,
+            max_prefill_tokens=1024,
+            max_running_requests=1,
+            context_length=1024,
+        )
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        args._model_config.context_len = 1024
+        args.cuda_graph_config = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, max_bs=1),
+            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
+        )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
+            validate_deepep_v2_dispatch_token_budget(args)
+
+        args_small_chunk = self._args(
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+            chunked_prefill_size=256,
+            max_prefill_tokens=256,
+            max_running_requests=1,
+            context_length=1024,
+        )
+        args_small_chunk._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        args_small_chunk._model_config.context_len = 1024
+        args_small_chunk.cuda_graph_config = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, max_bs=1),
+            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
+        )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(63):
+            with self.assertRaisesRegex(ValueError, "required=64"):
+                validate_deepep_v2_dispatch_token_budget(args_small_chunk)
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(64):
+            validate_deepep_v2_dispatch_token_budget(args_small_chunk)
+
+        args_two_slots = self._args(
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+            chunked_prefill_size=1024,
+            max_prefill_tokens=1024,
+            max_running_requests=2,
+            context_length=1024,
+        )
+        args_two_slots._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        args_two_slots._model_config.context_len = 1024
+        args_two_slots.cuda_graph_config = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, max_bs=2),
+            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
+        )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
+            with self.assertRaisesRegex(ValueError, "required=256"):
+                validate_deepep_v2_dispatch_token_budget(args_two_slots)
 
 
 class TestHandleCrashDumpEnv(CustomTestCase):
