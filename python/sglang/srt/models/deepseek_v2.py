@@ -1702,6 +1702,38 @@ class DeepseekV2MoE(nn.Module):
                         shared_output = self._forward_shared_experts(hidden_states)
                         shared_output.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
+                        if (
+                            envs.SGLANG_OPT_MOE_A2A_OVERLAP_FP4_QUANT.get()
+                            and hidden_states.dtype == torch.bfloat16
+                        ):
+                            from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                                FlashinferA2ADispatchType,
+                                FlashinferDispatcher,
+                                fp4_quantize,
+                            )
+
+                            disp = self.experts.dispatcher
+                            if (
+                                isinstance(disp, FlashinferDispatcher)
+                                and disp.quant_config is not None
+                                and disp.quant_config.get("input_global_scale")
+                                is not None
+                                and disp._effective_dispatch_type()
+                                == FlashinferA2ADispatchType.NVFP4
+                            ):
+                                q, q_sf = fp4_quantize(
+                                    hidden_states,
+                                    disp.quant_config["input_global_scale"],
+                                    is_sf_swizzled_layout=False,
+                                )
+                                q.record_stream(self.alt_stream)
+                                q_sf.record_stream(self.alt_stream)
+                                disp.stash_fp4_quant(
+                                    hidden_states,
+                                    q,
+                                    q_sf,
+                                    self.alt_stream.record_event(),
+                                )
                     if is_in_breakable_cuda_graph():
                         # The MoE call below is an eager break, so record
                         # and wait must share one capture; joining here means
@@ -1877,10 +1909,39 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferDispatcher,
+        )
+
+        disp = self.experts.dispatcher
+        if isinstance(disp, FlashinferDispatcher):
+            can_fold = (
+                envs.SGLANG_OPT_MOE_A2A_FOLD_SHARED.get()
+                and hidden_states.shape[0] > 0
+                and not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and shared_output is not None
+                and (
+                    self.routed_scaling_factor_fused_in_topk
+                    or self.routed_scaling_factor == 1.0
+                )
+            )
+            sh_ev = (
+                shared_event
+                if can_fold
+                and self.alt_stream is not None
+                and not is_in_breakable_cuda_graph()
+                else None
+            )
+            disp.set_shared_fold_context(shared_output if can_fold else None, sh_ev)
+
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if isinstance(disp, FlashinferDispatcher) and disp.consume_shared_folded():
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0
@@ -3496,6 +3557,11 @@ class DeepseekV2Model(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            join_nvlink_one_sided_pending,
+        )
+
+        join_nvlink_one_sided_pending()
         if not self.pp_group.is_last_rank:
             proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
             if (

@@ -8,6 +8,7 @@ import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.arg_groups.overrides import flashinfer_a2a_max_dispatch_tokens_per_rank
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
@@ -59,6 +60,25 @@ try:
     use_flashinfer = True
 except ImportError:
     use_flashinfer = False
+
+try:
+    from flashinfer.fused_moe import QuantFormat as FlashinferQuantFormat
+    from flashinfer.fused_moe.cute_dsl import (
+        CuteDslPrecomputedRouting,
+        CuteDslUnfinalizedMoEOutput,
+    )
+    from flashinfer.moe_ep import join_nvlink_one_sided_pending
+
+    use_flashinfer_fused_a2a = True
+except ImportError:
+    FlashinferQuantFormat = None
+    CuteDslPrecomputedRouting = None
+    CuteDslUnfinalizedMoEOutput = None
+    use_flashinfer_fused_a2a = False
+
+    def join_nvlink_one_sided_pending() -> None:
+        pass
+
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +140,9 @@ class FlashinferDispatchOutput(NamedTuple):
     # Provide an output tensor to fused_moe so it writes directly to our buffer
     moe_output: Optional[torch.Tensor] = None
     output_dtype: Optional[torch.dtype] = None
+    precomputed_routing: Optional[CuteDslPrecomputedRouting] = None
+    return_unfinalized: bool = False
+    learned_tile_sizes: Optional[dict[int, int]] = None
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -133,6 +156,7 @@ class FlashinferCombineInput(NamedTuple):
     """Flashinfer combine input."""
 
     hidden_states: torch.Tensor
+    unfinalized_output: Optional[CuteDslUnfinalizedMoEOutput] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -144,6 +168,15 @@ assert isinstance(FlashinferCombineInput, CombineInput)
 
 class FlashinferDispatcher(BaseDispatcher):
     """Main dispatcher class for Flashinfer A2A backend."""
+
+    _fused_finalize_enabled: bool = False
+    _fused_dispatch_enabled: bool = False
+    _learned_tile_sizes: Optional[dict[int, int]] = None
+    _stashed_fp4_quant: Optional[
+        tuple[int, torch.Tensor, torch.Tensor, torch.cuda.Event]
+    ] = None
+    _shared_fold_ctx: Optional[tuple[torch.Tensor, Optional[torch.cuda.Event]]] = None
+    _shared_folded: bool = False
 
     def __init__(
         self,
@@ -214,12 +247,41 @@ class FlashinferDispatcher(BaseDispatcher):
         bootstrap = BootstrapConfig(
             world_size=self.ep_size, rank=self.ep_rank, process_group=group
         )
-        a2a_config = NVLinkOneSidedConfig(
-            comm_backend=TorchDistributedCommBackend(group)
-        )
+        comm_backend = TorchDistributedCommBackend(group)
         is_speculative_model = uses_speculative_a2a_workspace()
+        self._fused_finalize_enabled = (
+            use_flashinfer_fused_a2a
+            and not is_speculative_model
+            and self.dispatch_type == FlashinferA2ADispatchType.NVFP4
+            and envs.SGLANG_OPT_MOE_A2A_FUSED_FINALIZE.get()
+        )
+        self._fused_dispatch_enabled = (
+            use_flashinfer_fused_a2a
+            and not is_speculative_model
+            and self.dispatch_type == FlashinferA2ADispatchType.NVFP4
+            and envs.SGLANG_OPT_MOE_A2A_FUSED_DISPATCH.get()
+        )
+        self._learned_tile_sizes = {}
+        self._stashed_fp4_quant = None
+        self._shared_fold_ctx = None
+        self._shared_folded = False
 
         def make_moe_a2a(namespace: _WorkspaceNamespace) -> NVLinkOneSidedAlltoAll:
+            use_fused_decode = namespace == _WorkspaceNamespace.DECODE and (
+                self._fused_finalize_enabled or self._fused_dispatch_enabled
+            )
+            a2a_config = (
+                NVLinkOneSidedConfig(
+                    comm_backend=comm_backend,
+                    fused_nvfp4_dispatch=self._fused_dispatch_enabled,
+                    fused_nvfp4_dispatch_max_tokens=envs.SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_MAX_TOKENS.get(),
+                    fused_nvfp4_dispatch_route_ctas=envs.SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_ROUTE_CTAS.get(),
+                    fused_nvfp4_dispatch_threads=envs.SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_THREADS.get(),
+                    fused_finalize_source_lanes=envs.SGLANG_OPT_MOE_A2A_SOURCE_LANES.get(),
+                )
+                if use_fused_decode
+                else NVLinkOneSidedConfig(comm_backend=comm_backend)
+            )
             params = MoEEpCommParams(
                 num_experts=self.num_experts,
                 top_k=self.router_topk,
@@ -227,9 +289,10 @@ class FlashinferDispatcher(BaseDispatcher):
                     self.max_num_tokens, namespace=namespace
                 ),
                 hidden_size=self.hidden_size,
-                # No dispatch_format: BF16 rows bound every quantized format and
-                # cover layers whose dispatch falls back to BF16 (draft, EAGLE).
                 dtype=torch.bfloat16,
+                dispatch_format=(
+                    FlashinferQuantFormat.NVFP4 if use_fused_decode else None
+                ),
                 invalid_expert_id=self.invalid_token_expert_id,
             )
             # FlashInfer's host-side workspace metadata must stay on the CPU even
@@ -249,6 +312,44 @@ class FlashinferDispatcher(BaseDispatcher):
             if enable_sp_prefill_a2a
             else None
         )
+
+    def stash_fp4_quant(
+        self,
+        src: torch.Tensor,
+        x_fp4: torch.Tensor,
+        x_sf: torch.Tensor,
+        event: torch.cuda.Event,
+    ) -> None:
+        self._stashed_fp4_quant = (src.data_ptr(), x_fp4, x_sf, event)
+
+    def pop_fp4_quant(
+        self, src: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        entry = self._stashed_fp4_quant
+        if entry is None:
+            return None
+        self._stashed_fp4_quant = None
+        src_ptr, x_fp4, x_sf, event = entry
+        if src.data_ptr() != src_ptr:
+            return None
+        torch.cuda.current_stream().wait_event(event)
+        return x_fp4, x_sf
+
+    def set_shared_fold_context(
+        self,
+        shared_output: Optional[torch.Tensor],
+        shared_event: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        self._shared_folded = False
+        self._shared_fold_ctx = (
+            (shared_output, shared_event) if shared_output is not None else None
+        )
+
+    def consume_shared_folded(self) -> bool:
+        folded = self._shared_folded
+        self._shared_folded = False
+        self._shared_fold_ctx = None
+        return folded
 
     def _start_a2a(self, *, sp_prefill: bool) -> None:
         if hasattr(self, "active_moe_a2a"):
@@ -393,7 +494,11 @@ class FlashinferDispatcher(BaseDispatcher):
             global_scale = (self.quant_config or {}).get("input_global_scale", None)
             assert global_scale is not None
             if x.shape[0] > 0:
-                x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
+                popped = self.pop_fp4_quant(x)
+                if popped is not None:
+                    x, x_sf = popped
+                else:
+                    x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
             else:
                 x = torch.zeros(
                     0, self.hidden_size // 2, dtype=torch.uint8, device=x.device
@@ -490,13 +595,26 @@ class FlashinferDispatcher(BaseDispatcher):
         # compute skips them.
         self._start_a2a(sp_prefill=is_sp_prefill)
         try:
-            received = self.active_moe_a2a.dispatch(
-                x,
-                topk_ids,
-                topk_weights,
-                hidden_states_scale=x_sf,
-                runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
-            )
+            if self._fused_dispatch_enabled and not is_sp_prefill:
+                tile_size = (self._learned_tile_sizes or {}).get(
+                    self.ep_size * runtime_max_tokens_per_rank
+                )
+                received = self.active_moe_a2a.dispatch_fused_nvfp4_routed(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    hidden_states_scale=x_sf,
+                    runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+                    tile_size=tile_size,
+                )
+            else:
+                received = self.active_moe_a2a.dispatch(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    hidden_states_scale=x_sf,
+                    runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+                )
             x = received.hidden_states
             x_sf = received.hidden_states_scale
             # TODO: fuse interleave into cutlass moe
@@ -511,6 +629,19 @@ class FlashinferDispatcher(BaseDispatcher):
             moe_output = None
             if self.payload_in_workspace:
                 moe_output = self.active_moe_a2a.get_combine_input_buffer(output_dtype)
+            request_unfinalized = (
+                self._fused_finalize_enabled
+                and not is_sp_prefill
+                and self.runner_backend is not None
+                and self.runner_backend.is_flashinfer_cutedsl()
+                and self.active_moe_a2a.sentinel_enabled
+                and runtime_max_tokens_per_rank
+                <= self.active_moe_a2a.sentinel_max_tokens
+                and self.hidden_size % 1024 == 0
+                and self.router_topk in (1, 2, 4, 6, 8)
+                and not self.active_moe_a2a.config.enable_rank_mask
+                and not self.active_moe_a2a.config.use_low_precision_combine
+            )
             return FlashinferDispatchOutput(
                 x,
                 x_sf,
@@ -519,6 +650,13 @@ class FlashinferDispatcher(BaseDispatcher):
                 ),
                 moe_output,
                 output_dtype,
+                precomputed_routing=(
+                    received.precomputed_routing if use_flashinfer_fused_a2a else None
+                ),
+                return_unfinalized=request_unfinalized,
+                learned_tile_sizes=(
+                    self._learned_tile_sizes if self._fused_dispatch_enabled else None
+                ),
             )
         except Exception:
             self._clear_active_a2a()
@@ -565,7 +703,37 @@ class FlashinferDispatcher(BaseDispatcher):
                 "FlashInfer A2A FP8 MoE combine payload must be BF16, but "
                 f"received {hidden_states.dtype}."
             )
+        shared_ctx = self._shared_fold_ctx
+        self._shared_fold_ctx = None
+        self._shared_folded = False
         try:
+            unfin = (
+                combine_input.unfinalized_output
+                if isinstance(combine_input, FlashinferCombineInput)
+                else None
+            )
+            if use_flashinfer_fused_a2a and unfin is not None:
+                residual = None
+                if shared_ctx is not None:
+                    sh_tensor, sh_event = shared_ctx
+                    if self.active_moe_a2a.can_finalize_and_combine_permuted(
+                        unfin.gemm2_output,
+                        unfin.expanded_idx_to_permuted_idx,
+                        unfin.topk_scales,
+                        input_is_expanded=unfin.input_is_expanded,
+                        residual=sh_tensor,
+                    ):
+                        if sh_event is not None:
+                            torch.cuda.current_stream().wait_event(sh_event)
+                        residual = sh_tensor
+                        self._shared_folded = True
+                return self.active_moe_a2a.finalize_and_combine_permuted(
+                    unfin.gemm2_output,
+                    unfin.expanded_idx_to_permuted_idx,
+                    unfin.topk_scales,
+                    residual=residual,
+                    enable_pdl=unfin.enable_pdl,
+                )
             # FlashInfer detects a payload already in its combine input buffer.
             return self.active_moe_a2a.combine(hidden_states)
         finally:

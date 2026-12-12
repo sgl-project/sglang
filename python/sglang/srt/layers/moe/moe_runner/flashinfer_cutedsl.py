@@ -13,7 +13,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
-from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferCombineInput
+from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+    CuteDslUnfinalizedMoEOutput,
+    FlashinferCombineInput,
+    use_flashinfer_fused_a2a,
+)
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardCombineInput,
     StandardDispatchOutput,
@@ -594,6 +598,18 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
             seq_len, hidden_size // _FP4_SF_VEC_SIZE
         )
 
+    fused_ep_kwargs: dict[str, Any] = {}
+    if use_flashinfer_fused_a2a:
+        if dispatch_output.precomputed_routing is not None:
+            fused_ep_kwargs["precomputed_routing"] = dispatch_output.precomputed_routing
+        if (
+            dispatch_output.return_unfinalized
+            and quant_info.quant_mode != "w4a16"
+            and not quant_info.wrapper.use_fused_finalize
+            and quant_info.wrapper.swap_ab
+        ):
+            fused_ep_kwargs["return_unfinalized"] = True
+
     output = quant_info.wrapper.run(
         x=x_fp4,
         x_sf=x_sf,
@@ -609,9 +625,21 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
         w2_weight_sf=quant_info.w2_weight_sf,
         w2_alpha=quant_info.w2_alpha,
         per_token_scale=per_token_scale,
+        **fused_ep_kwargs,
     )
 
+    if use_flashinfer_fused_a2a and dispatch_output.learned_tile_sizes is not None:
+        cached_tile = quant_info.wrapper.get_cached_tile_size(x_fp4.shape[0])
+        if cached_tile is not None:
+            dispatch_output.learned_tile_sizes[x_fp4.shape[0]] = cached_tile
+
     # Note: output contains routed expert results; shared_expert is handled separately
+    if CuteDslUnfinalizedMoEOutput is not None and isinstance(
+        output, CuteDslUnfinalizedMoEOutput
+    ):
+        return FlashinferCombineInput(
+            hidden_states=output.gemm2_output, unfinalized_output=output
+        )
 
     # Write into pre-allocated workspace buffer if available
     if dispatch_output.moe_output is not None:
