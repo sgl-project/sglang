@@ -1,10 +1,15 @@
 import random
 import unittest
+from functools import partial
 from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.sampling.penalties import PenaltyStatePool
+from sglang.srt.sampling.penalties import (
+    PenaltyRows,
+    PenaltyStatePool,
+    apply_scaling_penalties,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import build_penalty_rows
@@ -287,6 +292,103 @@ class TestBuild(CustomTestCase):
         additive, _ = current.logit_penalties()
         expected, _ = _expected_penalties([req], [[2, 7]])
         torch.testing.assert_close(additive, expected)
+
+
+class TestApply(CustomTestCase):
+    def _ref(self, reqs, pool):
+        return build_penalty_rows(reqs, pool).logit_penalties()
+
+    def _apply(self, reqs, pool):
+        step = build_penalty_rows(reqs, pool)
+        logits = torch.randn(len(reqs), VOCAB_SIZE)
+        expected = logits.clone()
+        additive, scaling = self._ref(reqs, pool)
+        if additive is not None:
+            expected.add_(additive)
+        if scaling is not None:
+            apply_scaling_penalties(expected, scaling)
+        step.apply(logits)
+        self.assertIsNone(step._logit_penalties)
+        torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
+
+    def test_apply_parity_across_all_penalty_combinations(self):
+        for kwargs in (
+            dict(frequency_penalty=0.5),
+            dict(presence_penalty=0.25),
+            dict(repetition_penalty=1.2),
+            dict(min_new_tokens=2, stop_token_ids=[2, 3]),
+            dict(
+                frequency_penalty=0.5,
+                presence_penalty=0.25,
+                repetition_penalty=1.2,
+                min_new_tokens=2,
+                stop_token_ids=[2, 3],
+            ),
+        ):
+            reqs = [
+                _req(1, output_ids=[2, 3, 2], **kwargs),
+                _req(2, output_ids=[7], **kwargs),
+            ]
+            pool = _pool()
+            for req in reqs:
+                _admit(pool, req)
+            pool.live_tables()
+            self._apply(reqs, pool)
+
+    def test_apply_sparse_mixed_batch_matches_buffered_path(self):
+        import numpy as np
+
+        reqs = [
+            _req(1, frequency_penalty=0.5, output_ids=[2, 3, 2]),
+            _req(2, presence_penalty=0.25, output_ids=[7]),
+        ]
+        pool = _pool()
+        for req in reqs:
+            _admit(pool, req)
+        pool.live_tables()
+        host = np.array([0, -1, 1], dtype=np.int64)
+        indices = torch.tensor(host, dtype=torch.int32)
+        additive, scaling = PenaltyRows.build(pool, indices, host).logit_penalties()
+        step = PenaltyRows.build(pool, indices, host)
+        logits = torch.randn(3, VOCAB_SIZE)
+        expected = logits.clone()
+        if additive is not None:
+            expected.add_(additive)
+        if scaling is not None:
+            apply_scaling_penalties(expected, scaling)
+        step.apply(logits)
+        self.assertIsNone(step._logit_penalties)
+        torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
+
+    def test_apply_simple_namespace_stub_does_not_crash(self):
+        additive = torch.randn(2, VOCAB_SIZE)
+        step = SimpleNamespace(logit_penalties=lambda: (additive, None))
+        step.apply = partial(PenaltyRows.apply, step)
+        logits = torch.zeros(2, VOCAB_SIZE)
+        step.apply(logits)
+        torch.testing.assert_close(logits, additive)
+
+    def test_apply_min_new_tokens_last_vocab_id_with_padding_has_no_race(self):
+        # Request 1 has valid stop token VOCAB_SIZE - 1, while request 2 forces
+        # the stop-token table width wider so request 1 is padded with VOCAB_SIZE
+        # (which clamps to VOCAB_SIZE - 1). scatter_reduce_(amin) must stay -inf.
+        reqs = [
+            _req(1, min_new_tokens=3, stop_token_ids=[VOCAB_SIZE - 1]),
+            _req(2, min_new_tokens=3, stop_token_ids=[0, 1, 2, 3, 4]),
+        ]
+        pool = _pool()
+        for req in reqs:
+            _admit(pool, req)
+        pool.live_tables()
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            logits = torch.ones(2, VOCAB_SIZE, dtype=dtype)
+            logits[0, VOCAB_SIZE - 1] = float("inf")
+            step = build_penalty_rows(reqs, pool)
+            step.apply(logits)
+            self.assertEqual(logits[0, VOCAB_SIZE - 1].item(), float("-inf"))
+            self.assertEqual(logits[0, 0].item(), 1.0)
+            self.assertEqual(logits[1, 4].item(), float("-inf"))
+            self.assertEqual(logits[1, VOCAB_SIZE - 1].item(), 1.0)
 
 
 if __name__ == "__main__":
