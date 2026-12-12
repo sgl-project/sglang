@@ -248,6 +248,13 @@ class CanaryManager:
         self.resolve(forward_batch)
 
     @property
+    def reads_shared_tables_after_forward(self) -> bool:
+        """Whether a canary read of a scheduler-shared table follows the forward
+        outside it (the configured post-forward window perturbation): no event
+        a runner records for the forward covers it."""
+        return self._perturb_manager.reads_window_table_after_forward
+
+    @property
     def shared_reads_done(self) -> bool:
         """Whether the active forward has done every canary read of a
         scheduler-shared table, so its runner may publish its read-done event."""
@@ -255,7 +262,7 @@ class CanaryManager:
         return (
             index is not None
             and self._single_forward_managers[index].resolved
-            and not self._perturb_manager.reads_window_table_after_forward
+            and not self.reads_shared_tables_after_forward
         )
 
     def pre_ops_maybe_inside_graph(

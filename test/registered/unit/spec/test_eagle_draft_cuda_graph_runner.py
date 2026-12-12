@@ -319,16 +319,26 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         hands out its marker only if the graph recorded it after that resolve,
         and otherwise an event after replay, never one before replay."""
         cases = (
-            # (declared, canary resolved before the marker, published)
-            (SharedReadEnds.IN_REPLAY, True, "marker"),
-            (SharedReadEnds.IN_REPLAY, False, "after replay"),
+            # (declared, canary resolved before the marker, reads after the
+            # forward, published)
+            (SharedReadEnds.IN_REPLAY, True, False, "marker"),
+            (SharedReadEnds.IN_REPLAY, False, False, "after replay"),
             # A pre-replay backend's draft-extend graph records no marker.
-            (SharedReadEnds.PRE_REPLAY, True, "after replay"),
+            (SharedReadEnds.PRE_REPLAY, True, False, "after replay"),
+            # The post-forward window perturbation reads after the replay.
+            (SharedReadEnds.IN_REPLAY, True, True, None),
+            (SharedReadEnds.PRE_REPLAY, True, True, None),
         )
-        for declared, resolved_first, published in cases:
-            with self.subTest(declared=declared, resolved_first=resolved_first):
+        for declared, resolved_first, reads_after, published in cases:
+            with self.subTest(
+                declared=declared,
+                resolved_first=resolved_first,
+                reads_after=reads_after,
+            ):
                 runner, forward_batch, select_index = _extend_runner(1)
-                runner.model_runner.canary_manager = object()
+                runner.model_runner.canary_manager = SimpleNamespace(
+                    reads_shared_tables_after_forward=reads_after
+                )
                 runner._runtime_optimization = True
                 runner._pd_reuse_needs_full_replay = False
                 marker_event = (
@@ -349,7 +359,10 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 runner._replay_graph = lambda key, fb: order.append("replay") or out
                 runner.execute(forward_batch, select_index)
                 read_done = runner.model_runner.shared_read_done_event
-                if published == "marker":
+                if published is None:
+                    self.assertIsNone(read_done)
+                    self.assertEqual(order, ["replay"])
+                elif published == "marker":
                     self.assertIs(read_done, marker_event)
                     self.assertEqual(order, ["replay"])
                 else:
