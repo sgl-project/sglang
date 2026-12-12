@@ -3243,18 +3243,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                    if self.kv_shard_size > 1:
+                        # Count owned pages before the worker can publish success.
+                        kv_chunk.prefill_kv_indices, kv_chunk.index_slice = (
+                            filter_kv_indices_for_shard_rank(
+                                kv_indices=kv_chunk.prefill_kv_indices,
+                                index_slice=kv_chunk.index_slice,
+                                shard_rank=self.kv_shard_rank,
+                                shard_size=self.kv_shard_size,
+                            )
+                        )
+                        kv_chunk.send_record.filtered_kv_pages += len(
+                            kv_chunk.prefill_kv_indices
+                        )
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
-                if kv_chunk.shard_filter:
-                    kv_chunk.prefill_kv_indices, kv_chunk.index_slice = (
-                        filter_kv_indices_for_shard_rank(
-                            kv_indices=kv_chunk.prefill_kv_indices,
-                            index_slice=kv_chunk.index_slice,
-                            shard_rank=self.kv_shard_rank,
-                            shard_size=self.kv_shard_size,
-                        )
-                    )
-                    kv_chunk.shard_filter = False
 
                 if (
                     kv_chunk.room not in self.request_status
@@ -4065,7 +4068,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         *,
-        shard_filter: bool = False,
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
@@ -4099,7 +4101,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
             trace_ctx=trace_ctx,
-            shard_filter=shard_filter,
             wait_event=wait_event,
             indices_event=indices_event,
         )

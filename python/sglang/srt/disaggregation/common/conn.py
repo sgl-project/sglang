@@ -248,12 +248,13 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "filtered_kv_pages")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.filtered_kv_pages = 0
 
 
 class CommonKVManager(BaseKVManager):
@@ -1107,6 +1108,14 @@ class CommonKVManager(BaseKVManager):
         """The room's sends queued and finished so far, in queue order."""
         record = (self._send_records or {}).get(bootstrap_room)
         return (0, 0) if record is None else (record.queued, record.finished)
+
+    def take_filtered_kv_pages(self, bootstrap_room: int) -> int:
+        """Collect the worker's count once after the transfer completes."""
+        record = (self._send_records or {}).get(bootstrap_room)
+        if record is None:
+            return 0
+        pages, record.filtered_kv_pages = record.filtered_kv_pages, 0
+        return pages
 
     def _forget_sends(self, bootstrap_room: int) -> None:
         if self._send_records is not None:
@@ -2719,8 +2728,6 @@ class CommonKVSender(BaseKVSender):
         self.conclude_state: Optional[KVPoll] = None
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
-        # Unfiltered page ids of sends whose shard filter runs on the worker.
-        self._unfiltered_shard_indices: List = []
         self._transfer_num_state_indices = 0
         self._transfer_start_time: Optional[float] = None
         self._next_send_wait_event: Optional[object] = None
@@ -2832,15 +2839,10 @@ class CommonKVSender(BaseKVSender):
         return decode_prefix_len
 
     def get_transfer_metric(self) -> KVTransferMetric:
-        # Read after the transfer completes, so every index copy has landed.
-        for pages in self._unfiltered_shard_indices:
-            self._transfer_num_kv_indices += int(
-                np.count_nonzero(
-                    np.asarray(pages) % self.kv_mgr.kv_shard_size
-                    == self.kv_mgr.kv_shard_rank
-                )
+        if self._worker_filters_shards:
+            self._transfer_num_kv_indices += self.kv_mgr.take_filtered_kv_pages(
+                self.bootstrap_room
             )
-        self._unfiltered_shard_indices = []
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
         total_bytes += (
             self._transfer_num_state_indices * self.kv_mgr.state_item_lens_sum
@@ -2856,9 +2858,7 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List],
         filter_after_copy: bool = False,
     ):
-        if filter_after_copy:
-            self._unfiltered_shard_indices.append(kv_indices)
-        else:
+        if not filter_after_copy:
             self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
             for i, indices in enumerate(state_indices):
@@ -2877,12 +2877,9 @@ class CommonKVSender(BaseKVSender):
                 else:
                     self._transfer_num_state_indices += len(indices)
 
-    def _filters_shard_after_copy(self, indices_event: Optional[object]) -> bool:
-        return (
-            self.filters_shard_indices_after_copy
-            and indices_event is not None
-            and self.kv_mgr.kv_shard_size > 1
-        )
+    @property
+    def _worker_filters_shards(self) -> bool:
+        return self.filters_shard_indices_after_copy and self.kv_mgr.kv_shard_size > 1
 
     def _prepare_send_indices(
         self,
@@ -2901,9 +2898,8 @@ class CommonKVSender(BaseKVSender):
         is_last_chunk = self.curr_idx == self.num_kv_indices
 
         if filter_after_copy:
-            # The transfer worker filters once the index copy lands.
-            pass
-        elif self.kv_mgr.kv_shard_size > 1:
+            return kv_indices, index_slice, is_last_chunk, False
+        if self.kv_mgr.kv_shard_size > 1:
             kv_indices, index_slice = filter_kv_indices_for_shard_rank(
                 kv_indices=kv_indices,
                 index_slice=index_slice,
@@ -2943,7 +2939,7 @@ class CommonKVSender(BaseKVSender):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
-        filter_after_copy = self._filters_shard_after_copy(indices_event)
+        filter_after_copy = indices_event is not None and self._worker_filters_shards
         kv_indices, index_slice, is_last_chunk, should_skip = (
             self._prepare_send_indices(kv_indices, state_indices, filter_after_copy)
         )
@@ -2975,7 +2971,6 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
-            **({"shard_filter": True} if filter_after_copy else {}),
         )
         self._record_transfer_indices(kv_indices, state_indices, filter_after_copy)
 
