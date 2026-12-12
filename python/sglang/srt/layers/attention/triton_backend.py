@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -99,6 +100,28 @@ def _mla_decode_kv_splits_cap(
     sm_cap = next_power_of_2(sm_count)
     ctx_cap = next_power_of_2(triton.cdiv(max_kv_len, _MLA_DECODE_MIN_BLOCK_KV))
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
+
+
+# Past 16 draft rows the tile pads to 32 rows. Measured: hd256 then exceeds the 99 KB
+# of shared memory of SM86 / SM89 / SM120, and Triton 3.9's ptxas takes over 4 minutes
+# to compile the hd128 tile (about 10 s at 16 rows).
+_WINDOW_VERIFY_MAX_DRAFT_TOKENS = 16
+
+
+def _should_use_verify_window_shared_kv(spec_algorithm, topk, num_draft_tokens):
+    # The kernel merges the target's draft rows as one causal chain: chain and block
+    # drafters at topk == 1, not NGRAM, which at breadth 1 still verifies a tree.
+    return (
+        _is_cuda
+        and topk == 1
+        and (
+            spec_algorithm.is_eagle()
+            or spec_algorithm.is_standalone()
+            or spec_algorithm.uses_block_verify()
+        )
+        and num_draft_tokens is not None
+        and num_draft_tokens <= _WINDOW_VERIFY_MAX_DRAFT_TOKENS
+    )
 
 
 def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
@@ -316,6 +339,14 @@ class TritonAttnBackend(AttentionBackend):
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash()
             and not self.use_mla
+        )
+        # verify_splitkv declines sliding-window layers; the grouped-head kernel
+        # serves them on CUDA.
+        self.use_verify_window_shared_kv = _should_use_verify_window_shared_kv(
+            model_runner.spec_algorithm, self.topk, self.num_draft_tokens
+        )
+        self.verify_window_shared_kv_fwd = torch.compiler.disable(
+            functools.partial(verify_shared_kv_fwd, allow_sliding_window=True)
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
@@ -2226,11 +2257,21 @@ class TritonAttnBackend(AttentionBackend):
         # Route target-verify to the grouped-head kernel when eligible, else the
         # per-head split-KV kernel.
         verify_options = {}
+        grouped_verify = self.use_verify_shared_kv
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
             verify_options = {"bf16_dot": self.draft_bf16_dot}
         elif self.use_verify_shared_kv:
             verify_fwd = self.verify_shared_kv_fwd
+        elif (
+            self.use_verify_window_shared_kv
+            and sliding_window_size > 0
+            and causal
+            # hd512 overflows the 99 KB shared memory of SM86 / SM89 / SM120 at group 4
+            and layer.qk_head_dim <= 256
+        ):
+            verify_fwd = self.verify_window_shared_kv_fwd
+            grouped_verify = True
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd
         else:
@@ -2242,8 +2283,8 @@ class TritonAttnBackend(AttentionBackend):
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 # the grouped-head kernel reads the draft rows through their strides
-                k if self.use_verify_shared_kv else k.contiguous(),
-                v if self.use_verify_shared_kv else v.contiguous(),
+                k if grouped_verify else k.contiguous(),
+                v if grouped_verify else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                 self.kv_layers.read(layer.layer_id).key(),
                 self.kv_layers.read(layer.layer_id).value(),
