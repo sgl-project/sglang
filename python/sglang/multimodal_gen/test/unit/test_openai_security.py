@@ -836,7 +836,8 @@ def test_image_download_has_one_deadline(monkeypatch, tmp_path):
     target = tmp_path / "in" / "img.png"
     with pytest.raises(Exception) as caught:
         asyncio.run(utils._save_url_image_to_path("https://x.test/a.png", str(target)))
-    assert isinstance(caught.value.__cause__, TimeoutError)
+    # asyncio.TimeoutError is the builtin TimeoutError only from Python 3.11 on.
+    assert isinstance(caught.value.__cause__, (TimeoutError, asyncio.TimeoutError))
     assert not target.exists()
     assert not any(part_dir.iterdir())
 
