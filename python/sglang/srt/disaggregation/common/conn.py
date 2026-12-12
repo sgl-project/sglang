@@ -329,6 +329,7 @@ class CommonKVManager(BaseKVManager):
             or envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
             or get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+            or envs.SGLANG_PD_MEDIA_METADATA_MODE.get() == "transfer"
         )
         # Decode reports this at registration: with a radix cache it reuses
         # draft KV beyond the sliding window, so prefill must send all of it.
@@ -1092,8 +1093,8 @@ class CommonKVManager(BaseKVManager):
                 f"decode has {len(dst_aux_ptrs)} buffers with item sizes {dst_aux_item_lens}. "
                 "Both servers must run a build that reports metadata buffer sizes, "
                 "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, "
-                "--disaggregation-max-top-logprobs-num and --sampling-mask-max-tokens, "
-                "and compatible metadata buffers."
+                "--disaggregation-max-top-logprobs-num, --sampling-mask-max-tokens, "
+                "and P/D media metadata mode and capacity."
             )
 
     def _aux_rows_match(

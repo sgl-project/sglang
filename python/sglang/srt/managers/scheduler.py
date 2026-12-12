@@ -1811,6 +1811,14 @@ class Scheduler(
         return current_disaggregation_mode()
 
     def init_disaggregation(self):
+        from sglang.srt.disaggregation.media_metadata import validate_server_args
+
+        media_merge_size = validate_server_args(
+            self.model_config.hf_config,
+            get_disagg(),
+            get_parallel(),
+            speculative=not self.spec_algorithm.is_none(),
+        )
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
@@ -1896,6 +1904,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                media_merge_size=media_merge_size,
             )
 
             # The decode requests polling kv cache
@@ -1943,6 +1952,7 @@ class Scheduler(
                 max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
                 output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
+                media_merge_size=media_merge_size,
             )
 
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(

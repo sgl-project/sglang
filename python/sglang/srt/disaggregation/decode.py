@@ -3620,6 +3620,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver = None
             return
 
+        if envs.SGLANG_PD_MEDIA_METADATA_MODE.get() == "transfer":
+            from sglang.srt.disaggregation.media_metadata import import_metadata
+
+            try:
+                if cached_tokens[5].item() or cached_tokens[6].item():
+                    raise ValueError("P/D media metadata transfer supports images only")
+                import_metadata(
+                    self.metadata_buffers.get_media_metadata(idx),
+                    decode_req.req,
+                    merge_size=self.metadata_buffers.media_merge_size,
+                    image_token_id=self.scheduler.model_config.hf_config.image_token_id,
+                    expected_image_tokens=int(cached_tokens[4].item()),
+                )
+            except ValueError as exc:
+                prepare_abort(
+                    decode_req.req,
+                    f"Invalid P/D media metadata: {exc}",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+
         self._commit_hicache_local_restore_to_req(decode_req)
 
         # Case 3: Success - commit the transfer

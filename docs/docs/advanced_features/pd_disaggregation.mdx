@@ -126,6 +126,23 @@ Built-in tools (`web_search`, `code_interpreter`) are also unsupported under PD:
 Serving-side capability enforcement is tracked in [#39122](https://github.com/sgl-project/sglang/pull/39122). That change introduces opt-in standalone storage with `--enable-response-store`, disallows it under PD, and rejects stateful requests with HTTP 400 before generation. These checks require a serving version containing that change; older versions must not be assumed to reject every unsupported workflow at admission. The HTTP PD router also rejects detached background requests because it does not implement their retrieval/cancel lifecycle.
 
 
+### Image metadata handoff
+
+An external router can send images only to Prefill for Qwen-VL on Mooncake. Set
+`SGLANG_PD_MEDIA_METADATA_MODE=transfer` on both workers. If overriding
+`SGLANG_PD_MEDIA_METADATA_MAX_BYTES` (default 16384 bytes per slot), set the same
+value on both workers.
+
+Send the normal multimodal request to Prefill. Send only the **already expanded
+input IDs** to Decode, with the same bootstrap room. Decode needs the final
+prompt length for KV allocation. Prefill transfers the image grids, token spans,
+and image identities alongside KV. Decode checks that the expanded prompt
+matches before admitting the request.
+
+The initial support covers images with TP, PP, and DCP each set to one. Disable
+Decode radix caching, speculative decoding, and runtime P/D role switching.
+Omitting the setting keeps the ordinary P/D request path.
+
 ## Mooncake
 ### Requirements
 

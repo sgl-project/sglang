@@ -951,6 +951,40 @@ class TestDisaggregationWire(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
                 manager.validate_aux_buffers(dst_ptrs, dst_lens)
 
+    def test_media_metadata_requires_matching_aux_rows(self):
+        def layout(capacity):
+            with envs.SGLANG_PD_MEDIA_METADATA_MAX_BYTES.override(capacity):
+                return MetadataBuffers(
+                    1, 16, torch.float32, 0, media_merge_size=2 if capacity else None
+                ).get_buf_infos()
+
+        with get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        ):
+            for src_size, dst_size, accepted in (
+                (4096, 4096, True),
+                (4096, 8192, False),
+                (4096, 0, False),
+                (0, 4096, False),
+            ):
+                with self.subTest(prefill=src_size, decode=dst_size):
+                    src_ptrs, _, src_lens = layout(src_size)
+                    dst_ptrs, _, dst_lens = layout(dst_size)
+                    manager = object.__new__(CommonKVManager)
+                    manager.customized_info_enabled = False
+                    manager.exchange_aux_item_lens = bool(src_size)
+                    manager.kv_args = SimpleNamespace(
+                        aux_data_ptrs=src_ptrs, aux_item_lens=src_lens
+                    )
+                    peer_lens = dst_lens if dst_size else None
+                    if accepted:
+                        manager.validate_aux_buffers(dst_ptrs, peer_lens)
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, "buffer layout mismatch"
+                        ):
+                            manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
     def test_mooncake_aux_transfer_uses_destination_row_stride(self):
         source = np.arange(192, dtype=np.uint8).reshape(3, 64)
         manager = object.__new__(MooncakeKVManager)
