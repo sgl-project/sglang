@@ -503,6 +503,8 @@ def _get_chunked_embedding_by_item(
     extend_prefix_len: int,
     extend_seq_len: int,
     device: torch.device,
+    *,
+    cache_fresh_rows: bool = True,
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request's chunk.
@@ -532,6 +534,9 @@ def _get_chunked_embedding_by_item(
             if early is not None:
                 cached_embeddings[idx] = early
                 continue
+        if not cache_fresh_rows and not embedding_cache.current_size:
+            miss_items.append((idx, item, expected_token_count))
+            continue
         cached = embedding_cache.get_single(item.cache_key)
         if cached is not None:
             cached_embedding = cached.embedding
@@ -571,7 +576,9 @@ def _get_chunked_embedding_by_item(
             split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
-            if embedding_cache.set(item.cache_key, EmbeddingResult(embedding=emb)):
+            if cache_fresh_rows and embedding_cache.set(
+                item.cache_key, EmbeddingResult(embedding=emb)
+            ):
                 cached = embedding_cache.get_single(item.cache_key)
                 if _embedding_token_count(cached.embedding) == expected_token_count:
                     emb = cached.embedding
@@ -706,7 +713,7 @@ def _video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
     return t, h, w
 
 
-def _can_group_video(item: MultimodalDataItem) -> bool:
+def _groupable_video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
     if (
         not item.is_video()
         or item.precomputed_embeddings is not None
@@ -715,19 +722,21 @@ def _can_group_video(item: MultimodalDataItem) -> bool:
             DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
         )
     ):
-        return False
+        return None
     grid = _video_grid(item)
     if grid is None:
-        return False
+        return None
     t, h, w = grid
     span_tokens = {end - start + 1 for start, end in item.offsets}
     # One placeholder run per temporal patch, all of one size.
-    return (
+    if (
         t >= 1
         and len(item.offsets) == t
         and len(span_tokens) == 1
         and (h * w) % span_tokens.pop() == 0
-    )
+    ):
+        return grid
+    return None
 
 
 class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
@@ -765,22 +774,19 @@ def _plan_frame_groups(
         return None
     chunk_start = req_info.extend_prefix_len
     chunk_end = chunk_start + req_info.extend_seq_len
-    pack_clips = (
-        len(items) > 1
-        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-        and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
-        and (not get_mm().mm_enable_dp_encoder or get_parallel().attn_tp_size == 1)
-    )
     split = []
-    clip_runs = {}
+    clip_runs = None
     run_start = 0
     has_split = False
+    shards = None
+    run_grid = None
     for i, item in enumerate(items):
-        eligible = _can_group_video(item)
+        grid = _groupable_video_grid(item)
+        eligible = grid is not None
         long_clip = eligible and len(item.offsets) > 1
         split.append(long_clip)
         has_split |= long_clip
-        if not pack_clips:
+        if len(items) == 1 or shards == 0:
             continue
         if (
             not eligible
@@ -789,7 +795,27 @@ def _plan_frame_groups(
         ):
             run_start = i + 1
             continue
-        if i > run_start:
+        if shards is None:
+            if (
+                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
+            ):
+                shards = 0
+                continue
+            shards = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
+            clip_runs = {}
+        if shards > 1:
+            # Equal full clips fill all ranks in one call. Otherwise preserve
+            # the per-video frame sharding, including for a trailing clip.
+            if not long_clip:
+                run_start = i + 1
+                continue
+            if i == run_start or grid != run_grid:
+                run_start = i
+                run_grid = grid
+            if (i + 1 - run_start) % shards == 0:
+                clip_runs[run_start] = i + 1
+        elif i > run_start:
             split[i - 1] = split[i] = True
             clip_runs[run_start] = i + 1
         elif long_clip:
@@ -801,7 +827,7 @@ def _plan_frame_groups(
         owner_rid=owner_rid,
         items=items,
         split=split,
-        clip_runs=clip_runs,
+        clip_runs=clip_runs or {},
         temporal_patches_per_group=temporal_patches,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
@@ -980,7 +1006,12 @@ def _encode_frame_group_request(
     whole = [item for item, split in zip(request.items, request.split) if not split]
     whole_slices = iter(
         _get_chunked_embedding_by_item(
-            data_embedding_func, whole, request.chunk_start, chunk_len, device
+            data_embedding_func,
+            whole,
+            request.chunk_start,
+            chunk_len,
+            device,
+            cache_fresh_rows=False,
         )
     )
     slices = []
@@ -995,6 +1026,11 @@ def _encode_frame_group_request(
             clips = request.items[i:run_end]
             # A one-patch clip can already be in the shared per-item cache.
             # Keep hits in prompt order and encode only the remaining rows.
+            if not embedding_cache.current_size:
+                slices.append(
+                    _encode_frame_group_pack(data_embedding_func, clips, device)
+                )
+                continue
             hits = {}
             for k, clip in enumerate(clips):
                 if len(clip.offsets) == 1:
@@ -1016,11 +1052,15 @@ def _encode_frame_group_request(
             encoded = iter(())
             if misses:
                 rows = _encode_frame_group_pack(data_embedding_func, misses, device)
-                lengths = [
-                    sum(end - start + 1 for start, end in clip.offsets)
-                    for clip in misses
-                ]
-                encoded = iter(rows.split(lengths))
+                if len(misses) == 1:
+                    encoded = iter((rows,))
+                else:
+                    # _groupable_video_grid already validated uniform spans.
+                    lengths = [
+                        len(c.offsets) * (c.offsets[0][1] - c.offsets[0][0] + 1)
+                        for c in misses
+                    ]
+                    encoded = iter(rows.split(lengths))
             slices.extend(
                 hits[k] if k in hits else next(encoded) for k in range(len(clips))
             )
