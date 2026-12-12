@@ -103,6 +103,18 @@ class TestMistralDetector(CustomTestCase):
         self.assertEqual(len(result.calls), 1)
         self.assertEqual(result.normal_text, "I will check.")
 
+    def test_json_array_without_space(self):
+        """Pre-v11 tekken templates (e.g. Mistral-Nemo-Instruct-2407,
+        Ministral-8B-Instruct-2410, Mistral-Small-24B-Instruct-2501/3.1)
+        render the array right after [TOOL_CALLS] with no space."""
+        text = '[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Beijing"}}]'
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get_weather")
+        args = json.loads(result.calls[0].parameters)
+        self.assertEqual(args["city"], "Beijing")
+        self.assertEqual(result.normal_text, "")
+
     # ==================== Compact Format Tests ====================
 
     def test_compact_format_multiple_tool_calls(self):
@@ -274,6 +286,29 @@ class TestMistralDetector(CustomTestCase):
             normal_text += result.normal_text
 
         self.assertEqual(normal_text, " Done [1].")
+        self.assertEqual([c.name for c in all_calls if c.name], ["get_weather"])
+        params = json.loads("".join(c.parameters for c in all_calls))
+        self.assertEqual(params, {"city": "Beijing"})
+
+    def test_streaming_json_array_without_space(self):
+        """Same no-space format as test_json_array_without_space, streamed
+        in real detokenizer-sized chunks."""
+        detector = MistralDetector()
+        chunks = [
+            "[TOOL_CALLS]",
+            "[",
+            '{"name": "get_weather", ',
+            '"arguments": {"city": "Beijing"}}',
+            "]",
+        ]
+        all_calls = []
+        normal_text = ""
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+            normal_text += result.normal_text
+
+        self.assertEqual(normal_text, "")
         self.assertEqual([c.name for c in all_calls if c.name], ["get_weather"])
         params = json.loads("".join(c.parameters for c in all_calls))
         self.assertEqual(params, {"city": "Beijing"})
