@@ -852,5 +852,128 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
 
 
+class TestDSAIndexerCPBCGStore(unittest.TestCase):
+    def _make_indexer(self, *, dsa_enable_prefill_cp: bool = True):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        idx = Indexer.__new__(Indexer)
+        torch.nn.Module.__init__(idx)
+        idx.dsa_enable_prefill_cp = dsa_enable_prefill_cp
+        return idx
+
+    def test_store_index_k_cache_slices_padded_bcg_out_cache_loc_under_cp(self):
+        idx = self._make_indexer(dsa_enable_prefill_cp=True)
+        live_tokens = 1025
+        bucket_tokens = 1280
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.zeros(bucket_tokens, dtype=torch.int64),
+            extend_seq_lens_cpu=[live_tokens],
+            attn_cp_metadata=SimpleNamespace(total_seq_lens=live_tokens),
+            out_cache_loc=torch.arange(bucket_tokens, dtype=torch.int64),
+        )
+        key_live = torch.randn(live_tokens, 128)
+        key_padded = torch.randn(live_tokens + 7, 128)
+
+        recorded = []
+
+        def fake_write(fb, pool, layer_id, key, act_quant, out_cache_loc):
+            recorded.append(
+                (key.shape[0], out_cache_loc.shape[0], out_cache_loc.clone())
+            )
+
+        fake_pool = SimpleNamespace()
+        with (
+            patch(
+                "sglang.srt.layers.cp.utils.get_cp_strategy",
+                return_value=InterleaveCPStrategy(cp_size=8),
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.dsa_indexer.get_token_to_kv_pool",
+                return_value=fake_pool,
+            ),
+            patch.object(idx, "_write_index_k_cache", side_effect=fake_write),
+        ):
+            idx._store_index_k_cache(forward_batch, layer_id=0, key=key_live)
+            idx._store_index_k_cache(forward_batch, layer_id=0, key=key_padded)
+
+        self.assertEqual(len(recorded), 2)
+        for key_rows, loc_rows, loc in recorded:
+            self.assertEqual(key_rows, live_tokens)
+            self.assertEqual(loc_rows, live_tokens)
+            self.assertTrue(
+                torch.equal(loc, torch.arange(live_tokens, dtype=torch.int64))
+            )
+
+    def test_store_index_k_cache_preserves_non_cp_and_explicit_loc(self):
+        idx = self._make_indexer(dsa_enable_prefill_cp=True)
+        fb_non_cp = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            input_ids=torch.zeros(16, dtype=torch.int64),
+            attn_cp_metadata=None,
+            out_cache_loc=torch.arange(16, dtype=torch.int64),
+        )
+        fb_cp = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.zeros(32, dtype=torch.int64),
+            extend_seq_lens_cpu=[10],
+            attn_cp_metadata=SimpleNamespace(total_seq_lens=10),
+            out_cache_loc=torch.arange(32, dtype=torch.int64),
+        )
+        explicit_loc = torch.arange(10, dtype=torch.int64) + 100
+        recorded = []
+
+        def fake_write(fb, pool, layer_id, key, act_quant, out_cache_loc):
+            recorded.append((key.shape[0], out_cache_loc.clone()))
+
+        with (
+            patch(
+                "sglang.srt.layers.cp.utils.get_cp_strategy",
+                return_value=InterleaveCPStrategy(cp_size=8),
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.dsa_indexer.get_token_to_kv_pool",
+                return_value=SimpleNamespace(),
+            ),
+            patch.object(idx, "_write_index_k_cache", side_effect=fake_write),
+        ):
+            idx._store_index_k_cache(fb_non_cp, layer_id=0, key=torch.randn(16, 128))
+            idx._store_index_k_cache(
+                fb_cp,
+                layer_id=0,
+                key=torch.randn(10, 128),
+                out_cache_loc=explicit_loc,
+            )
+
+        self.assertEqual(recorded[0][0], 16)
+        self.assertTrue(
+            torch.equal(recorded[0][1], torch.arange(16, dtype=torch.int64))
+        )
+        self.assertEqual(recorded[1][0], 10)
+        self.assertTrue(torch.equal(recorded[1][1], explicit_loc))
+
+    def test_store_index_k_cache_handles_stub_without_cp_attr(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        recorded = []
+
+        class _Stub:
+            _store_index_k_cache = Indexer._store_index_k_cache
+
+            def _write_index_k_cache(
+                self, fb, pool, layer_id, key, act_quant, out_cache_loc
+            ):
+                recorded.append((key.shape[0], out_cache_loc.shape[0]))
+
+        fb = SimpleNamespace(out_cache_loc=torch.arange(12, dtype=torch.int64))
+        with patch(
+            "sglang.srt.layers.attention.dsa.dsa_indexer.get_token_to_kv_pool",
+            return_value=SimpleNamespace(),
+        ):
+            _Stub()._store_index_k_cache(fb, layer_id=0, key=torch.randn(12, 128))
+
+        self.assertEqual(recorded, [(12, 12)])
+
+
 if __name__ == "__main__":
     unittest.main()

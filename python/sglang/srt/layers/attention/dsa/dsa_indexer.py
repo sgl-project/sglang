@@ -192,7 +192,7 @@ if _is_gfx95_supported:
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.base import get_cp_strategy
-from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.utils import cp_live_store_rows, is_cp_active
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -2664,6 +2664,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
+            if getattr(self, "dsa_enable_prefill_cp", False) and is_cp_active(
+                forward_batch
+            ):
+                n_store = cp_live_store_rows(forward_batch, key.shape[0], "indexer K")
+                key = key[:n_store]
+                out_cache_loc = out_cache_loc[:n_store]
 
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
@@ -2734,7 +2740,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             page_size = pool.index_page_size
             buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
             kv_cache = buf.view(-1, page_size, 132).view(fp8_dtype)
-            out_loc = forward_batch.out_cache_loc
+            out_loc = out_cache_loc
             if dcp_size > 1:
                 out_loc = dsa_indexer_hip.dcp_local_store_loc(
                     forward_batch, layer_id, out_loc, dcp_size, dcp_rank
