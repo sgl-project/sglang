@@ -279,6 +279,45 @@ class TestRolesWithModels(CustomTestCase):
             Scheduler.init_model_execution_configs(fake)
         self.assertEqual(resolved, {ModelRole.TARGET: target_config})
 
+    def test_scheduler_builds_the_draft_config_at_the_targets_context_length(self):
+        """A draft runner's ModelConfig carries the target's context length,
+        and the runner checks its model facts against the ones resolved here.
+        The draft config must therefore be built at that same length."""
+        from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        class _MtpPlugin(CustomSpecAlgo):
+            def has_draft_model(self) -> bool:
+                return True
+
+        target_config = SimpleNamespace(name="target", context_len=4096)
+        draft_config = SimpleNamespace(name="draft")
+        fake = SimpleNamespace(
+            spec_algorithm=_MtpPlugin("MTP_TEST", lambda server_args: object),
+            model_config=target_config,
+            server_args=None,
+        )
+        calls = {}
+
+        def from_server_args(server_args, **kwargs):
+            calls[kwargs["is_draft_model"]] = kwargs
+            return draft_config if kwargs["is_draft_model"] else target_config
+
+        with (
+            get_context().override_server_args(),
+            patch.object(
+                scheduler_module.ModelConfig, "from_server_args", from_server_args
+            ),
+            patch.object(
+                scheduler_module,
+                "resolve_model_execution_configs",
+                side_effect=lambda configs: dict(configs),
+            ),
+            patch.object(scheduler_module, "install_model_execution_configs"),
+        ):
+            Scheduler.init_model_execution_configs(fake)
+        self.assertEqual(calls[True]["context_length"], 4096)
 
 if __name__ == "__main__":
     unittest.main()
