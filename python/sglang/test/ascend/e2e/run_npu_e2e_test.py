@@ -518,7 +518,12 @@ def monitor_pod_logs(
         streamed_metrics = {}
     if streamed_labels is None:
         streamed_labels = {}
-    metric_pattern = re.compile(r"^\[METRIC\] (\S+)=(\S+)(?: labels=(.*))?$")
+    # ``dump_metric`` may append a ``test=<class.method>`` field between the
+    # value and the labels, so accept it explicitly; matching only
+    # ``value labels=...`` silently dropped every metric emitted by tests.
+    metric_pattern = re.compile(
+        r"^\[METRIC\] (\S+)=(\S+)(?: test=\S+)?(?: labels=(.*))?$"
+    )
 
     process = None
     try:
@@ -620,6 +625,12 @@ def monitor_pod_logs(
             for pod in pods.items:
                 pod_name = pod.metadata.name
                 if pod_name_key_str not in pod_name:
+                    continue
+                # The DeepSWE amd64 eval pod is created by the router pod at
+                # test time and is expected to be Pending while pulling images /
+                # waiting for an amd64 node; it must not fail the volcano-job
+                # liveness check here.
+                if (pod.metadata.labels or {}).get("app") == "sgl-deepswe-eval":
                     continue
                 status = pod.status
                 phase = status.phase
