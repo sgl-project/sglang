@@ -23,6 +23,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImagePipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+    FastWan2_2_TI2V_5B_Config,
     WanI2V480PConfig,
     WanT2V480PConfig,
 )
@@ -143,6 +144,20 @@ def _convert_conv3d_weights_to_channels_last_3d(
                 # Best-effort; skip unsupported cases.
                 continue
     return num_converted
+
+
+def _should_enable_vae_conv3d_winograd(server_args: ServerArgs) -> bool:
+    if server_args.enable_vae_conv3d_winograd is not None:
+        return server_args.enable_vae_conv3d_winograd
+    # Only auto-enable the measured FastWan deployment: Winograd costs extra VRAM.
+    return (
+        isinstance(server_args.pipeline_config, FastWan2_2_TI2V_5B_Config)
+        and server_args.num_gpus == 1
+        and server_args.performance_mode != "memory"
+        and current_platform.is_hopper()
+        and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        >= 128 * 1024**3
+    )
 
 
 def _should_use_channels_last_3d(
@@ -608,6 +623,17 @@ class VAELoader(WeightOverrideComponentLoader):
     component_names = ["vae", "audio_vae", "video_vae"]
     expected_library = "diffusers"
 
+    def load(self, component_model_path, server_args, component_name, *args, **kwargs):
+        result = super().load(
+            component_model_path, server_args, component_name, *args, **kwargs
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            maybe_load_light_decoder,
+        )
+
+        maybe_load_light_decoder(server_args, component_name)
+        return result
+
     def resolve_component_direct_gpu_loading(
         self, server_args: ServerArgs, component_name: str
     ) -> bool:
@@ -824,6 +850,11 @@ class VAELoader(WeightOverrideComponentLoader):
                 vae_dtype,
                 torch.device("meta") if configure_checkpoint is not None else None,
             )
+        enable_winograd = getattr(vae, "enable_conv3d_winograd", None)
+        if enable_winograd is not None and _should_enable_vae_conv3d_winograd(
+            server_args
+        ):
+            enable_winograd()
         if configure_checkpoint is not None:
             configure_checkpoint(vae)
         if not stream_checkpoint:

@@ -22,7 +22,7 @@ from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestServerArgsAnnotatedCli(CustomTestCase):
@@ -160,6 +160,10 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                     f"{value} was removed in SGLang 1.0; use {replacement}",
                     " ".join(stderr.getvalue().split()),
                 )
+
+    def test_kda_dwdp_size_alias_sets_dense_dwdp_size(self):
+        args = self.parser.parse_args(["--model", "dummy", "--kda-dwdp-size", "8"])
+        self.assertEqual(ServerArgs.from_cli_args(args).dense_dwdp_size, 8)
 
     def test_each_deprecation_shape_does_its_job(self):
         """Four `Deprecated*Action` shapes, on a throwaway parser.
