@@ -310,8 +310,11 @@ class Mxfp4Config(QuantizationConfig):
         ignored_layers: Optional[list[str]] = None,
         is_checkpoint_mxfp4_serialized: bool = False,
         fp8_channelwise_layers: Optional[list[str]] = None,
+        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
     ):
         super().__init__()
+        if packed_modules_mapping is not None:
+            self.update_packed_modules_mapping(packed_modules_mapping)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers
         self.fp8_channelwise_layers = fp8_channelwise_layers
@@ -334,19 +337,11 @@ class Mxfp4Config(QuantizationConfig):
                 )
 
         if _is_sail:
-            # Only SAIL's dense MXFP4 path honors the checkpoint's skip lists;
-            # elsewhere they keep being ignored, as upstream always did.
-            return cls(
-                ignored_layers=cls.get_from_keys_or(
-                    config,
-                    ["ignore", "ignored_layers", "modules_to_not_convert"],
-                    None,
-                ),
-                is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
-                fp8_channelwise_layers=cls.get_from_keys_or(
-                    config, ["fp8_channelwise_layers"], None
-                ),
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                make_mixed_mxfp4_config,
             )
+
+            return make_mixed_mxfp4_config(cls, config, is_checkpoint_mxfp4_serialized)
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
 
     @classmethod
@@ -376,6 +371,13 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                resolve_mixed_mxfp4_method,
+            )
+
+            return resolve_mixed_mxfp4_method(self, layer, prefix)
+
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
             prefix=prefix,
@@ -397,13 +399,6 @@ class Mxfp4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             elif _is_hip:
                 return UnquantizedLinearMethod()
-            # SAIL DeepGEMM supports serialized MXFP4 dense weights.
-            elif self.is_checkpoint_mxfp4_serialized and _is_sail:
-                from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-                    Mxfp4LinearMethod,
-                )
-
-                return Mxfp4LinearMethod(prefix=prefix)
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
@@ -461,10 +456,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
-        (
-            self.use_deepgemm_mxfp4_w4a16_valu,
-            self.use_deepgemm_mxfp4_w4a16_mma,
-        ) = self._sail_w4a16_modes()
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                configure_moe_method,
+            )
+
+            configure_moe_method(self)
+        else:
+            (
+                self.use_deepgemm_mxfp4_w4a16_valu,
+                self.use_deepgemm_mxfp4_w4a16_mma,
+            ) = self._sail_w4a16_modes()
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -546,6 +548,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         weight_dtype = torch.uint8
         scale_dtype = torch.uint8
         self.with_bias = with_bias
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                prepare_moe_layer,
+            )
+
+            prepare_moe_layer(self, layer)
         if self.use_deepgemm_mxfp4_w4a16_mma and with_bias:
             raise ValueError("SAIL MXFP4 W4A16 MMA does not support expert bias.")
         mxfp4_block = 32
@@ -769,6 +777,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                process_moe_weights,
+            )
+
+            if process_moe_weights(self, layer):
+                return
 
         if self.use_deepgemm_mxfp4_w4a16_mma:
             from sglang.kernels.ops.quantization.sail_mxfp4 import (

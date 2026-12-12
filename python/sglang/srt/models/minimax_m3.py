@@ -572,6 +572,12 @@ class MiniMaxM3MoE(nn.Module):
         next_norm: Optional[nn.Module] = None,
         next_attn_mxfp8_layout: Optional[str] = None,
     ):
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                forward_mega_moe_minimax,
+            )
+
+            return forward_mega_moe_minimax(self, hidden_states, forward_batch), None
         from sglang.srt.layers.moe.mega_moe import (
             is_mega_moe_experts_ready,
             run_mega_routed_experts,

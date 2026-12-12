@@ -12,6 +12,7 @@ from sglang.srt.utils.device import (
     is_gfx942_supported,
     is_hip,
     is_npu,
+    is_sail,
 )
 
 _is_npu = is_npu()
@@ -30,6 +31,15 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+
+def _qsa_decode_padded_heads(query_heads: int) -> int:
+    # PPU MMA and ROCm MFMA require n16; ordinary CUDA accepts n8.
+    head_alignment = 16 if is_sail() or is_hip() else 8
+    return max(
+        head_alignment,
+        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
+    )
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -763,14 +773,10 @@ def tilelang_qsa_mqa_decode(
         or (gfx95_launch and not page_table.shape[1])
     ):
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+    # Share fused query preparation's alignment to avoid a second padding copy.
+    # Zero heads preserve the weight-free ReLU head sum.
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
-    kernel_heads = max(
-        head_alignment,
-        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
-    )
+    kernel_heads = _qsa_decode_padded_heads(query_heads)
     scoring_dtype = _scoring_dtype(q, k_cache)
     q_kernel = q.to(scoring_dtype)
     if kernel_heads != query_heads:

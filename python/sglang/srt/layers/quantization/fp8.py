@@ -2282,6 +2282,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         )
         if self.is_fp4_expert and get_moe_runner_backend().is_lora():
             extra_weight_attrs["fp4_scale_dtype"] = torch.float8_e8m0fnu
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                mixed_fp4_scale_kwargs,
+            )
+
+            extra_weight_attrs.update(mixed_fp4_scale_kwargs(self))
         global _rocm_triton_expert_layout
         triton_layout = _block_fp8_experts_on_triton(
             block_quant=self.block_quant,
@@ -2386,6 +2392,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                process_mixed_mega_moe_weights,
+            )
+
+            if process_mixed_mega_moe_weights(self, layer):
+                return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(
