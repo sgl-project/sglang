@@ -3528,6 +3528,15 @@ def destroy_model_parallel():
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
+    # RDMA buffers own communicators using the model process groups. Close
+    # them collectively before those groups are destroyed. The module is
+    # imported only when this backend is selected.
+    rdma_dispatcher = sys.modules.get(
+        "sglang.srt.layers.moe.token_dispatcher.flashinfer_rdma"
+    )
+    if rdma_dispatcher is not None:
+        rdma_dispatcher.close_flashinfer_rdma_buffers()
+
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
     vocab_gather_for.cache_clear()
