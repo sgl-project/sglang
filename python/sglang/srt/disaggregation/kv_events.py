@@ -306,6 +306,15 @@ class BlockStored(KVCacheEvent):
     # None is the framework's own GPU/host memory; a publishing storage backend
     # names itself. Consumers that do not know the owner must skip the event.
     ownership: Optional[str] = None
+    # Recurrent-state checkpoint events only (``publish_recurrent_checkpoints``).
+    # Attention events leave both unset. The values mirror vLLM's
+    # self-describing KV events: ``group_idx`` is the KV cache group and
+    # ``kv_cache_spec_kind`` names its kind, so a consumer parses both engines
+    # with one code path. A checkpoint event carries exactly one hash, the
+    # hash of the page the recurrent state is valid at, and no token ids. It
+    # leaves ``ownership`` unset: the state is the framework's own.
+    group_idx: Optional[int] = None
+    kv_cache_spec_kind: Optional[str] = None
 
 
 class BlockRemoved(KVCacheEvent):
@@ -313,6 +322,15 @@ class BlockRemoved(KVCacheEvent):
     medium: Optional[str] = None
     # Same meaning as BlockStored.ownership.
     ownership: Optional[str] = None
+    # See BlockStored: set only on recurrent-state checkpoint events.
+    group_idx: Optional[int] = None
+    kv_cache_spec_kind: Optional[str] = None
+
+
+# The KV cache group and kind published for recurrent-state checkpoints. The
+# attention group is implicit (no ``group_idx``), so the recurrent group is 1.
+RECURRENT_CHECKPOINT_GROUP_IDX = 1
+RECURRENT_CHECKPOINT_SPEC_KIND = "mamba"
 
 
 class AllBlocksCleared(KVCacheEvent):
@@ -852,6 +870,18 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    publish_recurrent_checkpoints: bool = False
+    """Hybrid models (attention + Mamba / GDN / linear-attention layers) can
+    resume a cached prefix only where a recurrent state was kept. When true,
+    the radix cache also publishes those states: a ``BlockStored`` with
+    ``kv_cache_spec_kind="mamba"``, ``group_idx=1`` and one block hash, the
+    hash of the page the state is valid at (the same hash the attention
+    ``BlockStored`` for that page carries), when a state is cached on device,
+    and a matching ``BlockRemoved`` when it is evicted while the attention KV
+    stays. Off by default: consumers that do not read ``kv_cache_spec_kind``
+    would take these for attention blocks. Dense models publish nothing extra.
+    """
+
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
@@ -862,6 +892,16 @@ def uses_dynamo_format(kv_events_config: Optional[str]) -> bool:
     if not kv_events_config:
         return False
     return KVEventsConfig.from_cli(kv_events_config).format == "dynamo"
+
+
+def publishes_recurrent_checkpoints(kv_events_config: Optional[str]) -> bool:
+    if not kv_events_config:
+        return False
+    return KVEventsConfig.from_cli(kv_events_config).publish_recurrent_checkpoints
+
+
+# KVEventsConfig fields consumed by the cache event recorder, not by publishers.
+RECORDER_ONLY_KV_EVENT_OPTIONS = ("format", "publish_recurrent_checkpoints")
 
 
 class EventPublisherFactory:
@@ -883,8 +923,11 @@ class EventPublisherFactory:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
         config_dict = config.model_dump()
-        # The cache event recorder uses the format. The publisher does not accept it.
-        config_dict.pop("format")
+        # The cache event recorder reads these options; publishers do not accept
+        # them. List every new recorder-only field here, or it reaches the
+        # publisher constructor as an unexpected keyword argument.
+        for option in RECORDER_ONLY_KV_EVENT_OPTIONS:
+            config_dict.pop(option)
 
         kind = config_dict.pop("publisher", "null")
         if kind == "null":

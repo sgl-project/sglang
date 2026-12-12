@@ -545,6 +545,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             page_size=self.page_size,
             dynamo_format=params.dynamo_kv_event_format,
             lora_names=params.kv_event_lora_names,
+            recurrent_checkpoints=params.publish_recurrent_checkpoints,
         )
 
         self.reset()
@@ -3244,6 +3245,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # mark_write_back_queued already registered a batch's copies.
         ack_node = self._node_arena.get(ack_id)
         queued_copy = ack_node is not None and ack_node.write_back_queued
+        mamba = self.components_by_type.get(ComponentType.MAMBA)
         for node_id in node_ids:
             node = self.node_by_id(node_id)
             if node.write_through_pending_id == ack_id:
@@ -3255,6 +3257,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             # host copy was reclaimed before this ack. Do not republish it.
             if node.backuped:
                 self.kv_events.record_store(node, medium=StorageMedium.CPU)
+            if mamba is not None:
+                # The state copy is announced at the same acknowledgement as the
+                # attention pages, never when the copy is only submitted.
+                mamba.record_host_checkpoint_confirmed(node)
 
     def _walk_span(self, key: RadixKey, end: int):
         """Yield nodes and their matched spans along ``key`` through ``end``."""

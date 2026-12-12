@@ -70,6 +70,26 @@ class TestLocalKvEventSource(CustomTestCase):
                 )
                 self._assert_event_received(publisher, source)
 
+    def test_recorder_only_options_do_not_reach_the_publisher(self):
+        # format and publish_recurrent_checkpoints configure the cache event
+        # recorder. A new KVEventsConfig field of that kind must not become a
+        # keyword argument of the publisher constructor, with the default or an
+        # explicit value.
+        for options in (
+            {},
+            {"format": "dynamo"},
+            {"publish_recurrent_checkpoints": False},
+            {"publish_recurrent_checkpoints": True},
+            {"format": "dynamo", "publish_recurrent_checkpoints": True},
+        ):
+            with self.subTest(options=options):
+                with zmq.Context.instance().socket(zmq.PUB) as probe:
+                    port = probe.bind_to_random_port("tcp://127.0.0.1")
+                publisher = self._publisher(
+                    endpoint=f"tcp://127.0.0.1:{port}", bind=True, **options
+                )
+                self.assertIsInstance(publisher, ZmqEventPublisher)
+
     def test_wildcard_bind_reports_the_advertised_host(self):
         port = get_free_port()
         publisher = self._publisher(endpoint=f"tcp://*:{port}")

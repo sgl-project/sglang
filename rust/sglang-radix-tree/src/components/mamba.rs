@@ -17,7 +17,8 @@ use crate::unified_lru_list::CostPriority;
 use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
     IncLockRefResult, InsertCommitParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
-    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
+    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, StorageMedium,
+    UnifiedTreeCore,
 };
 
 /// Mamba component driver; owns the Mamba device/host value slots.
@@ -325,6 +326,8 @@ impl MambaComponent {
         }
         let tick = tree_core.arena.get_and_bump_access_counter();
         tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        // The copy finished before the host index was stored, so it is confirmed.
+        tree_core.record_state_store_event_(node_id, StorageMedium::Cpu);
         result.mamba_exist = false;
         self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
     }
@@ -453,11 +456,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             let tokens = tree_core.component_reclaimable_value_len_(node_id, MAMBA);
             tree_core.inc_evictable_size(MAMBA, tokens);
             self.cost_mark_used_(tree_core, node_id);
+            tree_core.record_state_store_event_(node_id, StorageMedium::Gpu);
             self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
             return;
         }
         if !tree_core.arena.has_device_value(node_id, MAMBA) {
             tree_core.set_component_device_value_(node_id, MAMBA, mamba_value.shallow_clone());
+            tree_core.record_state_store_event_(node_id, StorageMedium::Gpu);
             let tick = tree_core.arena.get_and_bump_access_counter();
             tree_core.arena.node_mut(node_id).last_access_counter = tick;
             self.cost_mark_used_(tree_core, node_id);
@@ -585,6 +590,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 .or_default()
                 .push(tree_core.arena.node_mut(node_id).take_device_value(MAMBA));
             tree_core.dec_evictable_size(MAMBA, freed);
+            // The attention pages may stay (a tombstone), so the checkpoint
+            // needs its own removal.
+            tree_core.record_state_remove_event_(node_id, StorageMedium::Gpu);
         }
 
         // Host layer
@@ -599,6 +607,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if host_lru.in_list(Some(node_id)) {
                 host_lru.remove_node(node_id);
             }
+            tree_core.record_state_remove_event_(node_id, StorageMedium::Cpu);
         }
 
         // After device tombstone: if only host_value remains, insert into host LRU
@@ -947,6 +956,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     // The materialization primitive owns the ledger/LRU moves,
                     // including crediting protected when restored under lock.
                     tree_core.set_component_device_value_(node_id, MAMBA, device_indices.copy());
+                    tree_core.record_state_store_event_(node_id, StorageMedium::Gpu);
                     self.cost_mark_used_(tree_core, node_id);
                     self.cost_forget_gains_(tree_core, node_id);
                 }
@@ -1001,6 +1011,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 tree_core
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
+                tree_core.record_state_store_event_(target, StorageMedium::Cpu);
                 if !tree_core.arena.has_device_value(target, MAMBA) {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {

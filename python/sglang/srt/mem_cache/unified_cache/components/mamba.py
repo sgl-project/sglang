@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -385,6 +386,8 @@ class MambaComponent(TreeComponent):
         if not host_lru.in_list(node):
             host_lru.insert_mru(node)
         node.last_access_time = get_and_increase_time_counter()
+        # The copy finished before the host index was stored, so it is confirmed.
+        self._record_state_store(node, StorageMedium.CPU)
         result.mamba_exist = False
         self._emit_excess_path_states_eviction(node, cache_actions)
 
@@ -411,12 +414,14 @@ class MambaComponent(TreeComponent):
                 self.reclaimable_value_len(node)
             )
             self._cost_mark_used(node)
+            self._record_state_store(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
         if node.component_data[self.component_type].value is None:
             self.tree_core.set_component_device_value(
                 node.id, self.component_type, params.mamba_value
             )
+            self._record_state_store(node)
             node.last_access_time = get_and_increase_time_counter()
             self._cost_mark_used(node)
             self._cost_forget_gains(node)
@@ -426,6 +431,33 @@ class MambaComponent(TreeComponent):
         node.last_access_time = get_and_increase_time_counter()
         self._cost_mark_used(node)
         result.mamba_exist = True
+
+    def _record_state_store(
+        self, node: UnifiedTreeNode, medium: StorageMedium = StorageMedium.GPU
+    ) -> None:
+        """Publish the state cached on ``node`` in ``medium`` (KV events, when
+        enabled). A host copy is announced only once it is confirmed resident."""
+        kv_events = getattr(self.tree_core, "kv_events", None)
+        if kv_events is not None:
+            kv_events.record_state_store(node, medium=medium)
+
+    def _record_state_remove(
+        self, node: UnifiedTreeNode, medium: StorageMedium = StorageMedium.GPU
+    ) -> None:
+        kv_events = getattr(self.tree_core, "kv_events", None)
+        if kv_events is not None:
+            kv_events.record_state_remove(node, medium=medium)
+
+    def record_host_checkpoint_confirmed(self, node: UnifiedTreeNode) -> None:
+        """A write-through acknowledgement covered ``node``: its host state copy
+        is now resident, unless a newer copy of the node is still in flight (that
+        copy's own acknowledgement settles it). Repeat acknowledgements publish
+        nothing."""
+        if (
+            node.component_data[self.component_type].host_value is not None
+            and node.write_through_pending_id is None
+        ):
+            self._record_state_store(node, StorageMedium.CPU)
 
     def _emit_excess_path_states_eviction(
         self,
@@ -541,6 +573,9 @@ class MambaComponent(TreeComponent):
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[self.component_type] -= freed
             cd.value = None
+            # The attention pages may stay (a tombstone), so the checkpoint
+            # needs its own removal.
+            self._record_state_remove(node)
 
         # Host layer
         host_lru = self.tree_core.host_lru_lists[self.component_type]
@@ -548,6 +583,7 @@ class MambaComponent(TreeComponent):
             host_freed = len(cd.host_value)
             host_frees[self.component_type].append(cd.host_value)
             cd.host_value = None
+            self._record_state_remove(node, StorageMedium.CPU)
             if host_lru.in_list(node):
                 host_lru.remove_node(node)
 
@@ -1490,6 +1526,7 @@ class MambaComponent(TreeComponent):
                 self.tree_core.set_component_device_value(
                     node.id, ct, transfer.device_indices.clone()
                 )
+                self._record_state_store(node)
                 self._cost_mark_used(node)
                 self._cost_forget_gains(node)
 
@@ -1524,6 +1561,7 @@ class MambaComponent(TreeComponent):
                 return
 
             target_node.component_data[ct].host_value = host_indices.clone()
+            self._record_state_store(target_node, StorageMedium.CPU)
             if target_node.component_data[ct].value is None:
                 host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
