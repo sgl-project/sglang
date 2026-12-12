@@ -1041,9 +1041,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         )
         A_log_fi, dt_bias_fi = self._prepare_gate_parameters(A_log, dt_bias)
 
-        # The committed state is read in place; a padded request (-1) is
-        # skipped. Per-step scatter needs T >= 2; at T == 1 the final-state
-        # writeback goes to step 0 instead of the committed slot.
+        # The committed state is read in place. A padded request (-1) is skipped
+        # by the float32 kernel; the bf16 kernel reads slot 0 for it and writes
+        # only that request's own scratch rows, which nothing reads.
+        # Per-step scatter needs T >= 2; at T == 1 the final-state writeback goes
+        # to step 0 instead of the committed slot.
         output_fi, _ = self._select_mtp_fn(ssm_states.dtype)(
             q=query_mtp,
             k=key_mtp,
