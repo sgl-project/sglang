@@ -20,18 +20,22 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True)
 class PackedSequenceMetadata:
-    """The `forward_metadata` the backends below read; bounds go to the host once."""
+    """The `forward_metadata` the backends below read, shared by every layer."""
 
     cu_seqlens: torch.Tensor
     cu_seqlens_host: tuple[int, ...]
     max_seqlen: int
 
     @classmethod
-    def from_cu_seqlens(cls, cu_seqlens: torch.Tensor) -> PackedSequenceMetadata:
-        bounds = tuple(int(value) for value in cu_seqlens.tolist())
+    def from_bounds(
+        cls, bounds: list[int], device: torch.device
+    ) -> PackedSequenceMetadata:
+        """From the host segment bounds (cu_seqlens)."""
         return cls(
-            cu_seqlens=cu_seqlens,
-            cu_seqlens_host=bounds,
+            cu_seqlens=torch.tensor(bounds, dtype=torch.int32).to(
+                device, non_blocking=True
+            ),
+            cu_seqlens_host=tuple(bounds),
             max_seqlen=max(
                 stop - start for start, stop in zip(bounds[:-1], bounds[1:])
             ),
