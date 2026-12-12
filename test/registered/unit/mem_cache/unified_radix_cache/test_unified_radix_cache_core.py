@@ -1336,6 +1336,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         pre_len = 20
         tokens = self._make_seq(1, pre_len)
         req, _ = self._make_inflight_req(cache, allocator, req_to_token_pool, tokens)
+        # Every forward of the request has run: no chunk is in flight.
+        req.prefix_len = pre_len
 
         swa_avail_before = allocator.swa_attn_allocator.available_size()
 
@@ -1357,6 +1359,42 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             expected_evicted,
             f"SWA pool should have freed at least {expected_evicted} slots; "
             f"before={swa_avail_before}, after={swa_avail_after}",
+        )
+
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    @requires(
+        lambda cfg: cfg.has_swa and not cfg.has_mamba,
+        "requires SWA without Mamba (mamba alters effective_cache_len)",
+    )
+    @requires_ps1_window4
+    def test_swa_eager_eviction_spares_inflight_chunk_when_running_ahead(self):
+        # Under the overlap scheduler the chunk [prefix_len, extend_end) can still
+        # be running when the scheduler checkpoints it, and its window layers write
+        # and read rows through the mapping a retirement clears: retire only behind
+        # the chunk's start.
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+
+        pre_len, chunk_start = 20, 12
+        tokens = self._make_seq(1, pre_len)
+        req, _ = self._make_inflight_req(cache, allocator, req_to_token_pool, tokens)
+        req.prefix_len = chunk_start
+        window_sub_pool = cache.window_sub_pools()[0][0]
+
+        overlapped = SimpleNamespace(launches_before_result=True)
+        with (
+            envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
+            mock.patch(
+                "sglang.srt.mem_cache.unified_cache.components.swa.get_schedule",
+                return_value=overlapped,
+            ),
+        ):
+            cache.checkpoint(req, up_to=req.extend_end)
+
+        cushion = max(self.cfg.sliding_window_size, self.cfg.page_size)
+        self.assertEqual(
+            req.kv.get_evicted_seqlen(window_sub_pool), (chunk_start - 1) - cushion
         )
 
         cache.unlock(req.lock)
@@ -1655,6 +1693,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             cache, allocator, req_to_token_pool, tokens
         )
         req.swa_branching_seqlen = branching_seqlen
+        # Every forward of the request has run: no chunk is in flight.
+        req.prefix_len = forward_len
 
         with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
             cache.checkpoint(req, up_to=forward_len)
@@ -2049,6 +2089,8 @@ class TestMambaCheckpointWithoutStateSlot(
         tokens = list(range(1, 17))
         req, _ = self._make_inflight_req(cache, allocator, pool, tokens, allocated=True)
         req.kv.mamba_last_track_seqlen = len(tokens)
+        # Every forward of the request has run: no chunk is in flight.
+        req.prefix_len = len(tokens)
         # No state slot is free, and the tree holds no state to evict.
         self._take_free_state_slots(pool)
 
@@ -2088,6 +2130,8 @@ class TestMambaCheckpointWithoutStateSlot(
                 pool.write((req.kv.req_pool_idx, slice(start, end)), rows)
                 req.kv.kv_allocated_len = req.kv.kv_committed_len = end
                 req.extend_end = end
+                # The chunk has run before its checkpoint: none is in flight.
+                req.prefix_len = end
                 # The chunk tracks its checkpoint at its end.
                 position = req.kv.mamba_next_track_idx
                 req.kv.mamba_last_track_seqlen = end

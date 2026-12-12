@@ -181,11 +181,20 @@ def _retired_peak(
             else None
         )
 
+        def retire(chunk_start, frontier):
+            # Under overlap the tree takes a chunk while it can still be running,
+            # so it retires behind the chunk's start
+            # (`SWAComponent._free_out_of_window_slots`).
+            if overlap:
+                frontier = min(frontier, chunk_start - 1)
+            if frontier >= 0:
+                batch._evict_swa(req, frontier)
+
         def take_into_tree(chunk_start, end):
             # The tree takes each chunk once it ran; with state checkpoints,
             # only up to the latest checkpoint, and nothing without one.
             if not checkpoint_grid:
-                batch._evict_swa(req, end)
+                retire(chunk_start, end)
                 return
             boundary = prefill_checkpoint_boundary(
                 chunk_start, end - chunk_start, checkpoint_grid
@@ -197,7 +206,7 @@ def _retired_peak(
                 req.kv.mamba_last_track_seqlen = boundary if branch is None else branch
             cached = req.kv.mamba_last_track_seqlen or 0
             if cached > 0:
-                batch._evict_swa(req, cached - 1)
+                retire(chunk_start, cached - 1)
 
         for idx, start in enumerate(range(0, prompt, chunk)):
             req.extend_batch_idx = idx
@@ -301,6 +310,21 @@ class TestWindowDemandUnderRetirement(CustomTestCase):
             shares=False,
         )
         self.assertEqual(peak, WINDOW + 2 * CHUNK)
+
+    def test_an_overlapped_shared_prefill_keeps_its_inflight_chunk(self):
+        # Prefix sharing: the tree retires behind the chunk still running, which
+        # the last chunk and its tail already price; it keeps whole pages.
+        peak = self._check(
+            PROMPT,
+            1,
+            page_size=PAGE,
+            chunk=CHUNK,
+            lag=0,
+            interval=128,
+            overlap=True,
+            shares=True,
+        )
+        self.assertEqual(peak, WINDOW + PAGE + 2 * CHUNK)
 
     def test_decode_keeps_an_eviction_interval_more(self):
         for shares in (False, True):
@@ -922,7 +946,9 @@ def _window_rows_beside_the_locked_prompt(
             forward_mode=ForwardMode.EXTEND,
         )
 
-        def into_tree(end):
+        def into_tree(chunk_start, end):
+            # Under overlap the chunk [chunk_start, end) can still be running.
+            req.prefix_len = chunk_start
             req.extend_end = end
             cache.checkpoint_into_tree(req, up_to=end)
             if publications is not None:
@@ -933,12 +959,13 @@ def _window_rows_beside_the_locked_prompt(
         def record():
             trace.append(unavailable())
 
-        first_chunk_start = allocated = start
+        first_chunk_start = allocated = chunk_start = start
         while start < prompt:
             if start > first_chunk_start:
                 # The previous chunk enters the tree as the next is scheduled
                 # (`Scheduler.stash_chunked_request`).
-                into_tree(start)
+                into_tree(chunk_start, start)
+            chunk_start = start
             committed = budget.request_demand(
                 prompt - start, new_tokens, chunk_limit=chunk, cached_tokens=start
             ).window_tokens[name]
@@ -960,7 +987,7 @@ def _window_rows_beside_the_locked_prompt(
             req.kv.kv_committed_len = prompt + len(req.output_ids) - 1
 
         if not overlap:
-            into_tree(prompt)
+            into_tree(chunk_start, prompt)
             process_result()
             record()
         # Under overlap the step past the last token is allocated before the
@@ -995,7 +1022,7 @@ def _window_rows_beside_the_locked_prompt(
             req.kv.kv_allocated_len = prompt + step
             record()
             if overlap and step == 1:
-                into_tree(prompt)
+                into_tree(chunk_start, prompt)
                 record()
             if len(req.output_ids) < new_tokens:
                 process_result()
