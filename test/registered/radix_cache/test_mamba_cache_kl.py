@@ -120,6 +120,37 @@ class TestMambaLazyFullPoolKL(MambaCacheKLMixin, DefaultServerBase):
         self.assertEqual(len(logprobs), 32)
         self.assertTrue(np.isfinite([row[0] for row in logprobs]).all())
 
+    def test_retry_and_continuation_after_decode_boundary(self):
+        """Keep both checkpoint depths for an immediate retry or continuation (#51901)."""
+        config = AutoConfig.from_pretrained(self.model)
+        self.vocab_ids = list(range(config.get_text_config().vocab_size))
+        rng = random.Random(0)
+        prompt = [rng.randrange(1000, 20000) for _ in range(1023)]
+
+        # A retry can reuse the last 64-token boundary in the prompt (960).
+        # Generating two tokens also leaves a decode state at 1024 for continuation.
+        for case, expected in (("retry", 960), ("continuation", 1024)):
+            with self.subTest(case=case):
+                # A retry can create a branch checkpoint and mask the original miss.
+                self._flush_cache()
+                first = self._generate(prompt, 2)
+                self.assertEqual(first["meta_info"]["cached_tokens"], 0)
+                probe = prompt if case == "retry" else prompt + first["output_ids"]
+                warm = self._generate(probe, 1, score=True)
+                cached = warm["meta_info"]["cached_tokens"]
+                self.assertEqual(cached, expected)
+
+                self._flush_cache()
+                cold = self._generate(probe, 1, score=True)
+                self.assertEqual(cold["meta_info"]["cached_tokens"], 0)
+                cold_logprobs = self._distribution(cold)
+                warm_logprobs = self._distribution(warm)
+                kl = float(
+                    np.sum(np.exp(cold_logprobs) * (cold_logprobs - warm_logprobs))
+                )
+                print(f"{case}: cached_tokens={cached}, KL(cold || warm)={kl:.9g}")
+                self.assertLess(kl, 5e-3, f"{case} changed the next-token distribution")
+
     def test_reuse_distribution_after_boundary_decode(self):
         config = AutoConfig.from_pretrained(self.model)
         self.vocab_ids = list(range(config.get_text_config().vocab_size))
