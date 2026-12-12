@@ -154,6 +154,16 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             # Qwen3-VL and later prefix every frame with a timestamp and vision markers.
             "frame_timestamps": self._qwen3_vl_family,
         }
+        if self._qwen3_vl_family:
+            # Every frame carries its own vision markers, so HF's Qwen3VLProcessor
+            # replaces the chat template's <|vision_start|><|video_pad|><|vision_end|>
+            # as a whole (transformers < 5.10 and >= 5.25).
+            self.mm_token_wrappers = {
+                hf_config.video_token_id: (
+                    hf_config.vision_start_token_id,
+                    hf_config.vision_end_token_id,
+                )
+            }
 
     def resolve_media_options(
         self, processor, *, image_device=None, video_device=None
@@ -407,12 +417,16 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         mm_token_type_ids only when the processor returns them, and no
         video_metadata. A single unpadded request needs no attention_mask.
         """
-        text_kwargs = processor._merge_kwargs(
+        merged_kwargs = processor._merge_kwargs(
             processor.valid_processor_kwargs,
             tokenizer_init_kwargs=processor.tokenizer.init_kwargs,
-        )["text_kwargs"]
+        )
+        return_mm_token_type_ids = merged_kwargs["text_kwargs"].get(
+            "return_mm_token_type_ids",
+            merged_kwargs.get("return_mm_token_type_ids", False),
+        )
         output = {"input_ids": torch.tensor([input_ids], dtype=torch.long)}
-        if text_kwargs.get("return_mm_token_type_ids", False):
+        if return_mm_token_type_ids:
             output["mm_token_type_ids"] = torch.tensor(
                 processor.create_mm_token_type_ids([input_ids]), dtype=torch.long
             )
