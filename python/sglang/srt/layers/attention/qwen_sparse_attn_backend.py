@@ -1870,10 +1870,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         max_seqlen = max(sequence_lens, default=1)
-        if save_kv_cache:
+        if save_kv_cache and topk_indices.ndim == 2:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
-            # layer.
+            # layer. Per-KV-head 3-D indices fall back to the packed kernel
+            # below, as the paged kernel only supports 2-D indices.
             batch_size = len(sequence_lens)
             kv_layer = pool.layer_router.read(layer.layer_id)
             if self._kv_shard_pool is not None:
