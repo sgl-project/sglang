@@ -85,12 +85,19 @@ def test_apply_wo_ud_matches_hipblaslt(rows):
             self.calls += 1
             return torch.nn.functional.linear(x, self.weight), None
 
+    # ROCm 7.2's hipBLASLt (1.2) sums these shapes in another order than ROCm 10's: at
+    # 16 and 63-65 rows it is a bf16 ulp off aiter's Triton GEMM on some outputs.
+    bitwise = not torch.version.hip.startswith("7.2.")
     torch.manual_seed(rows)
     wo_ud = OutProjection((torch.randn(4608, 768, device="cuda") * 0.03).bfloat16())
     for scale in (1, 3):
         x = (torch.randn(rows, 768, device="cuda") * scale).bfloat16()
         out = inkling2_attn_hip.apply_wo_ud(wo_ud, x)
-        assert torch.equal(out, torch.nn.functional.linear(x, wo_ud.weight))
+        expected = torch.nn.functional.linear(x, wo_ud.weight)
+        if bitwise:
+            assert torch.equal(out, expected)
+        else:
+            torch.testing.assert_close(out, expected)
     assert wo_ud.calls == (0 if rows <= 64 else 2)
 
 
