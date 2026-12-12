@@ -972,6 +972,11 @@ class TestRatioMetadata(CustomTestCase):
         self.assertFalse(hasattr(fm, "dsv41_cmp_seq_lens_c2"))
         self.assertFalse(hasattr(fm, "dsv41_cmp_seq_remainders_c2"))
 
+        batch.encoder_swa_compress_rows = torch.tensor([2, 3, 4, 5])
+        fm = self._build(2, batch)
+        self.assertEqual(fm.c2_loc.tolist(), [-1, 101, 102, -1])
+        self.assertEqual(fm.positions_cmp_padding_c2.tolist(), [0, 2, 4, 0])
+
     def test_ratio2_decode_keeps_a_per_request_row(self):
         # Two requests decoding one token each; only request 0 closes a pair.
         batch = _batch(

@@ -6,6 +6,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.runtime_context import max_speculative_num_draft_tokens
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -66,7 +67,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             slots = self._get_num_req_slots(
                 self.requested_max_running_requests_per_worker
             )
-            draft_tokens = self.online_c128_mtp_max_draft_tokens
+            draft_tokens = max_speculative_num_draft_tokens() or 0
             layout = NPUDSV4KVLayout.V41_SWA_FP8 if arch35 else NPUDSV4KVLayout.V41_BF16
             dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
             spec = dsv41_request_window_spec(

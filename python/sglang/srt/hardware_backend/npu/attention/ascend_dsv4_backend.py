@@ -2495,26 +2495,27 @@ class LowRatioCompressAscendBackendMixin:
     ):
         """Select compressed rows, aligned group starts and cache slots.
         Keep compressor order while write_rows filters writes for folded replay."""
-        if write_rows is not None and ratio > 1:
-            keep = (positions % ratio) == (ratio - 1)
-            writable = (out_loc >= page_size) & write_rows
+        keep = (positions % ratio) == (ratio - 1)
+        writable = out_loc >= page_size
+        if row_live is not None:
+            live = row_live > 0
+            keep = keep & live
+        if ratio == 1:
+            return keep & writable, positions, out_loc
+        slot_values = out_loc // ratio
+        if write_rows is None:
+            keep = keep & writable
+        else:
             if row_live is not None:
-                keep = keep & (row_live > 0)
-                writable = writable & (row_live > 0)
+                writable = writable & live
             slot_values = torch.where(
-                writable,
-                out_loc // ratio,
+                writable & write_rows,
+                slot_values,
                 torch.full_like(
                     out_loc, LowRatioCompressAscendBackendMixin._DSV41_SLOT_SKIP
                 ),
             )
-            return keep, (positions // ratio) * ratio, slot_values
-        keep = ((positions % ratio) == (ratio - 1)) & (out_loc >= page_size)
-        if row_live is not None:
-            keep = keep & (row_live > 0)
-        if ratio == 1:
-            return keep, positions, out_loc
-        return keep, (positions // ratio) * ratio, out_loc // ratio
+        return keep, (positions // ratio) * ratio, slot_values
 
     def _build_dsv41_ratio_metadata(
         self, forward_batch: ForwardBatch, ratio: int
