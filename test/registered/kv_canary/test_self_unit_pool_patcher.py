@@ -22,6 +22,7 @@ from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -144,6 +145,23 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                 self.assertEqual(
                     storage.carriage(), CanaryCarriage(pd=True, retraction=True)
                 )
+
+    def test_deepseek_v4_window_labels_cover_the_reserved_logical_page(self):
+        """The window allocator reserves one more logical page, so its highest
+        slot is size + logical page size - 1 whatever the physical page size:
+        slots 128 to 191, that page's first and last, need label rows."""
+        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+        pool.swa_kv_pool = SimpleNamespace(size=128, page_size=32, global_page_size=64)
+        pool.full_to_swa_index_mapping = torch.zeros(
+            8, dtype=torch.int64, device=self.device
+        )
+        (band,) = attach_bands(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        self.assertGreaterEqual(band.labels.shape[0], 128 + 64)
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
