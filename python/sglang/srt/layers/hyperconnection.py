@@ -400,8 +400,7 @@ class GatedResidual(nn.Module):
                 self.params_dtype
             )
         elif (
-            envs.SGLANG_QWEN4_HC_SMALL.get()
-            and self.hc_count == 4
+            self.hc_count == 4
             and self.hidden_size == 2048
             and self.params_dtype == torch.bfloat16
             and not torch.compiler.is_compiling()
