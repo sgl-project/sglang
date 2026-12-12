@@ -1459,24 +1459,101 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
         )
         torch.testing.assert_close(params["w2_weight"][2], torch.full((256, 256), 3.0))
 
-    def test_fused_shared_expert_packed_with_packed_routed_experts_stays_quantized(
-        self,
-    ):
-        """A coherently packed fused layer is still built quantized, not refused."""
+    def test_fused_shared_expert_precision_matrix(self):
+        """All four shared x routed precision combinations, by constructor outcome.
+
+        A fused layer allocates one precision for every slot, so only the two
+        uniform combinations may build: dense/dense as ``UnquantizedFusedMoEMethod``
+        and packed/packed as the quantized method. Each mixed combination must be
+        refused before ``create_weights``, naming the tensor that has no slot.
+        """
         prefix = "model.layers.0.mlp.experts"
-        tensors = self._deepseek_fused_moe_tensors("qweight", "qweight")
+        shared = "model.layers.0.mlp.shared_experts"
+        dense_routed_rule = r"-:.*\.experts\.\d+\."
+        dense_shared_rule = r"-:.*\.shared_experts\."
+        # The packed shared fixture must carry a real packed body, not just a name.
+        packed_shared_tensors = self._deepseek_fused_moe_tensors("weight", "qweight")
+        for suffix in ("gate_proj.qweight", "up_proj.qweight", "gate_proj.scales"):
+            self.assertIn(f"{shared}.{suffix}", packed_shared_tensors)
+        cases = (
+            # routed_kind, shared_kind, expected outcome
+            ("weight", "weight", "dense"),
+            ("qweight", "qweight", "quantized"),
+            ("weight", "qweight", "packed_shared"),
+            ("qweight", "weight", "dense_shared"),
+        )
         for name, make_cfg, quantized_cls in (
             ("marlin", _make_gptq_marlin_config, GPTQMarlinMoEMethod),
             ("moe_wna16", self._moe_wna16_gptq, MoeWNA16Method),
         ):
-            with self.subTest(config=name):
-                cfg = make_cfg({})
-                cfg.set_checkpoint_tensor_names(tensors)
-                moe = self._moe_with_fused_shared(cfg, prefix)
-                self.assertIsInstance(moe.quant_method, quantized_cls)
-                names = {n for n, _ in moe.named_parameters()}
-                self.assertIn("w13_qweight", names)
-                self.assertNotIn("w13_weight", names)
+            for routed_kind, shared_kind, expected in cases:
+                # The same kinds drive both evidence modes: tensor names in a
+                # manifest, exclusion rules in the checkpoint's dynamic config.
+                rules = []
+                if routed_kind == "weight":
+                    rules.append(dense_routed_rule)
+                if shared_kind == "weight":
+                    rules.append(dense_shared_rule)
+                for evidence in ("manifest", "dynamic"):
+                    with self.subTest(
+                        config=name,
+                        routed=routed_kind,
+                        shared=shared_kind,
+                        evidence=evidence,
+                    ):
+                        cfg = make_cfg({rule: {} for rule in rules})
+                        if evidence == "manifest":
+                            cfg.set_checkpoint_tensor_names(
+                                self._deepseek_fused_moe_tensors(
+                                    routed_kind, shared_kind
+                                )
+                            )
+                        if expected in ("dense", "quantized"):
+                            moe = self._moe_with_fused_shared(cfg, prefix)
+                            params = {n for n, _ in moe.named_parameters()}
+                            if expected == "dense":
+                                self.assertIsInstance(
+                                    moe.quant_method, UnquantizedFusedMoEMethod
+                                )
+                                self.assertIn("w13_weight", params)
+                                self.assertNotIn("w13_qweight", params)
+                            else:
+                                self.assertIsInstance(moe.quant_method, quantized_cls)
+                                self.assertIn("w13_qweight", params)
+                                self.assertNotIn("w13_weight", params)
+                            continue
+                        with self.assertRaises(ValueError) as caught:
+                            self._moe_with_fused_shared(cfg, prefix)
+                        message = str(caught.exception)
+                        self.assertIn(f"MoE '{prefix}' fuses 1 shared expert", message)
+                        if expected == "packed_shared":
+                            self.assertIn("every routed expert is dense", message)
+                            self.assertIn(f"{prefix}.0.gate_proj", message)
+                            if evidence == "manifest":
+                                self.assertIn(
+                                    f"'{shared}.gate_proj.qweight' in the checkpoint",
+                                    message,
+                                )
+                            else:
+                                self.assertIn(
+                                    "no exclusion in the checkpoint's dynamic config "
+                                    "covers the shared expert at",
+                                    message,
+                                )
+                        else:
+                            self.assertIn("routed experts are quantized", message)
+                            self.assertIn(f"{prefix}.0.gate_proj", message)
+                            if evidence == "manifest":
+                                self.assertIn(
+                                    f"'{shared}.gate_proj.weight' in the checkpoint",
+                                    message,
+                                )
+                            else:
+                                self.assertIn(
+                                    f"'{shared}.gate_proj' is excluded in the "
+                                    "checkpoint's dynamic config",
+                                    message,
+                                )
 
     def test_per_rank_shared_slots_are_not_probed_as_routed_experts(self):
         """Probe only the checkpoint's routed experts when ranks own shared slots.

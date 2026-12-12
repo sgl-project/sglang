@@ -274,17 +274,22 @@ class _GPTQCheckpointMixin:
                 )
         # One checkpoint names the shared expert once; a module every projection
         # of which is excluded is the one it carries.
-        shared_dense = [
+        shared_dense_modules = [
             m
             for m, per_proj in shared.items()
             if all(s == "dense" for s in per_proj.values())
         ]
         routed_dense = [n for n, s in routed_states.items() if s == "dense"]
         routed_packed = [n for n, s in routed_states.items() if s != "dense"]
-        if bool(shared_dense) == (not routed_packed):
-            return
+        # The four combinations, spelled out: a fused layer holds one precision
+        # for every slot, so only the two uniform ones may build.
+        if shared_dense_modules and not routed_packed:
+            return  # every slot dense
+        if not shared_dense_modules and routed_packed:
+            return  # every slot packed
         manifest = getattr(self, "_checkpoint_tensor_manifest", None)
         if not routed_packed:
+            # Shared expert packed, routed experts dense.
             if manifest is not None:
                 module = next(iter(shared))
                 proj = next(iter(shared[module]))
@@ -307,7 +312,7 @@ class _GPTQCheckpointMixin:
                 "--disable-shared-experts-fusion so it loads as a standalone "
                 "quantized module."
             )
-        module = shared_dense[0]
+        module = shared_dense_modules[0]
         proj = next(iter(shared[module]))
         shared_side = (
             f"'{module}.{proj}.weight' in the checkpoint"
