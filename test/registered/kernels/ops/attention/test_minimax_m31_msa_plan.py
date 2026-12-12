@@ -6,9 +6,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import dequant_nvfp4_page_table
+from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
+    dequant_nvfp4_page_table,
+    gather_dequant_nvfp4_index_pages,
+)
 from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSA_V1_DECODE_INDEXER_AVAILABLE,
+    MSA_V1_PREFILL_DEQUANT_AVAILABLE,
     MSAV1DecodeAttentionPlan,
     MSAV1DecodeIndexerPlan,
     MSAV1PrefillPlan,
@@ -503,6 +507,59 @@ def test_nvfp4_prefill_indexer_preserves_each_head():
         q.copy_(updated_q.to(q.dtype))
         check_output(run())
         torch.testing.assert_close(output, saved_output, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not MSA_V1_PREFILL_DEQUANT_AVAILABLE,
+    reason="needs the native NVFP4-to-FP8 prefill reference",
+)
+def test_prefill_index_gather_preserves_compact_page_order_on_replay(caches):
+    _, index, source_table = caches
+    packed = index.get_key_buffer(0)
+    scales = index.get_scale_buffer(0)
+    # Both requests share early pages, while each has a distinct tail.
+    table = source_table.clone()
+    table[1, :17] = table[0, :17]
+    lengths = torch.tensor(
+        [MAX_PAGES * PAGE, MAX_PAGES * PAGE - 7, 39 * PAGE + 1],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    query = torch.randn(BS * 5, 1, 128, device="cuda").to(torch.float8_e4m3fn)
+    plan = MSAV1PrefillPlan(
+        cu_seqlens_q=torch.arange(0, (BS + 1) * 5, 5, device="cuda", dtype=torch.int32),
+        seq_lens=lengths,
+        page_table=table,
+        total_q=BS * 5,
+        max_seqlen_q=5,
+        max_seqlen_k=MAX_PAGES * PAGE,
+    )
+    pages = plan.physical_pages
+    out = torch.empty((pages.numel(), PAGE, 128), device="cuda", dtype=query.dtype)
+
+    def gather():
+        return gather_dequant_nvfp4_index_pages(
+            packed, scales, index.global_scale, pages, out
+        )
+
+    def fused_run():
+        return plan.indexer.run(query, gather().unsqueeze(1))
+
+    fused_run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        topk = fused_run()
+    for shift in (0, 7):
+        pages.copy_(pages.roll(shift))
+        expected = plan._dequantize_prefill_nvfp4(
+            packed.index_select(0, pages),
+            scales.index_select(0, pages).view(torch.float8_e4m3fn),
+            index.global_scale,
+        )
+        reference_topk = plan.indexer.run(query, expected.unsqueeze(1)).clone()
+        graph.replay()
+        assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(topk, reference_topk)
 
 
 def _dequant_rows(packed, scale, global_scale):

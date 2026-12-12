@@ -216,6 +216,30 @@ __global__ __launch_bounds__(kThreads) void gather_dequant_pair_kernel(
   }
 }
 
+// Compact output has one page per entry in physical_pages, in the same order.
+__global__ __launch_bounds__(kThreads) void gather_dequant_index_pages_kernel(
+    const uint8_t* __restrict__ packed,
+    const uint8_t* __restrict__ scale,
+    const float* __restrict__ global_scale,
+    const int64_t* __restrict__ physical_pages,
+    uint8_t* __restrict__ output,
+    int64_t pages,
+    int64_t payload_page_stride,
+    int64_t scale_page_stride) {
+  const int32_t token = (blockIdx.x % (kPageSize / kRowsPerBlock)) * kRowsPerBlock + threadIdx.x / kScaleGroups;
+  const int32_t scale_group = threadIdx.x % kScaleGroups;
+  const int64_t compact_page = blockIdx.x / (kPageSize / kRowsPerBlock);
+  const int64_t physical_page = physical_pages[compact_page];
+  uint4 converted = make_uint4(0, 0, 0, 0);
+  if (physical_page >= 0 && physical_page < pages) {
+    const auto* values = packed + physical_page * payload_page_stride + token * kPackedHeadDim + scale_group * 8;
+    const auto scale_byte = scale[physical_page * scale_page_stride + token * kScaleGroups + scale_group];
+    converted = convert_group(*reinterpret_cast<const uint2*>(values), scale_byte, *global_scale);
+  }
+  const auto row = compact_page * kPageSize + token;
+  *reinterpret_cast<uint4*>(output + row * kHeadDim + scale_group * 16) = converted;
+}
+
 // Rows are numbered over live tokens only: row_offsets is the exclusive prefix sum of min(seq_len, max_pages * 128).
 __global__ __launch_bounds__(kThreads) void full_page_dequant_kernel(
     const uint8_t* __restrict__ packed,
@@ -361,6 +385,47 @@ inline void gather_dequant_pair(
       static_cast<int32_t>(H.unwrap()),
       static_cast<int32_t>(M.unwrap()),
       q_len_per_req);
+}
+
+inline void gather_dequant_index_pages(
+    const tvm::ffi::TensorView packed,
+    const tvm::ffi::TensorView scale,
+    const tvm::ffi::TensorView global_scale,
+    const tvm::ffi::TensorView physical_pages,
+    const tvm::ffi::TensorView output) {
+  using namespace host;
+  auto P = SymbolicSize{"pages"};
+  auto U = SymbolicSize{"unique_pages"};
+  auto PS = SymbolicSize{"payload_page_stride"};
+  auto SS = SymbolicSize{"scale_page_stride"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+  TensorMatcher({P, kPageSize, kPackedHeadDim})
+      .with_strides({PS, kPackedHeadDim, 1})
+      .with_dtype<uint8_t>()
+      .with_device<kDLCUDA>(device)
+      .verify(packed);
+  TensorMatcher({P, kPageSize, kScaleGroups})
+      .with_strides({SS, kScaleGroups, 1})
+      .with_dtype<uint8_t>()
+      .with_device<kDLCUDA>(device)
+      .verify(scale);
+  TensorMatcher({1}).with_dtype<float>().with_device<kDLCUDA>(device).verify(global_scale);
+  TensorMatcher({U}).with_dtype<int64_t>().with_device<kDLCUDA>(device).verify(physical_pages);
+  TensorMatcher({U, kPageSize, kHeadDim}).with_dtype<uint8_t>().with_device<kDLCUDA>(device).verify(output);
+  if (U.unwrap() == 0) return;
+  CHECK_HOST(PS.unwrap() % 8 == 0 && reinterpret_cast<uintptr_t>(packed.data_ptr()) % 8 == 0);
+  CHECK_HOST(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0);
+  LaunchKernel(U.unwrap() * (kPageSize / kRowsPerBlock), kThreads, device.unwrap())(
+      gather_dequant_index_pages_kernel,
+      static_cast<const uint8_t*>(packed.data_ptr()),
+      static_cast<const uint8_t*>(scale.data_ptr()),
+      static_cast<const float*>(global_scale.data_ptr()),
+      static_cast<const int64_t*>(physical_pages.data_ptr()),
+      static_cast<uint8_t*>(output.data_ptr()),
+      P.unwrap(),
+      PS.unwrap(),
+      SS.unwrap());
 }
 
 inline void full_page_dequant(
