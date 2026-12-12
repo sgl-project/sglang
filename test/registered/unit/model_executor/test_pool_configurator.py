@@ -189,7 +189,7 @@ def _make_model_runner(
     mr.spec_aux_config = SimpleNamespace(
         eagle_draft_num_layers=None,
         eagle_draft_swa_num_layers=None,
-        dflash_draft_num_layers=None,
+        dflash_draft_full_attention_layers=None,
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
@@ -1677,7 +1677,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             is_draft_worker=False,
             post_capture_kv_active=False,
             spec_aux_config=SpecAuxHiddenStateConfig(
-                draft_model_config=draft, dflash_draft_num_layers=5
+                draft_model_config=draft, dflash_draft_full_attention_layers=5
             ),
             draft_parallel_layout=None,
             is_hybrid_swa=False,
@@ -1775,7 +1775,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             mr.dflash_draft_cell_size_per_token = draft_kv_per_token
             mr.spec_aux_config = SimpleNamespace(
                 eagle_draft_num_layers=None,
-                dflash_draft_num_layers=5,
+                dflash_draft_full_attention_layers=5,
             )
             with mock_cpu_env():
                 from sglang.srt.model_executor.pool_configurator import (
@@ -1941,7 +1941,7 @@ class TestSWAPoolFloor(CustomTestCase):
             page_size=256,
             spec_algorithm=spec,
             spec_aux_config=SimpleNamespace(
-                dflash_draft_num_layers=40, dspark_num_stages=3
+                dflash_draft_full_attention_layers=40, dspark_num_stages=3
             ),
         )
         with patch(

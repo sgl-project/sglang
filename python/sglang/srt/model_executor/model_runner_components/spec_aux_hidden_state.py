@@ -36,7 +36,7 @@ class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     eagle_draft_swa_num_layers: Optional[int] = None
     eagle_aux_hidden_state_layer_ids: Any = None
     dflash_use_aux_hidden_state: bool = False
-    dflash_draft_num_layers: Optional[int] = None
+    dflash_draft_full_attention_layers: Optional[int] = None
     dflash_target_layer_ids: Any = None
     # DeepSeek-V4 DSpark draft stages (DeepseekV4ForCausalLMDSpark.num_stages); a
     # bundled head inherits the target's num_hidden_layers, so that overcounts.
@@ -286,7 +286,9 @@ def _resolve_dflash_aux_hidden_state(
                     config.dspark_num_stages = len(target_layer_ids)
 
         config.dflash_use_aux_hidden_state = True
-        config.dflash_draft_num_layers = int(draft_num_layers)
+        config.dflash_draft_full_attention_layers = int(draft_num_layers) - len(
+            draft_model_config.draft_state_layer_ids
+        )
         config.draft_model_config = draft_model_config
         config.draft_kv_num_layers = int(draft_num_layers)
         config.dflash_target_layer_ids = target_layer_ids

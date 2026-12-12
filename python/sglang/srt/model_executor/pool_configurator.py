@@ -469,7 +469,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
-            draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            draft_num_layers = kvc.spec_aux_config.dflash_draft_full_attention_layers
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -1538,7 +1538,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.encoder_replay and kvc.spec_algorithm.is_dspark():
             aux = kvc.spec_aux_config
             draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
+                aux.dspark_num_stages or aux.dflash_draft_full_attention_layers or 0
             )
             assert draft_layers > 0, "DSpark draft layer count is required"
         # A draft SWA ring is budgeted with the request windows, not per SWA token.
@@ -1625,7 +1625,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             # but no compressed KV/indexer pools. Reserve that exact footprint.
             aux = kvc.spec_aux_config
             self._npu_dspark_draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
+                aux.dspark_num_stages or aux.dflash_draft_full_attention_layers or 0
             )
             assert self._npu_dspark_draft_layers > 0, (
                 "DSpark draft layer count is required"

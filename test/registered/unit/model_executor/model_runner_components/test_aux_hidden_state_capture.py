@@ -127,7 +127,7 @@ def test_eagle3_capture_without_draft():
     assert not config.dflash_use_aux_hidden_state
     # No draft runs, so the KV pool must not reserve draft layers.
     assert config.eagle_draft_num_layers is None
-    assert config.dflash_draft_num_layers is None
+    assert config.dflash_draft_full_attention_layers is None
 
 
 @pytest.mark.parametrize("method,is_dspark", [("dflash", False), ("dspark", True)])
@@ -142,7 +142,7 @@ def test_dflash_family_capture_without_draft(method, is_dspark):
     assert config.dflash_target_layer_ids == [1, 16, 31]
     assert config.is_dspark is is_dspark
     assert not config.eagle_use_aux_hidden_state
-    assert config.dflash_draft_num_layers is None
+    assert config.dflash_draft_full_attention_layers is None
 
 
 def test_draft_runner_never_captures():
