@@ -15,6 +15,9 @@ from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import 
 from sglang.multimodal_gen.runtime.layers.kvcache.qvg_packed_cache import (
     QVGPackedCausalKVCache,
 )
+from sglang.multimodal_gen.runtime.layers.kvcache.varq_packed_cache import (
+    VARQPackedCausalKVCache,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
@@ -49,7 +52,9 @@ logger = init_logger(__name__)
 CAUSAL_BLOCK_PROMPTS_KEY = "causal_block_prompts"
 CAUSAL_SCENE_CUT_MASK_KEY = "causal_scene_cut_mask"
 CAUSAL_SHOT_INDICES_KEY = "causal_shot_indices"
-CausalKVCache = CausalSelfAttentionKVCache | QVGPackedCausalKVCache
+CausalKVCache = (
+    CausalSelfAttentionKVCache | QVGPackedCausalKVCache | VARQPackedCausalKVCache
+)
 
 
 def expand_causal_block_prompts(
@@ -342,6 +347,10 @@ class CausalDMDDenoisingStage(DenoisingStage):
         device = get_local_torch_device()
         scheduler = self._get_causal_dmd_scheduler(batch, server_args)
         latents = self._get_causal_dmd_latents(batch)
+        if torch.is_inference(latents):
+            # Inference-mode tensors reject in-place writes; copy only then,
+            # so the shared context adds no extra latent copy otherwise.
+            latents = latents.clone()
         b, c, t, h, w = latents.shape
         self._prepare_frame_seq_length(h, w)
         timesteps = self._prepare_causal_dmd_timesteps(
@@ -386,11 +395,47 @@ class CausalDMDDenoisingStage(DenoisingStage):
             width=w,
         )
 
+    def _install_kv_quant_config(self, server_args: ServerArgs) -> None:
+        """Install quantizers before allocation; reject silent BF16 fallback."""
+        self._kv_quant_args = getattr(server_args, "kv_cache_quant_config", None)
+        self._varq_quant_args = getattr(server_args, "kv_cache_varq_config", None)
+        for name, config in (
+            ("kv_cache_quant_config", self._kv_quant_args),
+            ("kv_cache_varq_config", self._varq_quant_args),
+        ):
+            # Raw dicts have no ``enabled`` and would silently allocate BF16.
+            if config is not None and not hasattr(config, "enabled"):
+                raise TypeError(
+                    f"{name} must be a quantizer config object, "
+                    f"got {type(config).__name__}"
+                )
+        logger.info(
+            "Causal KV quant config: qvg=%r varq=%r",
+            getattr(self._kv_quant_args, "describe", lambda: self._kv_quant_args)(),
+            getattr(self._varq_quant_args, "describe", lambda: self._varq_quant_args)(),
+        )
+        qvg_enabled = bool(getattr(self._kv_quant_args, "enabled", False))
+        varq_enabled = bool(getattr(self._varq_quant_args, "enabled", False))
+        if qvg_enabled and varq_enabled:
+            raise ValueError(
+                "kv-cache-quant (QVG) and kv-cache-varq are mutually "
+                "exclusive; enable only one KV-cache quantizer"
+            )
+        if qvg_enabled and not self._supports_qvg_kv_cache_quantization():
+            raise ValueError(
+                f"{type(self).__name__} does not support QVG KV-cache quantization"
+            )
+        if varq_enabled and not self._supports_varq_kv_cache_quantization():
+            raise ValueError(
+                f"{type(self).__name__} does not support VAR-Q KV-cache quantization"
+            )
+
     def _apply_causal_cache_overrides(
         self,
         batch: Req,
         server_args: ServerArgs,
     ) -> None:
+        self._install_kv_quant_config(server_args)
         pipeline_config = server_args.pipeline_config
         sink_size = getattr(batch, "realtime_causal_sink_size", None)
         if sink_size is None:
@@ -416,15 +461,10 @@ class CausalDMDDenoisingStage(DenoisingStage):
                 raise ValueError("realtime_causal_kv_cache_num_frames must be positive")
             self.sliding_window_num_frames = int(kv_cache_num_frames)
 
-        if (
-            server_args.kv_cache_quant_config.enabled
-            and not self._supports_qvg_kv_cache_quantization()
-        ):
-            raise ValueError(
-                f"{type(self).__name__} does not support QVG KV-cache quantization"
-            )
-
     def _supports_qvg_kv_cache_quantization(self) -> bool:
+        return False
+
+    def _supports_varq_kv_cache_quantization(self) -> bool:
         return False
 
     def _causal_sequence_shard_enabled(self, batch: Req) -> bool:
@@ -1127,23 +1167,59 @@ class CausalDMDDenoisingStage(DenoisingStage):
         attention_window_size: int | None = None,
         allow_growth: bool = False,
     ) -> list[CausalKVCache]:
+        kv_quant_args = getattr(self, "_kv_quant_args", None)
+        varq_args = getattr(self, "_varq_quant_args", None)
+        qvg_enabled = kv_quant_args is not None and kv_quant_args.enabled
+        varq_enabled = varq_args is not None and varq_args.enabled
+        if not qvg_enabled and not varq_enabled:
+            if attention_window_size is None:
+                attention_window_size = kv_cache_size
+            int_index = 0 if use_int_indices else None
+            shape = [batch_size, kv_cache_size, num_attention_heads, attention_head_dim]
+            return [
+                CausalSelfAttentionKVCache(
+                    k=torch.zeros(shape, dtype=dtype, device=device),
+                    v=torch.zeros(shape, dtype=dtype, device=device),
+                    global_end_index=torch.zeros(1, dtype=torch.long, device=device),
+                    local_end_index=torch.zeros(1, dtype=torch.long, device=device),
+                    global_end_index_int=int_index,
+                    local_end_index_int=int_index,
+                    cache_size=kv_cache_size,
+                    sink_tokens=sink_tokens,
+                    global_sink_tokens=global_sink_tokens,
+                    attention_window_size=attention_window_size,
+                    allow_growth=allow_growth,
+                )
+                for _ in range(self.num_transformer_blocks)
+            ]
+
+        # The packed caches handle the fixed-window sliding-window path only.
+        if global_sink_tokens or allow_growth:
+            raise NotImplementedError(
+                "packed KV caches do not support global sinks or cache growth"
+            )
         if attention_window_size is None:
             attention_window_size = kv_cache_size
-        int_index = 0 if use_int_indices else None
-        shape = [batch_size, kv_cache_size, num_attention_heads, attention_head_dim]
+        cache_cls, quant_args = (
+            (VARQPackedCausalKVCache, varq_args)
+            if varq_enabled
+            else (QVGPackedCausalKVCache, kv_quant_args)
+        )
+        assert quant_args is not None  # narrowed by qvg_enabled / varq_enabled
         return [
-            CausalSelfAttentionKVCache(
-                k=torch.zeros(shape, dtype=dtype, device=device),
-                v=torch.zeros(shape, dtype=dtype, device=device),
+            cache_cls(
+                batch_size=batch_size,
+                cache_size=kv_cache_size,
+                num_heads=num_attention_heads,
+                head_dim=attention_head_dim,
+                dtype=dtype,
+                device=device,
+                use_int_indices=use_int_indices,
                 global_end_index=torch.zeros(1, dtype=torch.long, device=device),
                 local_end_index=torch.zeros(1, dtype=torch.long, device=device),
-                global_end_index_int=int_index,
-                local_end_index_int=int_index,
-                cache_size=kv_cache_size,
                 sink_tokens=sink_tokens,
-                global_sink_tokens=global_sink_tokens,
                 attention_window_size=attention_window_size,
-                allow_growth=allow_growth,
+                quant_args=quant_args,
             )
             for _ in range(self.num_transformer_blocks)
         ]
@@ -1154,6 +1230,7 @@ class CausalDMDDenoisingStage(DenoisingStage):
         batch: Req,
         server_args: ServerArgs,
     ) -> Req:
+        self._install_kv_quant_config(server_args)
         ctx = self._prepare_causal_dmd_forward_context(batch, server_args)
         target_dtype = ctx.target_dtype
         autocast_enabled = ctx.autocast_enabled

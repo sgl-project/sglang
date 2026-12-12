@@ -31,6 +31,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
+from sglang.multimodal_gen.configs.quantization.varq_kv import VARQKVQuantArgs
 from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
@@ -523,6 +524,11 @@ class ServerArgs(DisaggServerArgsMixin):
     # SRT --kv-cache-dtype pattern (typed config, not a pile of env vars).
     kv_cache_quant_config: QVGKVQuantArgs = field(
         default_factory=QVGKVQuantArgs, repr=False
+    )
+
+    # VAR-Q defaults off and is exclusive with kv_cache_quant_config.
+    kv_cache_varq_config: VARQKVQuantArgs = field(
+        default_factory=VARQKVQuantArgs, repr=False
     )
 
     # Master port for distributed inference
@@ -2236,11 +2242,41 @@ class ServerArgs(DisaggServerArgsMixin):
         except Exception:
             raise ValueError(f"Could not parse attention backend config: {config_str}")
 
+    @staticmethod
+    def _normalize_kv_quant_configs(
+        qvg: QVGKVQuantArgs | dict | None,
+        varq: VARQKVQuantArgs | dict | None,
+    ) -> tuple[QVGKVQuantArgs, VARQKVQuantArgs]:
+        """Normalize and validate mutually exclusive KV-cache quantizers."""
+        if qvg is None:
+            qvg = QVGKVQuantArgs()
+        elif isinstance(qvg, dict):
+            qvg = QVGKVQuantArgs(**qvg)
+        qvg.validate()
+        if varq is None:
+            varq = VARQKVQuantArgs()
+        elif isinstance(varq, dict):
+            varq = VARQKVQuantArgs(**varq)
+        varq.validate()
+        if qvg.enabled and varq.enabled:
+            raise ValueError(
+                "kv-cache-quant (QVG) and kv-cache-varq are mutually exclusive; "
+                "enable only one KV-cache quantizer"
+            )
+        return qvg, varq
+
     def __post_init__(self):
         if not 0 <= self.conditioning_cache_max_size_mb < float("inf"):
             raise ValueError(
                 "conditioning_cache_max_size_mb must be finite and nonnegative"
             )
+        # All construction paths reach this shared validation.
+        (
+            self.kv_cache_quant_config,
+            self.kv_cache_varq_config,
+        ) = self._normalize_kv_quant_configs(
+            self.kv_cache_quant_config, self.kv_cache_varq_config
+        )
         if not self._explicit_arg_names:
             self._explicit_arg_names = _infer_direct_constructor_explicit_arg_names(
                 self
@@ -3166,6 +3202,31 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Leading sink chunks kept bf16 forever (default 0).",
         )
+
+        # KV-cache quantization (VAR-Q)
+        parser.add_argument(
+            "--kv-cache-varq",
+            type=str,
+            default=None,
+            choices=["off", "int8", "int6", "int4", "int3", "int2"],
+            help="VAR-Q KV quantization; exclusive with --kv-cache-quant.",
+        )
+        for suffix, help_text in {
+            "quant-method": "Scale grouping (default VARQ: per chunk/head/channel).",
+            "compression-ratio": "Scale sub-grouping ratio (default 1.0: one per segment).",
+            "max-scale-seq-len": "Token limit per scale group (default: no limit).",
+            "pack-to-int32": "Pack codes into int32 words (default 1).",
+            "keep-recent": "Completed chunks kept bf16 before packing (default 1).",
+            "sink": "Quantize sink (default 1); keep bf16 with 0.",
+            "sink-keep": "Leading sink chunks kept bf16 forever (default 0).",
+        }.items():
+            parser.add_argument(
+                f"--kv-cache-varq-{suffix}",
+                type={"quant-method": str, "compression-ratio": float}.get(suffix, int),
+                default=None,
+                choices=[0, 1] if suffix in ("pack-to-int32", "sink") else None,
+                help=help_text,
+            )
 
         # quantization
         parser.add_argument(
@@ -4123,6 +4184,34 @@ class ServerArgs(DisaggServerArgsMixin):
                         "kv_cache_quant_config must be QVGKVQuantArgs or a dict"
                     )
                 server_args_kwargs["kv_cache_quant_config"] = kv_quant_config
+            elif attr == "kv_cache_varq_config":
+                varq_quant_config = kwargs.get("kv_cache_varq_config")
+                if varq_quant_config is not None:
+                    # Reject ambiguous precedence between nested and flat settings.
+                    flat = sorted(
+                        key
+                        for key in explicit_arg_names
+                        if key != "kv_cache_varq_config"
+                        and key.startswith("kv_cache_varq")
+                        and kwargs.get(key) is not None
+                    )
+                    if flat:
+                        raise ValueError(
+                            "kv_cache_varq_config cannot be combined with "
+                            f"explicit {flat}; provide the config object or "
+                            "the flat flags, not both"
+                        )
+                if varq_quant_config is None:
+                    varq_quant_config = VARQKVQuantArgs.from_dict(kwargs)
+                elif isinstance(varq_quant_config, dict):
+                    varq_quant_config = VARQKVQuantArgs(**varq_quant_config).validate()
+                elif isinstance(varq_quant_config, VARQKVQuantArgs):
+                    varq_quant_config.validate()
+                else:
+                    raise TypeError(
+                        "kv_cache_varq_config must be VARQKVQuantArgs or a dict"
+                    )
+                server_args_kwargs["kv_cache_varq_config"] = varq_quant_config
             elif attr in kwargs:
                 server_args_kwargs[attr] = kwargs[attr]
 
