@@ -303,6 +303,7 @@ class TestQuantizeWorkflowsBuildNoNativeModel(CustomTestCase):
             model_path="/checkpoint",
             quantization=quantization,
             modelopt_quant=None,
+            is_draft_model=False,
             _is_already_quantized=lambda: already_quantized,
         )
         loader_cls = (
