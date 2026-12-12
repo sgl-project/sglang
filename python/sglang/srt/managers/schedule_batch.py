@@ -1408,7 +1408,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.kv.mamba_cow_src_index = None
                 req.kv.mamba_needs_clear = False
             elif req.kv.mamba_needs_clear:
-                clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
+                # Under PD decode the recurrent (GDN) state was just written
+                # into this slot by the prefill->decode transfer. Clearing it
+                # here would zero that state before the first forward; with
+                # speculative decoding the first step is a multi-token
+                # TARGET_VERIFY, so the corrupted state produces garbled
+                # tokens that both draft and target agree on. Prefill and
+                # aggregated modes keep the original clear semantics.
+                if get_disagg().disaggregation_mode != "decode":
+                    clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
                 req.kv.mamba_needs_clear = False
         self.mamba_cow_src_indices = (
             torch.cat(cow_src_tensors) if cow_src_tensors else None
