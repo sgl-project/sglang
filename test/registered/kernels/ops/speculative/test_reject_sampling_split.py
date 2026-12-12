@@ -135,7 +135,8 @@ def test_scratch_is_never_replaced_and_counters_return_to_zero(monkeypatch):
     [(1, "split"), (7, "classic"), (7, "block_verify"), (128, "block_verify")],
 )
 @pytest.mark.parametrize(
-    "slots,vocab,draft_vocab", [(2, 4096, 1024), (5, 129280, 32000)]
+    "slots,vocab,draft_vocab",
+    [(2, 4096, 1024), (3, 4096, 4096), (5, 129280, 32000)],
 )
 def test_compact_vocab_map_matches_scattered_bitwise(
     batch, slots, vocab, draft_vocab, mode
@@ -146,11 +147,8 @@ def test_compact_vocab_map_matches_scattered_bitwise(
     g = torch.Generator(device=DEVICE).manual_seed(
         batch * 1009 + slots * 37 + vocab % 97
     )
-    hot_token_id = (
-        torch.randperm(vocab, device=DEVICE, generator=g)[:draft_vocab]
-        .sort()
-        .values.long()
-    )
+    perm = torch.randperm(vocab, device=DEVICE, generator=g)[:draft_vocab]
+    hot_token_id = (perm.sort().values if draft_vocab < vocab else perm).long()
     vocab_map = torch.full((vocab,), -1, dtype=torch.int32, device=DEVICE)
     vocab_map.index_copy_(
         0,

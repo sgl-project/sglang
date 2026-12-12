@@ -645,10 +645,20 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 )
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
-        parent_list, top_scores_index, draft_tokens, draft_probs = (
-            t[:raw_bs] if t is not None else None for t in out
+        (
+            parent_list,
+            top_scores_index,
+            draft_tokens,
+            draft_probs,
+            draft_probs_vocab_map,
+        ) = out
+        return (
+            parent_list[:raw_bs] if parent_list is not None else None,
+            top_scores_index[:raw_bs] if top_scores_index is not None else None,
+            draft_tokens[:raw_bs] if draft_tokens is not None else None,
+            draft_probs[:raw_bs] if draft_probs is not None else None,
+            draft_probs_vocab_map,
         )
-        return parent_list, top_scores_index, draft_tokens, draft_probs
 
     # -----------------------------------------------------------------
     # Replay

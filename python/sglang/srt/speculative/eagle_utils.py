@@ -1107,13 +1107,15 @@ def _tree_accept(
         )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
-        valid_vocab = draft_probs is not None and (
-            draft_probs.shape[-1] == target_probs.shape[-1]
-            or (
-                draft_probs_vocab_map is not None
-                and draft_probs_vocab_map.shape == (target_probs.shape[-1],)
+        if draft_probs_vocab_map is not None:
+            valid_vocab = draft_probs is not None and draft_probs_vocab_map.shape == (
+                target_probs.shape[-1],
             )
-        )
+        else:
+            valid_vocab = (
+                draft_probs is not None
+                and draft_probs.shape[-1] == target_probs.shape[-1]
+            )
         if use_rejection_sampling and not valid_vocab:
             raise ValueError(
                 "Rejection sampling requires a target-vocab draft proposal "
