@@ -276,7 +276,7 @@ sgl-eval run gsm8k \
   --num-examples 1319 --num-threads 64
 
 # bench latency
-python3 -m sglang.benchmark.server_batch --model None --base-url http://10.0.0.1:30000 --batch-size 1 --input-len 128 --output-len 128
+python3 -m sglang.benchmark.server_batch --base-url http://10.0.0.1:30000 --batch-size 1 --input-len 128 --output-len 128
 ```
 
 

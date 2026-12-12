@@ -1,15 +1,16 @@
 """
 Benchmark the latency of running a single batch with a server.
 
-This script launches a server and uses the HTTP interface.
+This script launches a server, or connects to a running one with --base-url, and uses the HTTP interface.
 It accepts server arguments (the same as launch_server.py) and benchmark arguments (e.g., batch size, input lengths).
+With --base-url, no server is launched and no model is needed: results name the server's model unless --model-path is given.
 
 Usage:
 python3 -m sglang.benchmark.server_batch --model meta-llama/Meta-Llama-3.1-8B --batch-size 1 16 64 --input-len 1024 --output-len 8
 
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --show-report --profile --profile-by-stage
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --result-filename results.jsonl --profile
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --show-report --profile --profile-by-stage
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --result-filename results.jsonl --profile
 """
 
 import argparse
@@ -570,6 +571,15 @@ def _stream_batch(
             stop.set()
     if failed is not None:
         failed.result()
+
+
+def _server_info_field(server_info: dict, name: str):
+    """A field of /server_info; a PD router reports its prefill workers' instead."""
+    if name in server_info:
+        return server_info[name]
+    if "prefill" in server_info:
+        return server_info["prefill"][0][name]
+    return None
 
 
 @lru_cache(maxsize=None)
@@ -1223,12 +1233,9 @@ def run_benchmark_internal(
     response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
     response.raise_for_status()
     server_info = response.json()
-    if bench_args.local_tokenizer_path:
-        tokenizer_path = bench_args.local_tokenizer_path
-    elif "tokenizer_path" in server_info:
-        tokenizer_path = server_info["tokenizer_path"]
-    elif "prefill" in server_info:
-        tokenizer_path = server_info["prefill"][0]["tokenizer_path"]
+    tokenizer_path = bench_args.local_tokenizer_path or _server_info_field(
+        server_info, "tokenizer_path"
+    )
     if bench_args.dataset_name == "mmmu":
         # mmmu implies this is a MLLM
         tokenizer = get_processor(tokenizer_path)
@@ -1532,7 +1539,7 @@ def run_benchmark(server_args: ServerArgs, bench_args: ServerBatchArgs):
         save_results_as_pydantic_models(
             results,
             pydantic_result_filename=bench_args.pydantic_result_filename,
-            model_path=cfg.model_path,
+            model_path=cfg.model_path or _server_info_field(server_info, "model_path"),
             server_args=bench_args.server_args_for_metrics,
         )
 
@@ -1543,10 +1550,16 @@ def cli_main():
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     ServerBatchArgs.add_cli_args(parser)
+    # A model is required only to launch a server; --base-url connects to one.
+    model_path_action = next(a for a in parser._actions if a.dest == "model_path")
+    model_path_action.required = False
     args = parser.parse_args()
+    if args.base_url is None and args.model_path is None:
+        parser.error("the following arguments are required: --model-path/--model")
 
     server_args = ServerArgs.from_cli_args(args)
-    server_args.resolve_once()
+    if server_args.model_path is not None:
+        server_args.resolve_once()
     bench_args = ServerBatchArgs.from_cli_args(args)
 
     run_benchmark(server_args, bench_args)
