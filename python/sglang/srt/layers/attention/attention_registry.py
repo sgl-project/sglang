@@ -215,7 +215,11 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
-    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_llada_image_text_encoder,
+    )
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
@@ -227,6 +231,13 @@ def create_ascend_backend(runner):
         )
 
         return AscendDSAAttnBackend(runner)
+
+    if is_llada_image_text_encoder(config):
+        from sglang.srt.hardware_backend.npu.attention.ascend_llada2_cfg_backend import (
+            AscendLLaDA2CFGAttnBackend,
+        )
+
+        return AscendLLaDA2CFGAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
@@ -491,8 +502,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.model_config import is_minimax_sparse
+    from sglang.srt.configs.step5 import Step5Config
 
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
+    if isinstance(runner.model_config.hf_text_config, (Dots3Config, Step5Config)):
         return runner.model_config.hf_text_config.wrap_attention_backend(
             runner, full_attn_backend
         )
@@ -667,6 +679,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             spec_result = get_linear_attn_config(runner.model_config.hf_config)
             if spec_result is not None:
                 spec, cfg = spec_result
+                if spec.full_attn_backend_factory_name is not None:
+                    full_attn_backend = import_backend_class(
+                        spec.full_attn_backend_factory_name
+                    )(runner, full_attn_backend)
                 BackendClass = import_backend_class(spec.backend_class_name)
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, BackendClass
