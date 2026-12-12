@@ -50,7 +50,8 @@ def _prefix_tile(
     BN: tl.constexpr,
 ):
     offs_n = start_n + tl.arange(0, BN)
-    loc = tl.load(kv_indices + kv_start + offs_n, n_mask, other=0)
+    # int64: a page id times a page stride can pass 2**31.
+    loc = tl.load(kv_indices + kv_start + offs_n, n_mask, other=0).to(tl.int64)
     page, slot = loc // PAGE, loc % PAGE
     k = tl.load(
         K_Buf
