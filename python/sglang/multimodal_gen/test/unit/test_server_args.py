@@ -1524,6 +1524,28 @@ class TestMiniMaxH3Routing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported MiniMax H3 model variant"):
             MiniMaxH3Pipeline.model_subfolder_for_variant("v2v")
 
+    def test_checkpoint_is_sized_from_the_variant_partition(self):
+        # sglang downloads only the partition it loads, so that is what is sized
+        config = MiniMaxH3PipelineConfig()
+        hub_id = "MiniMaxAI/MiniMax-H3"
+        for variant, subfolder, expected in (
+            ("fl2va", "custom", "FL2VA"),
+            (None, "custom", "custom"),
+            ("v2v", "custom", "custom"),
+            (None, None, "FL2VA"),
+        ):
+            with self.subTest(variant=variant, subfolder=subfolder):
+                args = SimpleNamespace(
+                    model_variant=variant, model_subfolder=subfolder, model_path=hub_id
+                )
+                self.assertEqual(config.checkpoint_subfolder(args), expected)
+        with tempfile.TemporaryDirectory() as root:
+            open(os.path.join(root, "model_index.json"), "w").close()
+            args = SimpleNamespace(
+                model_variant=None, model_subfolder=None, model_path=root
+            )
+            self.assertIsNone(config.checkpoint_subfolder(args))
+
     def test_modelscope_id_resolves_to_the_huggingface_config(self):
         expected = _get_config_info("MiniMaxAI/MiniMax-H3")
         actual = _get_config_info("MiniMax/MiniMax-H3")
@@ -1593,6 +1615,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
                 return_value=memory_gb * 1024**3,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
+                return_value=memory_gb,
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
@@ -2799,6 +2825,211 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     args.layerwise_offload_components,
                     ["dit", "text_encoder", "image_encoder", "vae"],
                 )
+
+    # bf16 bytes as the loader holds them; the checkpoint stores fp32
+    WAN22_T2V_A14B_SIZES = {
+        "transformer": (14_288_901_184, 57_155_604_736),
+        "transformer_2": (14_288_901_184, 57_155_604_736),
+        "text_encoder": (5_680_910_336, 11_361_820_672),
+        "vae": (126_892_531, 507_591_612),
+    }
+
+    H3_FL2VA_SIZES = {
+        "transformer": (33_122_992_912, 66_245_985_824),
+        "text_encoder": (33_357_390_064, 66_714_780_128),
+        "audio_vae": (151_326_585, 605_306_340),
+    }
+
+    # what torch reports the cards can allocate, and what a fresh process sees free
+    RTX_5090_GB = (31.36, 30.86)
+    RTX_PRO_6000_GB = (94.97, 94.4)
+
+    def _h3_args(self, *, num_gpus, available_memory_gb, memory_gb=None, **kwargs):
+        return self._from_dict_with_pipeline_config(
+            MiniMaxH3PipelineConfig(),
+            memory_gb=memory_gb or int(available_memory_gb) + 1,
+            available_memory_gb=available_memory_gb,
+            checkpoint_sizes=self.H3_FL2VA_SIZES,
+            kwargs={
+                "model_path": "MiniMaxAI/MiniMax-H3",
+                "model_variant": "fl2va",
+                "performance_mode": "auto",
+                "num_gpus": num_gpus,
+                **kwargs,
+            },
+        )
+
+    def _wan_args(
+        self,
+        *,
+        mode,
+        available_memory_gb,
+        memory_gb=None,
+        sizes=WAN22_T2V_A14B_SIZES,
+        **kwargs,
+    ):
+        return self._from_dict_with_pipeline_config(
+            Wan2_2_T2V_A14B_Config(),
+            memory_gb=memory_gb or int(available_memory_gb) + 1,
+            available_memory_gb=available_memory_gb,
+            checkpoint_sizes=sizes,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "performance_mode": mode,
+                **kwargs,
+            },
+        )
+
+    @staticmethod
+    def _placement(args):
+        return {
+            "use_fsdp_inference": args.use_fsdp_inference,
+            "dit_cpu_offload": args.dit_cpu_offload,
+            "dit_layerwise_offload": args.dit_layerwise_offload,
+            "text_encoder_cpu_offload": args.text_encoder_cpu_offload,
+            "vae_cpu_offload": args.vae_cpu_offload,
+            "layerwise_offload_components": args.layerwise_offload_components,
+            "dit_offload_prefetch_size": args.dit_offload_prefetch_size,
+            **{
+                name: args.residency_mode(name)
+                for name in ("transformer", "text_encoder", "vae")
+            },
+        }
+
+    def test_auto_keeps_its_placement_with_the_checkpoint_sized(self):
+        # below keep_resident_min_available_gb auto streams the DiTs as before
+        wan = self._wan_args(mode="auto", available_memory_gb=94.4)
+        h3 = self._h3_args(num_gpus=1, available_memory_gb=94.4)
+
+        self.assertEqual(wan.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(wan.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
+        self.assertEqual(h3.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+    def test_speed_keeps_the_resident_placement_wherever_the_weights_fit(self):
+        # 63.3 GiB of Wan weights on 94.4 GiB; unsized weights keep it too
+        args = self._wan_args(mode="speed", available_memory_gb=94.4)
+        unsized = self._wan_args(mode="speed", available_memory_gb=94.4, sizes=None)
+
+        self.assertEqual(self._placement(args), self._placement(unsized))
+        self.assertFalse(args.dit_cpu_offload)
+        self.assertFalse(args.dit_layerwise_offload)
+        self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_sizes_the_encoders_by_their_tp_shard(self):
+        # TP2 on 79 GiB: 30.9 DiT + 31.1 TE + 0.6 audio VAE per rank fit, so the
+        # placement stays resident; a whole 62 GiB encoder per rank would not
+        args = self._h3_args(
+            num_gpus=2, available_memory_gb=79, tp_size=2, performance_mode="speed"
+        )
+
+        self.assertFalse(args.dit_cpu_offload)
+        self.assertFalse(args.text_encoder_cpu_offload)
+        self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_folds_the_encoders_only_where_the_loader_does(self):
+        # Ulysses4 on 94.4 GiB: 61.7 DiT + 15.5 TE folded over peer-to-peer fit;
+        # without it each rank would hold the whole 62 GiB TE, so speed places
+        # like auto
+        target = (
+            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "group_has_measured_topology"
+        )
+        for p2p, mode in ((True, RESIDENT), (False, LAYERWISE_OFFLOAD)):
+            with self.subTest(p2p=p2p), patch(target, return_value=p2p):
+                speed, auto = (
+                    self._h3_args(
+                        num_gpus=4,
+                        available_memory_gb=94.4,
+                        ulysses_degree=4,
+                        performance_mode=performance_mode,
+                    )
+                    for performance_mode in ("speed", "auto")
+                )
+                self.assertEqual(speed.residency_mode("transformer"), mode)
+                self.assertEqual(speed.residency_mode("text_encoder"), mode)
+                if not p2p:
+                    self.assertEqual(self._placement(speed), self._placement(auto))
+
+    def test_speed_places_like_auto_when_the_weights_do_not_fit(self):
+        # 124 GiB of H3 weights exceed a 96 GB card; both Wan experts and the
+        # H3 DiT exceed a 5090
+        pro_6000, rtx_5090 = self.RTX_PRO_6000_GB, self.RTX_5090_GB
+        cases = (
+            lambda mode: self._h3_args(
+                num_gpus=1,
+                available_memory_gb=pro_6000[1],
+                memory_gb=pro_6000[0],
+                performance_mode=mode,
+            ),
+            lambda mode: self._wan_args(
+                mode=mode, available_memory_gb=rtx_5090[1], memory_gb=rtx_5090[0]
+            ),
+            lambda mode: self._h3_args(
+                num_gpus=1,
+                available_memory_gb=rtx_5090[1],
+                memory_gb=rtx_5090[0],
+                performance_mode=mode,
+            ),
+        )
+        for index, make in enumerate(cases):
+            with self.subTest(case=index):
+                speed, auto = make("speed"), make("auto")
+                self.assertEqual(self._placement(speed), self._placement(auto))
+                self.assertIn("dit", speed.layerwise_offload_components)
+
+    def test_speed_places_by_what_the_cards_can_allocate(self):
+        # Ulysses2 over peer-to-peer: 61.7 DiT + 31.1 TE + 0.6 audio VAE per rank
+        # fit a 96 GB card whatever another process holds; free memory is never
+        # read (reading it would leave a CUDA context on every GPU)
+        target = (
+            "sglang.multimodal_gen.runtime.models.encoders.base."
+            "group_has_measured_topology"
+        )
+        with patch(target, return_value=True):
+            args = self._h3_args(
+                num_gpus=2,
+                available_memory_gb={},
+                memory_gb=self.RTX_PRO_6000_GB[0],
+                ulysses_degree=2,
+                performance_mode="speed",
+            )
+
+        self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
+        self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_counts_only_the_weights_main_keeps_resident(self):
+        # explicitly streamed DiTs on a 5090 leave 11 GiB of encoder and VAE,
+        # which fit, so speed keeps them resident as main's speed does
+        capacity_gb, free_gb = self.RTX_5090_GB
+        args = self._wan_args(
+            mode="speed",
+            available_memory_gb=free_gb,
+            memory_gb=capacity_gb,
+            dit_layerwise_offload=True,
+        )
+
+        self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
+        self.assertFalse(args.text_encoder_cpu_offload)
+
+    def test_speed_keeps_main_placement_where_the_dit_is_split_otherwise(self):
+        # FSDP and pipeline parallelism split the DiT in ways the per-rank sum
+        # does not follow, so speed keeps main's resident defaults
+        capacity_gb, free_gb = self.RTX_5090_GB
+        for split in ({"use_fsdp_inference": True}, {"pp_size": 2}):
+            with self.subTest(**split):
+                args = self._wan_args(
+                    mode="speed",
+                    available_memory_gb=free_gb,
+                    memory_gb=capacity_gb,
+                    num_gpus=2,
+                    **split,
+                )
+                self.assertFalse(args.dit_cpu_offload)
+                self.assertFalse(args.dit_layerwise_offload)
+                self.assertFalse(args.text_encoder_cpu_offload)
+                self.assertIsNone(args.layerwise_offload_components)
 
     def test_auto_wan2_2_a14b_keeps_both_experts_resident_above_120gb(self):
         for pipeline_config, model_path in (
