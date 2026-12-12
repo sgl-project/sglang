@@ -16,6 +16,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 from sglang.srt.constrained.llguidance_backend import GuidanceBackend
 from sglang.srt.constrained.reasoner_grammar_backend import (
+    ErgoReasonerGrammarObject,
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
 )
@@ -40,6 +41,7 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    ErgoReasoningDetector,
     InklingDetector,
 )
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
@@ -260,6 +262,47 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
+
+    def test_ergo_strict_thinking_and_reopen(self):
+        rp = SimpleNamespace(detector=ErgoReasoningDetector())
+        p0 = SimpleNamespace(reasoning_close_id=12)
+        t0 = SimpleNamespace(control_protocol=p0, all_special_ids=[10, 11, 12, 13, 100])
+        rb0 = ReasonerGrammarBackend(_DummyGrammarBackend(True), rp, t0, True)
+        obj = rb0.init_strict_reasoning_grammar(reasoning=True)
+        self.assertIsInstance(obj, ErgoReasonerGrammarObject)
+        probe = [5, 10, 11, 12, 13, 100]
+        al0 = lambda: _allowed_token_ids(self._vocab_mask(obj, 128), probe)
+        self.assertEqual(al0(), [5])
+        obj.accept_token(5)
+        self.assertEqual(al0(), [5, 12])
+        obj.rollback(1)
+        self.assertEqual(al0(), [5])
+        obj.max_think_tokens = 0
+        self.assertEqual(al0(), [12])
+        vocab = [chr(i) if i < 128 else f"<ctrl{i - 127}>" for i in range(131)]
+        info = TokenizerInfo(vocab, stop_token_ids=[130])
+        p1 = SimpleNamespace(reasoning_open_id=128, reasoning_close_id=129)
+        t1 = SimpleNamespace(control_protocol=p1, all_special_ids=[128, 129, 130])
+        t1.init_xgrammar = lambda: (info, None)
+        xb = XGrammarGrammarBackend(t1, 131, model_eos_token_ids=[130])
+        rb = ReasonerGrammarBackend(xb, rp, t1, True)
+        key = ("json", '{"type":"object"}')
+        al = lambda g, ids: _allowed_token_ids(self._vocab_mask(g, 131), ids)
+        g0 = rb._init_value_dispatch(key, reasoning=False)
+        self.assertEqual(al(g0, [128, 123]), [123])
+        self.assertRaises(ValueError, g0.accept_token, 128)
+        self.assertFalse(g0._is_thinking())
+        g1 = rb._init_value_dispatch(key, reasoning=True)
+        g1.accept_token(ord("x"))
+        g1.accept_token(129)
+        self.assertEqual(al(g1, [128, 123]), [128, 123])
+        g1.accept_token(128)
+        self.assertTrue(g1._is_thinking())
+        g1.rollback(1)
+        self.assertTrue(g1._is_generation() and g1.tokens_in_think == 1)
+        g1.accept_token(123)
+        self.assertEqual(al(g1, [128]), [])
+        self.assertRaises(ValueError, g1.accept_token, 128)
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)
