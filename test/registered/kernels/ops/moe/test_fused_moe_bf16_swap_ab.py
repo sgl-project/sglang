@@ -1,15 +1,24 @@
-"""BF16/FP16 SM90 swap_ab numerical parity and built-in config selection tests."""
+"""BF16/FP16 SM90 swap_ab numerical parity and H200 JSON config selection tests."""
 
 import itertools
+import os
+import tempfile
+import types
 import unittest
+import unittest.mock
 
 import torch
 import triton.language as tl
 
+from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe_kernels
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     fused_moe_kernel,
     invoke_fused_moe_kernel,
     should_enable_swap_ab,
+    support_tensor_descriptor,
+)
+from sglang.srt.layers.moe.moe_runner.triton_utils import (
+    fused_moe_triton_config as moe_cfg,
 )
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
     get_moe_configs,
@@ -17,7 +26,6 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config impor
 from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
     moe_align_block_size,
 )
-from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import is_cuda, is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -48,6 +56,72 @@ def _reference_moe_gemm(
                 acc = acc * topk_weights[t, k_idx].float()
             out[t, k_idx] = acc
     return out
+
+
+class TestFusedMoeBf16SwapAbConfig(CustomTestCase):
+    def setUp(self):
+        get_moe_configs.cache_clear()
+
+    def tearDown(self):
+        get_moe_configs.cache_clear()
+
+    def test_h200_bf16_moe_json_config_selection(self):
+        fake_exec = types.SimpleNamespace(
+            deterministic=types.SimpleNamespace(enable_deterministic_inference=False)
+        )
+        orig_cfg_dir = os.environ.get("SGLANG_MOE_CONFIG_DIR")
+        try:
+            with unittest.mock.patch.object(
+                moe_cfg, "get_exec", return_value=fake_exec
+            ):
+                with unittest.mock.patch.object(
+                    moe_cfg, "get_device_name", return_value="NVIDIA H200"
+                ):
+                    up_cfgs = get_moe_configs(256, 320, None, down_moe=False)
+                    down_cfgs = get_moe_configs(256, 320, None, down_moe=True)
+                    self.assertIsNotNone(up_cfgs)
+                    self.assertIsNotNone(down_cfgs)
+                    self.assertEqual(up_cfgs[128]["BLOCK_SIZE_M"], 16)
+                    self.assertEqual(up_cfgs[128]["BLOCK_SIZE_N"], 64)
+                    self.assertEqual(up_cfgs[128]["BLOCK_SIZE_K"], 128)
+                    self.assertTrue(up_cfgs[128].get("SWAP_AB"))
+                    self.assertEqual(down_cfgs[128]["BLOCK_SIZE_M"], 16)
+                    self.assertEqual(down_cfgs[128]["BLOCK_SIZE_N"], 128)
+                    self.assertEqual(down_cfgs[128]["BLOCK_SIZE_K"], 64)
+                    self.assertTrue(down_cfgs[128].get("SWAP_AB"))
+                    self.assertEqual(up_cfgs[896]["BLOCK_SIZE_M"], 64)
+                    self.assertEqual(down_cfgs[896]["BLOCK_SIZE_M"], 64)
+                    self.assertFalse(up_cfgs[896].get("SWAP_AB", False))
+                    self.assertFalse(down_cfgs[896].get("SWAP_AB", False))
+
+                    # Block-quant or non-Beam shapes do not load Beam H200 JSONs.
+                    self.assertIsNone(
+                        get_moe_configs(256, 320, None, block_n=128, block_k=128)
+                    )
+                    self.assertIsNone(get_moe_configs(128, 320, None))
+
+                # Non-H200 SM90 GPUs (H100, H20) do not load H200-tuned JSONs.
+                for other_dev in ("NVIDIA H100 80GB HBM3", "NVIDIA H20"):
+                    get_moe_configs.cache_clear()
+                    with unittest.mock.patch.object(
+                        moe_cfg, "get_device_name", return_value=other_dev
+                    ):
+                        self.assertIsNone(get_moe_configs(256, 320, None))
+
+                # Empty SGLANG_MOE_CONFIG_DIR leaves get_moe_configs returning None.
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    os.makedirs(os.path.join(tmpdir, "configs"), exist_ok=True)
+                    os.environ["SGLANG_MOE_CONFIG_DIR"] = tmpdir
+                    get_moe_configs.cache_clear()
+                    with unittest.mock.patch.object(
+                        moe_cfg, "get_device_name", return_value="NVIDIA H200"
+                    ):
+                        self.assertIsNone(get_moe_configs(256, 320, None))
+        finally:
+            if orig_cfg_dir is None:
+                os.environ.pop("SGLANG_MOE_CONFIG_DIR", None)
+            else:
+                os.environ["SGLANG_MOE_CONFIG_DIR"] = orig_cfg_dir
 
 
 @unittest.skipUnless(
@@ -169,158 +243,176 @@ class TestFusedMoeBf16SwapAb(CustomTestCase):
                 )
                 torch.testing.assert_close(outputs[True], ref, rtol=rtol, atol=atol)
 
-    def test_invoke_fused_moe_kernel_decode_prefill_and_lora_slices(self):
+    def test_invoke_fused_moe_kernel_swap_ab_gating_and_tma(self):
         torch.manual_seed(7)
         num_experts = 16
         top_k = 4
-        m, n, k = 12, 640, 320
+        m, n, k = 12, 640, 256
 
         self.assertTrue(should_enable_swap_ab(16, 64))
         self.assertTrue(should_enable_swap_ab(16, 128))
         self.assertFalse(should_enable_swap_ab(64, 128))
 
-        for dtype, block_m, block_n, block_k in (
-            (torch.bfloat16, 16, 64, 128),
-            (torch.bfloat16, 64, 128, 64),
-            (torch.float16, 16, 128, 64),
-        ):
-            compute_type = tl.bfloat16 if dtype == torch.bfloat16 else tl.float16
-            rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
-            with self.subTest(
-                dtype=dtype, block_m=block_m, block_n=block_n, block_k=block_k
-            ):
-                a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
-                b = torch.randn((num_experts, n, k), device="cuda", dtype=dtype) * 0.25
-                topk_ids = torch.randint(
-                    0, num_experts, (m, top_k), device="cuda", dtype=torch.int32
-                )
-                topk_weights = torch.softmax(
-                    torch.randn((m, top_k), device="cuda", dtype=torch.float32), dim=-1
-                )
-                sorted_ids, expert_ids, num_post_padded = moe_align_block_size(
-                    topk_ids, block_m, num_experts
-                )
-                c = torch.empty((m, top_k, n), device="cuda", dtype=dtype)
-                invoke_fused_moe_kernel(
-                    a,
-                    b,
-                    None,
-                    c,
-                    None,
-                    None,
-                    None,
-                    topk_weights,
-                    topk_ids,
-                    sorted_ids,
-                    expert_ids,
-                    num_post_padded,
-                    mul_routed_weight=True,
-                    top_k=top_k,
-                    config={
-                        "BLOCK_SIZE_M": block_m,
-                        "BLOCK_SIZE_N": block_n,
-                        "BLOCK_SIZE_K": block_k,
-                        "GROUP_SIZE_M": 1,
-                        "num_warps": 4,
-                        "num_stages": 3,
-                    },
-                    compute_type=compute_type,
-                    use_fp8_w8a8=False,
-                    use_int8_w8a8=False,
-                    use_int8_w8a16=False,
-                    use_int4_w4a16=False,
-                    per_channel_quant=False,
-                )
-                ref = _reference_moe_gemm(
-                    a, b, topk_ids, topk_weights, mul_routed_weight=True
-                ).to(dtype)
-                torch.testing.assert_close(c, ref, rtol=rtol, atol=atol)
+        launched_swap_ab = []
+        real_kernel = moe_kernels.fused_moe_kernel
 
-        # Verify a_output_slices=2 LoRA add path keeps swap_ab disabled.
-        k_half = 128
-        n_lora = 128
-        slice_w = n_lora // 2
-        a2 = torch.randn((m, 2 * k_half), device="cuda", dtype=torch.bfloat16) * 0.25
-        b2 = (
-            torch.randn(
-                (num_experts, n_lora, k_half), device="cuda", dtype=torch.bfloat16
+        class _KernelSpy:
+            def __getitem__(self, grid):
+                runner = real_kernel[grid]
+
+                def _launch(*args, **kwargs):
+                    launched_swap_ab.append(kwargs["swap_ab"])
+                    return runner(*args, **kwargs)
+
+                return _launch
+
+        cases = [
+            (torch.bfloat16, 16, 64, 128, {"SWAP_AB": True}, False, True),
+            (torch.bfloat16, 16, 64, 128, {}, False, False),
+            (torch.bfloat16, 16, 64, 128, {"SWAP_AB": False}, False, False),
+            (torch.bfloat16, 64, 128, 64, {"SWAP_AB": True}, False, False),
+            (torch.float16, 16, 128, 64, {"SWAP_AB": True}, False, True),
+        ]
+        if support_tensor_descriptor():
+            cases.append((torch.bfloat16, 16, 64, 128, {"SWAP_AB": True}, True, True))
+
+        with unittest.mock.patch.object(moe_kernels, "fused_moe_kernel", _KernelSpy()):
+            for dtype, bm, bn, bk, extra, b_tma, expect_swap in cases:
+                compute_type = tl.bfloat16 if dtype == torch.bfloat16 else tl.float16
+                rtol, atol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (5e-3, 5e-3)
+                cfg = {
+                    "BLOCK_SIZE_M": bm,
+                    "BLOCK_SIZE_N": bn,
+                    "BLOCK_SIZE_K": bk,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": 3,
+                    **extra,
+                }
+                with self.subTest(
+                    dtype=dtype, bm=bm, bn=bn, extra=extra, b_use_tma=b_tma
+                ):
+                    a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
+                    b = (
+                        torch.randn((num_experts, n, k), device="cuda", dtype=dtype)
+                        * 0.25
+                    )
+                    topk_ids = torch.randint(
+                        0, num_experts, (m, top_k), device="cuda", dtype=torch.int32
+                    )
+                    topk_weights = torch.softmax(
+                        torch.randn((m, top_k), device="cuda", dtype=torch.float32),
+                        dim=-1,
+                    )
+                    sorted_ids, expert_ids, num_post_padded = moe_align_block_size(
+                        topk_ids, bm, num_experts
+                    )
+                    c = torch.empty((m, top_k, n), device="cuda", dtype=dtype)
+                    before = len(launched_swap_ab)
+                    invoke_fused_moe_kernel(
+                        a,
+                        b,
+                        None,
+                        c,
+                        None,
+                        None,
+                        None,
+                        topk_weights,
+                        topk_ids,
+                        sorted_ids,
+                        expert_ids,
+                        num_post_padded,
+                        mul_routed_weight=True,
+                        top_k=top_k,
+                        config=cfg,
+                        compute_type=compute_type,
+                        use_fp8_w8a8=False,
+                        use_int8_w8a8=False,
+                        use_int8_w8a16=False,
+                        use_int4_w4a16=False,
+                        per_channel_quant=False,
+                        b_use_tma=b_tma,
+                    )
+                    self.assertEqual(launched_swap_ab[before:], [expect_swap])
+                    if "SWAP_AB" in extra:
+                        self.assertIn("SWAP_AB", cfg)
+                    ref = _reference_moe_gemm(
+                        a, b, topk_ids, topk_weights, mul_routed_weight=True
+                    ).to(dtype)
+                    torch.testing.assert_close(c, ref, rtol=rtol, atol=atol)
+
+            # Verify a_output_slices=2 LoRA add path keeps swap_ab disabled even with SWAP_AB=True.
+            k_half, n_lora = 128, 128
+            slice_w = n_lora // 2
+            a2 = (
+                torch.randn((m, 2 * k_half), device="cuda", dtype=torch.bfloat16) * 0.25
             )
-            * 0.25
-        )
-        topk_ids = torch.randint(
-            0, num_experts, (m, 1), device="cuda", dtype=torch.int32
-        )
-        topk_weights = torch.ones((m, 1), device="cuda", dtype=torch.float32)
-        sorted_ids, expert_ids, num_post_padded = moe_align_block_size(
-            topk_ids, 16, num_experts
-        )
-        base_out = (
-            torch.randn((m, 1, n_lora), device="cuda", dtype=torch.bfloat16) * 0.1
-        )
-        c2 = base_out.clone()
-        mask = torch.ones((m,), device="cuda", dtype=torch.bool)
-        invoke_fused_moe_kernel(
-            a2,
-            b2,
-            None,
-            c2,
-            None,
-            None,
-            None,
-            topk_weights,
-            topk_ids,
-            sorted_ids,
-            expert_ids,
-            num_post_padded,
-            mul_routed_weight=False,
-            top_k=1,
-            config={
-                "BLOCK_SIZE_M": 16,
-                "BLOCK_SIZE_N": 64,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 1,
-                "num_warps": 4,
-                "num_stages": 3,
-            },
-            compute_type=tl.bfloat16,
-            use_fp8_w8a8=False,
-            use_int8_w8a8=False,
-            use_int8_w8a16=False,
-            use_int4_w4a16=False,
-            per_channel_quant=False,
-            fuse_add_to_output=True,
-            add_output_mask=mask,
-            a_output_slices=2,
-        )
-        ref2 = base_out.clone().float()
-        for t in range(m):
-            e = int(topk_ids[t, 0].item())
-            ref2[t, 0, :slice_w] += a2[t, :k_half].float() @ b2[e, :slice_w].float().T
-            ref2[t, 0, slice_w:] += a2[t, k_half:].float() @ b2[e, slice_w:].float().T
-        torch.testing.assert_close(c2, ref2.to(torch.bfloat16), rtol=2e-2, atol=2e-2)
-
-    def test_builtin_sm90_bf16_moe_config_selection(self):
-        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
-        get_moe_configs.cache_clear()
-        up_cfgs = get_moe_configs(256, 320, None, down_moe=False)
-        down_cfgs = get_moe_configs(256, 320, None, down_moe=True)
-        self.assertIsNotNone(up_cfgs)
-        self.assertIsNotNone(down_cfgs)
-        self.assertEqual(up_cfgs[128]["BLOCK_SIZE_M"], 16)
-        self.assertEqual(up_cfgs[128]["BLOCK_SIZE_N"], 64)
-        self.assertEqual(up_cfgs[128]["BLOCK_SIZE_K"], 128)
-        self.assertEqual(down_cfgs[128]["BLOCK_SIZE_M"], 16)
-        self.assertEqual(down_cfgs[128]["BLOCK_SIZE_N"], 128)
-        self.assertEqual(down_cfgs[128]["BLOCK_SIZE_K"], 64)
-        self.assertEqual(up_cfgs[896]["BLOCK_SIZE_M"], 64)
-        self.assertEqual(down_cfgs[896]["BLOCK_SIZE_M"], 64)
-
-        # Quantized, block-quant, or non-matching shapes must stay off Beam configs.
-        self.assertNotEqual(
-            get_moe_configs(256, 320, "fp8_w8a8", block_n=128, block_k=128), up_cfgs
-        )
-        self.assertIsNone(get_moe_configs(256, 320, None, block_n=128, block_k=128))
-        self.assertIsNone(get_moe_configs(128, 320, None))
+            b2 = (
+                torch.randn(
+                    (num_experts, n_lora, k_half), device="cuda", dtype=torch.bfloat16
+                )
+                * 0.25
+            )
+            topk_ids = torch.randint(
+                0, num_experts, (m, 1), device="cuda", dtype=torch.int32
+            )
+            topk_weights = torch.ones((m, 1), device="cuda", dtype=torch.float32)
+            sorted_ids, expert_ids, num_post_padded = moe_align_block_size(
+                topk_ids, 16, num_experts
+            )
+            base_out = (
+                torch.randn((m, 1, n_lora), device="cuda", dtype=torch.bfloat16) * 0.1
+            )
+            c2 = base_out.clone()
+            mask = torch.ones((m,), device="cuda", dtype=torch.bool)
+            before = len(launched_swap_ab)
+            invoke_fused_moe_kernel(
+                a2,
+                b2,
+                None,
+                c2,
+                None,
+                None,
+                None,
+                topk_weights,
+                topk_ids,
+                sorted_ids,
+                expert_ids,
+                num_post_padded,
+                mul_routed_weight=False,
+                top_k=1,
+                config={
+                    "BLOCK_SIZE_M": 16,
+                    "BLOCK_SIZE_N": 64,
+                    "BLOCK_SIZE_K": 64,
+                    "GROUP_SIZE_M": 1,
+                    "num_warps": 4,
+                    "num_stages": 3,
+                    "SWAP_AB": True,
+                },
+                compute_type=tl.bfloat16,
+                use_fp8_w8a8=False,
+                use_int8_w8a8=False,
+                use_int8_w8a16=False,
+                use_int4_w4a16=False,
+                per_channel_quant=False,
+                fuse_add_to_output=True,
+                add_output_mask=mask,
+                a_output_slices=2,
+            )
+            self.assertEqual(launched_swap_ab[before:], [False])
+            ref2 = base_out.clone().float()
+            for t in range(m):
+                e = int(topk_ids[t, 0].item())
+                ref2[t, 0, :slice_w] += (
+                    a2[t, :k_half].float() @ b2[e, :slice_w].float().T
+                )
+                ref2[t, 0, slice_w:] += (
+                    a2[t, k_half:].float() @ b2[e, slice_w:].float().T
+                )
+            torch.testing.assert_close(
+                c2, ref2.to(torch.bfloat16), rtol=2e-2, atol=2e-2
+            )
 
 
 if __name__ == "__main__":

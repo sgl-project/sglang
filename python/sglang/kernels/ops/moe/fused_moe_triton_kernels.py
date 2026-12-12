@@ -889,12 +889,16 @@ def invoke_fused_moe_kernel(
         assert not lora_preserve_base
         assert compute_type == tl.bfloat16
 
+    config_swap_ab = bool(config.get("SWAP_AB", False))
+    if "SWAP_AB" in config:
+        config = {k: v for k, v in config.items() if k != "SWAP_AB"}
+
     is_unquant_low_precision = (
         not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
         and A.dtype in (torch.bfloat16, torch.float16)
         and a_output_slices == 1
     )
-    if use_fp8_w8a8 or is_unquant_low_precision:
+    if use_fp8_w8a8 or (is_unquant_low_precision and config_swap_ab):
         swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
     else:
         swap_ab = False
