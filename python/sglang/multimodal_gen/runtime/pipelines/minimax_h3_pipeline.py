@@ -134,6 +134,14 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         """The release partition a --model-variant must load."""
         return cls.model_subfolder_for_variant(variant).lower()
 
+    @classmethod
+    def resolve_model_subfolder(
+        cls, server_args: ServerArgs, model_path: str
+    ) -> str | None:
+        if server_args.model_variant is not None:
+            return cls.model_subfolder_for_variant(server_args.model_variant)
+        return super().resolve_model_subfolder(server_args, model_path)
+
     def _load_config(self):
         model_variant = self.server_args.model_variant
         if model_variant is not None:
