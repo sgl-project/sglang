@@ -21,6 +21,9 @@ def _table_qk_norm_rope_kernel(
     k_out_ptr,
     v_out_ptr,
     q_out_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    slot_mapping_ptr,
     NHQ: tl.constexpr,
     NH: tl.constexpr,
     D: tl.constexpr,
@@ -31,6 +34,7 @@ def _table_qk_norm_rope_kernel(
     HEADS_PER_PROGRAM: tl.constexpr,
     KV_OUT: tl.constexpr,
     Q_OUT: tl.constexpr,
+    CACHE_OUT: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
@@ -103,8 +107,25 @@ def _table_qk_norm_rope_kernel(
     if Q_OUT:
         q_row = (q_out_ptr + (t * NHQ + heads) * D)[:, None]
         row = tl.where(is_q, q_row, row)
-    tl.store(row + half_ar, o1.to(tl.bfloat16), mask=mask)
-    tl.store(row + HALF + half_ar, o2.to(tl.bfloat16), mask=mask)
+    if CACHE_OUT:
+        # Match store_cache: slot 0 is reserved for graph padding. A negative
+        # slot is also a no-op. Q is still computed for every padded row.
+        slot = tl.load(slot_mapping_ptr + t).to(tl.int64)
+        cache_row = key_cache_ptr + (slot * (NH - NHQ) + heads - NHQ)[:, None] * D
+        out_row = tl.where(is_q, row, cache_row)
+        write_mask = mask & (is_q | (slot > 0))
+        tl.store(out_row + half_ar, o1.to(tl.bfloat16), mask=write_mask)
+        tl.store(out_row + HALF + half_ar, o2.to(tl.bfloat16), mask=write_mask)
+        v_src = qkv_ptr + t * row_stride + (heads + NH - NHQ)[:, None] * D
+        v_dst = value_cache_ptr + (slot * (NH - NHQ) + heads - NHQ)[:, None] * D
+        v_mask = mask & ~is_q & (slot > 0)
+        v1 = tl.load(v_src + half_ar, mask=v_mask, other=0)
+        v2 = tl.load(v_src + HALF + half_ar, mask=v_mask, other=0)
+        tl.store(v_dst + half_ar, v1, mask=v_mask)
+        tl.store(v_dst + HALF + half_ar, v2, mask=v_mask)
+    else:
+        tl.store(row + half_ar, o1.to(tl.bfloat16), mask=mask)
+        tl.store(row + HALF + half_ar, o2.to(tl.bfloat16), mask=mask)
 
 
 def table_qk_norm_rope_(
@@ -122,6 +143,8 @@ def table_qk_norm_rope_(
     axis_map: Optional[torch.Tensor] = None,
     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     q_out: Optional[torch.Tensor] = None,
+    kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    slot_mapping: Optional[torch.Tensor] = None,
 ) -> None:
     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
 
@@ -142,7 +165,28 @@ def table_qk_norm_rope_(
     With ``kv_out`` = (k, v), contiguous ``[T, num_k_heads * head_dim]`` each, the normed / roped K and a copy
     of V are written there instead of into ``qkv`` (not with ``match_cuda``). Likewise with ``q_out``,
     contiguous ``[T, num_q_heads * head_dim]``, for the normed / roped Q.
+    With kv_cache and slot_mapping, write normalized/rotated K and unchanged
+    V directly to contiguous [capacity, num_k_heads, 128] BF16 caches. Q is
+    written to q_out when supplied, or to qkv otherwise; packed K and V remain untouched. This CUDA-compatible
+    NeoX decode mode skips slots <= 0, matching the native cache writer's
+    reserved padding slot. Positive slots must be unique and in range.
     """
+    if kv_cache is not None:
+        assert match_cuda and axis_map is None and kv_out is None
+        assert head_dim == 128
+        assert slot_mapping is not None
+        assert slot_mapping.shape == (qkv.shape[0],)
+        assert slot_mapping.is_contiguous()
+        assert slot_mapping.dtype in (torch.int32, torch.int64)
+        assert slot_mapping.device == qkv.device
+        kc, vc = kv_cache
+        assert kc.shape == vc.shape and kc.ndim == 3
+        assert kc.shape[1:] == (num_k_heads, head_dim)
+        assert kc.dtype == vc.dtype == torch.bfloat16
+        assert kc.device == vc.device == qkv.device
+        assert kc.is_contiguous() and vc.is_contiguous()
+    else:
+        assert slot_mapping is None
     if match_cuda:
         assert head_dim in (64, 128, 256)
         assert qkv.ndim == 2 and qkv.stride(1) == 1
@@ -196,6 +240,9 @@ def table_qk_norm_rope_(
         k_out,
         v_out,
         q_out,
+        kv_cache[0] if kv_cache is not None else None,
+        kv_cache[1] if kv_cache is not None else None,
+        slot_mapping,
         NHQ=num_q_heads,
         NH=num_heads,
         D=head_dim,
@@ -206,5 +253,6 @@ def table_qk_norm_rope_(
         HEADS_PER_PROGRAM=heads_per_program,
         KV_OUT=kv_out is not None,
         Q_OUT=q_out is not None,
+        CACHE_OUT=kv_cache is not None,
         num_warps=num_warps,
     )
