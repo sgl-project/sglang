@@ -17,6 +17,8 @@ from sglang.kernels.ops.attention.step5_dsa_sparse_attention import (
 from sglang.srt.configs.step5 import (
     Step5AttentionProfile,
     parse_step5_attention_profile,
+    step5_ring_capacity,
+    step5_verify_tokens,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.attention.base_attn_backend import (
@@ -129,14 +131,18 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
         valid_rows: torch.Tensor,
         req_to_token: torch.Tensor,
         compressed_index_key_pages: int,
-        context_len: int,
+        position_limit: int,
         region_size: int,
+        tokens_per_request: int = 1,
     ) -> tuple[Step5CompressionPlan, torch.Tensor, torch.Tensor]:
-        """Decode plan with one input token per request, built on device only so it
-        can be captured; also returns int32 per-query request slots and positions."""
+        """Plan for a fixed number of consecutive input tokens per request (decode,
+        or a linear speculative verify window of at most one region), built on
+        device only so it can be captured; also returns int32 per-query request
+        slots and positions."""
         device = req_to_token.device
         num_slots, num_tokens = req_to_token.shape
         rows = request_slots.numel()
+        width = tokens_per_request
         raw_slots = request_slots.to(torch.int64)
         slots = raw_slots.clamp(0, num_slots - 1)
         live = valid_rows.to(torch.int64)
@@ -144,16 +150,19 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
         count_valid = (live >= 0) & (live <= rows)
         uses = torch.zeros(num_slots, dtype=torch.int32, device=device)
         uses.index_add_(0, slots, active.to(torch.int32))
-        bases = positions.to(torch.int64)
-        safe_positions = bases.clamp(0, num_tokens - 1)
+        token_positions = positions.to(torch.int64).view(rows, width)
+        safe_token_positions = token_positions.clamp(0, num_tokens - 1)
+        bases = token_positions[:, 0]
+        safe_positions = safe_token_positions[:, 0].contiguous()
         physical_limit = compressed_index_key_pages * STEP5_PAGE_SIZE
-        current = req_to_token[slots, safe_positions]
-        query_valid = (
-            (bases >= 0)
-            & (bases < min(num_tokens, context_len))
+        current = req_to_token[slots[:, None], safe_token_positions]
+        token_valid = (
+            (token_positions >= 0)
+            & (token_positions < min(num_tokens, position_limit))
             & (current >= STEP5_PAGE_SIZE)
             & (current < physical_limit)
         )
+        query_valid = token_valid[:, 0] if width == 1 else token_valid.all(1)
         offsets = torch.arange(region_size, device=device)
         logical = (safe_positions // region_size * region_size)[:, None] + offsets
         mapped = req_to_token[slots[:, None], logical.clamp_max(num_tokens - 1)]
@@ -164,7 +173,7 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
             & (first.remainder(region_size) == 0)
             & (mapped == first[:, None] + offsets).all(1)
         )
-        completes_block = bases.remainder(region_size) == region_size - 1
+        completes_block = bases.remainder(region_size) + width >= region_size
         admitted = (
             count_valid
             & (slots == raw_slots)
@@ -172,21 +181,28 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
             & query_valid
             & (~completes_block | block_valid)
         )
+        row_ids = torch.arange(rows, dtype=torch.int64, device=device)
         plan = cls(
             request_slots=slots,
             input_start_positions=safe_positions,
-            input_start_rows=torch.arange(rows, dtype=torch.int64, device=device),
-            input_lengths=torch.ones(rows, dtype=torch.int64, device=device),
+            input_start_rows=row_ids if width == 1 else row_ids * width,
+            input_lengths=torch.full((rows,), width, dtype=torch.int64, device=device),
             request_active=active,
             request_mapping_valid=admitted,
             request_count_valid=count_valid,
             compressed_key_write_indices=(
                 (first - first.remainder(region_size)) // region_size
             )[None, :],
-            num_input_tokens=rows,
+            num_input_tokens=rows * width,
         )
         query_slots = torch.where(active, raw_slots, 0).to(torch.int32)
-        return plan, query_slots, safe_positions.to(torch.int32)
+        if width != 1:
+            query_slots = query_slots.repeat_interleave(width)
+        return (
+            plan,
+            query_slots,
+            safe_token_positions.reshape(-1).to(torch.int32),
+        )
 
     def prefill_query_layout(self) -> tuple[torch.Tensor, torch.Tensor]:
         lengths = self.input_lengths
@@ -322,8 +338,11 @@ class Step5IndexerMetadata(msgspec.Struct, frozen=True, kw_only=True):
 
 def wrap_step5_attention_backend(runner, full_attn_backend: AttentionBackend):
     """Compose target sparse attention with the configured public SWA backend."""
-    if get_spec().speculative_algorithm is not None:
-        raise ValueError("Step5 sparse attention does not support speculative decoding")
+    if runner.is_draft_worker:
+        return full_attn_backend
+    spec = get_spec()
+    if spec.speculative_algorithm is not None and spec.speculative_eagle_topk != 1:
+        raise ValueError("Step5 sparse attention verifies only a linear draft chain")
     return Step5AttnBackend(
         swa_backend=full_attn_backend,
         kv_pool=runner.token_to_kv_pool,
@@ -331,6 +350,10 @@ def wrap_step5_attention_backend(runner, full_attn_backend: AttentionBackend):
         context_len=runner.model_config.context_len,
         max_context_len=runner.model_config.hf_text_config.max_position_embeddings,
         profile=parse_step5_attention_profile(runner.model_config.hf_text_config),
+        verify_tokens=step5_verify_tokens(
+            speculative_algorithm=spec.speculative_algorithm,
+            speculative_num_draft_tokens=spec.speculative_num_draft_tokens,
+        ),
     )
 
 
@@ -352,7 +375,12 @@ def _validate_config(*, kv_pool, context_len: int, max_context_len: int) -> None
 
 
 def _allocate_indexer_states(
-    *, kv_pool: SWAKVPool, num_req_slots: int, region_size: int, index_head_dim: int
+    *,
+    kv_pool: SWAKVPool,
+    num_req_slots: int,
+    region_size: int,
+    ring_capacity: int,
+    index_head_dim: int,
 ) -> dict[int, Step5LayerIndexerState]:
     full_pool = kv_pool.full_kv_pool
     device = full_pool.device
@@ -361,7 +389,7 @@ def _allocate_indexer_states(
     ring_shape = (
         num_layers,
         num_req_slots,
-        region_size,
+        ring_capacity,
         1,
         index_head_dim,
     )
@@ -385,7 +413,7 @@ def _allocate_indexer_states(
             ring_shape, dtype=torch.bfloat16, device=device
         )
         index_positions = torch.full(
-            (num_layers, num_req_slots, region_size),
+            (num_layers, num_req_slots, ring_capacity),
             -1,
             dtype=torch.int64,
             device=device,
@@ -414,7 +442,12 @@ class Step5AttnBackend(AttentionBackend):
         context_len: int,
         max_context_len: int,
         profile: Step5AttentionProfile,
+        verify_tokens: int,
     ):
+        if verify_tokens > profile.region_size:
+            raise ValueError(
+                f"Step5 verifies at most {profile.region_size} tokens per request"
+            )
         _validate_config(
             kv_pool=kv_pool, context_len=context_len, max_context_len=max_context_len
         )
@@ -430,11 +463,15 @@ class Step5AttnBackend(AttentionBackend):
         self.context_len = context_len
         self.region_size = profile.region_size
         self.topk = profile.topk
+        self.verify_tokens = verify_tokens
         self.full_num_pages = kv_pool.full_kv_pool.size // kv_pool.page_size + 1
         self.indexer_states = _allocate_indexer_states(
             kv_pool=kv_pool,
             num_req_slots=req_to_token_pool.req_to_token.shape[0],
             region_size=profile.region_size,
+            ring_capacity=step5_ring_capacity(
+                region_size=profile.region_size, tokens_per_forward=verify_tokens
+            ),
             index_head_dim=profile.index_head_dim,
         )
         self.dsa_layer_ids = frozenset(self.indexer_states)
@@ -451,6 +488,15 @@ class Step5AttnBackend(AttentionBackend):
     def needs_cpu_seq_lens(self) -> bool:
         return self.swa_backend.needs_cpu_seq_lens
 
+    @property
+    def verify_mask(self):
+        return self.swa_backend.verify_mask
+
+    def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
+        self.swa_backend.update_verify_buffers_to_fill_after_draft(
+            spec_info, cuda_graph_bs
+        )
+
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         return SharedReadEnds.max_of(
             (SharedReadEnds.POST_REPLAY, self.swa_backend.shared_read_ends(fm))
@@ -460,15 +506,16 @@ class Step5AttnBackend(AttentionBackend):
         self.forward_metadata = None
         mode = forward_batch.forward_mode
         if not (
-            mode.is_decode_or_idle() or mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            mode.is_decode_or_idle()
+            or mode.is_target_verify()
+            or mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             raise ValueError(
-                f"Step5 sparse attention does not support forward mode {mode.name}; "
-                "speculative decoding is not supported"
+                f"Step5 sparse attention does not support forward mode {mode.name}"
             )
         if mode.is_idle():
             return
-        if mode.is_decode():
+        if mode.is_decode() or mode.is_target_verify():
             self.forward_metadata = self._build_eager_decode_metadata(forward_batch)
         else:
             self.forward_metadata = self._build_prefill_metadata(forward_batch)
@@ -553,14 +600,37 @@ class Step5AttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.req_to_token_pool.req_to_token.device,
         )
-        if fb.seq_lens_cpu is not None:
-            max_seq_len = min(int(fb.seq_lens_cpu.max()), self.context_len)
-            score_width = max(1, (max_seq_len - 1) // self.region_size)
+        width = self._tokens_per_request(fb)
+        last_position = self._last_query_position(fb, width)
+        if last_position is None:
+            score_width = self._score_capacity(width)
         else:
-            score_width = triton.cdiv(self.context_len, self.region_size)
+            score_width = max(1, last_position // self.region_size)
         return self._build_decode_metadata(
             fb, valid_rows=valid_rows, score_width=score_width
         )
+
+    def _tokens_per_request(self, fb: ForwardBatch) -> int:
+        return self.verify_tokens if fb.forward_mode.is_target_verify() else 1
+
+    def _position_limit(self, width: int) -> int:
+        if width == 1:
+            return self.context_len
+        return self.req_to_token_pool.req_to_token.shape[1]
+
+    def _last_query_position(self, fb: ForwardBatch, width: int) -> int | None:
+        if fb.seq_lens_cpu is not None:
+            end = int(fb.seq_lens_cpu.max())
+            if fb.forward_mode.is_target_verify():
+                end += width
+        elif fb.max_seq_len_host is not None:
+            end = fb.max_seq_len_host + width
+        else:
+            return None
+        return min(end, self._position_limit(width)) - 1
+
+    def _score_capacity(self, width: int) -> int:
+        return max(1, (self._position_limit(width) - 1) // self.region_size)
 
     def _build_decode_metadata(
         self,
@@ -570,14 +640,16 @@ class Step5AttnBackend(AttentionBackend):
         score_width: int,
         graph_workspace: Step5SelectionWorkspace | None = None,
     ) -> Step5IndexerMetadata:
+        width = self._tokens_per_request(fb)
         plan, row_to_req, positions = Step5CompressionPlan.for_decode(
             request_slots=fb.req_pool_indices,
             positions=fb.positions,
             valid_rows=valid_rows,
             req_to_token=self.req_to_token_pool.req_to_token,
             compressed_index_key_pages=self.full_num_pages,
-            context_len=self.context_len,
+            position_limit=self._position_limit(width),
             region_size=self.region_size,
+            tokens_per_request=width,
         )
         return self._build_indexer_metadata(
             plan=plan,
@@ -616,7 +688,7 @@ class Step5AttnBackend(AttentionBackend):
         self.forward_metadata = self._build_decode_metadata(
             forward_batch,
             valid_rows=self._graph_valid_rows,
-            score_width=triton.cdiv(self.context_len, self.region_size),
+            score_width=self._score_capacity(self._tokens_per_request(forward_batch)),
             graph_workspace=self._graph_workspace,
         )
         self._cuda_graph_metadata[forward_batch.batch_size] = self.forward_metadata
@@ -634,15 +706,16 @@ class Step5AttnBackend(AttentionBackend):
         self._graph_valid_rows = torch.zeros(
             1, dtype=torch.int32, device=req_to_token.device
         )
+        max_rows = max_bs * self.verify_tokens
         self._graph_workspace = Step5SelectionWorkspace.allocate(
-            rows=max_bs,
-            score_width=triton.cdiv(self.context_len, self.region_size),
+            rows=max_rows,
+            score_width=self._score_capacity(self.verify_tokens),
             max_score_width=req_to_token.shape[1] // self.region_size,
             row_to_req=torch.zeros(
-                max_bs, dtype=torch.int32, device=req_to_token.device
+                max_rows, dtype=torch.int32, device=req_to_token.device
             ),
             positions=torch.zeros(
-                max_bs, dtype=torch.int32, device=req_to_token.device
+                max_rows, dtype=torch.int32, device=req_to_token.device
             ),
             topk=self.topk,
             region_size=self.region_size,

@@ -10,8 +10,9 @@ from sglang.srt.runtime_context import get_platform
 def _validate_features(cfg: Any, *, page_size: int) -> None:
     if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError("Step5 supports --kv-cache-dtype auto or bfloat16")
-    if cfg.speculative_algorithm is not None:
-        raise ValueError("Step5 does not support speculative decoding yet")
+    algorithm = cfg.speculative_algorithm
+    if algorithm is not None and algorithm.upper() not in ("EAGLE", "NEXTN"):
+        raise ValueError("Step5 supports only EAGLE (MTP) speculative decoding")
     if cfg.enable_hierarchical_cache:
         raise ValueError("Step5 does not support --enable-hierarchical-cache yet")
     if cfg.disaggregation_mode != "null":
@@ -62,9 +63,35 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
         and not cfg.language_model_only
     ):
         raise ValueError("Step5 serves text only for now; pass --language-model-only")
-    return {
+    overrides = {
         "attention_backend": "triton",
         "page_size": STEP5_PAGE_SIZE,
         "boundary_reduction": "ar",
         "moe_runner_backend": _moe_runner_backend(cfg),
     }
+    if cfg.speculative_algorithm is not None:
+        _validate_mtp(
+            cfg, num_mtp_layers=hf_config.get_text_config().num_nextn_predict_layers
+        )
+        overrides["enable_multi_layer_eagle"] = True
+    return overrides
+
+
+def _validate_mtp(cfg: Any, *, num_mtp_layers: int) -> None:
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError("Step5 MTP supports only --speculative-eagle-topk 1")
+    if cfg.speculative_num_steps is not None and not (
+        1 <= cfg.speculative_num_steps <= num_mtp_layers
+    ):
+        raise ValueError(
+            f"Step5 MTP supports --speculative-num-steps 1 to {num_mtp_layers}"
+        )
+    if (
+        cfg.speculative_num_steps is not None
+        and cfg.speculative_num_draft_tokens is not None
+        and cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
+    ):
+        raise ValueError(
+            "Step5 MTP requires --speculative-num-draft-tokens equal to "
+            "--speculative-num-steps + 1"
+        )

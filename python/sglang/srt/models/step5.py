@@ -233,6 +233,7 @@ class Step5Indexer(nn.Module):
             compression_logits_ring=state.compression_logits_ring,
             ring_positions=state.index_positions,
             compressed_index_keys=state.compressed_index_keys,
+            region_size=self.region_size,
         )
         workspace = metadata.selection_workspace
         step5_dsa_select_blocks(
@@ -371,6 +372,7 @@ class Step5Attention(nn.Module):
         *,
         config: Step5Config,
         layer_id: int,
+        attn_layer_id: int,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -445,7 +447,7 @@ class Step5Attention(nn.Module):
             head_dim=profile.head_dim,
             scaling=profile.head_dim**-0.5,
             num_kv_heads=self.num_kv_heads,
-            layer_id=layer_id,
+            layer_id=attn_layer_id,
             quant_config=None,
             prefix=add_prefix("attn", prefix),
             sliding_window_size=-1 if self.is_dsa else config.sliding_window - 1,
@@ -587,6 +589,32 @@ class Step5Attention(nn.Module):
         output[num_tokens:].zero_()
 
 
+def final_norm_with_pre_norm(
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+    norm: Step5RMSNorm,
+    *,
+    keep_pre_norm: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    mode = forward_batch.capture_hidden_mode
+    if not keep_pre_norm or mode is None or not mode.need_capture():
+        return (
+            residual_batch.final_norm(
+                hidden_states, forward_batch, norm, backend=KernelBackend.TORCH
+            ),
+            None,
+        )
+    captured = []
+    hidden_states = residual_batch.final_norm(
+        hidden_states,
+        forward_batch,
+        norm,
+        capture=lambda residual: captured.append(residual.clone()),
+        backend=KernelBackend.TORCH,
+    )
+    return hidden_states, captured[0]
+
+
 def _step5_stage_facts(config: Step5Config, layer_id: int):
     return (
         declare_attn(),
@@ -605,11 +633,15 @@ class Step5DecoderLayer(nn.Module):
         layer_id: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        attn_layer_id: int | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.self_attn = Step5Attention(
-            config=config, layer_id=layer_id, prefix=add_prefix("self_attn", prefix)
+            config=config,
+            layer_id=layer_id,
+            attn_layer_id=layer_id if attn_layer_id is None else attn_layer_id,
+            prefix=add_prefix("self_attn", prefix),
         )
         self.use_moe = layer_id in config.moe_layer_list
         limit_shared = config.swiglu_limits_shared[layer_id]
@@ -706,15 +738,20 @@ class Step5Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
         residual_batch.start(forward_batch)
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states = layer(positions, hidden_states, forward_batch)
-        return residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, backend=KernelBackend.TORCH
+        spec_algorithm = forward_batch.spec_algorithm
+        return final_norm_with_pre_norm(
+            hidden_states,
+            forward_batch,
+            self.norm,
+            keep_pre_norm=spec_algorithm is not None
+            and spec_algorithm.is_speculative(),
         )
 
 
@@ -800,9 +837,15 @@ class Step5ForCausalLM(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
     ):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        hidden_states, hidden_states_before_norm = self.model(
+            input_ids, positions, forward_batch, input_embeds
+        )
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids,
+            hidden_states,
+            self.lm_head,
+            forward_batch,
+            hidden_states_before_norm=hidden_states_before_norm,
         )
 
     def _target_name(self, name: str) -> tuple[str, str | int | None]:
