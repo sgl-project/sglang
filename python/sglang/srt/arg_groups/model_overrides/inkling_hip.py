@@ -6,10 +6,11 @@ from typing import Any
 from sglang.srt.runtime_context import get_platform
 
 
-def validate(cfg: Any) -> None:
+def validate(cfg: Any, quark: bool = False) -> None:
     """The Inkling2 checks of ROCm."""
-    # its kernels are sized and tuned for gfx950
-    if not get_platform().is_gfx95:
+    # its kernels are sized and tuned for gfx950; the UINT4 experts of a Quark export
+    # are Triton and run on any gfx (Inkling2QuarkExperts refuses MXFP4 off gfx950)
+    if not (get_platform().is_gfx95 or quark):
         raise ValueError("Inkling2 on ROCm requires gfx950 (MI350X / MI355X)")
     if "megamoe" in (cfg.moe_a2a_backend, cfg.moe_runner_backend):
         raise ValueError(
