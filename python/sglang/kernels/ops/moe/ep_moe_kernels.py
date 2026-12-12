@@ -87,7 +87,7 @@ def deepep_permute_triton_kernel(
 ):
     OutDtype = gateup_input_ptr.dtype.element_ty
 
-    src_idx = tl.program_id(0)
+    src_idx = tl.program_id(0).to(tl.int64)
     src2dst_ptr = src2dst_ptr + src_idx * topk
     topk_ids_ptr = topk_ids_ptr + src_idx * topk
 
@@ -119,7 +119,7 @@ def deepep_post_reorder_triton_kernel(
 ):
     InDtype = down_output_ptr.dtype.element_ty
 
-    src_idx = tl.program_id(0)
+    src_idx = tl.program_id(0).to(tl.int64)
     src2dst_ptr = src2dst_ptr + src_idx * topk
     topk_ids_ptr = topk_ids_ptr + src_idx * topk
     topk_weights_ptr = topk_weights_ptr + src_idx * topk
@@ -740,6 +740,8 @@ def silu_and_mul_masked_post_quant_fwd(
         hidden_dim_split = size_n // BLOCK_N
         assert tuple(output_scale.shape) == (E, hidden_dim_split, m_max)
 
+        if num_real_tokens == 0 or topk == 0 or hidden_dim_split == 0:
+            return
         grid = (num_real_tokens * topk, hidden_dim_split)
         _silu_and_mul_post_quant_packed_kernel[grid](
             input,
@@ -889,6 +891,8 @@ def silu_and_mul_masked_post_quant_fwd_sail(
         hidden_dim_split = size_n // BLOCK_N
         assert tuple(output_scale.shape) == (E, hidden_dim_split, m_max)
 
+        if num_real_tokens == 0 or topk == 0 or hidden_dim_split == 0:
+            return
         grid = (num_real_tokens * topk, hidden_dim_split)
         _silu_and_mul_post_quant_packed_kernel[grid](
             input,
@@ -1769,6 +1773,7 @@ def _fwd_kernel_ep_scatter_1(
         tl.store(
             m_indices_start_ptr + offsets,
             tl.where(offsets < cur_expert_valid_token_num, cur_expert, -1),
+            mask=offsets < cur_expert_padded_token_num,
         )
 
 
@@ -1810,6 +1815,7 @@ def _fwd_kernel_ep_scatter_1_sail(
         tl.store(
             m_indices_start_ptr + offsets,
             tl.where(offsets < cur_expert_valid_token_num, cur_expert, -1),
+            mask=offsets < cur_expert_padded_token_num,
         )
 
 
@@ -1851,13 +1857,17 @@ def _fwd_kernel_ep_scatter_2(
 
     offset_in = tl.arange(0, HIDDEN_SIZE_PAD)
     mask = offset_in < HIDDEN_SIZE
+    offset_in_recv = offset_in * recv_x_stride1
+    offset_in_out = offset_in * output_tensor_stride1
 
     index_in_s = tl.arange(0, SCALE_HIDDEN_SIZE_PAD)
     mask_s = index_in_s < SCALE_HIDDEN_SIZE
 
     for token_id_int32 in range(start_token_id, total_token_num, grid_num):
         token_id = token_id_int32.to(tl.int64)
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
+        to_copy = tl.load(
+            recv_x + token_id * recv_x_stride0 + offset_in_recv, mask=mask
+        )
         if IS_FP8:
             to_copy_s = tl.load(
                 recv_x_scale
@@ -1869,11 +1879,15 @@ def _fwd_kernel_ep_scatter_2(
         for topk_idx_int32 in tl.range(0, topk_num, 1, num_stages=4):
             topk_index = topk_idx_int32.to(tl.int64)
             global_expert_id = tl.load(
-                recv_topk + token_id * recv_topk_stride0 + topk_index
+                recv_topk
+                + token_id * recv_topk_stride0
+                + topk_index * recv_topk_stride1
             )
             expert_id = global_expert_id - expert_start
             output_index_ptr = (
-                output_index + token_id * output_index_stride0 + topk_index
+                output_index
+                + token_id * output_index_stride0
+                + topk_index * output_index_stride1
             )
             valid = (expert_id >= 0) & (expert_id < num_experts)
             # The post-permute path uses this index as the validity sentinel.
@@ -1889,7 +1903,11 @@ def _fwd_kernel_ep_scatter_2(
                 output_tensor_ptr = (
                     output_tensor + dest_token_index * output_tensor_stride0
                 )
-                tl.store(output_tensor_ptr + offset_in, to_copy, mask=mask)
+                tl.store(
+                    output_tensor_ptr + offset_in_out,
+                    to_copy,
+                    mask=mask,
+                )
                 if IS_FP8:
                     output_tensor_scale_ptr = (
                         output_tensor_scale
@@ -2072,6 +2090,8 @@ def ep_scatter(
     )
 
     grid = min(recv_topk.shape[0], 1024 * 8)
+    if grid == 0:
+        return
 
     _fwd_kernel_ep_scatter_2[(grid,)](
         recv_topk.shape[0],
@@ -2157,6 +2177,8 @@ def ep_scatter_sail(
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
     )
 
+    if recv_x.shape[0] == 0:
+        return
     grid = lambda meta: (recv_x.shape[0],)
     _fwd_kernel_ep_scatter_2_optimal_sail[grid](
         recv_topk.shape[0],
@@ -2260,6 +2282,8 @@ def ep_scatter_from_psum(
     output_tensor_scale_arg = output_tensor_scale if is_fp8 else output_tensor
 
     grid = min(recv_topk.shape[0], 1024 * 8)
+    if grid == 0:
+        return
     _fwd_kernel_ep_scatter_2[(grid,)](
         recv_topk.shape[0],
         expert_start_loc,
@@ -2324,40 +2348,46 @@ def _fwd_kernel_ep_gather(
 
     grid_num = tl.num_programs(1)
 
+    off_d = tl.arange(0, BLOCK_D)
+    col_in = (cur_block * BLOCK_D + off_d) * input_tensor_stride1
+    col_out = (cur_block * BLOCK_D + off_d) * output_tensor_stride1
+
     for cur_token_int32 in range(start_cur_token_int32, total_token_num, grid_num):
         cur_token = cur_token_int32.to(tl.int64)
 
-        off_d = tl.arange(0, BLOCK_D)
         accumulator = tl.zeros([BLOCK_D], dtype=tl.float32)
 
         for topk_index_int32 in range(0, topk_num):
             topk_index = topk_index_int32.to(tl.int64)
 
             expert_id = tl.load(
-                recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
+                recv_topk_ids
+                + cur_token * recv_topk_ids_stride0
+                + topk_index * recv_topk_ids_stride1
             )
             if expert_id >= 0:
                 source_token_index_int32 = tl.load(
-                    input_index + cur_token * input_index_stride0 + topk_index
+                    input_index
+                    + cur_token * input_index_stride0
+                    + topk_index * input_index_stride1
                 )
-                source_token_index = source_token_index_int32.to(tl.int64)
+                if source_token_index_int32 >= 0:
+                    source_token_index = source_token_index_int32.to(tl.int64)
 
-                acc_weight = tl.load(
-                    recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
-                )
-                tmp = tl.load(
-                    input_tensor
-                    + source_token_index * input_tensor_stride0
-                    + cur_block * BLOCK_D
-                    + off_d
-                )
-                accumulator += tmp.to(tl.float32) * acc_weight
+                    acc_weight = tl.load(
+                        recv_topk_weight
+                        + cur_token * recv_topk_weight_stride0
+                        + topk_index * recv_topk_weight_stride1
+                    )
+                    tmp = tl.load(
+                        input_tensor
+                        + source_token_index * input_tensor_stride0
+                        + col_in
+                    )
+                    accumulator += tmp.to(tl.float32) * acc_weight
 
         tl.store(
-            output_tensor
-            + cur_token * output_tensor_stride0
-            + cur_block * BLOCK_D
-            + off_d,
+            output_tensor + cur_token * output_tensor_stride0 + col_out,
             accumulator.to(output_tensor.dtype.element_ty),
         )
 
@@ -2394,40 +2424,46 @@ def _fwd_kernel_ep_gather_sail(
 
     grid_num = tl.num_programs(1)
 
+    off_d = tl.arange(0, BLOCK_D)
+    col_in = (cur_block * BLOCK_D + off_d) * input_tensor_stride1
+    col_out = (cur_block * BLOCK_D + off_d) * output_tensor_stride1
+
     for cur_token_int32 in range(start_cur_token_int32, total_token_num, grid_num):
         cur_token = cur_token_int32.to(tl.int64)
 
-        off_d = tl.arange(0, BLOCK_D)
         accumulator = tl.zeros([BLOCK_D], dtype=tl.float32)
 
         for topk_index_int32 in range(0, topk_num):
             topk_index = topk_index_int32.to(tl.int64)
 
             expert_id = tl.load(
-                recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
+                recv_topk_ids
+                + cur_token * recv_topk_ids_stride0
+                + topk_index * recv_topk_ids_stride1
             )
             if expert_id >= 0:
                 source_token_index_int32 = tl.load(
-                    input_index + cur_token * input_index_stride0 + topk_index
+                    input_index
+                    + cur_token * input_index_stride0
+                    + topk_index * input_index_stride1
                 )
-                source_token_index = source_token_index_int32.to(tl.int64)
+                if source_token_index_int32 >= 0:
+                    source_token_index = source_token_index_int32.to(tl.int64)
 
-                acc_weight = tl.load(
-                    recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
-                )
-                tmp = tl.load(
-                    input_tensor
-                    + source_token_index * input_tensor_stride0
-                    + cur_block * BLOCK_D
-                    + off_d
-                )
-                accumulator += tmp.to(tl.float32) * acc_weight
+                    acc_weight = tl.load(
+                        recv_topk_weight
+                        + cur_token * recv_topk_weight_stride0
+                        + topk_index * recv_topk_weight_stride1
+                    )
+                    tmp = tl.load(
+                        input_tensor
+                        + source_token_index * input_tensor_stride0
+                        + col_in
+                    )
+                    accumulator += tmp.to(tl.float32) * acc_weight
 
         tl.store(
-            output_tensor
-            + cur_token * output_tensor_stride0
-            + cur_block * BLOCK_D
-            + off_d,
+            output_tensor + cur_token * output_tensor_stride0 + col_out,
             (accumulator * routed_scaling_factor).to(output_tensor.dtype.element_ty),
         )
 
@@ -2454,6 +2490,8 @@ def ep_gather(
             BLOCK_D = BLOCK_D // 2
 
     assert hidden_size % BLOCK_D == 0
+    if num_tokens == 0:
+        return
     grid = (triton.cdiv(hidden_size, BLOCK_D), min(num_tokens, 1024))
     args = (
         num_tokens,
@@ -2528,18 +2566,19 @@ def _tma_align_input_scale_kernel(
 ):
     pid_m = tl.program_id(axis=0)
     grid_m = tl.num_programs(0)
-    k_offsets = tl.arange(0, BLOCK_SIZE_K)
+    k_offsets = tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
 
     for m_base in range(pid_m, m, grid_m):
+        m_base_i64 = m_base.to(tl.int64)
         input_offset = (
             input_scale_ptr
-            + m_base * input_scale_stride_m
+            + m_base_i64 * input_scale_stride_m
             + k_offsets * input_scale_stride_k
         )
         input_data = tl.load(input_offset, mask=k_offsets < k_div_block_size)
 
         output_offset = (
-            output_ptr + k_offsets * output_stride_k + m_base * output_stride_m
+            output_ptr + k_offsets * output_stride_k + m_base_i64 * output_stride_m
         )
         tl.store(output_offset, input_data, mask=k_offsets < k_div_block_size)
 
@@ -2554,6 +2593,8 @@ def tma_align_input_scale(input_scale: torch.Tensor):
     )
 
     grid_m = min(m, 8192)
+    if grid_m == 0 or k_div_block_size == 0:
+        return output.t()[:m]
     BLOCK_SIZE_K = triton.next_power_of_2(k_div_block_size)
 
     _tma_align_input_scale_kernel[(grid_m,)](
@@ -3692,6 +3733,8 @@ def _moe_permute_rows(
     assert outputs.dtype == inputs.dtype
     assert outputs.device == inputs.device
 
+    if inputs.shape[0] == 0:
+        return outputs
     deepep_permute_triton_kernel[(inputs.shape[0],)](
         inputs,
         outputs,
@@ -3766,6 +3809,8 @@ def moe_unpermute(
     assert outputs.dtype == inputs.dtype
     assert outputs.device == inputs.device
 
+    if num_tokens == 0:
+        return outputs
     deepep_post_reorder_triton_kernel[(num_tokens,)](
         inputs,
         outputs,
