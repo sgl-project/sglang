@@ -369,10 +369,12 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
         )
         self.assertEqual(pool_cfg.budgets_seen, [available_bytes])
         self.assertEqual(config.max_total_num_tokens, available_bytes // cell_size)
-        expected_max_reqs = available_bytes // (row_width * 4) - 1
+        placeholder_bytes = cell_size * 1
+        expected_max_reqs = (available_bytes - placeholder_bytes) // (row_width * 4) - 1
         self.assertEqual(config.max_running_requests, expected_max_reqs)
         self.assertLessEqual(
-            (config.max_running_requests + 1) * row_width * 4, available_bytes
+            (config.max_running_requests + 1) * row_width * 4 + placeholder_bytes,
+            available_bytes,
         )
 
         # When even a single live row (+ padding) exceeds available_bytes, fail fast.
@@ -418,6 +420,181 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
                 decode_extra_slots=128,
                 mem_fraction_static=0.85,
             )
+
+    def test_coupled_sizing_treats_hybrid_swa_floor_value_error_as_lower_bound(self):
+        # Simulates HybridSWAPoolConfigurator.validate_swa_pool_size raising ValueError
+        # when SWA tokens drop below the window admission floor (1024), while a larger
+        # feasible budget (3072 full / 1536 SWA tokens + 1537 rows) fits comfortably.
+        class _HybridSWAStubConfigurator(_StubPoolConfigurator):
+            def __init__(self, *, cell_size: int, swa_floor: int, swa_ratio: float):
+                super().__init__(cell_size=cell_size)
+                self._swa_floor = swa_floor
+                self._swa_ratio = swa_ratio
+
+            def calculate_pool_sizes(
+                self, available_bytes: int, page_size: int
+            ) -> MemoryPoolConfig:
+                self.budgets_seen.append(available_bytes)
+                full_tokens = (
+                    (available_bytes // self._cell_size) // page_size * page_size
+                )
+                swa_tokens = (
+                    int(full_tokens * self._swa_ratio) // page_size
+                ) * page_size
+                if swa_tokens < self._swa_floor:
+                    raise ValueError(
+                        f"SWA pool ({swa_tokens}) is below the admission floor ({self._swa_floor})."
+                    )
+                return MemoryPoolConfig(
+                    max_total_num_tokens=full_tokens,
+                    full_max_total_num_tokens=full_tokens,
+                    swa_max_total_num_tokens=swa_tokens,
+                )
+
+        context_len = 1_010_000
+        decode_ahead = 1
+        row_width = context_len + decode_ahead
+        cell_size = 512 * 1024
+        # 2049-row provisional table is ~7.71 GiB; with 7.97 GiB budget the naive
+        # first probe leaves ~256 MiB -> 512 full / 256 SWA tokens -> ValueError,
+        # whereas 3072 full (1.5 GiB) + 1537 rows (~5.78 GiB) = ~7.28 GiB fits.
+        available_bytes = 2049 * row_width * 4 + 512 * cell_size
+
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _HybridSWAStubConfigurator(
+            cell_size=cell_size, swa_floor=1024, swa_ratio=0.5
+        )
+        config, _ = _run_resolve(
+            cfg,
+            available_bytes=available_bytes,
+            pool_cfg=pool_cfg,
+            page_size=16,
+            decode_ahead=decode_ahead,
+        )
+        self.assertGreaterEqual(config.max_total_num_tokens, 3072)
+        self.assertGreaterEqual(config.swa_max_total_num_tokens, 1024)
+        total_used = (
+            config.max_total_num_tokens * cell_size
+            + (config.max_running_requests + 1) * row_width * 4
+        )
+        self.assertLessEqual(total_used, available_bytes)
+
+    def test_attentionless_pp_stage_carries_table_limit_into_shared_token_cap(self):
+        # Stage 1 has no attention layers (_cell_size == 0 -> constant INT64_MAX
+        # tokens even at 0-byte probe) and only fits 65 rows (64 live reqs), while
+        # Stage 0 can fit 256 tokens (128 live reqs -> 129 rows). Carrying Stage 1's
+        # table limit into the shared token cap lets both stages fit with 65 rows.
+        class _ZeroKVStubConfigurator(_StubPoolConfigurator):
+            def __init__(self):
+                super().__init__(cell_size=0)
+
+            def calculate_pool_sizes(
+                self, available_bytes: int, page_size: int
+            ) -> MemoryPoolConfig:
+                self.budgets_seen.append(available_bytes)
+                return MemoryPoolConfig(max_total_num_tokens=1 << 60)
+
+        context_len = 1_048_576
+        decode_ahead = 0
+        row_bytes = context_len * 4  # 4 MiB per row
+        stage1_budget = 65 * row_bytes  # fits 64 live reqs + 1 padding row
+
+        # Simulate PP all_reduce(MIN):
+        # 1st all_reduce (provisional_tokens): min(1<<60, 256) -> 256
+        # 2nd all_reduce (stage_token_cap): min(128, 256) -> 128
+        # 3rd all_reduce (final config_from_budget): min(1<<60, 256) -> 256, clamped to cap_tokens=128
+        peer_values = iter([256, 256, 256])
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            peer = next(peer_values)
+            tensor.fill_(min(int(tensor.item()), peer))
+
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _ZeroKVStubConfigurator()
+        schedule = SimpleNamespace(
+            page_size=16,
+            max_running_requests=None,
+            max_total_tokens=None,
+            mem_fraction_static=0.85,
+            prefill_only_disable_kv_cache=False,
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="null",
+            enable_pd_role_switch=False,
+            disaggregation_decode_extra_slots=0,
+        )
+        foundry = SimpleNamespace(
+            replay_saved_memory_pool_config=lambda: None,
+            record_memory_pool_config=lambda _cfg: None,
+        )
+        parallel = SimpleNamespace(
+            pp_size=2, world_group=SimpleNamespace(cpu_group=object())
+        )
+        with (
+            patch.object(kcc, "get_foundry_adapter", return_value=foundry),
+            patch.object(kcc, "get_schedule", return_value=schedule),
+            patch.object(kcc, "get_disagg", return_value=disagg),
+            patch.object(
+                kcc,
+                "get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+            patch.object(kcc, "get_parallel", return_value=parallel),
+            patch.object(kcc, "is_unlimited_ocr_v2", return_value=False),
+            patch.object(
+                kcc,
+                "get_req_to_token_row_width",
+                side_effect=lambda ctx: ctx + decode_ahead,
+            ),
+            patch.object(
+                kcc.KVCacheConfigurator,
+                "_profile_available_bytes",
+                return_value=stage1_budget,
+            ),
+            patch(
+                "sglang.srt.model_executor.pool_configurator.create_memory_pool_configurator",
+                return_value=pool_cfg,
+            ),
+            patch.object(
+                kcc.torch.distributed, "all_reduce", side_effect=_fake_all_reduce
+            ),
+        ):
+            config, _ = cfg._resolve_memory_pool_config(pre_model_load_memory=0)
+
+        self.assertEqual(config.max_total_num_tokens, 128)
+        self.assertEqual(config.max_running_requests, 64)
+        self.assertLessEqual(
+            (config.max_running_requests + 1) * row_bytes, stage1_budget
+        )
+
+    def test_prefill_only_disable_kv_cache_reserves_placeholder_page_bytes(self):
+        # 256-token pages x 256 KiB cells -> 64 MiB placeholder page; capping
+        # against 512 MiB must leave the full 64 MiB for the placeholder page.
+        context_len = 131_072
+        page_size = 256
+        decode_ahead = 256
+        cell_size = 256 * 1024
+        row_width = context_len + decode_ahead
+        available_bytes = 512 * (1 << 20)
+        placeholder_bytes = page_size * cell_size  # 64 MiB
+
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _StubPoolConfigurator(cell_size=cell_size)
+        config, _ = _run_resolve(
+            cfg,
+            available_bytes=available_bytes,
+            pool_cfg=pool_cfg,
+            page_size=page_size,
+            decode_ahead=decode_ahead,
+            prefill_only_disable_kv_cache=True,
+        )
+        self.assertEqual(config.max_total_num_tokens, available_bytes // cell_size)
+        expected_max_reqs = (available_bytes - placeholder_bytes) // (row_width * 4) - 1
+        self.assertEqual(config.max_running_requests, expected_max_reqs)
+        self.assertLessEqual(
+            (config.max_running_requests + 1) * row_width * 4 + placeholder_bytes,
+            available_bytes,
+        )
 
 
 if __name__ == "__main__":
