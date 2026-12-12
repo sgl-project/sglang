@@ -413,7 +413,9 @@ const TASKS: &[&str] = &[
     "read_url",
 ];
 
-const EFFORT_TIERS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_TIERS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+];
 
 /// `ChatCompletionMessageGenericParam` roles, matched case-insensitively.
 const GENERIC_ROLES: &[&str] = &[
@@ -1980,5 +1982,36 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    #[test]
+    fn lower_chat_accepts_ultra_reasoning_effort() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..OpenAiSettings::default()
+        };
+        let model = ChatModel {
+            reasoning_toggle: Some(ReasoningToggle {
+                toggle_param: "thinking".into(),
+                default_enabled: false,
+            }),
+            ..ChatModel::default()
+        };
+        for body in [
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "ultra"}),
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning": {"effort": "ultra"}}),
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning": {"reasoning_effort": "ultra"}}),
+        ] {
+            let (lowered, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap_or_else(|err| panic!("body={body} err={err:?}"));
+            assert_eq!(lowered.require_reasoning, Some(true), "body={body}");
+        }
     }
 }
