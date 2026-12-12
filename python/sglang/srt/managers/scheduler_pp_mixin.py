@@ -1009,6 +1009,10 @@ class SchedulerPPMixin:
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
+        if get_parallel().pp_size > 1:
+            self.weight_updater.gather_pp_direct_update_errors(
+                self.pp_group.cpu_group, get_parallel().pp_size
+            )
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so

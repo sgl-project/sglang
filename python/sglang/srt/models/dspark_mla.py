@@ -277,6 +277,10 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
+    # write_target_hidden_kv below projects from the live attention modules and
+    # snapshots no weights, so a direct update stays in effect.
+    _direct_weight_update_error = None
+
     def write_target_hidden_kv(
         self,
         *,
