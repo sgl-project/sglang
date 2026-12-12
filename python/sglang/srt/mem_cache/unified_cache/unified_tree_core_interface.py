@@ -572,7 +572,9 @@ class UnifiedTreeCoreInterface(ABC):
         KV-canary sweep, in walk order: the rows from ``start_row``, at most
         ``max_rows`` of them (all without a limit). A node wholly before
         ``start_row`` is skipped by its length; only the slots emitted, and the
-        first one's predecessor, are read off the device."""
+        first one's predecessor, are read off the device. The walk starts at the
+        root on every call and visits each node up to the chunk's end: rows and
+        device reads are bounded, host traversal is not."""
         ...
 
     @abstractmethod
