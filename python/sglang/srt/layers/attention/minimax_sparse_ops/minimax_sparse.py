@@ -86,7 +86,7 @@ def _sm90_cache_layout_ok(*caches: torch.Tensor) -> bool:
     )
 
 
-def _sm90_prefill_admits(
+def sm90_prefill_admits(
     *,
     q: torch.Tensor,
     idx_q: torch.Tensor,
@@ -186,7 +186,7 @@ def minimax_sparse_prefill(
     per request) is only consumed by the env-gated Gluon prefill path for
     sync-free scratch-page sizing; ``None`` disables that path.
     """
-    if sm90_prefill_plan is not None and _sm90_prefill_admits(
+    if sm90_prefill_plan is not None and sm90_prefill_admits(
         q=q,
         idx_q=idx_q,
         k_cache=k_cache,
