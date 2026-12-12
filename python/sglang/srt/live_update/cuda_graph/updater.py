@@ -128,6 +128,38 @@ def _still_old(k: driver.KernelNode, swap: KernelSwap) -> bool:
     )
 
 
+def _check_private_coverage(
+    entries: Sequence[GraphEntry], swaps: Sequence[RegionSwap]
+) -> None:
+    """A private dispatch switch must cover every call to the source CUmodule.
+
+    Only flat graphs are inspectable here. Never accept a partial migration,
+    including unrecorded specializations or an already mixed target build.
+    """
+    pairs = {s.private_modules for s in swaps}
+    if len(pairs) != 1 or None in pairs:
+        raise GraphUpdateRefused("expected one isolated private build switch")
+    src, dst = pairs.pop()
+    regions = {s.region for s in swaps}
+    for entry in entries:
+        owned = {
+            int(n)
+            for site in entry.sites
+            if site.region_signature and site.op in regions
+            for n in site.nodes
+        }
+        for node in driver.nodes(entry.template):
+            kind = driver.node_kind(node)
+            inside = int(node) in owned
+            if not inside and kind in ("memset", "memcpy"):
+                continue
+            if kind != "kernel":
+                raise GraphUpdateRefused(f"unsupported node in private switch: {kind}")
+            module = driver.func_module(driver.kernel_node_at(node).func)
+            if module == dst or (module == src) != inside:
+                raise GraphUpdateRefused("incomplete private operator coverage")
+
+
 class CudaGraphUpdater:
     def __init__(self, registry: Optional[GraphRegistry] = None):
         self.registry = registry or get_registry()
@@ -143,7 +175,7 @@ class CudaGraphUpdater:
         edits: Sequence[TopologyEdit] = (),
         region_swaps: Sequence[RegionSwap] = (),
     ) -> GraphInventory:
-        return self.registry.inventory(
+        inventory = self.registry.inventory(
             {s.old.name for s in swaps} | {e.kernel.name for e in edits},
             ops={s.op for s in op_swaps},
             regions={s.region for s in region_swaps},
@@ -152,6 +184,13 @@ class CudaGraphUpdater:
                 s.old.name for s in swaps if s.verified_launches is not None
             },
         )
+        if any(s.private_modules is not None for s in region_swaps):
+            try:
+                _check_private_coverage(self.registry.entries(), region_swaps)
+            except GraphUpdateRefused as exc:
+                for swap in region_swaps:
+                    inventory.region_errors.setdefault(swap.region, str(exc))
+        return inventory
 
     def plan(
         self,
@@ -223,6 +262,8 @@ class CudaGraphUpdater:
             raise GraphUpdateRefused(
                 "region swaps require a disjoint REINSTANTIATE plan"
             )
+        if any(s.private_modules is not None for s in gp.region_swaps):
+            _check_private_coverage(entries, gp.region_swaps)
         impls = op_impls or {}
         keep_graphs: list = []
         per_entry: dict[int, list[tuple[OpSite, list[CapturedNode], bool]]] = {}
@@ -314,7 +355,7 @@ class CudaGraphUpdater:
                         )
                 if (
                     region
-                    and region_launch(bound, chain)
+                    and region_launch(bound, chain, swap.private_modules)
                     != swap.verified[site.region_signature]
                 ):
                     raise GraphUpdateRefused(

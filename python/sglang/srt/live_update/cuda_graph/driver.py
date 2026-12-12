@@ -376,6 +376,8 @@ def node_kind(node) -> str:
         return "kernel"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
         return "memset"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
+        return "memcpy"
     return "other"
 
 

@@ -126,6 +126,38 @@ class TestCudaGraphPlan(CustomTestCase):
         )
         self.assertEqual(gp.region_swaps, (swap,))
 
+    def test_private_region_bound_to_one_build_pair(self):
+        swap = RegionSwap(
+            region="topk",
+            covered_kernel_paths=("activation.cuh",),
+            verified={"bf16": "private:17:31:launch"},
+            private_modules=(17, 31),
+        )
+
+        def decide(**changes):
+            return plan_graph_update(
+                plan=_kernel_plan(),
+                inventory=GraphInventory(region_signatures={"topk": ("bf16",)}),
+                region_swaps=[msgspec.structs.replace(swap, **changes)],
+            )
+
+        gp = decide()
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        for change in (
+            dict(private_modules=None),
+            dict(private_modules=(31, 17)),
+            dict(private_modules=(17, 17), verified={"bf16": "private:17:17:launch"}),
+            dict(private_modules=(0, 31), verified={"bf16": "private:0:31:launch"}),
+            dict(verified={"bf16": "ordinary"}),
+            dict(preserve_internal_pdl=True),
+            dict(scratch_bytes=256),
+        ):
+            with self.subTest(change=change):
+                self.assertIs(decide(**change).action, GraphAction.RECAPTURE)
+
     def test_wait_elision_needs_its_own_trace_and_cannot_cover_kernels(self):
         inv = GraphInventory(region_signatures={"route": ("schedule:old",)})
         swap = RegionSwap(

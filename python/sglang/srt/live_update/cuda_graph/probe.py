@@ -510,9 +510,64 @@ def capture_op_params(
     return keep_graphs, chains
 
 
-def region_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:
+def _private_module(funcs) -> int:
+    modules = {driver.func_module(f) for f in funcs}
+    if len(modules) != 1:
+        raise GraphUpdateRefused("expected a single private CUDA module per build")
+    return modules.pop()
+
+
+def _private_source(site: OpSite) -> list[driver.KernelNode]:
+    if not all(driver.is_kernel_node(n) for n in site.nodes):
+        raise GraphUpdateRefused("private operator requires kernel nodes only")
+    return [driver.kernel_node_at(n) for n in site.nodes]
+
+
+def _private_launch(site: OpSite, chain: Sequence[CapturedNode]) -> tuple:
+    """The out launcher must reproduce the target build's own launches, scalars included."""
+    slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    result = []
+    for n in chain:
+        if n.kind != "kernel" or any(tag in n.name for tag in RANDOM_KERNEL_MARKERS):
+            raise GraphUpdateRefused("expected a private chain of non-RNG kernels")
+        launch = driver.KernelNode(n.src_node, n.params).launch
+        result.append((n.func, launch, n.args_buf.normalized(slots)))
+    return tuple(result)
+
+
+def _check_private_target(fn, args, site, chain):
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with get_registry().suspended(), torch.cuda.graph(g):
+        result = fn(*args)
+    raw = driver.as_graph(g.raw_cuda_graph())
+    nodes = region_nodes(raw, tuple(driver.nodes(raw)))
+    target = region_site(site.op, nodes, args, result)
+    fresh = _build_captured_chain(site.op, raw, list(nodes))
+    if target.region_signature != site.region_signature or _private_launch(
+        target, fresh
+    ) != _private_launch(site, chain):
+        raise GraphUpdateRefused("launcher differs from private target capture")
+
+
+def region_launch(
+    site: OpSite,
+    chain: Sequence[CapturedNode],
+    private_modules: Optional[tuple[int, int]] = None,
+) -> str:
     """Bind the canary to local functions, dimensions and tensor argument positions, not addresses."""
     slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    if private_modules is not None:
+        old = _private_source(site)
+        after = _private_launch(site, chain)
+        src = _private_module(k.func for k in old)
+        dst = _private_module(n.func for n in chain)
+        if src == dst or (src, dst) != private_modules:
+            raise GraphUpdateRefused("private operator module mismatch")
+        # The old build can own transient storage, not present in the frozen
+        # boundary. The new build must have only bound pointers and fixed scalars.
+        before = [(k.func, k.launch, driver.OwnedArgs(k).bindings(slots)) for k in old]
+        digest = hashlib.sha256(repr((before, after)).encode()).hexdigest()
+        return f"private:{src}:{dst}:{digest}"
     scratch = site.kwargs.get("scratch")
     if scratch is not None:
         start, end = scratch.ptr, scratch.ptr + scratch.shape[0]
@@ -667,6 +722,7 @@ def verify_region_swap(
     *,
     mutable_inputs: tuple[int, ...] = (),
     unordered_rows: tuple[int, ...] = (),
+    private_target: Optional[Callable] = None,
 ) -> RegionSwap:
     """Compare a spliced scratch graph with the reference for every I/O signature.
 
@@ -678,11 +734,31 @@ def verify_region_swap(
     same per-row permutation. All other outputs remain byte-exact. Ties with different IDs fail.
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
+
+    ``private_target`` explicitly adopts a *different* operator version's semantics. Only for
+    two trusted, preloaded, single-CUmodule builds with private dispatch and no registrations.
+    Capture the old function for its graph and I/O layout, but require bit-exact replay against
+    the new build's eager entry, including all IDs. This does not certify old/new equivalence.
+    Keep both libraries loaded through rollback; this is not a package update mechanism.
     """
     if reason := swap.scratch_error():
         raise GraphUpdateRefused(reason)
     if swap.schedule_only:
         raise GraphUpdateRefused("use verify_schedule_swap for schedule changes")
+    if swap.private_modules is not None or (
+        private_target is not None
+        and (
+            mutable_inputs
+            or unordered_rows
+            or swap.scratch_bytes
+            or swap.preserve_internal_pdl
+        )
+    ):
+        raise GraphUpdateRefused(
+            "private operator needs a fresh, stateless, exact canary"
+        )
+    eager = reference if private_target is None else private_target
+    modules = None
     verified, bad = {}, []
     for i, sample in enumerate(samples):
         try:
@@ -699,7 +775,7 @@ def verify_region_swap(
             ref_args = tuple(
                 t.clone() if j in mutable_inputs else t for j, t in enumerate(args)
             )
-            expected = reference(*ref_args)
+            expected = eager(*ref_args)
             want = expected if isinstance(expected, tuple) else (expected,)
             if (
                 region_site(swap.region, (), ref_args, expected).region_signature
@@ -721,7 +797,14 @@ def verify_region_swap(
                 warmup=False,
                 preserve_internal_pdl=swap.preserve_internal_pdl,
             )
-            fingerprint = region_launch(site, chain)
+            if private_target is not None:
+                _check_private_target(private_target, args, site, chain)
+                if modules is None:
+                    modules = (
+                        _private_module(k.func for k in _private_source(site)),
+                        _private_module(n.func for n in chain),
+                    )
+            fingerprint = region_launch(site, chain, modules)
             driver.splice_chain(
                 raw, nodes, chain, pdl_safe=False, serialize_outputs=True
             )
@@ -757,7 +840,9 @@ def verify_region_swap(
                 raise ValueError("inconsistent launch for one I/O signature")
         except (GraphUpdateRefused, ValueError, RuntimeError, TypeError) as exc:
             bad.append(f"sample {i}: {exc}")
-    return msgspec.structs.replace(swap, verified=verified, mismatches=tuple(bad))
+    return msgspec.structs.replace(
+        swap, verified=verified, mismatches=tuple(bad), private_modules=modules
+    )
 
 
 def stage_launch(site: OpSite, chain: Sequence[CapturedNode]) -> str:

@@ -291,6 +291,9 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Per-site, private, uninitialized uint8 workspace. Zero keeps the original
     # out-only contract. Never share storage across sites or live generations.
     scratch_bytes: int = 0
+    # Rank-local source and target CUmodules of an isolated, preloaded operator.
+    # Only the explicit target-eager canary can issue matching fingerprints.
+    private_modules: Optional[tuple[int, int]] = None
 
     def scratch_error(self) -> Optional[str]:
         if self.scratch_bytes < 0 or self.scratch_bytes % 256:
@@ -314,8 +317,26 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "wrong region verification mode"
         if any(sig not in self.verified for sig in signatures):
             return "not all recorded I/O signatures passed the canary"
+        private_prefix = None
+        if self.private_modules is not None:
+            src, dst = self.private_modules
+            if (
+                src <= 0
+                or dst <= 0
+                or src == dst
+                or self.scratch_bytes
+                or self.schedule_only
+                or self.preserve_internal_pdl
+            ):
+                return "expected two distinct private operator modules and a plain kernel chain"
+            private_prefix = f"private:{src}:{dst}:"
         for s in signatures:
             fingerprint = self.verified[s]
+            if private_prefix is not None:
+                if not fingerprint.startswith(private_prefix):
+                    return "private operator modules differ from canary"
+            elif fingerprint.startswith("private:"):
+                return "missing private operator modules"
             if self.scratch_bytes or fingerprint.startswith("scratch:"):
                 if not self.scratch_bytes or not fingerprint.startswith(
                     f"scratch:{self.scratch_bytes}:"
