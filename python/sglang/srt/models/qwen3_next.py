@@ -1015,17 +1015,32 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_output = None
+        if self.attn_output_gate and _is_hip:
+            # gfx950 + aiter backend + decode only: a single kernel does the
+            # paged attention and the sigmoid gate together. It returns None --
+            # and never raises -- whenever it does not apply, in which case the
+            # block below runs exactly as it does without it. CUDA is untouched.
+            from sglang.srt.layers.attention.aiter_paged_attention_output_gate import (
+                fused_gated_decode_attention,
+            )
 
-        if self.attn_output_gate:
-            if _is_cuda or _is_hip:
-                # round_sigmoid keeps CUDA bit-identical to torch sigmoid-then-mul.
-                attn_output = fused_sigmoid_mul(
-                    attn_output, gate, inplace=True, round_sigmoid=_is_cuda
-                )
-            else:
-                gate = gate.reshape(gate.shape[0], -1)
-                attn_output = attn_output * torch.sigmoid(gate)
+            attn_output = fused_gated_decode_attention(
+                self.attn, q, k, v, gate, forward_batch
+            )
+
+        if attn_output is None:
+            attn_output = self.attn(q, k, v, forward_batch)
+
+            if self.attn_output_gate:
+                if _is_cuda or _is_hip:
+                    # round_sigmoid keeps CUDA bit-identical to torch sigmoid-then-mul.
+                    attn_output = fused_sigmoid_mul(
+                        attn_output, gate, inplace=True, round_sigmoid=_is_cuda
+                    )
+                else:
+                    gate = gate.reshape(gate.shape[0], -1)
+                    attn_output = attn_output * torch.sigmoid(gate)
 
         output, _ = self.o_proj(attn_output)
         return output
