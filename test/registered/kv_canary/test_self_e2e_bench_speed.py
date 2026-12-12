@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from typing import ClassVar, Optional
 
-from sglang.benchmark.one_batch_server import (
+from sglang.benchmark.server_batch import (
     BenchArgs,
     BenchOneCaseResult,
     run_benchmark_internal,

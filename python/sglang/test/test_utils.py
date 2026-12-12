@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.lang.global_config import global_config
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -1095,7 +1095,7 @@ def get_benchmark_args(
     )
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     model,
     num_prompts,
     request_rate,
@@ -1260,7 +1260,7 @@ def run_score_benchmark(
     need_warmup=False,
     device="auto",
 ):
-    """Score API benchmark function compatible with run_bench_serving pattern"""
+    """Score API benchmark function compatible with run_bench_server_traffic pattern"""
     return run_score_benchmark_multi(
         model,
         [batch_size],
@@ -1290,7 +1290,7 @@ def run_score_benchmark_multi(
     if device == "auto":
         device = auto_config_device()
 
-    # Launch the server (consistent with run_bench_serving)
+    # Launch the server (consistent with run_bench_server_traffic)
     base_url = DEFAULT_URL_FOR_TEST
     process = popen_launch_server(
         model,
@@ -1391,7 +1391,7 @@ def run_embeddings_benchmark(
     need_warmup=False,
     device="auto",
 ):
-    """Embeddings API benchmark function compatible with run_bench_serving pattern"""
+    """Embeddings API benchmark function compatible with run_bench_server_traffic pattern"""
     return run_embeddings_benchmark_multi(
         model,
         [batch_size],
@@ -1422,7 +1422,7 @@ def run_embeddings_benchmark_multi(
     # Add --is-embedding flag for embedding models
     server_args = ["--is-embedding"] + other_server_args
 
-    # Launch the server (consistent with run_bench_serving)
+    # Launch the server (consistent with run_bench_server_traffic)
     base_url = DEFAULT_URL_FOR_TEST
     process = popen_launch_server(
         model,
@@ -1494,7 +1494,7 @@ def run_embeddings_benchmark_multi(
     return results
 
 
-def run_bench_serving_multi(
+def run_bench_server_traffic_multi(
     model,
     base_url,
     other_server_args,
@@ -1528,7 +1528,7 @@ def run_bench_serving_multi(
     return res_l
 
 
-def run_bench_one_batch(model, other_args, env=None):
+def run_bench_model_batch(model, other_args, env=None):
     """Launch a offline process with automatic device detection.
 
     Args:
@@ -1544,7 +1544,7 @@ def run_bench_one_batch(model, other_args, env=None):
     command = [
         "python3",
         "-m",
-        "sglang.benchmark.one_batch",
+        "sglang.benchmark.model_batch",
         "--batch-size",
         "1",
         "--input",
@@ -1594,45 +1594,7 @@ def run_bench_one_batch(model, other_args, env=None):
     return prefill_latency, decode_throughput, decode_latency
 
 
-def run_bench_offline_throughput(model, other_args):
-    command = [
-        "python3",
-        "-m",
-        "sglang.benchmark.offline_throughput",
-        "--num-prompts",
-        "1",
-        "--dataset-name",
-        "random",
-        "--random-input-len",
-        "256",
-        "--random-output-len",
-        "256",
-        "--model-path",
-        model,
-        *[str(x) for x in other_args],
-    ]
-
-    print(f"command={' '.join(command)}")
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    try:
-        stdout, stderr = process.communicate()
-        output = stdout.decode(errors="backslashreplace")
-        error = stderr.decode(errors="backslashreplace")
-        print(f"Output: {output}", flush=True)
-        print(f"Error: {error}", flush=True)
-
-        output_throughput = -1
-        for line in output.split("\n"):
-            if "Last generation throughput (tok/s):" in line:
-                output_throughput = float(line.split(":")[-1])
-    finally:
-        kill_process_tree(process.pid)
-
-    return output_throughput
-
-
-def run_bench_one_batch_server(
+def run_bench_server_batch(
     model,
     base_url,
     server_args,
@@ -1640,7 +1602,7 @@ def run_bench_one_batch_server(
     other_server_args,
     simulate_spec_acc_lens=None,
 ):
-    from sglang.benchmark.one_batch_server import run_benchmark
+    from sglang.benchmark.server_batch import run_benchmark
 
     if simulate_spec_acc_lens is not None:
         env = {**os.environ, "SIMULATE_ACC_LEN": str(simulate_spec_acc_lens)}
@@ -1655,7 +1617,7 @@ def run_bench_one_batch_server(
         env=env,
     )
     try:
-        run_benchmark(server_args=server_args, bench_args=bench_args)
+        return run_benchmark(server_args=server_args, bench_args=bench_args)
     finally:
         kill_process_tree(process.pid)
 
@@ -2623,7 +2585,7 @@ class ModelLaunchSettings:
                 self.extra_args.append(fixed_arg)
 
 
-def extract_trace_link_from_bench_one_batch_server_output(output: str) -> str:
+def extract_trace_link_from_server_batch_output(output: str) -> str:
     match = re.search(r"\[Profile\]\((.*?)\)", output)
     if match:
         trace_link = match.group(1)
@@ -2713,7 +2675,7 @@ def check_evaluation_test_results(
         raise AssertionError("\n".join(failed_models))
 
 
-# Bench knobs for bench_one_batch_server (override by env)
+# Bench knobs for server_batch (override by env)
 def _parse_int_list_env(name: str, default_val: str):
     val = os.environ.get(name, default_val)
     return [int(x) for x in val.split(",") if x]
@@ -2845,7 +2807,7 @@ def intel_amx_benchmark(extra_args=None, min_throughput=None):
             bind = get_tp_cpu_bind(_get_tp_size(full_args))
             if bind is not None:
                 env = {**os.environ, "SGLANG_CPU_OMP_THREADS_BIND": bind}
-            prefill_latency, decode_throughput, decode_latency = run_bench_one_batch(
+            prefill_latency, decode_throughput, decode_latency = run_bench_model_batch(
                 model, full_args, env=env
             )
 
