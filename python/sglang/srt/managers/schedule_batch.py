@@ -366,11 +366,21 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 
 @capacity_decision
 def retract_decode(
-    *, batch: ScheduleBatch, request_retirer: RequestRetirer
+    *,
+    batch: ScheduleBatch,
+    request_retirer: RequestRetirer,
+    trace_pressure: bool = False,
 ) -> Tuple[List[Req], float, List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
     sorted_indices = decode_retraction_order(batch.reqs)
     sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
+    shadow = None
+    if trace_pressure:
+        from sglang.srt.managers.scheduler_components.retraction_shadow import (
+            capture_pressure,
+        )
+
+        shadow = capture_pressure(batch, sorted_indices)
 
     retracted_reqs = []
     reqs_to_abort: List[Req] = []
@@ -414,6 +424,12 @@ def retract_decode(
             "retract_decode: aborted last request %s due to OOM", last_req.rid
         )
 
+    if shadow is not None:
+        shadow.report(
+            sorted_indices,
+            abort_count=len(reqs_to_abort),
+            final_free_tokens=batch.token_to_kv_pool_allocator.available_size(),
+        )
     batch.filter_batch(keep_indices=sorted_indices)
 
     # Reqs in batch are filtered
