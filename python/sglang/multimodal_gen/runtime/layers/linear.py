@@ -324,6 +324,10 @@ class LinearMethodBase(QuantizeMethodBase):
         block scales)`` tuple for this layer."""
         return False
 
+    def accepts_nvfp4_input(self, layer: torch.nn.Module) -> bool:
+        """Whether ``apply`` takes a prequantized NVFP4 activation tuple for this layer."""
+        return False
+
     @abstractmethod
     def create_weights(
         self,

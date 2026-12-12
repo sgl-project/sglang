@@ -278,6 +278,24 @@ def _activation_scale(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     return scale.div_(_FP4_MAX).clamp_(min=1e-12)
 
 
+def quantize_nvfp4_activation(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    *,
+    input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...], torch.dtype]:
+    """Quantize an activation tensor once for one or more online NVFP4 linears."""
+    lead_shape = tuple(x.shape[:-1])
+    x_dtype = x.dtype
+    x2 = x.reshape(-1, x.shape[-1])
+    if input_scale is None:
+        input_scale = _activation_scale(layer, x2)
+    x_fp4, x_scale = _get_fp4_quantize_op()(
+        x2, input_scale, is_global_scale_inversed=True
+    )
+    return x_fp4, x_scale, input_scale, lead_shape, x_dtype
+
+
 class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
     """Hold BF16 weights through loading, then hand NVFP4 ones to the GEMM path."""
 
@@ -304,9 +322,38 @@ class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
             extra_weight_attrs.get("weight_loader"),
         )
 
+    def accepts_nvfp4_input(self, layer: torch.nn.Module) -> bool:
+        return bool(getattr(layer, "nvfp4_online_quantized", False))
+
+    def accepts_mxfp8_input(self, layer: torch.nn.Module) -> bool:
+        return bool(getattr(layer, "nvfp4_edge_mxfp8", False))
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.nvfp4_edge_mxfp8 = False
         if self.quant_config.keeps_edge_block(self.prefix):
             layer.nvfp4_online_quantized = False
+            weight = layer.weight.data
+            if (
+                weight.is_cuda
+                and torch.cuda.get_device_capability(weight.device)[0] >= 10
+                and weight.shape[0] % 16 == 0
+            ):
+                from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                    can_use_mxfp8_swizzled,
+                    mxfp8_quantize_swizzled,
+                )
+
+                if can_use_mxfp8_swizzled(weight):
+                    qweight, scale = mxfp8_quantize_swizzled(weight.contiguous())
+                    layer.weight = Parameter(qweight, requires_grad=False)
+                    layer.mxfp8_weight_scale = Parameter(
+                        scale.view(torch.float8_e8m0fnu), requires_grad=False
+                    )
+                    layer.nvfp4_edge_mxfp8 = True
+                    self.quant_config.note_kept(
+                        self.prefix, "first or last block (mxfp8)"
+                    )
+                    return
             self.quant_config.note_kept(self.prefix, "first or last block")
             return
         layer.nvfp4_online_quantized = True
@@ -330,26 +377,53 @@ class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "nvfp4_edge_mxfp8", False):
+            from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                mxfp8_quantize_swizzled,
+            )
+            from sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online import (
+                mxfp8_scaled_mm,
+            )
+
+            if isinstance(x, tuple):
+                a, a_scale = x
+                a_scale = a_scale.view(torch.float8_e8m0fnu)
+                lead, output_dtype = a.shape[:-1], torch.bfloat16
+            else:
+                lead, output_dtype = x.shape[:-1], x.dtype
+                a, a_scale = mxfp8_quantize_swizzled(
+                    x.reshape(-1, x.shape[-1]).contiguous()
+                )
+                a_scale = a_scale.view(torch.float8_e8m0fnu)
+            out = mxfp8_scaled_mm(
+                a.reshape(-1, a.shape[-1]),
+                a_scale,
+                layer.weight,
+                layer.mxfp8_weight_scale,
+                bias=bias,
+                output_dtype=output_dtype,
+            )
+            return out.reshape(*lead, -1)
         if not layer.nvfp4_online_quantized:
             return F.linear(x, layer.weight, bias)
-        output_shape = [*x.shape[:-1], layer.output_size_per_partition]
-        x = x.reshape(-1, x.shape[-1])
-        input_scale = _activation_scale(layer, x)
-        x_fp4, x_scale = _get_fp4_quantize_op()(
-            x, input_scale, is_global_scale_inversed=True
-        )
+        if isinstance(x, tuple):
+            x_fp4, x_scale, input_scale, lead_shape, x_dtype = x
+        else:
+            x_fp4, x_scale, input_scale, lead_shape, x_dtype = (
+                quantize_nvfp4_activation(layer, x)
+            )
         out = apply_nvfp4_gemm_prequantized(
             layer,
             x_fp4,
             x_scale,
-            x.dtype,
+            x_dtype,
             bias,
             alpha=input_scale * layer.weight_scale_2,
         )
-        return out.view(*output_shape)
+        return out.view(*lead_shape, layer.output_size_per_partition)
 
 
 def _create_bf16_weight(
@@ -440,5 +514,6 @@ __all__ = [
     "NVFP4OnlineLinearMethod",
     "NVFP4PerTokenLinearMethod",
     "default_exclusion_reason",
+    "quantize_nvfp4_activation",
     "quantize_weight_nvfp4",
 ]

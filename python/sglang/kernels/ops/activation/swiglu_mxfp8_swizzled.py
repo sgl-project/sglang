@@ -24,6 +24,7 @@ from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
 @triton.jit
 def _silu_mul_mxfp8_kernel(
     x_ptr,
+    up_ptr,
     q_ptr,
     s_ptr,
     rows,
@@ -31,10 +32,12 @@ def _silu_mul_mxfp8_kernel(
     n_groups,
     n_col_blocks,
     stride_row,
+    stride_up_row,
     dg_rows,
     ALPHA: tl.constexpr,
     LIMIT: tl.constexpr,
     DEEPGEMM: tl.constexpr,
+    SPLIT: tl.constexpr,
     BLOCK_R: tl.constexpr,
     G: tl.constexpr,
 ):
@@ -47,7 +50,14 @@ def _silu_mul_mxfp8_kernel(
     mask = rmask[:, None] & (c < hidden)[None, :]
     base = x_ptr + r[:, None].to(tl.int64) * stride_row
     gate = tl.load(base + c[None, :], mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(base + hidden + c[None, :], mask=mask, other=0.0).to(tl.float32)
+    if SPLIT:
+        up = tl.load(
+            up_ptr + r[:, None].to(tl.int64) * stride_up_row + c[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+    else:
+        up = tl.load(base + hidden + c[None, :], mask=mask, other=0.0).to(tl.float32)
     if ALPHA is None:
         act = (gate * tl.sigmoid(gate)).to(tl.bfloat16).to(tl.float32)
         prod = (act * up).to(tl.bfloat16).to(tl.float32)
@@ -89,8 +99,23 @@ def _silu_mul_mxfp8_kernel(
         )
 
 
-def can_use_silu_mul_mxfp8(hidden: torch.Tensor) -> bool:
-    return can_use_mxfp8_swizzled(hidden) and (hidden.shape[-1] // 2) % 32 == 0
+def can_use_silu_mul_mxfp8(
+    hidden: torch.Tensor, up: torch.Tensor | None = None
+) -> bool:
+    if up is None:
+        return can_use_mxfp8_swizzled(hidden) and (hidden.shape[-1] // 2) % 32 == 0
+    return (
+        hidden.is_cuda
+        and up.is_cuda
+        and hidden.shape == up.shape
+        and hidden.ndim >= 2
+        and hidden.dtype == torch.bfloat16
+        and up.dtype == torch.bfloat16
+        and hidden.is_contiguous()
+        and up.is_contiguous()
+        and hidden.shape[-1] % 32 == 0
+        and not torch.compiler.is_compiling()
+    )
 
 
 def _swiglu_mxfp8(
@@ -98,13 +123,24 @@ def _swiglu_mxfp8(
     alpha: float | None,
     limit: float | None,
     deepgemm: bool = False,
+    up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not can_use_silu_mul_mxfp8(hidden):
+    if not can_use_silu_mul_mxfp8(hidden, up):
         raise ValueError(
-            "expected a row-major bf16 CUDA [rows, 2 * n] tensor, n % 32 == 0"
+            "expected row-major bf16 CUDA [rows, 2 * n] or matching (gate, up) "
+            "tensors with n % 32 == 0"
         )
-    rows, twice = hidden.shape
-    n = twice // 2
+    split = up is not None
+    if split:
+        lead = hidden.shape[:-1]
+        n = hidden.shape[-1]
+        hidden = hidden.reshape(-1, n)
+        up = up.reshape(-1, n)
+        rows = hidden.shape[0]
+    else:
+        lead = (hidden.shape[0],)
+        rows, twice = hidden.shape
+        n = twice // 2
     if deepgemm:
         if n % 128:
             raise ValueError(f"DeepGEMM MXFP8 scales need n % 128 == 0, got {n=}")
@@ -120,14 +156,16 @@ def _swiglu_mxfp8(
         dg_rows = 0
         padded_rows = triton.cdiv(rows, 128) * 128
     if rows == 0:
-        return q, s
+        return (q.reshape(*lead, n) if split else q), s
     n_groups = n // 32
     n_col_blocks = triton.cdiv(n_groups, 4)
     block_r, g = (4 if rows <= 1024 else 16), 8
     grid = (triton.cdiv(padded_rows, block_r), triton.cdiv(n_groups, g))
+    up_tensor = up if split else hidden
     with torch.get_device_module().device(hidden.device):
         _silu_mul_mxfp8_kernel[grid](
             hidden,
+            up_tensor,
             q,
             s_bytes,
             rows,
@@ -135,20 +173,24 @@ def _swiglu_mxfp8(
             n_groups,
             n_col_blocks,
             hidden.stride(0),
+            up_tensor.stride(0),
             dg_rows,
             ALPHA=alpha,
             LIMIT=limit,
             DEEPGEMM=deepgemm,
+            SPLIT=split,
             BLOCK_R=block_r,
             G=g,
             num_warps=4,
         )
-    return q, s
+    return (q.reshape(*lead, n) if split else q), s
 
 
-def silu_mul_mxfp8(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``hidden [rows, 2n]`` bf16 (gate | up) -> quantized ``silu(gate) * up``."""
-    return _swiglu_mxfp8(hidden, None, None)
+def silu_mul_mxfp8(
+    hidden: torch.Tensor, up: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``hidden [rows, 2n]`` (gate | up) or separate ``(gate, up) [..., n]`` -> quantized ``silu(gate) * up``."""
+    return _swiglu_mxfp8(hidden, None, None, up=up)
 
 
 def swiglu_oai_mxfp8(
