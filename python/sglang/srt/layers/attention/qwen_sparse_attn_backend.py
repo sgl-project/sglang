@@ -292,6 +292,33 @@ def _gather_cp_kv(
     return k_full, v_full
 
 
+@lru_cache(maxsize=1)
+def _resolve_gfx950_sparse_attention():
+    """The gfx950 Gluon QSA sparse attention launcher, or None when disabled or unsupported."""
+    if not envs.SGLANG_ROCM_GFX950_QSA_ATTN.get() or torch.version.hip is None:
+        return None
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        return None
+    from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
+        launch_gluon_qsa_sparse_attention_gfx950,
+    )
+
+    return launch_gluon_qsa_sparse_attention_gfx950
+
+
+def _gfx950_attention_supported(q, k_buffer, v_buffer) -> bool:
+    return (
+        q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k_buffer.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and v_buffer.dtype == k_buffer.dtype
+        and k_buffer.dim() == 3
+        and q.shape[1] % k_buffer.shape[1] == 0
+    )
+
+
 class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     """Per-forward metadata consumed by core sparse attention."""
 
@@ -1843,6 +1870,29 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        gfx950_attention = _resolve_gfx950_sparse_attention()
+        if save_kv_cache and layout is None and gfx950_attention is not None:
+            # The current chunk's K/V was stored above, so every selected token is in the pool.
+            pool = self.token_to_kv_pool
+            k_buffer = pool.layer_router.read(layer.layer_id).key()
+            v_buffer = pool.layer_router.read(layer.layer_id).value()
+            if _gfx950_attention_supported(q, k_buffer, v_buffer):
+                metadata = self._resolve_metadata(forward_batch)
+                slots = self._logical_to_physical(topk_indices, metadata)
+                output = gfx950_attention(
+                    q.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    slots,
+                    scale=layer.scaling,
+                    max_seqlen_q=0,
+                    metadata_capacity_rows=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                )
+                return self._pad_extend_output(
+                    output.reshape(q.shape[0], -1), num_output_rows
+                )
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
         prefix_lens = [
@@ -2393,6 +2443,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        gfx950_attention = _resolve_gfx950_sparse_attention()
+        if gfx950_attention is not None and _gfx950_attention_supported(
+            q, k_buffer, v_buffer
+        ):
+            slots = self._logical_to_physical(topk_indices, metadata)
+            output = gfx950_attention(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                slots,
+                scale=layer.scaling,
+                max_seqlen_q=1,
+                metadata_capacity_rows=None,
+                k_scale=1.0,
+                v_scale=1.0,
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
