@@ -1719,9 +1719,10 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertTrue(out_stray.has_causal_image_positions)
 
     def test_image_labeled_timing_only_stub_routes_to_video_and_preserves_float64(self):
-        hf_processor = _make_hf_processor(
+        token_space = _make_hf_processor(
             Qwen2_5_VLProcessor, 14, model_type="qwen2_5_vl"
-        )._processor
+        )
+        hf_processor = token_space._processor
         config = SimpleNamespace(
             architectures=["Qwen2_5_VLForConditionalGeneration"],
             model_type="qwen2_5_vl",
@@ -1805,6 +1806,136 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         self.assertEqual(int(out_f64.mrope_positions[0, 6]), 26)
 
+        # Scheduler fallback must agree between legacy and token-space across plain
+        # Python lists ([0.58] -> float32, cell 2 = 29), np.float64 scalars (which
+        # share structured_digest's float tag with Python float), Python ints
+        # ([671089] -> int64), and explicit float64 tensors/ndarrays.
+        three_cell_ids = [10, START] + [VIDEO] * 12 + [END]
+        timing_identities = {}
+        for label, timing, expected_rel_cells in (
+            ("py_list_float32", [0.58], [0, 14, 29]),
+            ("np_float64_scalar_list", [np.float64(0.58)], [0, 14, 29]),
+            ("py_int_exact_int64", [671089], [0, 16777225, 33554450]),
+            (
+                "explicit_float64_tensor",
+                torch.tensor([0.99999999], dtype=torch.float64),
+                [0, 24, 49],
+            ),
+            (
+                "explicit_float64_ndarray_058",
+                np.array([0.58], dtype=np.float64),
+                [0, 14, 28],
+            ),
+            (
+                "explicit_float64_ndarray",
+                np.array([0.99999999], dtype=np.float64),
+                [0, 24, 49],
+            ),
+        ):
+            with self.subTest(fallback_timing=label):
+                results = {}
+                for path_name, proc in (("legacy", legacy), ("token_space", token_space)):
+                    item = MultimodalDataItem(
+                        modality=Modality.VIDEO,
+                        feature=torch.ones((48, 16), dtype=torch.float32),
+                        offsets=[(2, 13)],
+                        model_specific_data={
+                            "video_grid_thw": torch.tensor([[3, 4, 4]]),
+                            "second_per_grid_ts": timing,
+                        },
+                    )
+                    item.set_pad_value()
+                    timing_identities[(label, path_name)] = item.identity
+                    sched_req = Req(
+                        f"sched-{label}-{path_name}",
+                        None,
+                        array("q", three_cell_ids),
+                        SamplingParams(),
+                    )
+                    sched_req.extend_image_inputs(
+                        MultimodalInputs(mm_items=[item]), cache_page_size=16
+                    )
+                    Scheduler._maybe_compute_mrope_positions(
+                        SimpleNamespace(_mm_processor=proc), sched_req
+                    )
+                    pos = sched_req.multimodal_inputs.mrope_positions
+                    delta = sched_req.multimodal_inputs.mrope_position_delta
+                    t_pos = pos[0, 2:14].tolist()
+                    self.assertEqual(
+                        [t_pos[0] - 2, t_pos[4] - 2, t_pos[8] - 2],
+                        expected_rel_cells,
+                    )
+                    results[path_name] = (pos, delta)
+                self.assertTrue(
+                    torch.equal(results["legacy"][0], results["token_space"][0])
+                )
+                self.assertTrue(
+                    torch.equal(results["legacy"][1], results["token_space"][1])
+                )
+
+        # Shared float digest between Python float and np.float64 must correspond to
+        # identical M-RoPE positions; same-value float64 ndarray stays distinct.
+        self.assertEqual(
+            timing_identities[("py_list_float32", "legacy")],
+            timing_identities[("np_float64_scalar_list", "legacy")],
+        )
+        self.assertNotEqual(
+            timing_identities[("py_list_float32", "legacy")],
+            timing_identities[("explicit_float64_ndarray_058", "legacy")],
+        )
+
+        # Mixed-precision multi-video scheduler fallback must keep each video's
+        # precision isolated on both legacy and token-space (video 2's float64
+        # must not promote video 1's float32 0.58 and shift cell 2 from 29 to 28).
+        two_vid_ids = [10, START] + [VIDEO] * 12 + [END, START] + [VIDEO] * 8 + [END]
+        mixed_results = {}
+        for path_name, proc in (("legacy", legacy), ("token_space", token_space)):
+            v1_item = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=torch.ones((48, 16), dtype=torch.float32),
+                offsets=[(2, 13)],
+                model_specific_data={
+                    "video_grid_thw": torch.tensor([[3, 4, 4]]),
+                    "second_per_grid_ts": [0.58],
+                },
+            )
+            v2_item = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=torch.ones((32, 16), dtype=torch.float32),
+                offsets=[(16, 23)],
+                model_specific_data={
+                    "video_grid_thw": torch.tensor([[2, 4, 4]]),
+                    "second_per_grid_ts": torch.tensor(
+                        [0.99999999], dtype=torch.float64
+                    ),
+                },
+            )
+            sched_req = Req(
+                f"sched-mixed-{path_name}",
+                None,
+                array("q", two_vid_ids),
+                SamplingParams(),
+            )
+            sched_req.extend_image_inputs(
+                MultimodalInputs(mm_items=[v1_item, v2_item]), cache_page_size=16
+            )
+            Scheduler._maybe_compute_mrope_positions(
+                SimpleNamespace(_mm_processor=proc), sched_req
+            )
+            pos = sched_req.multimodal_inputs.mrope_positions
+            delta = sched_req.multimodal_inputs.mrope_position_delta
+            v1_t = pos[0, 2:14].tolist()
+            v2_t = pos[0, 16:24].tolist()
+            self.assertEqual([v1_t[0] - 2, v1_t[4] - 2, v1_t[8] - 2], [0, 14, 29])
+            self.assertEqual([v2_t[0] - v2_t[0], v2_t[4] - v2_t[0]], [0, 24])
+            mixed_results[path_name] = (pos, delta)
+        self.assertTrue(
+            torch.equal(mixed_results["legacy"][0], mixed_results["token_space"][0])
+        )
+        self.assertTrue(
+            torch.equal(mixed_results["legacy"][1], mixed_results["token_space"][1])
+        )
+
         # Per-video timing precision must stay isolated across multiple videos and
         # low-precision inputs (bf16/fp16) must promote to at least float32.
         v1_f32 = MultimodalDataItem(
@@ -1815,31 +1946,48 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 "video_second_per_grid": np.float32(0.04),
             },
         )
-        v2_py = MultimodalDataItem(
+        v2_f64 = MultimodalDataItem(
             modality=Modality.VIDEO,
             feature=torch.ones((32, 16), dtype=torch.float32),
             model_specific_data={
                 "video_grid_thw": torch.tensor([[2, 4, 4]]),
-                "video_second_per_grid": 0.5,
+                "video_second_per_grid": torch.tensor([0.99999999], dtype=torch.float64),
+            },
+        )
+        v3_py = MultimodalDataItem(
+            modality=Modality.VIDEO,
+            feature=torch.ones((32, 16), dtype=torch.float32),
+            model_specific_data={
+                "video_grid_thw": torch.tensor([[2, 4, 4]]),
+                "video_second_per_grid": [0.58],
             },
         )
         solo_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([v1_f32])
-        pair_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([v1_f32, v2_py])
+        pair_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid(
+            [v1_f32, v2_f64, v3_py]
+        )
         bundled = MultimodalDataItem(
             modality=Modality.VIDEO,
             feature=torch.ones((64, 16), dtype=torch.float32),
             model_specific_data={
                 "video_grid_thw": torch.tensor([[2, 4, 4], [2, 4, 4]]),
-                "video_second_per_grid": [np.float32(0.04), 0.5],
+                "video_second_per_grid": [
+                    np.float32(0.04),
+                    torch.tensor(0.99999999, dtype=torch.float64),
+                ],
             },
         )
         bundled_ts = QwenVLImageProcessor._concat_mm_item_second_per_grid([bundled])
         self.assertEqual(solo_ts[0].dtype, torch.float32)
-        self.assertEqual(pair_ts[0].dtype, torch.float32)
-        self.assertEqual(pair_ts[1].dtype, torch.float64)
+        self.assertEqual(
+            [t.dtype for t in pair_ts], [torch.float32, torch.float64, torch.float32]
+        )
         self.assertEqual([t.dtype for t in bundled_ts], [torch.float32, torch.float64])
         self.assertEqual(int((1 * pair_ts[0] * 25).long()), 1)
+        self.assertEqual(int((1 * pair_ts[1] * 25).long()), 24)
+        self.assertEqual(int((2 * pair_ts[2] * 25).long()), 29)
         self.assertEqual(int((1 * bundled_ts[0] * 25).long()), 1)
+        self.assertEqual(int((1 * bundled_ts[1] * 25).long()), 24)
 
         v_bf16 = MultimodalDataItem(
             modality=Modality.VIDEO,

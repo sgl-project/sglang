@@ -43,6 +43,10 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactInput,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import (
+    concat_mm_item_second_per_grid,
+    normalize_second_per_grid_values,
+)
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -656,60 +660,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     @staticmethod
     def _normalize_second_per_grid_values(value) -> list[torch.Tensor]:
-        if isinstance(value, torch.Tensor):
-            dtype = (
-                torch.float64
-                if value.dtype in (torch.float64, torch.int64)
-                else torch.float32
-            )
-            return list(
-                value.detach().to(device="cpu", dtype=dtype).reshape(-1).unbind(0)
-            )
-        if hasattr(value, "dtype"):
-            raw = torch.as_tensor(value)
-            dtype = (
-                torch.float64
-                if raw.dtype in (torch.float64, torch.int64)
-                else torch.float32
-            )
-            return list(raw.to(device="cpu", dtype=dtype).reshape(-1).unbind(0))
-        if isinstance(value, (list, tuple)):
-            out: list[torch.Tensor] = []
-            for elem in value:
-                out.extend(QwenVLImageProcessor._normalize_second_per_grid_values(elem))
-            return out
-        return [torch.tensor(value, dtype=torch.float64, device="cpu")]
+        return normalize_second_per_grid_values(value)
 
     @classmethod
     def _concat_mm_item_second_per_grid(cls, mm_items: list[MultimodalDataItem]):
-        video_items = [item for item in mm_items if item.is_video()]
-        if not video_items:
-            return None
-        has_any = False
-        values: list[torch.Tensor] = []
-        for item in video_items:
-            grid = cls._as_grid_batch(item.model_specific_data.get("video_grid_thw"))
-            count = int(grid.shape[0]) if grid is not None and grid.ndim >= 1 else 1
-            value = item.model_specific_data.get("second_per_grid_ts")
-            if value is None:
-                value = item.model_specific_data.get("video_second_per_grid")
-            if value is None:
-                values.extend(
-                    torch.tensor(1.0, dtype=torch.float32) for _ in range(count)
-                )
-                continue
-            has_any = True
-            item_values = cls._normalize_second_per_grid_values(value)
-            if len(item_values) == 1 and count > 1:
-                item_values = item_values * count
-            elif len(item_values) != count:
-                raise ValueError(
-                    f"Expected {count} video timing value(s), got {len(item_values)}"
-                )
-            values.extend(item_values)
-        if not has_any:
-            return None
-        return values
+        return concat_mm_item_second_per_grid(mm_items)
 
     def get_mm_data(self, prompt, embeddings, **kwargs):
         img_grid_thw = kwargs.get("img_grid_thw", None)

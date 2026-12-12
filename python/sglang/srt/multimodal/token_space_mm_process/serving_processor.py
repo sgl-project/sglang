@@ -15,6 +15,7 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import concat_mm_item_second_per_grid
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -288,6 +289,7 @@ class TokenSpaceSGLangProcessor:
         # TODO(rockdu): Corner case: requests that arrive without M-RoPE positions.
         # Check whether every frontend can send positions, so this fallback can be removed.
         strategy = self._core.strategy
+        timing_fields = ("second_per_grid_ts", "video_second_per_grid")
         item_fields = {
             name: modality
             for name, modality in strategy.mm_item_fields.items()
@@ -299,11 +301,18 @@ class TokenSpaceSGLangProcessor:
                 name: torch.as_tensor(value)
                 for name, value in item.model_specific_data.items()
                 if item_fields.get(name) == item.modality
+                and name not in timing_fields
             }
             for item in mm_items
         ]
         params = strategy.mm_token_expansion_params
         output = dict(strategy.merge_media(media_items, item_features))
+        if any(name in item_fields for name in timing_fields) and getattr(
+            strategy, "uses_second_per_grid_ts", True
+        ):
+            second_per_grid_ts = concat_mm_item_second_per_grid(mm_items)
+            if second_per_grid_ts is not None:
+                output["second_per_grid_ts"] = second_per_grid_ts
         output["input_ids"] = unpad_mm_input_ids(
             input_ids,
             mm_items,

@@ -8,6 +8,79 @@ from typing import Any, List, Optional, Tuple, Union
 import torch
 
 
+def _target_second_per_grid_dtype(dtype: torch.dtype) -> torch.dtype:
+    if dtype == torch.int64:
+        return torch.int64
+    if dtype == torch.float64:
+        return torch.float64
+    return torch.float32
+
+
+def normalize_second_per_grid_values(value: Any) -> List[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        dtype = _target_second_per_grid_dtype(value.dtype)
+        return list(value.detach().to(device="cpu", dtype=dtype).reshape(-1).unbind(0))
+    if isinstance(value, bool):
+        return [torch.tensor(value, dtype=torch.float32, device="cpu")]
+    if isinstance(value, int):
+        return [torch.tensor(value, dtype=torch.int64, device="cpu")]
+    if isinstance(value, float):
+        # Plain Python floats and np.float64 (a float subclass that shares
+        # structured_digest's float tag) both normalize to float32 to match
+        # PyTorch's default torch.as_tensor([float]) behavior and keep
+        # cache identity aligned with M-RoPE positions.
+        return [torch.tensor(value, dtype=torch.float32, device="cpu")]
+    if hasattr(value, "dtype"):
+        raw = torch.as_tensor(value)
+        dtype = _target_second_per_grid_dtype(raw.dtype)
+        return list(raw.to(device="cpu", dtype=dtype).reshape(-1).unbind(0))
+    if isinstance(value, (list, tuple)):
+        out: List[torch.Tensor] = []
+        for elem in value:
+            out.extend(normalize_second_per_grid_values(elem))
+        return out
+    return [torch.tensor(value, dtype=torch.float32, device="cpu")]
+
+
+def concat_mm_item_second_per_grid(mm_items) -> Optional[List[torch.Tensor]]:
+    video_items = [item for item in mm_items if item.is_video()]
+    if not video_items:
+        return None
+    has_any = False
+    values: List[torch.Tensor] = []
+    for item in video_items:
+        grid = item.model_specific_data.get("video_grid_thw")
+        if grid is None:
+            count = 1
+        else:
+            grid_tensor = (
+                grid
+                if isinstance(grid, torch.Tensor)
+                else torch.as_tensor(grid, dtype=torch.long)
+            )
+            if grid_tensor.ndim == 1:
+                grid_tensor = grid_tensor.unsqueeze(0)
+            count = int(grid_tensor.shape[0]) if grid_tensor.ndim >= 1 else 1
+        value = item.model_specific_data.get("second_per_grid_ts")
+        if value is None:
+            value = item.model_specific_data.get("video_second_per_grid")
+        if value is None:
+            values.extend(torch.tensor(1.0, dtype=torch.float32) for _ in range(count))
+            continue
+        has_any = True
+        item_values = normalize_second_per_grid_values(value)
+        if len(item_values) == 1 and count > 1:
+            item_values = item_values * count
+        elif len(item_values) != count:
+            raise ValueError(
+                f"Expected {count} video timing value(s), got {len(item_values)}"
+            )
+        values.extend(item_values)
+    if not has_any:
+        return None
+    return values
+
+
 def _get_feat_extract_output_lengths(input_lengths):
     """
     Computes the output length of the convolutional layers and the output length of the audio encoder
