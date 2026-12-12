@@ -10,6 +10,7 @@ from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import store_fp4_index_k_
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     _index_k_dcp,
@@ -41,6 +42,14 @@ class Fp4Indexer(Indexer):
         super().__init__(*args, **kwargs)
         # The CuTe DSL paged MQA kernel has no FP4 variant.
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
+        # FlashTopK scores FP8 queries and index K only.
+        if envs.SGLANG_OPT_USE_PREFILL_FLASHTOPK.get():
+            raise ValueError(
+                "SGLANG_OPT_USE_PREFILL_FLASHTOPK=1 is not supported for FP4 indexers "
+                "(FlashTopK scores FP8 queries and keys only)."
+            )
+        self.flashtopk_min_keys = None
+        self.flashtopk_min_rows = None
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         # The fused Q/K kernels write FP8.
