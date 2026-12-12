@@ -93,6 +93,7 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_eplb_and_dispatch,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
 from sglang.srt.arg_groups.serving_hook import (
     handle_admin_api_key_env,
     handle_crash_dump_env,
@@ -4489,6 +4490,36 @@ class TestCudaGraphDisaggregationRoles(CustomTestCase):
             resolution_result(args, "cuda_graph_config").decode.backend, Backend.FULL
         )
         self.assertIn((Phase.DECODE, "backend"), args._cuda_graph_config_locked)
+
+
+class TestXpuCudaGraphDefaults(CustomTestCase):
+    def _handled_args(self, **overrides):
+        args = ServerArgs(model_path="dummy", device="xpu", **overrides)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            is_piecewise_cuda_graph_disabled_model=False,
+            is_multimodal=False,
+            is_multimodal_piecewise_cuda_graph_supported=False,
+        )
+        with patch("sglang.srt.utils.is_cuda", return_value=False):
+            handle_cuda_graph_config(args)
+            handle_xpu_backends(args)
+        return args
+
+    def test_decode_full_graph_is_enabled_by_default(self):
+        args = self._handled_args()
+        graph_config = resolution_result(args, "cuda_graph_config")
+
+        self.assertEqual(graph_config.decode.backend, Backend.FULL)
+        self.assertEqual(graph_config.prefill.backend, Backend.DISABLED)
+
+    def test_explicit_decode_graph_disable_is_preserved(self):
+        args = self._handled_args(cuda_graph_backend_decode=Backend.DISABLED)
+
+        self.assertEqual(
+            resolution_result(args, "cuda_graph_config").decode.backend,
+            Backend.DISABLED,
+        )
 
 
 class TestPrefillCudaGraphLoRACompatibility(CustomTestCase):
