@@ -93,12 +93,62 @@ def parse_cuda_graph_config(server_args: Any):
         for key, value in phase_config.items():
             _set(phase, key, value)
 
+    _apply_muse_spark_hip_prefill_default(server_args, config, locked)
+
     declare_resolution(
         server_args,
         "_parse_cuda_graph_config",
         cuda_graph_config=config,
     )
     server_args._cuda_graph_config_locked = locked
+
+
+def _apply_muse_spark_hip_prefill_default(
+    server_args: Any, config: CudaGraphConfig, locked: set
+) -> None:
+    """Muse Spark on MI355X: breakable prefill graphs by default, over calibrated buckets.
+
+    What default_prefill_backend gives CUDA, for this model on HIP. The backend stays
+    unlocked, so the compatibility rules below still apply. The buckets (an explicit
+    backend gets them too) keep replay bitwise equal to eager prefill and below the
+    sequence-parallel threshold (rocm_muse_spark/prefill_graph_buckets.py); an
+    explicit bucket list or max_bs replaces them.
+    """
+    from sglang.srt.runtime_context import get_platform
+
+    cfg = resolving_view(server_args)
+    if (
+        not get_platform().is_hip
+        or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+    ):
+        return
+    from sglang.srt.rocm_muse_spark import prefill_graph_buckets as muse_buckets
+
+    architectures = model_config_of(server_args).hf_config.architectures
+    if architectures[0] not in muse_buckets.ARCHITECTURES:
+        return
+    from sglang.srt.utils.device import is_gfx95_supported
+
+    if not is_gfx95_supported() or cfg.pp_size != 1 or cfg.dp_size != 1:
+        return
+    # Default on for TP8 only. The TP4 HiCache recipes run at mem-fraction-static 0.84 with a
+    # few GB of headroom; the TP4 graphs (~6.6 GB/rank) exhaust VRAM under a c58 load and the
+    # ranks then deadlock in allocator frees with collectives in flight. An explicit breakable
+    # backend still gets the calibrated TP4 buckets.
+    if cfg.tp_size != 8 and (Phase.PREFILL, "backend") not in locked:
+        return
+    buckets = muse_buckets.prefill_graph_buckets(cfg.tp_size)
+    if buckets is None:
+        return
+    prefill = config.prefill
+    if (Phase.PREFILL, "backend") not in locked and prefill.backend == Backend.DISABLED:
+        prefill.backend = Backend.BREAKABLE
+    if prefill.backend == Backend.BREAKABLE and not locked & {
+        (Phase.PREFILL, "bs"),
+        (Phase.PREFILL, "max_bs"),
+    }:
+        prefill.bs = buckets
+        prefill.max_bs = buckets[-1]
 
 
 def apply_prefill_cp_cuda_graph_default(server_args: Any):
