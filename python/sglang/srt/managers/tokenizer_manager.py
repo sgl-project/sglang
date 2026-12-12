@@ -1656,10 +1656,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 elif (
                     get_disagg().language_only
                     and get_disagg().encoder_transfer_backend
-                    in ["zmq_to_scheduler", "mooncake"]
+                    in ["zmq_to_scheduler", "mooncake", "nixl"]
                     and not obj.need_wait_for_mm_inputs
                 ):
-                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                    # In language_only mode with zmq_to_scheduler/mooncake/nixl, if we didn't dispatch
                     # to encoder (e.g., only one image), process locally like non-language_only mode
                     _reject_local_mm_without_encoder(
                         mm_needs_remote_encoder=self.mm_needs_remote_encoder
@@ -5385,6 +5385,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if get_disagg().encoder_transfer_backend in [
                     "zmq_to_scheduler",
                     "mooncake",
+                    "nixl",
                 ]:
                     time_stats_json = None
                     if self.enable_trace:

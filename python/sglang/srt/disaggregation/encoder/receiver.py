@@ -74,6 +74,11 @@ def is_epd_accelerator(device: torch.device | str) -> bool:
     return torch.device(device).type != "cpu"
 
 
+# Backends where each language-side rank pulls the sizes, registers a landing
+# buffer, and has the encoder write the embedding into it through /send.
+RDMA_ENCODER_TRANSFER_BACKENDS = ("mooncake", "nixl")
+
+
 class _ReceiveRegistrationRunner:
     """Run encoder receive-URL registration off the scheduler thread."""
 
@@ -476,7 +481,7 @@ class EmbeddingData:
             self.shape = embedding_shape
         else:
             self.shape = list(embedding.shape) if embedding is not None else None
-        # Encoder-side mooncake MR for `embedding`. Underscored so
+        # Encoder-side mooncake/nixl MR for `embedding`. Underscored so
         # copy_without_embedding drops this process-local address.
         self._mr_ptr: Optional[int] = None
         self.error_msg = error_msg
@@ -1523,7 +1528,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                         self.embeddings_buffer = pool_view
                         self._pool_slot_id = slot_id
                     logger.info(
-                        f"Pool-allocated Mooncake GPU landing buffer: "
+                        f"Pool-allocated GPU landing buffer: "
                         f"rid={self.rid}, size={total_bytes}, "
                         f"addr={buffer_address}, slot={slot_id}"
                     )
@@ -1540,7 +1545,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                     with self._buffer_lock:
                         self.embeddings_buffer = gpu_buffer
                     logger.info(
-                        f"Per-request registered Mooncake GPU landing buffer "
+                        f"Per-request registered GPU landing buffer "
                         f"(pool disabled): rid={self.rid}, size={total_bytes}, "
                         f"addr={buffer_address}"
                     )
@@ -1689,7 +1694,7 @@ class EmbeddingPool:
     a peer `release()`s a slot; `try_alloc()` is the non-blocking variant
     for callers that re-poll (the zmq_to_scheduler tick). Each successful
     alloc returns a slot_id that must be passed back to release() when the
-    consumer is done with the buffer. With `engine` set (mooncake), the
+    consumer is done with the buffer. With `engine` set (mooncake, nixl), the
     buffer is registered once so encoder RDMA writes land in pool slots.
     """
 
@@ -1984,6 +1989,14 @@ class MMReceiverBase(ABC):
                     self.embedding_pool = None
             if hf_config is not None:
                 self._init_mm_processor(server_args, hf_config)
+        elif self.encoder_transfer_backend == "nixl":
+            self.dtype = dtype
+            self.embeddings_engine = None
+            # Only scheduler ranks receive.
+            if scheduler is not None:
+                self._init_nixl_receive()
+            if hf_config is not None:
+                self._init_mm_processor(server_args, hf_config)
         elif self.encoder_transfer_backend == "zmq_to_scheduler":
             # Unlike mooncake, do NOT apply the default pool size: explicitly
             # set SGLANG_EMBEDDING_POOL_SIZE_MB=<MB> to bound received
@@ -2013,6 +2026,30 @@ class MMReceiverBase(ABC):
                         else None
                     ),
                 )
+
+    def _init_nixl_receive(self) -> None:
+        """Create the NIXL engine and the landing pool registered with it."""
+        from sglang.srt.disaggregation.encoder.nixl_engine import NixlEmbeddingEngine
+
+        pool_mb = envs.SGLANG_EMBEDDING_POOL_SIZE_MB.get()
+        if not pool_mb or pool_mb <= 0:
+            # Encoders load the pool's registration once; a buffer registered
+            # per request would have them load this side again every time.
+            raise ValueError(
+                "--encoder-transfer-backend nixl requires "
+                "SGLANG_EMBEDDING_POOL_SIZE_MB > 0"
+            )
+        self.embeddings_engine = NixlEmbeddingEngine.create(
+            device_type=self.device_type,
+            gpu_id=self.gpu_id,
+            ib_device=get_disagg().disaggregation_ib_device,
+        )
+        self.embedding_pool = EmbeddingPool(
+            device_type=self.device_type,
+            gpu_id=self.gpu_id,
+            size_bytes=pool_mb * 1024 * 1024,
+            engine=self.embeddings_engine,
+        )
 
     def _init_mm_processor(
         self,
@@ -2695,9 +2732,9 @@ class MMReceiverBase(ABC):
 
 
 class MMReceiverHTTP(MMReceiverBase):
-    # For zmq_to_scheduler and mooncake
+    # For zmq_to_scheduler, mooncake and nixl
     def process_waiting_requests(self, recv_reqs):
-        if self.encoder_transfer_backend == "mooncake":
+        if self.encoder_transfer_backend in RDMA_ENCODER_TRANSFER_BACKENDS:
             return self._process_waiting_requests(
                 recv_reqs,
                 WaitingRDMARequest,
@@ -2821,11 +2858,12 @@ class MMReceiverGrpc(MMReceiverBase):
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
     ):
-        if get_disagg().encoder_transfer_backend == "mooncake":
+        backend = get_disagg().encoder_transfer_backend
+        if backend in RDMA_ENCODER_TRANSFER_BACKENDS:
             # The RDMA receive path (WaitingRDMARequest + /meta + /send) only
             # exists for HTTP encoders; gRPC has no RDMA-capable receive.
             raise NotImplementedError(
-                "mooncake encoder_transfer_backend requires HTTP encoders; "
+                f"{backend} encoder_transfer_backend requires HTTP encoders; "
                 "use zmq_to_scheduler / zmq_to_tokenizer with gRPC."
             )
         super().__init__(

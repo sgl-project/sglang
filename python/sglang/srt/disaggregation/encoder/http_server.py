@@ -375,8 +375,8 @@ async def handle_encode_request(request: dict):
 
 @app.post("/send")
 async def handle_send_request(request: dict):
-    """Mooncake-only: drive the RDMA push of a staged embedding. The zmq
-    backends deliver embeddings inline during /encode and never call /send."""
+    """Mooncake and NIXL only: drive the RDMA push of a staged embedding. The
+    zmq backends deliver embeddings inline during /encode and never call /send."""
     req_id = request["req_id"]
     if dp_dispatcher is not None:
         try:
@@ -407,7 +407,7 @@ async def handle_send_request(request: dict):
             release_without_count=False,
         )
     except Exception as error:
-        logger.error("Mooncake send failed for req_id=%s: %s", req_id, error)
+        logger.error("Embedding send failed for req_id=%s: %s", req_id, error)
         return ORJSONResponse(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             content={
