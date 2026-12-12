@@ -37,7 +37,17 @@ def _worker():
     executor._simulate_acc_len = 3.51
     executor._simulated_num_correct_drafts = correct_len
     executor._simulated_acc_len_rng = simulated_acc_len_generator(1234)
+    executor._simulated_acc_len_draw = None
     executor._simulated_bonus_seed = None
+    executor._sim_seed_cpu_buf = torch.empty((1,), dtype=torch.int64)
+    executor._sim_seed_cpu_np = executor._sim_seed_cpu_buf.numpy()
+    executor._pending_simulated_correct_len = None
+    executor._sim_step_raw = None
+    executor._sim_step_host_ring = None
+    executor._sim_step_host_slots = None
+    executor._sim_step_np_correct = None
+    executor._sim_step_np_seed = None
+    executor._sim_step_ring_idx = 0
     executor.verify_epilogue = epilogue
     w = worker_mod.DSparkWorkerV2.__new__(worker_mod.DSparkWorkerV2)
     w._verify_executor = executor
@@ -78,13 +88,61 @@ def test_ahead_matches_after_draft():
     for step in range(steps):
         temps = _temps(step)
         info = None if temps is None else SimpleNamespace(temperatures=temps)
-        w._begin_simulated_step_ahead(bs=BS, simulate_bonus_sampling_info=info)
+        w._begin_simulated_step_ahead()
         _draft_stand_in()
+        w._write_simulated_step(bs=BS, simulate_bonus_sampling_info=info)
         ahead.append(_snapshot(w))
 
     assert ahead == after
     assert len({s[0] for s in after}) > 1  # the draw really varies across steps
     assert w.num_sim_draws_ahead == steps
+
+
+def test_lean_draw_matches_sample_simulated_acc_len():
+    from sglang.srt.speculative.spec_utils import (
+        SimulatedAccLenDraw,
+        sample_simulated_acc_len,
+    )
+
+    for acc_len, method in (
+        (3.51, "match-expected"),
+        (3.0, "match-expected"),
+        (1.0, "match-expected"),
+        (float(GAMMA + 1), "match-expected"),
+        (3.51, "multinomial"),
+    ):
+        g_ref = simulated_acc_len_generator(4242)
+        g_lean = simulated_acc_len_generator(4242)
+        draw = SimulatedAccLenDraw(acc_len, method, GAMMA + 1)
+        for _ in range(100):
+            assert draw.acc_len(g_lean) == sample_simulated_acc_len(
+                acc_len, method, GAMMA + 1, generator=g_ref
+            )
+
+
+def test_begin_sim_bonus_cache_invalidation():
+    epilogue = DsparkVerifyEpilogue(
+        max_bs=4,
+        verify_num_draft_tokens=GAMMA + 1,
+        device="cpu",
+        tp_sync=SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False),
+        simulated_num_correct_drafts=torch.zeros((1,), dtype=torch.int64),
+        simulate_fold=True,
+    )
+    temps = torch.tensor([0.7, 1.0], dtype=torch.float32)
+    assert epilogue.begin_sim_bonus(2, temps) is True
+    assert epilogue.sim_temperatures_buf[:2].tolist() == pytest.approx([0.7, 1.0])
+    assert epilogue.begin_sim_bonus(2, temps) is False
+    # Unchanged tensor skips copy; in-place edit bumps _version and updates buffer.
+    temps[0] = 0.25
+    assert epilogue.begin_sim_bonus(2, temps) is True
+    assert epilogue.sim_temperatures_buf[:2].tolist() == pytest.approx([0.25, 1.0])
+    # Greedy reset invalidates cache.
+    assert epilogue.begin_sim_bonus(2, None) is True
+    assert epilogue.begin_sim_bonus(2, None) is False
+    assert epilogue.sim_temperatures_buf[:2].tolist() == [0.0, 0.0]
+    assert epilogue.begin_sim_bonus(2, temps) is True
+    assert epilogue.sim_temperatures_buf[:2].tolist() == pytest.approx([0.25, 1.0])
 
 
 if __name__ == "__main__":

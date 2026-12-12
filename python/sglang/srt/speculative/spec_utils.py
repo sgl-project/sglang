@@ -6,6 +6,7 @@ import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
+import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 
@@ -629,6 +630,44 @@ def sample_simulated_acc_len(
     else:
         raise ValueError(f"Invalid simulate_acc_method: {simulate_acc_method}")
     return int(simulate_acc_len)
+
+
+class SimulatedAccLenDraw:
+    """The draws of sample_simulated_acc_len with fewer host allocations."""
+
+    def __init__(self, simulate_acc_len: float, method: str, max_len: int):
+        self._fallback = method != "match-expected"
+        self._method = method
+        self._acc_len = simulate_acc_len
+        self._max_len = max_len
+        acc_len = max(1.0, min(max_len, simulate_acc_len))
+        self._lower = int(acc_len // 1)
+        self._upper = self._lower + 1 if self._lower < max_len else self._lower
+        weight_upper = acc_len - self._lower
+        self._p0 = np.float32(1.0 - weight_upper)
+        self._p1 = np.float32(weight_upper)
+        self._q = torch.empty(2, dtype=torch.float32)
+        self._q_np = self._q.numpy()
+
+    def acc_len(self, generator: Optional[torch.Generator]) -> int:
+        if self._fallback or self._lower == self._upper:
+            return sample_simulated_acc_len(
+                self._acc_len, self._method, self._max_len, generator=generator
+            )
+        self._q.exponential_(1, generator=generator)
+        if self._p1 == 0.0:
+            return self._lower
+        if self._p0 == 0.0:
+            return self._upper
+        q0 = self._q_np[0]
+        q1 = self._q_np[1]
+        if q0 == 0.0:
+            return self._lower
+        if q1 == 0.0:
+            return self._upper
+        if (self._p1 / q1) > (self._p0 / q0):
+            return self._upper
+        return self._lower
 
 
 def generate_simulated_accept_index(

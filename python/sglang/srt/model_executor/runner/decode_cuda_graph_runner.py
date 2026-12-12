@@ -2149,6 +2149,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         positions: torch.Tensor,
         max_seq_len: Optional[int],
         after: torch.cuda.Event,
+        extra_write: Optional[Callable[[], None]] = None,
     ) -> bool:
         """After the draft launch, stage the verify inputs and glue replay on a side
         stream waiting on ``after``; False when this batch cannot be staged."""
@@ -2180,8 +2181,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 seq_lens=seq_lens,
             ),
             after=after,
+            extra_write=extra_write,
         )
         return True
+
+    def discard_early_verify_metadata(self) -> None:
+        if self._early_verify_metadata is not None:
+            self._early_verify_metadata.discard()
 
     def _take_staged_inputs(
         self,
@@ -2247,8 +2253,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
-        prepare_for_verify and then replayed from the same tensors."""
+        """Enable input reuse for the idle DP rank's dummy DSpark target verify.
+
+        Only idle participation preloads the graph inputs in prepare_for_verify.
+        Regular verify batches defer metadata initialization until the forward pass.
+        """
         return (
             envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
             and not self.model_runner.is_draft_worker

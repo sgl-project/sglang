@@ -224,6 +224,85 @@ class TestSimBonusSharedLength(CustomTestCase):
         self.assertTrue(torch.equal(view[0], full[0]))
         self.assertTrue(torch.equal(view[1], full[1]))
 
+    def test_write_simulated_step_packed_h2d_matches_fill(self):
+        """Packed pinned-ring H2D writes match the two-fill_ path across >8 steps."""
+        device = torch.device("cuda")
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="test")
+                )
+            ),
+            random_seed=42,
+        )
+        tp_sync = _RecordingTpSync()
+
+        sim_step_raw = torch.zeros((4,), dtype=torch.int32, device=device)
+        packed_correct = sim_step_raw[:2].view(torch.int64)
+        packed_seed = sim_step_raw[2:3]
+        packed_epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device=device,
+            tp_sync=tp_sync,
+            simulated_num_correct_drafts=packed_correct,
+            simulate_fold=True,
+            sim_seed_buf=packed_seed,
+        )
+        packed_exec = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
+            tp_sync=tp_sync,
+            verify_epilogue=packed_epilogue,
+            simulate_acc_len=3.51,
+            simulated_num_correct_drafts=packed_correct,
+            sim_step_raw=sim_step_raw,
+        )
+        self.assertIsNotNone(packed_exec._sim_step_host_slots)
+
+        ref_correct = torch.zeros((1,), dtype=torch.int64, device=device)
+        ref_epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device=device,
+            tp_sync=tp_sync,
+            simulated_num_correct_drafts=ref_correct,
+            simulate_fold=True,
+        )
+        ref_exec = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
+            tp_sync=tp_sync,
+            verify_epilogue=ref_epilogue,
+            simulate_acc_len=3.51,
+            simulated_num_correct_drafts=ref_correct,
+        )
+        self.assertIsNone(ref_exec._sim_step_host_slots)
+
+        seen_lens = set()
+        for _ in range(20):
+            packed_exec.begin_simulated_step(defer_device_writes=True)
+            packed_exec.write_simulated_step()
+            ref_exec.begin_simulated_step(defer_device_writes=True)
+            ref_exec.write_simulated_step()
+            torch.cuda.synchronize()
+            self.assertEqual(
+                int(packed_exec._simulated_num_correct_drafts.item()),
+                int(ref_exec._simulated_num_correct_drafts.item()),
+            )
+            self.assertEqual(
+                int(packed_epilogue.sim_seed_buf.item()),
+                int(ref_epilogue.sim_seed_buf.item()),
+            )
+            seen_lens.add(int(packed_exec._simulated_num_correct_drafts.item()))
+        self.assertGreater(len(seen_lens), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
