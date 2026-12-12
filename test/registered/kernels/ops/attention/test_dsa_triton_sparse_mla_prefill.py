@@ -21,7 +21,7 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-l
 D_QK, D_V, SM_SCALE = 576, 512, 0.0625
 
 
-def _reference(q, kv, indices, d_v=D_V):
+def _reference(q, kv, indices, d_v=D_V, attn_sink=None):
     """fp32 reference: each token attends over its own valid selected rows."""
     T, h, _ = q.shape
     S = kv.shape[0]
@@ -34,7 +34,10 @@ def _reference(q, kv, indices, d_v=D_V):
             out[t] = 0.0
             continue
         k = kf[idx]
-        p = torch.softmax((qf[t] @ k.T) * SM_SCALE, dim=-1)
+        scores = (qf[t] @ k.T) * SM_SCALE
+        if attn_sink is not None:
+            scores = torch.cat((scores, attn_sink[:, None]), dim=-1)
+        p = torch.softmax(scores, dim=-1)[:, : k.shape[0]]
         out[t] = p @ k[:, :d_v]
     return out.to(torch.bfloat16)
 
@@ -84,6 +87,66 @@ def _assert_matches(case, out, ref, tag, cos_min=0.999, max_abs=0.05):
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestDSATritonSparseMLAPrefill(CustomTestCase):
+    def test_hy4_flash_learnable_sink(self):
+        for heads, topk in ((16, 512), (8, 2048)):
+            with self.subTest(heads=heads, topk=topk):
+                rows, slots = 35, topk * 2
+                q, kv, g = _qkv(rows, slots, heads, seed=topk)
+                indices = _random_indices(rows, topk, slots, g)
+                indices[1, 1::2] = -1  # holes, not just a padded tail
+                indices[2].fill_(-1)
+                lengths = torch.full(
+                    (rows,), topk + 17, dtype=torch.int32, device=q.device
+                )
+                lengths[3] = topk // 3  # mask valid-looking stale tail entries
+                lengths[4] = 0
+                sink = torch.linspace(-80, 80, heads, device=q.device)
+                masked = indices.clone()
+                masked[3, topk // 3 :] = -1
+                masked[4].fill_(-1)
+                ref = _reference(q, kv, masked, attn_sink=sink)
+                out = sparse_mla_prefill(
+                    q, kv, indices, SM_SCALE, topk_length=lengths, attn_sink=sink
+                )
+                torch.testing.assert_close(
+                    out.float(), ref.float(), atol=0.02, rtol=0.02
+                )
+                torch.testing.assert_close(
+                    out[2], torch.zeros_like(out[2]), atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    out[4], torch.zeros_like(out[4]), atol=0, rtol=0
+                )
+                # The second chunk can refer to any of the same cached slots.
+                split = 13
+                chunks = torch.cat(
+                    [
+                        sparse_mla_prefill(
+                            q[sl],
+                            kv,
+                            indices[sl],
+                            SM_SCALE,
+                            topk_length=lengths[sl],
+                            attn_sink=sink,
+                        )
+                        for sl in (slice(0, split), slice(split, None))
+                    ]
+                )
+                torch.testing.assert_close(chunks, out, atol=0, rtol=0)
+
+    def test_learnable_sink_rejects_union(self):
+        q, kv, g = _qkv(4, 64, 8, seed=4)
+        indices = _random_indices(4, 64, 64, g)
+        with self.assertRaisesRegex(ValueError, "does not support sinks with union"):
+            sparse_mla_prefill(
+                q,
+                kv,
+                indices,
+                SM_SCALE,
+                union=2,
+                attn_sink=torch.zeros(8, device=q.device),
+            )
+
     def test_base_path(self):
         for T, topk in ((512, 512), (2048, 2048), (37, 2048)):
             S = max(T, topk + 8)
@@ -237,7 +300,114 @@ class TestDSATritonPrefillBackendAdapter(CustomTestCase):
         backend.dsa_shards_index_k = False
         backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
         backend.dsa_triton_union = union
+        backend._triton_sparse_mla_workspaces = {}
         return backend
+
+    @staticmethod
+    def _pack_fp8_kv(kv_bf16: torch.Tensor) -> torch.Tensor:
+        slots, d_qk = kv_bf16.shape
+        assert d_qk == D_QK
+        packed = torch.empty((slots, 656), dtype=torch.uint8, device=kv_bf16.device)
+        nope = kv_bf16[:, :D_V].float().view(slots, 4, 128)
+        scales = nope.abs().amax(dim=-1).clamp(min=1e-6) / 448.0
+        q_nope = (nope / scales.unsqueeze(-1)).to(torch.float8_e4m3fn).view(slots, D_V)
+        packed[:, :D_V] = q_nope.view(torch.uint8)
+        packed[:, D_V : D_V + 16].view(torch.float32).copy_(scales)
+        packed[:, D_V + 16 :].view(torch.bfloat16).copy_(kv_bf16[:, D_V:])
+        return packed
+
+    def test_fp8_dispatch_with_sinks(self):
+        H, topk, slots = 16, 256, 512
+        for T in (64, 4):  # T=64 hits fp8_tc_sparse_mla_forward; T=4 hits splitk decode
+            with self.subTest(T=T):
+                q, kv, g = _qkv(T, slots, H, seed=70 + T)
+                kv_fp8 = self._pack_fp8_kv(kv)
+                idx = _random_indices(T, topk, slots, g)
+                idx[1, 1::2] = -1
+                lengths = torch.full((T,), topk, dtype=torch.int32, device=q.device)
+                lengths[2] = topk // 2
+                sink = torch.linspace(-4, 4, H, device=q.device)
+                masked = idx.clone()
+                masked[2, topk // 2 :] = -1
+                ref = _reference(q, kv, masked, attn_sink=sink)
+                out = self._backend()._forward_triton_sparse_mla(
+                    q_all=q,
+                    kv_cache=kv_fp8,
+                    page_table_1=idx,
+                    sm_scale=SM_SCALE,
+                    v_head_dim=D_V,
+                    topk_length=lengths,
+                    attn_sink=sink,
+                )
+                self.assertEqual(tuple(out.shape), (T, H, D_V))
+                self.assertEqual(out.dtype, torch.bfloat16)
+                torch.testing.assert_close(
+                    out.float(), ref.float(), atol=0.1, rtol=0.05
+                )
+                cos = torch.nn.functional.cosine_similarity(
+                    out.float().reshape(-1, D_V),
+                    ref.float().reshape(-1, D_V),
+                    dim=-1,
+                ).min()
+                self.assertGreater(cos.item(), 0.99)
+
+    def test_fp8_dispatch_and_validation_reject_union(self):
+        from sglang.srt.layers.attention.dsa_backend import (
+            _validate_triton_sparse_mla_backend,
+        )
+
+        q, kv, g = _qkv(8, 64, 16, seed=99)
+        kv_fp8 = self._pack_fp8_kv(kv)
+        idx = _random_indices(8, 64, 64, g)
+        with self.assertRaisesRegex(ValueError, "does not support --dsa-triton-union"):
+            self._backend(union=2)._forward_triton_sparse_mla(
+                q_all=q,
+                kv_cache=kv_fp8,
+                page_table_1=idx,
+                sm_scale=SM_SCALE,
+                v_head_dim=D_V,
+            )
+        out_decode = self._backend(union=4)._forward_triton_sparse_mla(
+            q_all=q,
+            kv_cache=kv_fp8,
+            page_table_1=idx,
+            sm_scale=SM_SCALE,
+            v_head_dim=D_V,
+            union=0,
+        )
+        self.assertEqual(tuple(out_decode.shape), (8, 16, D_V))
+        with self.assertRaisesRegex(ValueError, "learnable attention sinks"):
+            _validate_triton_sparse_mla_backend(
+                device_sm_major=12,
+                num_q_heads=16,
+                union=2,
+                index_kpool=1,
+                has_attention_sinks=True,
+            )
+        # Sink-free 8-head scaled FP8 GLM with union=2 is allowed (falls back to BF16 gather).
+        _validate_triton_sparse_mla_backend(
+            device_sm_major=12,
+            num_q_heads=8,
+            union=2,
+            index_kpool=1,
+            has_attention_sinks=False,
+            is_raw_fp8_kv=False,
+        )
+        with self.assertRaisesRegex(ValueError, "raw \\(unscaled\\) FP8 KV cache"):
+            _validate_triton_sparse_mla_backend(
+                device_sm_major=10,
+                num_q_heads=16,
+                union=2,
+                index_kpool=1,
+                is_raw_fp8_kv=True,
+            )
+        with self.assertRaisesRegex(ValueError, "requires SM90"):
+            _validate_triton_sparse_mla_backend(
+                device_sm_major=8,
+                num_q_heads=16,
+                union=0,
+                index_kpool=1,
+            )
 
     def test_forward_matches_reference_and_output_contract(self):
         T, topk, S, h = 1024, 512, 2048, 8
