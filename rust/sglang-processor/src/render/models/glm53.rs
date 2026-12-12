@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 
-use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
+use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
     continues_final_message, engine_message, normalize_tools, split_continuation,
 };
+use super::template_context::PreservedRequest;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -45,10 +46,11 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
     formatter: &PromptFormatter,
+    message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    let args = template_args(&request, defaults)?;
+    let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -81,12 +83,9 @@ pub(crate) fn render(
         ));
     }
     let PromptFormatter::OAI(formatter) = formatter;
+    args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&TemplateRequest {
-            messages,
-            tools,
-            args,
-        })
+        .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
 }
@@ -187,19 +186,25 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // `normalize_tool_content`: a tool result's text parts join with spaces.
-        message["content"] =
-            if message["role"] == "tool" && parts.iter().all(|p| p["type"] == "text") {
-                let texts: Vec<_> = parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect();
-                texts.join(" ").into()
-            } else {
-                parts.into()
-            };
+        message["content"] = parts.into();
     }
+    normalize_tool_content(&mut message);
     Ok(message)
+}
+
+/// `normalize_tool_content`: a tool result's text parts join with spaces.
+pub(crate) fn normalize_tool_content(message: &mut Value) {
+    if message["role"] == "tool"
+        && let Some(parts) = message["content"]
+            .as_array()
+            .filter(|parts| parts.iter().all(|part| part["type"] == "text"))
+    {
+        let texts: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        message["content"] = texts.join(" ").into();
+    }
 }
 
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
@@ -270,40 +275,74 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
-/// The template context SGLang builds, as the request Dynamo renders.
-struct TemplateRequest {
-    messages: Vec<Value>,
-    tools: Option<Vec<Value>>,
-    args: HashMap<String, Value>,
-}
-
-impl OAIChatLikeRequest for TemplateRequest {
-    fn model(&self) -> String {
-        String::new()
-    }
-
-    fn messages(&self) -> minijinja::Value {
-        minijinja::Value::from_serialize(&self.messages)
-    }
-
-    fn tools(&self) -> Option<minijinja::Value> {
-        self.tools.as_ref().map(minijinja::Value::from_serialize)
-    }
-
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
-
-    fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
-        Some(&self.args)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use crate::render::ChatFormatter;
+
+    #[test]
+    fn tool_content_preserves_non_text_parts() {
+        for (content, expected) in [
+            (
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+                json!("a b"),
+            ),
+            (json!([]), json!("")),
+            (json!("a b"), json!("a b")),
+            (json!(""), json!("")),
+        ] {
+            let mut message = json!({"role": "tool", "content": content});
+            super::normalize_tool_content(&mut message);
+            assert_eq!(message["content"], expected);
+        }
+        for message in [
+            json!({"role": "tool", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "tool_reference", "name": "foo"},
+                {"type": "image_url", "image_url": {"url": "image.png"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+            ]}),
+        ] {
+            let mut normalized = message.clone();
+            super::normalize_tool_content(&mut normalized);
+            assert_eq!(normalized, message);
+        }
+    }
+
+    /// The fallback binds the conversation after merging template kwargs.
+    #[test]
+    fn fallback_preserves_glm53_messages() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/parity/glm-5.3.json"))
+                .unwrap();
+        let mut config = fixture["config"].clone();
+        config["chat_template"] = fixture["chat_template"].clone();
+        let formatter = ChatFormatter::from_tokenizer_config(&config).unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "developer")
+            .unwrap();
+        let request =
+            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
+                case["request"].clone(),
+            )
+            .unwrap();
+        let request = crate::render::TemplateArgsRequest {
+            request: &request,
+            args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
+            messages: None,
+            tools: None,
+        };
+        assert_eq!(
+            formatter.render_prompt(&request).unwrap().as_str(),
+            case["prompt"].as_str().unwrap()
+        );
+    }
 
     /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.
     #[test]
@@ -311,7 +350,7 @@ mod tests {
         let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
         let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": template}));
         let formatter = formatter.unwrap();
-        assert!(matches!(formatter, ChatFormatter::Glm53(_)));
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
         assert_eq!(
             formatter.resolve_thinking(&mut None, false, false),
             Some(true)

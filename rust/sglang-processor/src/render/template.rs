@@ -73,7 +73,7 @@ impl ChatFormatter {
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Glm53(_)
+                | ChatFormatter::Glm53 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }

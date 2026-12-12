@@ -84,7 +84,10 @@ pub enum ChatFormatter {
     /// DeepSeek-V4.1 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV41(Option<Arc<DeepSeekTokenizer>>),
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
-    Glm53(PromptFormatter),
+    Glm53 {
+        formatter: PromptFormatter,
+        message_context: String,
+    },
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
     KimiK3,
@@ -148,8 +151,37 @@ impl ChatFormatter {
                     message: QWEN38_DEVELOPER_ERROR.to_owned(),
                 })
             }
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+            } => {
+                let mut messages = match request.typed_messages() {
+                    Some(messages) => serde_json::to_value(messages),
+                    None => serde_json::to_value(request.messages()),
+                }
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                })?;
+                dynamo_renderer::request_rules::normalize_tool_call_arguments(&mut messages)
+                    .map_err(|error| TemplateError::Renderer {
+                        message: error.to_string(),
+                    })?;
+                if let Some(messages) = messages.as_array_mut() {
+                    messages.iter_mut().for_each(models::normalize_tool_content);
+                }
+                let mut args = request.chat_template_args().cloned().unwrap_or_default();
+                args.insert(message_context.clone(), messages);
+                render_oai(
+                    formatter,
+                    &TemplateArgsRequest {
+                        request,
+                        args,
+                        messages: None,
+                        tools: None,
+                    },
+                )
+            }
             ChatFormatter::Beam { formatter, .. }
-            | ChatFormatter::Glm53(formatter)
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -238,9 +270,10 @@ impl ChatFormatter {
                     })
                     .map_err(RenderError::Failed)
             }
-            ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
-            }
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+            } => render_glm53(formatter, message_context, request, default_kwargs).map(text),
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -354,7 +387,7 @@ impl ChatFormatter {
             | ChatFormatter::KimiK25 { .. }
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41(_)
-            | ChatFormatter::Glm53(_)
+            | ChatFormatter::Glm53 { .. }
             | ChatFormatter::KimiK3
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
@@ -367,7 +400,7 @@ impl ChatFormatter {
     /// templates).
     pub fn always_thinks(&self) -> bool {
         match self {
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => true,
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53 { .. } => true,
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Step3p5 { thinking, .. } => {
@@ -423,7 +456,7 @@ impl ChatFormatter {
                     .insert("thinking".into(), Value::Bool(enabled));
                 Some(enabled)
             }
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => Some(true),
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53 { .. } => Some(true),
             // M3 reads `thinking_mode`, which its reasoning parser resolves.
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }
