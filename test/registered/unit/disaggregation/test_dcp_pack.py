@@ -129,6 +129,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         req = SimpleNamespace(
             rid="sharded-host-indices",
             bootstrap_host="10.0.0.1",
+            bootstrap_room=1,
             kv=SimpleNamespace(req_pool_idx=0),
             origin_input_ids=[0] * total,
             extend_end=total,
