@@ -264,7 +264,7 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

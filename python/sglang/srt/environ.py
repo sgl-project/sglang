@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import os
+import sys
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
@@ -3152,3 +3153,31 @@ _handle_deprecated_envs()
 # module free of non-stdlib side effects.
 if envs.SGLANG_CUDA_COREDUMP.get():
     import sglang.srt.debug_utils.cuda_coredump  # noqa: F401, E402  # isort: skip
+
+
+def disable_thp_if_requested() -> None:
+    """prctl(PR_SET_THP_DISABLE) when SGLANG_DISABLE_THP is set; no torch import.
+
+    Runs at import time, below. sglang/__init__.py imports this module first,
+    so the call happens in the launcher before it starts any process, and
+    PR_SET_THP_DISABLE is inherited across fork and exec: the DP controller,
+    schedulers and detokenizer all get THP off too. Setting it only in the
+    scheduler left the launcher and the DP controller with khugepaged-collapsed
+    huge pages, and on GB300 a node whose processes hold them reads pinned host
+    memory several times slower from every GPU, which stalls host-memory-heavy
+    paths such as HiSparse decode.
+    """
+    if sys.platform != "linux" or not envs.SGLANG_DISABLE_THP.get():
+        return
+    import ctypes
+
+    PR_SET_THP_DISABLE = 41
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        args = [ctypes.c_ulong(value) for value in (PR_SET_THP_DISABLE, 1, 0, 0, 0)]
+        libc.prctl(*args)
+    except (OSError, AttributeError):
+        pass
+
+
+disable_thp_if_requested()

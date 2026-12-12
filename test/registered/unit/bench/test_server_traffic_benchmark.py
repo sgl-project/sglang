@@ -1,4 +1,4 @@
-"""Regression tests for bench_serving's benchmark() run, against a stub server."""
+"""Regression tests for server_traffic's benchmark() run, against a stub server."""
 
 import asyncio
 import json
@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.serving import benchmark, set_global_args
+from sglang.benchmark.server_traffic import benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -114,7 +114,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         )
 
 
-class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
+class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):
     def test_requests_are_sent_at_their_trace_timestamps(self):
         """With use_trace_timestamps, benchmark() must send each request at its trace
         offset, not all at once at the request rate while reporting a "trace" run."""
@@ -136,7 +136,7 @@ class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
         )
 
 
-class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
+class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
     def test_ci_flag_is_read_as_the_declared_boolean(self):
         """In CI an sglang backend's cache is flushed before the measured run;
         SGLANG_IS_IN_CI must count for every spelling the declared boolean takes."""
