@@ -227,6 +227,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             if info.scales is not None and info.scales.layout not in (
                 KVScaleLayout.MXFP8_INTERLEAVED,
                 KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+                KVScaleLayout.NVFP4_NATIVE,
             ):
                 raise ValueError(
                     f"{pool_label}: MHA host transfers do not support "
@@ -1860,10 +1861,12 @@ def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
     if scale_layout in (
         KVScaleLayout.MXFP8_INTERLEAVED,
         KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+        KVScaleLayout.NVFP4_NATIVE,
     ):
         if buffer_info.head_dim != buffer_info.v_head_dim:
             raise NotImplementedError(
-                "MXFP8 HiCache does not support asymmetric K/V head dimensions yet."
+                "Block-scaled HiCache does not support asymmetric K/V head "
+                "dimensions yet."
             )
         from sglang.srt.mem_cache.pool_host.mha_mxfp8 import (
             MHATokenToKVPoolMXFP8Host,

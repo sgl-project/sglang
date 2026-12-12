@@ -373,13 +373,20 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "disaggregation because its physical block-scale layout is not "
                 "implemented by the KV transfer path."
             )
+        native_scale_hicache = (
+            cfg.hicache_mem_layout == "page_first"
+            and cfg.hicache_io_backend == "kernel"
+            and cfg.hicache_storage_backend is None
+            and not uses_mixed_nvfp4
+        )
         if uses_sm100_trtllm_nvfp4 and (
-            cfg.enable_hierarchical_cache or cfg.enable_lmcache
+            cfg.enable_lmcache
+            or (cfg.enable_hierarchical_cache and not native_scale_hicache)
         ):
             raise ValueError(
-                "SM100 native NVFP4 with trtllm_mha does not yet support "
-                "hierarchical KV cache or LMCache because their host pools do "
-                "not preserve the physical block-scale layout."
+                "SM100 native NVFP4 with trtllm_mha supports hierarchical KV cache "
+                "only with --hicache-mem-layout page_first, --hicache-io-backend "
+                "kernel and no storage backend, and does not support LMCache."
             )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
