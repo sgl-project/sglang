@@ -114,10 +114,11 @@ The maintained tests define the supported first-version scope:
   pipeline parallelism (`--pp-size`) with intra-stage TP/EP folding, per-stage
   predictors, and BLOCKING / OFFLINE serving;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes, plus
+  timestamped trace replay through the OFFLINE HTTP server;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
-  across repeated ShareGPT runs;
+  per-request and aggregate prefix-cache hits across repeated ShareGPT runs
+  on the in-process OFFLINE runner;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.
@@ -174,7 +175,7 @@ export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
 export SGLANG_ADMIN_API_KEY=<key>
 
-python3 benchmark/simulator/bench_serving.py \
+python3 benchmark/simulator/server_traffic.py \
   --simulator-mode offline \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
@@ -292,7 +293,7 @@ End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simu
      --disable-overlap-schedule
    ```
    Use `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` with `SGLANG_SIMULATOR_OUTPUT_DIR`
-   and `benchmark/simulator/bench_serving.py --simulator-mode offline` to export
+   and `benchmark/simulator/server_traffic.py --simulator-mode offline` to export
    per-step `stage_latencies` and `pp_comm_latency` in `iteration.jsonl`.
 
 When comparing a CPU simulation with a CUDA deployment, copy the resolved
@@ -320,8 +321,8 @@ process/HTTP path, see
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
 In `BLOCKING`, point your usual serving client at the simulator. For example,
-run `python -m sglang.benchmark.serving` with the same arguments used for a real
-server. The client measures TTFT, inter-token latency, throughput and end-to-end
+run `python -m sglang.benchmark.server_traffic` (`sglang.benchmark.serving` in releases
+before the rename) with the same arguments used for a real server. The client measures TTFT, inter-token latency, throughput and end-to-end
 duration. The simulator keeps no request or iteration history. Profiling, an
 admin key and a shared output directory are unnecessary for these measurements.
 
@@ -331,7 +332,7 @@ table and benchmark file then use the logical-time measurements from `metrics.js
 
 ## Configuration
 
-A simulator configuration has three sections:
+A minimal simulator configuration looks like this:
 
 ```json
 {
@@ -356,7 +357,10 @@ A simulator configuration has three sections:
 ```
 
 - `platform` describes the simulated accelerator and storage bandwidth.
-- `predictor` selects forward-latency prediction.
+- `predictor` selects forward-latency prediction. For debugging, use
+  `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
+  Both coefficients are optional. The predictor adds the base to the per-token
+  cost of scheduled tokens on each nonempty rank and takes the maximum across ranks.
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
@@ -365,6 +369,79 @@ A simulator configuration has three sections:
   context parallelism raises an error at startup.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
+
+### Output length and speculative decoding
+
+Add either of these optional top-level fields to the simulator JSON:
+
+```json
+{
+  "output_length": {"distribution": "constant", "value": 128},
+  "spec_correct_drafts_histogram": [0.18, 0.20, 0.30]
+}
+```
+
+`output_length` samples a generation budget once per request. The policy clips the
+draw to the effective request length limit minus the prompt length. For example,
+a 4,096-token window with a 3,900-token prompt allows at most 196 output tokens.
+The scheduler ignores EOS and applies its usual KV admission limits. Omitting
+the field preserves the request budget. PD prefill keeps its handoff budget.
+Supported distributions are:
+
+| Distribution | Parameters | Output tokens |
+| --- | --- | --- |
+| `constant` | Positive integer `value` | `value` before clipping |
+| `poisson` | Positive `mean` | Poisson draw, at least one |
+| `lognormal_mixture` | Equal-length arrays `weights`, `mu`, `sigma` | Choose a component by probability, draw in natural log space, round to at least one |
+
+In `spec_correct_drafts_histogram`, entry `k` is the weight for a verify step
+with `k` correct drafts. The simulator normalizes these weights into 1,000
+slots by largest remainder. You can use a native
+`meta_info.spec_correct_drafts_histogram` as the weights.
+Each row draws independently and emits one additional bonus token. For
+example, `[0, 0, 1]` produces three tokens per full decode round. Both
+policies use `--random-seed` when supplied and zero otherwise.
+To model variation between requests, supply equal-frequency profiles, e.g.
+`"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
+Each scheduler shuffles the profiles, assigns each once per cycle, and uses
+the same profile for every verify round of a request. Each profile has the
+same width and its own 1,000 slots. To calibrate, sort measured requests by
+their mean number of correct drafts, split them into equal-sized groups, and sum
+the per-request verify histograms in each group. For fake-PD benchmarks,
+validate on separate prompts with the same warm-up sequence and client
+concurrency used for calibration.
+
+The last round is capped by the remaining budget. Only committed tokens advance
+the request's KV positions. The replay or ML predictor receives the full
+verify width and the preceding KV length. The width defaults to the array
+length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
+supported. With pipeline parallelism, the ingress leader samples the output budget
+once and forwards it with the request. For each verify step the first stage
+samples one correct-draft count per request. Each stage reserves the KV slots
+it can provide, and the final counts travel back with the output so every
+stage commits the same tokens. PP uses the native non-overlap schedule.
+To match a five-draft NEXTN deployment explicitly, pass
+`--speculative-algorithm NEXTN --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`
+along with the six `spec_correct_drafts_histogram` weights in the simulator config.
+Use timings from the modeled draft-and-verify deployment for
+replay or ML prediction. AISimulate uses the draft depth as its `nextn`
+setting to estimate the cost of each verify round.
+
+OFFLINE profiles record each decode row's correct draft count in
+`iteration.jsonl` and timestamp tokens from the same round together.
+Python `/generate` returns native speculative decoding statistics in the final response's
+`meta_info` when the request ran a verify round, including `spec_verify_ct`,
+`spec_num_correct_drafts`, and `spec_correct_drafts_histogram`.
+Grammar-constrained, beam-search and logprob rows keep single-token progress.
+When KV space is tight or a recurrent-state checkpoint is due, a round may
+commit fewer drafts.
+
+This simulator setting models a linear draft chain in the ordinary worker.
+It follows the configured overlap schedule and disables mixed prefill/decode batches.
+The mock worker does not load draft weights. Configure the KV pool to match
+the measured deployment. Without `spec_correct_drafts_histogram`, decode retains the existing
+one-token behavior.
 
 ### Prefix-cache accuracy
 
@@ -429,22 +506,18 @@ finally:
 ```
 
 For several instances, pass a list of `ServerArgs` per role and optionally a
-`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
-from the same checkout, without modifying `sgl-router`, joining its workspace,
-or starting a proxy. Install it first (Rust and protoc are required):
+`PDRouter`. Both roles support two built-in Python placement policies.
+`round_robin` (the Prefill default) cycles through instances in pool order,
+starting at index zero each round. `power_of_two` (the Decode default) samples
+two distinct instances and picks the one with fewer in-flight requests, choosing
+the first sample on a tie. A single-instance pool always selects index zero.
+Other policy names and policy arguments raise `ValueError`.
 
-```bash
-uv pip install ./tools/sglang-simulator/bindings/python
-```
-
-Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
-and `load_based`. Decode defaults to its native `power_of_two` proposal and
-also supports `legacy_host_affinity`. For historical placement experiments,
-Decode may explicitly use the basic `round_robin`, `random` or `load_based`
-policy; these are simulator placement choices, not native Decode configurations.
-Unsupported policies and policy arguments raise instead of silently falling back.
-The binding reuses selection algorithms, not the complete online Router's
-capacity admission, cache-event stream, session expiry or service discovery.
+The policies live in `sglang_simulator.simulation.benchmark.routing_policy`.
+Both roles use the `sgl-router`-style `Policy.select(workers, ctx)` interface.
+It returns a candidate worker, or `None` for an empty pool. Each worker exposes
+its pool index, URL and active request count. The context carries the request
+and, during Decode selection, the selected Prefill URL.
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -462,19 +535,14 @@ runner = PDDisaggBenchmarkRunner(
 `{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
 role's load separately. Without completion times, the runner simulates the
 workload twice by default (`routing_rounds=2`) and estimates in-flight requests
-from the previous round; this is an offline iterative estimate, not live routing
-feedback. Policies use Router-local in-flight counts released by those completion
-events, not engine-reported token pressure. `routing_prefix` and
-`routing_engine_loads` are explicitly rejected rather than ignored. The native
-Random and Power-of-Two policies own their RNG. The runner's `seed` controls
-bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
-Neither controls the native policies' draws. Use recorded placement
-for deterministic, measurement-matched comparisons.
+from the previous round. The simulator rejects `routing_prefix` and
+`routing_engine_loads`. Power-of-two sampling uses Python's `random` module.
+The runner's `seed` controls bootstrap IDs and `kv_transfer_config.seed`
+controls KV excursions. Use recorded placement for measurement-matched runs.
 
 `RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
-decode_index)` in one pass. Every input ID must have exactly one valid assignment;
-missing IDs, duplicate requests and out-of-pool indices raise. It does not require
-the binding and does not claim that recorded routes match current native policies:
+decode_index)` in one pass. Missing IDs, duplicate requests and out-of-pool
+indices raise `ValueError`.
 
 ```python
 from benchmark.simulator.pd_bench_runner import RecordedPDRouter
@@ -605,9 +673,9 @@ Other models keep the size derived from the model config.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill
 instance loads `prefill_database_path` when it is set, and every other instance
-loads `database_path`. By batch phase, a bundle with separate `prefill` and
-`decode` regressors runs `decode` for batches whose requests all extend by one
-token and `prefill` for every other batch; `prefill_scale_factor` and
+loads `database_path`. When a bundle has separate regressors, decode batches
+use `decode`, including multi-token verification. Prefill and mixed batches
+use `prefill`. The `prefill_scale_factor` and
 `decode_scale_factor` scale the two phases, as they do for `aisimulate`.
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
@@ -649,7 +717,6 @@ process-global simulator hooks and state. PD unit contracts are grouped in one
 module, with actual scheduler handoff checked separately by all five E2E cases:
 
 ```bash
-uv pip install ./tools/sglang-simulator/bindings/python
 python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
 ```

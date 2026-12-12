@@ -21,6 +21,8 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
+    _modules_with_quant_method,
+    device_loading_context,
     get_model_loader,
     post_load_weights,
 )
@@ -254,6 +256,8 @@ class WeightUpdater:
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
             loader.load_weights_and_postprocess(model, iter, target_device)
+            if weight_name_filter is None:
+                model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
@@ -373,7 +377,10 @@ class WeightUpdater:
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
-        return _unpaired_weight_halves_error(model)
+        err = _unpaired_weight_halves_error(model)
+        if err is None:
+            model._weights_invalid_error = None
+        return err
 
     @_in_weight_scope
     def load_weights_from_distributed(
@@ -497,19 +504,95 @@ class WeightUpdater:
             # An IPC update loads its buckets in several load_weights calls with
             # no session around them: drop halves held from before, and log any
             # left after.
-            _discard_pending_weight_halves(self.get_model())
+            model = self.get_model()
+            _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            worker.update_weights_from_ipc(recv_req.zmq_handles)
-            error = _unpaired_weight_halves_error(self.get_model())
+            if stageable := [
+                (m, qm)
+                for m, qm in _modules_with_quant_method(model)
+                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+            ]:
+                loaded = self._update_ipc_with_staged_scales(
+                    worker, recv_req, model, stageable
+                )
+            else:
+                worker.update_weights_from_ipc(recv_req.zmq_handles)
+                loaded = True
+            error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
+            elif loaded:
+                model._weights_invalid_error = None
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"
         except Exception as e:
-            logger.error(f"IPC weight update failed: {e}")
+            logger.error(f"IPC weight update failed (tp_rank={self.tp_rank}): {e}")
             return False, str(e)
+
+    def _update_ipc_with_staged_scales(self, worker, recv_req, model, stageable):
+        dev = torch.device(self.device)
+        staged, loaded, post_ran, post_err = [], False, False, None
+
+        def _fail(exc):
+            from sglang.srt.layers.quantization import fp8_utils
+
+            for m, _ in reversed(staged):
+                fp8_utils.revert_deepgemm_ue8m0_scales(m)
+            staged.clear()
+            if loaded:
+                # Live weight bytes may already be overwritten; fail closed until reload.
+                model._weights_invalid_error = (
+                    f"Model weights are inconsistent after failed IPC update "
+                    f"(tp_rank={self.tp_rank}): {exc}. Reload weights before serving."
+                )
+
+        def _restore():
+            if staged:
+                return
+            for m, qm in stageable:
+                staged.append((m, qm))
+                with device_loading_context(m, dev):
+                    qm.restore_weights_before_loading(m)
+
+        def _postprocess():
+            nonlocal post_ran, post_err
+            post_ran = True
+            try:
+                DefaultModelLoader.postprocess_weights(model, dev)
+                post_load_weights(model)
+                staged.clear()
+            except Exception as exc:
+                post_err = exc
+                _fail(exc)
+                raise
+
+        def _run_load(fn, *args, **kwargs):
+            nonlocal loaded, post_ran
+            _restore()
+            loaded, post_ran = True, False
+            return fn(*args, **kwargs)
+
+        if (orig_loader := getattr(worker, "get_model_loader", None)) is not None:
+            worker.get_model_loader = lambda: functools.partial(
+                _run_load, orig_loader()
+            )
+        if getattr(worker, "get_post_hook", None) is not None:
+            worker.get_post_hook = lambda: _postprocess
+        try:
+            if orig_loader is None:
+                _restore()
+                loaded = True
+            worker.update_weights_from_ipc(recv_req.zmq_handles)
+        except Exception as exc:
+            _fail(exc)
+            raise
+        if post_err is not None:
+            raise post_err
+        if loaded and not post_ran:
+            _postprocess()
+        return loaded
 
 
 def _discard_pending_weight_halves(model: torch.nn.Module) -> List[str]:

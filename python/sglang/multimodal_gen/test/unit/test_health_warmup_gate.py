@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import (
     liveness,
 )
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+from sglang.multimodal_gen.runtime.utils.vision import load_image
 from sglang.multimodal_gen.test.server.test_server_common import (
     _case_warmup_sampling_params,
 )
@@ -612,17 +613,20 @@ class TestServerManagerReadiness(unittest.TestCase):
             "get_sampling_param_field_names_for_server_args",
             return_value=frozenset({"enable_upscaling"}),
         ):
+            params = _case_warmup_sampling_params(case)
             self.assertEqual(
-                _case_warmup_sampling_params(case),
+                params,
                 {
                     "width": 1024,
                     "height": 1024,
                     "num_frames": 4,
                     "num_outputs_per_prompt": 2,
-                    "image_path": ["warmup", "warmup"],
+                    "image_path": [server_warmup.MINIMUM_PICTURE_BASE64_FOR_WARMUP] * 2,
                     "enable_upscaling": True,
                 },
             )
+        for source in params["image_path"]:
+            self.assertEqual(load_image(source).size, (64, 64))
 
     def test_video_case_warmup_matches_endpoint_default_fps(self):
         case = SimpleNamespace(
