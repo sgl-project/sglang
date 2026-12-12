@@ -122,10 +122,10 @@ Operators are registered in the kernel registry under `diffusion.*`, and some ca
 | Operator | Backend | Contract | Replaces |
 | --- | --- | --- | --- |
 | `rmsnorm_scale_shift` | Triton | bit-exact | RMSNorm + `* (1 + scale) + shift` (4 kernels) |
-| `pi05_adarms_norm_modulate` | Triton | bit-exact for finite inputs, verified per signature | Pi0.5 action-expert weightless FP32-statistics AdaRMSNorm + scale/shift/gate modulation (`D in {1024, 2048}`, `>= 16` rows) |
-| `pi05_gated_residual_adarms_norm` | Triton | bit-exact for finite inputs, verified per signature | the above plus the preceding `gated_residual(residual, update, prev_gate)` in one pass across intra-layer, cross-layer, and final norm sites |
 | `scale_residual_norm_scale_shift` | KDA / Triton / CuTe-DSL / FlyDSL | bit-exact (Triton) or backend-specific close contract | the above plus the preceding `residual + gate * update` |
 | `scale_residual_norm_scale_shift_nvfp4` | JIT CUDA | matches the selected NVFP4 producer contract | Qwen residual LayerNorm/modulation + FC1 NVFP4 quantization |
+| `pi05_adarms_norm_modulate` | Triton | bit-exact for finite inputs, verified per signature | Pi0.5 action-expert weightless FP32-statistics AdaRMSNorm + scale/shift/gate modulation (`D in {1024, 2048}`, `>= 16` rows) |
+| `pi05_gated_residual_adarms_norm` | Triton | bit-exact for finite inputs, verified per signature | the above plus the preceding `gated_residual(residual, update, prev_gate)` in one pass across intra-layer, cross-layer, and final norm sites |
 | `layernorm_modulate` | Triton | bit-exact | affine-free LayerNorm + adaLN modulate |
 | `try_fused_fp32_layernorm_bf16` | KDA / Triton | bit-exact against the verified native dispatch | LingBot World causal FP32 LayerNorm on Hopper with FP32 affine or adaLN post-ops, including BF16 input/output conversions; other devices retain native LayerNorm |
 | `qk_head_layernorm` | Triton | bit-exact | per-head LayerNorm on q/k |

@@ -219,6 +219,30 @@ def _make_action_expert_config(num_hidden_layers: int = 3):
     )
 
 
+# The references rebuild the pre-fusion PiGemma chain from the submodules this
+# change leaves alone, so they also check the restructured forward paths.
+def _reference_norm(norm, x: torch.Tensor, cond: torch.Tensor):
+    modulation = norm.dense(cond.to(dtype=norm.dense.weight.dtype))
+    return _eager_adarms(x, modulation, eps=norm.eps)
+
+
+def _reference_decoder_layer(layer, hidden, cond, position_embeddings):
+    normed, gate = _reference_norm(layer.input_layernorm, hidden, cond)
+    attn_out, _ = layer.self_attn(normed, position_embeddings=position_embeddings)
+    hidden = hidden + attn_out * gate
+    normed, gate = _reference_norm(layer.post_attention_layernorm, hidden, cond)
+    return hidden + layer.mlp(normed) * gate
+
+
+def _reference_action_expert(model, inputs_embeds, cond):
+    hidden = inputs_embeds.to(torch.bfloat16)
+    positions = torch.arange(hidden.shape[1], device=hidden.device)[None]
+    position_embeddings = model.rotary_emb(hidden, positions)
+    for layer in model.layers:
+        hidden = _reference_decoder_layer(layer, hidden, cond, position_embeddings)
+    return _reference_norm(model.norm, hidden, cond)[0]
+
+
 @torch.inference_mode()
 def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
     pi05_core = fresh_gates
@@ -242,13 +266,15 @@ def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
     x = torch.randn(1, 50, 1024, device=device, dtype=torch.bfloat16)
     cond = torch.randn(1, 1024, device=device, dtype=torch.float32)
 
+    ref_n, ref_g = _reference_norm(norm, x, cond)
     with patch.object(pi05_core._PI05_ADARMS_GATE, "disabled", True):
-        ref_n, ref_g = norm(x, cond=cond)
+        eager_n, eager_g = norm(x, cond=cond)
     got_n, got_g = norm(x, cond=cond)
     assert pi05_core._PI05_ADARMS_GATE.verified
     assert not pi05_core._PI05_ADARMS_GATE.disabled
-    assert torch.equal(got_n, ref_n)
-    assert torch.equal(got_g, ref_g)
+    for got, eager, ref in ((got_n, eager_n, ref_n), (got_g, eager_g, ref_g)):
+        assert torch.equal(eager, ref)
+        assert torch.equal(got, ref)
 
     # 2. Multi-layer PiGemmaModel (intra-layer + cross-layer + final norm bridging)
     config = _make_action_expert_config(num_hidden_layers=3)
@@ -270,6 +296,7 @@ def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
     cond_b2 = torch.randn(2, 1024, device=device, dtype=torch.float32)
 
     with set_forward_context(current_timestep=0, attn_metadata=None):
+        ref_out = _reference_action_expert(model, inputs_embeds, cond_b2)
         with (
             patch.object(pi05_core._PI05_ADARMS_GATE, "disabled", True),
             patch.object(pi05_core._PI05_GATED_ADARMS_GATE, "disabled", True),
@@ -288,7 +315,8 @@ def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
     assert pi05_core._PI05_GATED_ADARMS_GATE.verified
     assert not pi05_core._PI05_ADARMS_GATE.disabled
     assert not pi05_core._PI05_GATED_ADARMS_GATE.disabled
-    assert torch.equal(fused_out, eager_out)
+    assert torch.equal(eager_out, ref_out)
+    assert torch.equal(fused_out, ref_out)
 
     # 3. Single PiGemmaDecoderLayer direct call matches eager bit-for-bit
     layer = model.layers[0]
@@ -296,19 +324,26 @@ def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
     pos = torch.arange(50, device=device)[None].expand(2, 50)
     pos_emb = model.rotary_emb(h, pos)
     with set_forward_context(current_timestep=0, attn_metadata=None):
+        layer_ref = _reference_decoder_layer(layer, h, cond_b2, pos_emb)
         with (
             patch.object(pi05_core._PI05_ADARMS_GATE, "disabled", True),
             patch.object(pi05_core._PI05_GATED_ADARMS_GATE, "disabled", True),
         ):
             layer_eager = layer(h, position_embeddings=pos_emb, adarms_cond=cond_b2)
         layer_fused = layer(h, position_embeddings=pos_emb, adarms_cond=cond_b2)
-    assert torch.equal(layer_fused, layer_eager)
+    assert torch.equal(layer_eager, layer_ref)
+    assert torch.equal(layer_fused, layer_ref)
 
-    # 4. Forward hooks on decoder layers are still observed (cross-layer defer skipped)
+    # 4. Hooks on a decoder layer and on a post-attention norm still fire.
     hook_calls = []
-    handle = model.layers[1].register_forward_hook(
-        lambda _mod, _inp, _out: hook_calls.append(1)
-    )
+    handles = [
+        model.layers[1].register_forward_hook(
+            lambda _mod, _inp, _out: hook_calls.append("layer")
+        ),
+        model.layers[2].post_attention_layernorm.register_forward_pre_hook(
+            lambda _mod, _inp: hook_calls.append("post_attention_layernorm")
+        ),
+    ]
     try:
         with set_forward_context(current_timestep=0, attn_metadata=None):
             hooked_out = model(
@@ -317,9 +352,10 @@ def test_pi05_norm_decoder_and_model_bitexact_fast_paths(fresh_gates):
                 adarms_cond=cond_b2,
             ).last_hidden_state
     finally:
-        handle.remove()
-    assert hook_calls == [1]
-    assert torch.equal(hooked_out, eager_out)
+        for handle in handles:
+            handle.remove()
+    assert hook_calls == ["layer", "post_attention_layernorm"]
+    assert torch.equal(hooked_out, ref_out)
 
 
 @torch.inference_mode()

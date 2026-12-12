@@ -200,7 +200,8 @@ class PiGemmaRMSNorm(nn.Module):
             or _has_forward_hooks(self)
         ):
             residual_out = gated_residual(residual, update, prev_gate)
-            normed, gate = self.forward(residual_out, cond=cond)
+            # Through __call__, so hooks registered on this norm still run.
+            normed, gate = self(residual_out, cond=cond)
             return residual_out, normed, gate
 
         modulation = self.dense(cond.to(dtype=self.dense.weight.dtype))

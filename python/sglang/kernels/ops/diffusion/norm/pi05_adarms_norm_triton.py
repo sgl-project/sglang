@@ -35,19 +35,15 @@ import triton.language as tl  # type: ignore
 
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32, round_bf16_to_fp32
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+    _ordered_mean_from_partials,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 _SUPPORTED_WIDTHS = (1024, 2048)
 _MIN_ORDERED_ROWS = 16
 _MAX_ORDERED_NUMEL = 1 << 29
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
-
-
-@triton.jit
-def _fold_halves(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
-    """Match ATen warp shfl-down: add first half and second half, largest offset first."""
-    lo, hi = tl.split(tl.permute(tl.reshape(values, (ROWS, 2, WIDTH)), (0, 2, 1)))
-    return lo + hi
 
 
 @triton.jit
@@ -181,17 +177,7 @@ def _pi05_adarms_norm_kernel(
         acc = _sum_sq_chunks_8(sq_reshaped, ROWS)
     else:
         acc = _sum_sq_chunks_16(sq_reshaped, ROWS)
-
-    even, odd = tl.split(tl.reshape(acc, (ROWS, 32, 2, 2)))
-    a, c = tl.split(even)
-    b, d = tl.split(odd)
-    total = ((a + b) + c) + d
-    total = _fold_halves(total, ROWS, 16)
-    total = _fold_halves(total, ROWS, 8)
-    total = _fold_halves(total, ROWS, 4)
-    total = _fold_halves(total, ROWS, 2)
-    total = _fold_halves(total, ROWS, 1)
-    mean = mul_rn_f32(tl.reshape(total, (ROWS,)), 1.0 / D)
+    mean = _ordered_mean_from_partials(acc, ROWS, D)
     rstd = cuda_rsqrtf(mean + eps)
 
     mod_base = b_idx[:, None] * mod_batch_stride
@@ -401,6 +387,12 @@ def fused_gated_residual_adarms_norm(
     Computes ``residual_out = residual + update * prev_gate`` and feeds it
     directly from registers into the ATen-ordered FP32 AdaRMSNorm + modulation
     epilogue, returning ``(residual_out, normed, gate)``.
+
+    ``residual`` and ``modulation`` have the coverage of
+    ``fused_adarms_norm_modulate``; ``update`` is contiguous with the shape and
+    dtype of ``residual``. ``prev_gate`` has the dtype of ``residual`` and a
+    unit last-dim stride: ``(B, 1, D)`` with any batch stride (such as a
+    ``chunk`` view), contiguous ``(B, S, D)``, or ``(B, D)`` for 2D inputs.
     """
     if not can_use_pi05_gated_residual_adarms_norm(
         residual, update, prev_gate, modulation
