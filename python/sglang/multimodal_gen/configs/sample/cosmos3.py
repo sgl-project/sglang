@@ -15,6 +15,9 @@ from typing import Any, ClassVar
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 COSMOS3_DEFAULT_GUIDANCE_SCALE = 4.0
 COSMOS3_EDGE_T2I_GUIDANCE_SCALE = 7.0
@@ -22,6 +25,9 @@ COSMOS3_EDGE_T2V_GUIDANCE_SCALE = 5.0
 COSMOS3_EDGE_T2V_WIDTH = 832
 COSMOS3_EDGE_T2V_HEIGHT = 480
 COSMOS3_EDGE_T2I_SIZE = 640
+# Spatial downsampling of the Wan VAE; Cosmos3LatentPreparationStage rejects
+# other sizes.
+COSMOS3_SIZE_MULTIPLE = 16
 
 # Image generation applies guidance only over a high-noise window; guiding the
 # low-noise steps degrades sample quality (Kynkaeaenniemi et al. 2024). Video
@@ -71,6 +77,7 @@ class Cosmos3SamplingParams(SamplingParams):
     """
 
     _explicit_fields: ClassVar[set[str] | None] = None
+    _request_size_model_name = "Cosmos3"
 
     height: int | None = None
     width: int | None = None
@@ -493,6 +500,17 @@ class Cosmos3SamplingParams(SamplingParams):
             self.output_file_name = None
             self.output_compression = 0
 
+    def _request_size_multiple(self, pipeline_config) -> int | None:
+        from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import (
+            Cosmos3Config,
+        )
+
+        # The simulation pipelines (Dreams, multiview, sim-auto) subclass
+        # Cosmos3Config and validate their own canvas.
+        if type(pipeline_config) is not Cosmos3Config:
+            return None
+        return COSMOS3_SIZE_MULTIPLE
+
     def _validate(self) -> None:
         super()._validate()
         paths = self._resolve_control_paths()
@@ -561,8 +579,7 @@ class Cosmos3SamplingParams(SamplingParams):
                     )
 
     def _set_output_file_name(self) -> None:
-        # Action outputs never need a visual filename. This also avoids hashing
-        # in-memory observation images while base visual adjustment is running.
+        # Action outputs do not need a visual filename.
         if self.action_mode in ("policy", "inverse_dynamics"):
             return
         # The pipeline config's ``task_type=TI2V`` drives ``data_type`` to

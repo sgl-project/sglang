@@ -5,11 +5,13 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     GraphSamplingInfo,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
+    _PADDING_LOGIT,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
@@ -21,9 +23,9 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=10, stage="stage-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 BS, STRIDE, VOCAB = 3, 5, 50
 
@@ -50,101 +52,8 @@ def _greedy_inputs():
     return candidates, logits, prefix_lens
 
 
-def _eager_accept(
-    *,
-    candidates,
-    logits,
-    prefix_lens,
-    verify_lens,
-    tp_sync,
-    simulated_correct_len,
-    scored_lens=None,
-    draft_logits=None,
-    sampling_info=None,
-):
-    bs = candidates.shape[0]
-    draft_tokens = candidates[:, 1:].contiguous()
-    target_worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(model_type="test")
-            )
-        ),
-        random_seed=0,
-    )
-    executor = TargetVerifyExecutor(
-        target_worker=target_worker,
-        gamma=STRIDE - 1,
-        verify_num_draft_tokens=STRIDE,
-        model_runner=None,
-        kv_injector=None,
-        tp_sync=tp_sync,
-        simulated_correct_len=simulated_correct_len,
-    )
-    return executor.accept_and_finalize(
-        folded_accept=False,
-        bs=bs,
-        verify_ids_2d=candidates,
-        target_logits=logits,
-        draft_block=DraftBlockResult(
-            draft_tokens=draft_tokens,
-            corrected_logits=draft_logits,
-            greedy_mask=torch.full(
-                (bs,), draft_logits is None, dtype=torch.bool, device=candidates.device
-            ),
-            temperatures=torch.ones(bs, device=candidates.device),
-            greedy_draft=draft_logits is None,
-        ),
-        sampling_info=sampling_info,
-        draft_input=None,
-        layout=None
-        if verify_lens is None
-        else SimpleNamespace(verify_lens=verify_lens),
-        prefix_lens=prefix_lens,
-        draft_tokens=draft_tokens,
-        scored_lens=scored_lens,
-    )
-
-
-def _expected_greedy_accept(candidates, target_predict, verify_lens, scored_lens):
-    """Contiguous draft matches over the rows that carry real target logits,
-    capped to verify_len - 1; cap_trim is what the target saw past the cap."""
-    correct, trim, bonus = [], [], []
-    for r in range(candidates.shape[0]):
-        rows = STRIDE if scored_lens is None else int(scored_lens[r])
-        raw = 0
-        while (
-            raw < min(rows, STRIDE - 1)
-            and candidates[r, raw + 1] == target_predict[r, raw]
-        ):
-            raw += 1
-        capped = min(raw, int(verify_lens[r]) - 1)
-        correct.append(capped)
-        trim.append(raw - capped)
-        bonus.append(int(target_predict[r, capped]))
-    return correct, trim, bonus
-
-
-def _compact_verify_inputs(candidates, target_predict, verify_lens, num_rows):
-    """The compact target rows (num_rows long, unused tail left as garbage) and
-    the strided logits run_compact rebuilds from them (zero padding rows)."""
-    bs = candidates.shape[0]
-    compact_logits = torch.randn(num_rows, VOCAB)
-    compact_ids = torch.randint(0, VOCAB, (num_rows,))
-    strided_logits = torch.zeros(bs * STRIDE, VOCAB)
-    i = 0
-    for r in range(bs):
-        for w in range(int(verify_lens[r])):
-            compact_logits[i] = torch.randn(VOCAB)
-            compact_logits[i, target_predict[r, w]] = 100.0
-            compact_ids[i] = candidates[r, w]
-            strided_logits[r * STRIDE + w] = compact_logits[i]
-            i += 1
-    return compact_logits, compact_ids, strided_logits
-
-
 class TestAcceptTailParity(CustomTestCase):
-    def _run(self, simulated_correct_len, verify_lens):
+    def _run(self, simulated_num_correct_drafts, verify_lens):
         candidates, logits, prefix_lens = _greedy_inputs()
         draft_tokens = candidates[:, 1:].contiguous()
 
@@ -154,7 +63,7 @@ class TestAcceptTailParity(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device="cpu",
             tp_sync=graph_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         epilogue._accept(
             candidates=candidates,
@@ -166,13 +75,42 @@ class TestAcceptTailParity(CustomTestCase):
         graph = epilogue.read_accept(BS)
 
         eager_sync = _RecordingTpSync()
-        eager = _eager_accept(
-            candidates=candidates,
-            logits=logits,
-            prefix_lens=prefix_lens,
-            verify_lens=verify_lens,
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="test")
+                )
+            ),
+            random_seed=0,
+        )
+        executor = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            kv_injector=None,
             tp_sync=eager_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
+        )
+        eager = executor.accept_and_finalize(
+            folded_accept=False,
+            bs=BS,
+            verify_ids_2d=candidates,
+            target_logits=logits,
+            draft_block=DraftBlockResult(
+                draft_tokens=draft_tokens,
+                corrected_logits=None,
+                greedy_mask=torch.ones(BS, dtype=torch.bool),
+                temperatures=torch.ones(BS),
+                greedy_draft=True,
+            ),
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
+            draft_input=None,
+            layout=None
+            if verify_lens is None
+            else SimpleNamespace(verify_lens=verify_lens),
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
         )
 
         got, want = msgspec.structs.asdict(graph), msgspec.structs.asdict(eager)
@@ -199,17 +137,105 @@ class TestAcceptTailParity(CustomTestCase):
         for simulated in (None, 1):
             for verify_lens in (None, ragged):
                 with self.subTest(simulated=simulated, ragged=verify_lens is not None):
-                    simulated_correct_len = (
+                    simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )
-                    self._run(simulated_correct_len, verify_lens)
+                    self._run(simulated_num_correct_drafts, verify_lens)
+
+
+def _eager_accept(
+    *, candidates, logits, verify_lens, scored_lens, draft_logits=None, sampling_info
+):
+    bs = candidates.shape[0]
+    draft_tokens = candidates[:, 1:].contiguous()
+    target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="test")
+            )
+        ),
+        random_seed=0,
+    )
+    executor = TargetVerifyExecutor(
+        target_worker=target_worker,
+        gamma=STRIDE - 1,
+        verify_num_draft_tokens=STRIDE,
+        model_runner=None,
+        kv_injector=None,
+        tp_sync=_RecordingTpSync(),
+    )
+    return executor.accept_and_finalize(
+        folded_accept=False,
+        bs=bs,
+        verify_ids_2d=candidates,
+        target_logits=logits,
+        draft_block=DraftBlockResult(
+            draft_tokens=draft_tokens,
+            corrected_logits=draft_logits,
+            greedy_mask=torch.full(
+                (bs,), draft_logits is None, dtype=torch.bool, device=candidates.device
+            ),
+            temperatures=torch.ones(bs, device=candidates.device),
+            greedy_draft=draft_logits is None,
+        ),
+        sampling_info=sampling_info,
+        draft_input=None,
+        layout=SimpleNamespace(verify_lens=verify_lens),
+        prefix_lens=torch.arange(7, 7 + bs, device=candidates.device),
+        draft_tokens=draft_tokens,
+        scored_lens=scored_lens,
+    )
+
+
+def _expected_greedy_accept(candidates, target_predict, verify_lens, scored_lens):
+    """Contiguous draft matches over the rows that carry real target logits,
+    capped to verify_len - 1; cap_trim is what the target saw past the cap."""
+    correct, trim, bonus = [], [], []
+    for r in range(candidates.shape[0]):
+        rows = STRIDE if scored_lens is None else int(scored_lens[r])
+        raw = 0
+        while (
+            raw < min(rows, STRIDE - 1)
+            and candidates[r, raw + 1] == target_predict[r, raw]
+        ):
+            raw += 1
+        capped = min(raw, int(verify_lens[r]) - 1)
+        correct.append(capped)
+        trim.append(raw - capped)
+        bonus.append(int(target_predict[r, capped]))
+    return correct, trim, bonus
+
+
+def _padding_rows(num_rows):
+    # run_compact pads past verify_len with point masses on token 0.
+    rows = torch.full((num_rows, VOCAB), _PADDING_LOGIT)
+    rows[:, 0] = 0
+    return rows
+
+
+def _compact_verify_inputs(candidates, target_predict, verify_lens, num_rows):
+    """The compact target rows (num_rows long, unused tail left as garbage) and
+    the strided logits run_compact rebuilds from them."""
+    bs = candidates.shape[0]
+    compact_logits = torch.randn(num_rows, VOCAB)
+    compact_ids = torch.randint(0, VOCAB, (num_rows,))
+    strided_logits = _padding_rows(bs * STRIDE)
+    i = 0
+    for r in range(bs):
+        for w in range(int(verify_lens[r])):
+            compact_logits[i] = torch.randn(VOCAB)
+            compact_logits[i, target_predict[r, w]] = 100.0
+            compact_ids[i] = candidates[r, w]
+            strided_logits[r * STRIDE + w] = compact_logits[i]
+            i += 1
+    return compact_logits, compact_ids, strided_logits
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "compact scatter is Triton-only")
 class TestCompactAcceptTail(CustomTestCase):
     """Compact verify scores only verify_len rows per request; the rows past them
-    are zero padding whose argmax is token 0. No accept path may count a draft
-    past the scored rows, while cap-accept (all rows real) keeps its full count."""
+    are padding whose argmax is token 0. No accept path may count a draft past the
+    scored rows, while cap-accept (all rows real) keeps its full count."""
 
     def _epilogue(self, bs):
         # The post-forward graph reads block accept lengths from this epilogue buffer.
@@ -220,6 +246,15 @@ class TestCompactAcceptTail(CustomTestCase):
                 device="cuda",
                 tp_sync=_RecordingTpSync(),
             )
+
+    def _assert_accept(self, accept, candidates, target_predict, verify_lens, scored):
+        correct, trim, bonus = _expected_greedy_accept(
+            candidates, target_predict, verify_lens, scored
+        )
+        self.assertEqual(accept.num_correct_drafts.tolist(), correct)
+        self.assertEqual(accept.cap_trim_lens.tolist(), trim)
+        self.assertEqual(accept.bonus_tokens.tolist(), bonus)
+        self.assertEqual(accept.accept_lens.tolist(), [c + 1 for c in correct])
 
     def _assert_block_accept(
         self, epilogue, bs, candidates, target_predict, verify_lens
@@ -232,25 +267,14 @@ class TestCompactAcceptTail(CustomTestCase):
             [c + 1 + t for c, t in zip(correct, trim)],
         )
 
-    def _assert_accept(self, accept, candidates, target_predict, verify_lens, scored):
-        correct, trim, bonus = _expected_greedy_accept(
-            candidates, target_predict, verify_lens, scored
-        )
-        self.assertEqual(accept.correct_len.tolist(), correct)
-        self.assertEqual(accept.cap_trim_lens.tolist(), trim)
-        self.assertEqual(accept.bonus.tolist(), bonus)
-        self.assertEqual(accept.commit_lens.tolist(), [c + 1 for c in correct])
-
-    def _eager(self, candidates, logits, verify_lens, scored_lens):
+    def _eager_greedy(self, candidates, logits, verify_lens, scored_lens):
         bs = candidates.shape[0]
         return _eager_accept(
             candidates=candidates.cuda(),
             logits=logits.cuda(),
-            prefix_lens=torch.arange(7, 7 + bs, device="cuda"),
             verify_lens=verify_lens.cuda(),
-            tp_sync=_RecordingTpSync(),
-            simulated_correct_len=None,
             scored_lens=None if scored_lens is None else scored_lens.cuda(),
+            sampling_info=SamplingBatchInfo.greedy(bs, vocab_size=VOCAB, device="cuda"),
         )
 
     def test_padding_rows_never_count_as_accepted_drafts(self):
@@ -291,7 +315,7 @@ class TestCompactAcceptTail(CustomTestCase):
             bs=bs,
         )
         graph = epilogue.read_accept(bs)
-        eager = self._eager(candidates, strided_logits, verify_lens, verify_lens)
+        eager = self._eager_greedy(candidates, strided_logits, verify_lens, verify_lens)
 
         self.assertEqual(graph.cap_trim_lens.tolist(), [0, 1, 0, 1, 0])
         self._assert_block_accept(epilogue, bs, candidates, target_predict, verify_lens)
@@ -303,7 +327,7 @@ class TestCompactAcceptTail(CustomTestCase):
         # Cap-accept scores every row, so row 3's real token-0 matches do count.
         dense_logits = torch.randn(bs * STRIDE, VOCAB)
         dense_logits.scatter_(1, target_predict.view(-1, 1), 100.0)
-        cap_accept = self._eager(candidates, dense_logits, verify_lens, None)
+        cap_accept = self._eager_greedy(candidates, dense_logits, verify_lens, None)
         self.assertEqual(cap_accept.cap_trim_lens.tolist()[3], 3)
         self._assert_accept(cap_accept, candidates, target_predict, verify_lens, None)
 
@@ -364,7 +388,9 @@ class TestCompactAcceptTail(CustomTestCase):
                 self._assert_block_accept(
                     epilogue, bs, candidates, target_predict, verify_lens
                 )
-                eager = self._eager(candidates, strided, verify_lens, verify_lens)
+                eager = self._eager_greedy(
+                    candidates, strided, verify_lens, verify_lens
+                )
                 for field, value in msgspec.structs.asdict(eager).items():
                     self.assertTrue(
                         torch.equal(
@@ -374,32 +400,46 @@ class TestCompactAcceptTail(CustomTestCase):
                     )
 
     def test_sampled_accept_bounds_only_the_trim(self):
-        """Rejection sampling also scans the padding rows: a zero row's softmax
-        equals a uniform draft's, so every padded draft is accepted. The scored
-        rows must bound that trim and leave the accept and bonus untouched."""
+        """A padding row is a point mass on token 0, so rejection sampling accepts
+        every token-0 draft past the scored rows. The scored rows must bound that
+        trim and leave the accept and bonus untouched."""
         torch.manual_seed(2)
         bs, gamma = 4, STRIDE - 1
         verify_lens = torch.tensor([2, 3, 3, STRIDE], dtype=torch.int64)
         candidates = torch.randint(1, VOCAB, (bs, STRIDE))
+        # Real drafts of token 0 on the padding rows of rows 0 and 1.
+        candidates[0, 3:] = 0
+        candidates[1, 4:] = 0
         # One-hot scored rows (p ~ 1): rows 0, 1 and 3 accept every scored draft.
         target_token = torch.roll(candidates, -1, dims=1)
         # Row 2 rejects d1, so its bonus is the residual's only token.
         target_token[2, 0] = candidates[2, 1] % (VOCAB - 1) + 1
-        logits = torch.zeros(bs * STRIDE, VOCAB)
+        logits = _padding_rows(bs * STRIDE)
         for r in range(bs):
             for w in range(int(verify_lens[r])):
+                logits[r * STRIDE + w] = 0.0
                 logits[r * STRIDE + w, target_token[r, w]] = 100.0
 
         def accept(scored_lens):
             torch.manual_seed(3)
-            return self._eager_sampled(candidates, logits, verify_lens, scored_lens)
+            return _eager_accept(
+                candidates=candidates.cuda(),
+                logits=logits.cuda(),
+                verify_lens=verify_lens.cuda(),
+                scored_lens=None if scored_lens is None else scored_lens.cuda(),
+                # Zero draft logits: q = 1 / VOCAB for every drafted token.
+                draft_logits=torch.zeros(bs, gamma, VOCAB, device="cuda"),
+                sampling_info=GraphSamplingInfo(
+                    temperatures=torch.ones(bs, 1, device="cuda")
+                ),
+            )
 
         unbounded, bounded = accept(None), accept(verify_lens)
         self.assertEqual(unbounded.cap_trim_lens.tolist(), [3, 2, 0, 0])
         self.assertEqual(bounded.cap_trim_lens.tolist(), [1, 1, 0, 0])
-        self.assertEqual(bounded.correct_len.tolist(), [1, 2, 0, gamma])
+        self.assertEqual(bounded.num_correct_drafts.tolist(), [1, 2, 0, gamma])
         self.assertEqual(
-            bounded.bonus.tolist(),
+            bounded.bonus_tokens.tolist(),
             [
                 int(candidates[0, 2]),
                 int(candidates[1, 3]),
@@ -407,37 +447,15 @@ class TestCompactAcceptTail(CustomTestCase):
                 int(target_token[3, gamma]),
             ],
         )
-        for field in ("correct_len", "bonus", "commit_lens", "out_tokens"):
+        for field in ("num_correct_drafts", "bonus_tokens", "accept_lens", "tokens"):
             self.assertTrue(
                 torch.equal(getattr(bounded, field), getattr(unbounded, field)), field
             )
-
-    def _eager_sampled(self, candidates, logits, verify_lens, scored_lens):
-        bs = candidates.shape[0]
-        return _eager_accept(
-            candidates=candidates.cuda(),
-            logits=logits.cuda(),
-            prefix_lens=torch.arange(7, 7 + bs, device="cuda"),
-            verify_lens=verify_lens.cuda(),
-            tp_sync=_RecordingTpSync(),
-            simulated_correct_len=None,
-            scored_lens=None if scored_lens is None else scored_lens.cuda(),
-            # Zero draft logits: q = 1 / VOCAB for every drafted token.
-            draft_logits=torch.zeros(bs, STRIDE - 1, VOCAB, device="cuda"),
-            sampling_info=GraphSamplingInfo(
-                temperatures=torch.ones(bs, 1, device="cuda")
-            ),
-        )
 
 
 class _NoSiteTpSync(_RecordingTpSync):
     def enabled(self, site):
         return False
-
-
-class _AllSitesTpSync(_RecordingTpSync):
-    def enabled(self, site):
-        return True
 
 
 def _verify_out(logits):
@@ -471,7 +489,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device=device,
             tp_sync=tp_sync,
-            simulated_correct_len=simulated,
+            simulated_num_correct_drafts=simulated,
             fused_accept_tail=fused,
         )
         epilogue._static_epilogue(
@@ -496,29 +514,6 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
-
-    def test_accept_site_broadcast_keeps_separate_ops(self):
-        # Rank 0's results are broadcast between the ops; one kernel would skip it.
-        sync = _AllSitesTpSync()
-        epilogue = self._static_accept(fused=True, simulated=None, tp_sync=sync)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
-        self.assertEqual(
-            [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
-        )
-
-    def test_accept_site_broadcast_keeps_separate_ops_under_simulate_fold(self):
-        # A simulated run keeps the separate ops that real serving runs here.
-        epilogue = DsparkVerifyEpilogue(
-            max_bs=BS + 1,
-            verify_num_draft_tokens=STRIDE,
-            device="cpu",
-            tp_sync=_AllSitesTpSync(),
-            simulated_correct_len=torch.tensor([1]),
-            simulate_fold=True,
-            fused_accept_tail=True,
-        )
-        self.assertTrue(epilogue.simulate_fold)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

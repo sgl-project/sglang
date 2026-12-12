@@ -92,7 +92,9 @@ class TestFlux3RoleLoading(CustomTestCase):
                     vae="vae.safetensors",
                 )
                 args = SimpleNamespace(
-                    pipeline_config=SimpleNamespace(flux3_package=package),
+                    pipeline_config=SimpleNamespace(
+                        flux3_package=package, vae_sp=False
+                    ),
                     quantization=None,
                     disagg_role=role,
                     should_start_component_on_cpu=lambda _: True,
@@ -120,7 +122,7 @@ class TestFlux3RoleLoading(CustomTestCase):
                     ),
                     patch.object(
                         module,
-                        "load_file",
+                        "load_safetensors_file",
                         side_effect=lambda *_args, **_kwargs: {
                             "weight": torch.ones(2, 2),
                             "bias": torch.zeros(2),
