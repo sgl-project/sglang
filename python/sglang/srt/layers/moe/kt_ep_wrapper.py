@@ -7,6 +7,7 @@ for any MoE quantization method. It coordinates parallel execution of GPU expert
 (using any quantization method) and CPU experts (using AMX/AVX instructions).
 """
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -16,10 +17,13 @@ from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_parallel,
     get_schedule,
 )
 from sglang.srt.utils import get_compiler_backend
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -76,6 +80,12 @@ def create_kt_config_from_server_args(
         KTConfig if KT is configured, None otherwise
     """
     if get_exec().moe.kt_weight_path is None:
+        return None
+    if get_flags().moe.in_speculative_scope:
+        logger.info(
+            "Skipping KT CPU expert offload for speculative draft layer_idx=%s",
+            layer_idx,
+        )
         return None
 
     num_layers = getattr(
