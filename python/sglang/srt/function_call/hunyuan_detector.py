@@ -320,22 +320,34 @@ class HunyuanDetector(BaseFormatDetector):
         return False
 
     @staticmethod
-    def _decode_escaped_object_text(raw: str, branches: list, key: str) -> str:
+    def _decode_escaped_object_text(
+        raw: str, branches: list, key: str, field: dict
+    ) -> str:
         """Undo one escape layer only for object text in a string/object union."""
         if not re.match(r'^\s*\{\s*\\"', raw):
             return raw
         types = set()
         for branch in branches:
-            field = get_schema_properties(branch).get(key)
-            if isinstance(field, dict):
-                types.update(HunyuanDetector._get_types(field))
+            branch_field = get_schema_properties(branch).get(key)
+            if isinstance(branch_field, dict):
+                types.update(HunyuanDetector._get_types(branch_field))
         if types != {"object", "string"}:
             return raw
         try:
             text = json.loads('"' + raw + '"')
-            return text if isinstance(json.loads(text), dict) else raw
+            if not isinstance(json.loads(text), dict):
+                return raw
         except (ValueError, RecursionError):
             return raw
+
+        def matches_constraints(value: str) -> bool:
+            return ("const" not in field or value == field["const"]) and (
+                "enum" not in field or value in field["enum"]
+            )
+
+        if matches_constraints(raw) and not matches_constraints(text):
+            return raw
+        return text
 
     def _parse_pairs(self, text: str, schema: dict) -> Dict[str, Any]:
         pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
@@ -343,8 +355,11 @@ class HunyuanDetector(BaseFormatDetector):
         branches = schema.get("oneOf")
         if isinstance(branches, list):
             for key, raw in pairs.items():
-                if properties.get(key, {}).get("type") == "string":
-                    pairs[key] = self._decode_escaped_object_text(raw, branches, key)
+                field = properties.get(key, {})
+                if field.get("type") == "string":
+                    pairs[key] = self._decode_escaped_object_text(
+                        raw, branches, key, field
+                    )
         return {
             key: self._convert_value(raw, self._get_types(properties.get(key, {})))
             for key, raw in pairs.items()

@@ -243,26 +243,43 @@ def _collect_streamed_tool_calls(all_calls):
 
 class TestHunyuanOneOf(unittest.TestCase):
     def test_discriminator_in_either_position(self):
-        branches = [
-            {"properties": {"kind": {"const": kind}, "payload": {"type": typ}}}
-            for kind, typ in [("acme", "object"), ("other", "string")]
-        ]
-        tools = [Tool(function=Function(name="acme", parameters={"oneOf": branches}))]
         plain = json.dumps({"value": "hello"})
         escaped = json.dumps(plain)[1:-1]
         path = json.dumps({"path": r"C:\Users\test", "text": 'say "hello"'})
         invalid = r"{\"value\": missing}"
-        for kind, raw, expected in [
-            ("other", plain, plain),
-            ("other", escaped, plain),
-            ("other", path, path),
-            ("other", json.dumps(path)[1:-1], path),
-            ("other", invalid, invalid),
-            ("other", r"C:\Users\test", r"C:\Users\test"),
-            ("acme", plain, {"value": "hello"}),
+        for kind, raw, expected, constraints in [
+            ("other", plain, plain, {}),
+            ("other", escaped, plain, {}),
+            ("other", path, path, {}),
+            ("other", json.dumps(path)[1:-1], path, {}),
+            ("other", invalid, invalid, {}),
+            ("other", r"C:\Users\test", r"C:\Users\test", {}),
+            ("acme", plain, {"value": "hello"}, {}),
+            ("other", escaped, escaped, {"const": escaped}),
+            ("other", escaped, escaped, {"enum": [escaped]}),
+            ("other", escaped, plain, {"enum": [escaped, plain]}),
         ]:
+            branches = [
+                {
+                    "properties": {
+                        "kind": {"const": "acme"},
+                        "payload": {"type": "object"},
+                    }
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "other"},
+                        "payload": {"type": "string", **constraints},
+                    }
+                },
+            ]
+            tools = [
+                Tool(function=Function(name="acme", parameters={"oneOf": branches}))
+            ]
             for reverse in (False, True):
-                with self.subTest(kind=kind, raw=raw, reverse=reverse):
+                with self.subTest(
+                    kind=kind, raw=raw, constraints=constraints, reverse=reverse
+                ):
                     fields = [("kind", kind), ("payload", raw)]
                     body = "".join(
                         f"<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
