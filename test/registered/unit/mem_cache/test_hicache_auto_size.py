@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
+from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
@@ -154,6 +155,46 @@ class TestHiCacheAutoSize(CustomTestCase):
             page_size=2,
         )
         self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096 + 1024)
+
+    def test_mamba_state_estimate_scales_only_when_the_host_pool_does(self):
+        target = _leaf(
+            Mock(
+                spec=MHATokenToKVPool,
+                host_capacity_bytes=None,
+                get_kv_size_bytes=Mock(return_value=4096),
+            )
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=target),
+                state=SimpleNamespace(
+                    pool=Mock(
+                        host_capacity_bytes=None,
+                        get_kv_size_bytes=Mock(return_value=1024),
+                    )
+                ),
+            ),
+            page_size=2,
+        )
+        for unified in (False, True):
+            params.token_to_kv_pool_allocator.storage = (
+                Mock(spec=KVStorage) if unified else None
+            )
+            for scale in (0.65, 1.0, 1.25):
+                with (
+                    self.subTest(
+                        unified=unified,
+                        scale=scale,
+                    ),
+                    patch.object(sizing, "mamba_host_ratio_scale", return_value=scale),
+                ):
+                    expected_scale = 1.0 if unified else scale
+                    self.assertEqual(
+                        sizing._estimate_hicache_bytes(params, None),
+                        4096 + 1024 * expected_scale,
+                    )
 
     def test_default_ratio_fits_host_budget_and_pools_book_it(self):
         """With only --enable-hierarchical-cache the default ratio shrinks to the
