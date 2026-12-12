@@ -157,6 +157,13 @@ class PostLoad:
             rows_.copy_(given[name])
         return out
 
+    def create_store(self):
+        """Allocate a host store for all experts using the row layout in ``self.rows_like``.
+
+        Override this method when the backend needs its own host memory pool.
+        """
+        return HostExpertStore(self.rows_like, self.loads.num_experts)
+
     def mixing_experts(self) -> List[int]:
         """The experts ``check_mixing`` runs again: 1..K, for a repack of more than K."""
         if not self.repacks or self.loads.num_experts <= self.num_slots:
@@ -255,7 +262,7 @@ def build_store(
                 continue
             first = step.run(experts)  # also gives the paged layout
             if store is None:
-                store = HostExpertStore(step.rows_like, num_experts)
+                store = step.create_store()
             for name, rows in first.items():
                 store.host[name][: len(experts)].copy_(rows)
             first = rows = None  # the next chunk's run builds another K-slot table
@@ -442,6 +449,45 @@ class CompressedTensorsNvfp4Format(ExpertFormat):
         return type(scheme) is CompressedTensorsW4A16Nvfp4MoE
 
 
+class NpuMoEFormat(ExpertFormat):
+    """Layer methods and per-projection schemes that run through the Ascend MoE runner."""
+
+    label = "Ascend NPU MoE"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP8MoEScheme,
+            ModelSlimW4A4Int4MoE,
+            ModelSlimW4A4MXFP4MoE,
+            ModelSlimW4A8Int8MoE,
+            ModelSlimW4A8MXFP4MoE,
+            ModelSlimW8A8Int8MoE,
+        )
+
+        if isinstance(base_method, ModelSlimFusedMoEMethod):
+            supported = (
+                ModelSlimW4A4Int4MoE,
+                ModelSlimW4A8Int8MoE,
+                ModelSlimW8A8Int8MoE,
+                ModelSlimW4A4MXFP4MoE,
+                ModelSlimW4A8MXFP4MoE,
+                ModelSlimMXFP8MoEScheme,
+            )
+            schemes = scheme if isinstance(scheme, tuple) else (scheme,)
+            return bool(schemes) and all(isinstance(s, supported) for s in schemes)
+
+        return False
+
+
 class _ThroughMarlinRunner:
     """Applies a method through its scheme's Marlin runner, which honors ``runner_config``; the
     scheme's own ``apply`` calls the kernel directly and sums the top-k outputs."""
@@ -468,11 +514,16 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
+    NpuMoEFormat,
 )
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
     scheme = getattr(layer, "scheme", None)
+    if scheme is None and (
+        hasattr(layer, "w13_scheme") or hasattr(layer, "w2_scheme")
+    ):
+        scheme = (getattr(layer, "w13_scheme", None), getattr(layer, "w2_scheme", None))
     for fmt in FORMATS:
         if fmt.supports(base_method, scheme):
             return fmt()
