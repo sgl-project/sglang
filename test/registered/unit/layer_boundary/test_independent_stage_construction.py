@@ -152,9 +152,8 @@ class TestIndependentStageConstruction(CustomTestCase):
         )
 
     def test_a_stack_ending_on_a_partial_attention_binds_no_sliced_rows(self):
-        # On these batches that attention keeps the residual on this rank's
-        # attention-TP slice, and no stage after it on this rank brings it
-        # back: such a batch fails at the first stage instead.
+        # No stage after a terminal always-partial attention gathers its sliced residual,
+        # so an attention-ended stack rejects these variants at the first stage.
         cases = {
             BatchVariant.INPUT_SCATTERED: (
                 fixture.parallel_of(
@@ -413,11 +412,8 @@ class TestPipelineCuts(CustomTestCase):
                     for kinds in itertools.product(CUT_STAGES, repeat=count):
                         uncut, rejected = bind_rank(kinds)
                         for cut in range(1, count):
-                            # Input-scattered attention runs only in models
-                            # whose layers end with an FFN, so there a rank's
-                            # stages and the whole stack end on an FFN. An
-                            # attention-ended stack has no sliced-residual path
-                            # to compare with a cut that still supports it.
+                            # Input-scattered models require FFN-ended layers; an
+                            # attention-ended stack has no sliced-residual path to compare.
                             if parallel.enable_attn_tp_input_scattered and (
                                 kinds[cut - 1] not in ("dense", "sparse")
                                 or kinds[-1] == "attention"

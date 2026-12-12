@@ -36,7 +36,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    is_cpu,
     is_cuda,
     is_flashinfer_available,
     is_hip,
@@ -46,6 +45,7 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
@@ -53,9 +53,9 @@ _is_hip = is_hip()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cpu_amx_available = cpu_has_amx_support()
-_is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _flashinfer_layernorm_available = False
 _flashinfer_rmsnorm_quant_available = False
@@ -310,12 +310,10 @@ def _forward_with_allreduce_fusion_quant_per_group(
         tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group,
     )
     from sglang.srt.layers.quantization.fp8_utils import (
-        _use_aiter_bpreshuffle_gfx95 as use_bpreshuffle,
-    )
-    from sglang.srt.layers.quantization.fp8_utils import (
         materialize_bpreshuffle_fp8_scale,
     )
 
+    use_bpreshuffle = _use_aiter_bpreshuffle_gfx95
     if use_attn_tp_group:
         world_size = get_parallel().attn_tp_size
     else:

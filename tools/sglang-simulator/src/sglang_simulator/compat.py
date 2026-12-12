@@ -1,24 +1,27 @@
 """Early compatibility checks for the SGLang surfaces used by the simulator."""
 
+import importlib
 import inspect
 import os
 from importlib import metadata
+from importlib.util import find_spec
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
-    # The simulator models the target deployment topology separately through
-    # sim_config.scheduler. Keep the SGLang runtime single-process so host-side
-    # simulator work is not multiplied by the modeled parallel world size.
-    "tp_size": 1,
-    "ep_size": 1,
-    "dp_size": 1,
-    "pp_size": 1,
-    "attn_cp_size": 1,
-    "dcp_size": 1,
-    "disable_overlap_schedule": True,
-    "disable_cuda_graph": True,
+    "disable_decode_cuda_graph": True,
+    "disable_prefill_cuda_graph": True,
+}
+
+CPU_ATTENTION_OVERRIDES = {
     "attention_backend": "torch_native",
     "prefill_attention_backend": "torch_native",
     "decode_attention_backend": "torch_native",
+}
+
+
+# SGLang rejects the fake transport on prefill, which gets a fake sender from
+# C_PrefillBootstrapQueueHook instead; kept apart so non-PD runs carry neither.
+SIMULATOR_DECODE_OVERRIDES = {
+    "disaggregation_transfer_backend": "fake",
 }
 
 
@@ -33,6 +36,18 @@ def _sglang_version() -> str:
         except metadata.PackageNotFoundError:
             continue
     return "source-checkout"
+
+
+def resolved_server_arg(server_args, name, default=None):
+    """Read the effective value of one native field without serializing ServerArgs."""
+    if callable(getattr(server_args, "resolved_dict", None)):
+        from sglang.srt.arg_groups.overrides import resolution_result
+
+        value = resolution_result(server_args, name)
+    else:
+        # Older releases resolve configuration in place on ServerArgs.
+        value = getattr(server_args, name, None)
+    return default if value is None else value
 
 
 def is_cpu_engine_enabled() -> bool:
@@ -60,18 +75,58 @@ def _require_parameters(function, required: set[str], surface: str) -> None:
         )
 
 
+def _server_option(target, name):
+    if isinstance(target, dict):
+        return target.get(name)
+    return getattr(target, name, None)
+
+
+def _validate_disaggregation_clock(target):
+    mode = _server_option(target, "disaggregation_mode")
+    # A standalone fake receiver has no upstream completion timestamp to replay.
+    if (
+        mode == "decode"
+        and _server_option(target, "disaggregation_transfer_backend") == "fake"
+    ):
+        return
+    if mode in ("prefill", "decode"):
+        validate_pd_simulation_mode()
+
+
+def validate_pd_simulation_mode() -> None:
+    """PD replays workload timestamps, which require the OFFLINE clock."""
+    from sglang_simulator.simulation.manager.env import Envs
+
+    if Envs.simulation_mode() != "OFFLINE":
+        raise ValueError("PD simulation requires OFFLINE mode")
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
+    mode = _server_option(target, "disaggregation_mode")
+    _validate_disaggregation_clock(target)
+    overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
+    device = (
+        target.get("device")
+        if isinstance(target, dict)
+        else getattr(target, "device", None)
+    )
+    if device == "cpu" or is_cpu_engine_enabled():
+        overrides.update(CPU_ATTENTION_OVERRIDES)
+    if mode == "decode":
+        overrides.update(SIMULATOR_DECODE_OVERRIDES)
+
     if isinstance(target, dict):
-        target.update(SIMULATOR_SERVER_ARG_OVERRIDES)
+        target.update(overrides)
         return
 
-    for name, value in SIMULATOR_SERVER_ARG_OVERRIDES.items():
+    for name, value in overrides.items():
         setattr(target, name, value)
 
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
+    _validate_disaggregation_clock(server_args)
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()
@@ -94,20 +149,48 @@ def validate_launch_runtime() -> None:
     )
 
 
-def validate_benchmark_runtime() -> None:
-    from sglang.benchmark import serving
+def serving_benchmark_module_name() -> str:
+    """The serving benchmark client: `server_traffic`, named `serving` in
+    releases before it was renamed."""
+    if find_spec("sglang.benchmark.server_traffic") is not None:
+        return "sglang.benchmark.server_traffic"
+    return "sglang.benchmark.serving"
 
-    missing = [
-        name
-        for name in (
-            "BenchmarkMetrics",
-            "calculate_metrics",
-            "cli_main",
-            "get_request",
-            "run_benchmark",
-        )
-        if not hasattr(serving, name)
-    ]
+
+def serving_benchmark_takes_hooks(server_traffic) -> bool:
+    """Whether `run_benchmark` takes the `get_request` and `calculate_metrics`
+    hooks; older releases need them swapped on the module instead."""
+    run_benchmark = getattr(server_traffic, "run_benchmark", None)
+    return run_benchmark is not None and {
+        "get_request",
+        "calculate_metrics",
+    } <= set(inspect.signature(run_benchmark).parameters)
+
+
+def validate_benchmark_runtime() -> None:
+    server_traffic = importlib.import_module(serving_benchmark_module_name())
+
+    if serving_benchmark_takes_hooks(server_traffic):
+        traffic_metrics = importlib.import_module("sglang.benchmark.traffic_metrics")
+        surfaces = [
+            (server_traffic, "get_request"),
+            (server_traffic, "parse_cli_args"),
+            (traffic_metrics, "BenchmarkMetrics"),
+            (traffic_metrics, "calculate_metrics"),
+        ]
+    else:
+        surfaces = [
+            (server_traffic, name)
+            for name in (
+                "ArgumentParser",
+                "BenchmarkMetrics",
+                "calculate_metrics",
+                "cli_main",
+                "get_request",
+                "run_benchmark",
+            )
+        ]
+    missing = [name for module, name in surfaces if not hasattr(module, name)]
     if missing:
         raise SGLangCompatibilityError(
             f"SGLang {_sglang_version()} is missing benchmark surfaces: "

@@ -34,6 +34,10 @@ on:
         value: ${{ jobs.detect.outputs.processor }}
       server_args_docs:
         value: ${{ jobs.detect.outputs.server_args_docs }}
+      vlm:
+        value: ${{ jobs.detect.outputs.vlm }}
+      cookbook_commands:
+        value: ${{ jobs.detect.outputs.cookbook_commands }}
 
 jobs:
   detect:
@@ -53,6 +57,10 @@ jobs:
       diffusion_sm103: ${{ steps.filter.outputs.diffusion_sm103 || steps.run-mode.outputs.run_all_tests }}
       processor: ${{ steps.filter.outputs.processor || steps.run-mode.outputs.run_all_tests }}
       server_args_docs: ${{ steps.filter.outputs.server_args_docs || steps.run-mode.outputs.run_all_tests }}
+      # Not forced by run_all_tests: the base stages it forces already run every VLM test.
+      vlm: ${{ steps.filter.outputs.vlm }}
+      # Nor is this: base-a-test-cpu already runs every cli test.
+      cookbook_commands: ${{ steps.filter.outputs.cookbook_commands }}
     steps:
       - name: Determine run mode
         id: run-mode
@@ -95,10 +103,30 @@ jobs:
               - "python/sglang/kernels/ops/diffusion/{__init__,rope/__init__,rope/qknorm_rope_jit}.py"
               - "python/sglang/kernels/jit/csrc/diffusion/qknorm_rope.cuh"
             # python/sglang/cli/_commands/ is generated from the Cookbook and only read by a CPU
-            # test, so it is listed under server_args_docs instead.
+            # test, so it is listed under cookbook_commands instead.
             cli_source: &cli_source
               - "python/sglang/cli/!(*.md)"
               - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
+            # srt/multimodal files the text path imports: the model registry imports every
+            # model file at startup, and these are imported from model files or serving code.
+            # The rest of srt/multimodal is VLM-only and gates the vlm lane, not main_package;
+            # test_vlm_import_boundary.py fails when a text-path module imports one of those.
+            text_path_multimodal: &text_path_multimodal
+              - "python/sglang/srt/multimodal/!(*.md)"
+              - "python/sglang/srt/multimodal/{cache,dsv41,evs,inkling2,token_space_mm_process,transport}/**/!(*.md)"
+              - "python/sglang/srt/multimodal/media_artifacts/{__init__,base}.py"
+              - "python/sglang/srt/multimodal/processors/{base_processor,executor,gemma4_validation,glm4v,hash_executor,kimi_common,kimi_k25,mimo_audio,mimo_v2,minimax_m31_media,minimax_m3_vl,muse_spark_omni,processor_config,qwen3_asr,qwen_vl,transformers_auto}.py"
+              # Base-tier text tests serve these architectures, so the processors load there.
+              - "python/sglang/srt/multimodal/processors/{deepseek_v41,gemma4,gemma4_unified,kimi_vl}.py"
+            # Media code multimodal_gen shares with srt; test_shared_media_imports.py keeps
+            # this list in step with what multimodal_gen imports. The text path imports all of it,
+            # so main_package also matches it.
+            shared_media: &shared_media
+              - "python/sglang/media_input/**/!(*.md)"
+              - "python/sglang/kernels/ops/mm/**/!(*.md)"
+              # Shared media not yet moved into media_input; drop each entry with its move.
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
@@ -106,7 +134,9 @@ jobs:
               - ".github/actions/**"
               - "python/pyproject.toml"
               - "python/setup.py"
-              - "python/sglang/!(multimodal_gen|kernels|cli)/**/!(*.md)"
+              - "python/sglang/!(multimodal_gen|kernels|cli|srt)/**/!(*.md)"
+              - "python/sglang/srt/!(multimodal)/**/!(*.md)"
+              - *text_path_multimodal
               - *cli_source
               - "python/sglang/kernels/{,ops/,jit/,jit/csrc/}!(*.md)"
               - "python/sglang/kernels/!(aot|ops|jit)/**/!(*.md)"
@@ -117,15 +147,28 @@ jobs:
               - "scripts/ci/utils/*"
               - "test/{,registered/,registered/kernels/}!(*.md)"
               - "test/!(registered)/**/!(*.md)"
-              - "test/registered/!(kernels|unit|e2e)/**/!(*.md)"
+              - "test/registered/!(kernels|unit|e2e|vlm)/**/!(*.md)"
               - "test/registered/kernels/!(ops|benchmark)/**/!(*.md)"
               - "test/registered/{kernels/ops,kernels/benchmark,unit,e2e}/!(*.md)"
-              - "test/registered/{kernels/ops,kernels/benchmark,unit,e2e}/!(diffusion)/**/!(*.md)"
+              - "test/registered/kernels/{ops,benchmark}/!(diffusion)/**/!(*.md)"
+              - "test/registered/{unit,e2e}/!(diffusion|multimodal)/**/!(*.md)"
+              # An extglob negation also rejects names it prefixes, such as multimodal_gen.
+              - "test/registered/{unit,e2e}/multimodal?*/**/!(*.md)"
+              # A VLM test dir file no vlm lane runner serves.
+              - "test/registered/unit/multimodal/test_cuda_vmm_transport.py"
               # rust/Cargo.lock also changes for processor-only edits, so it gates the processor
               # filter; `/**/*` keeps the per-crate glob from matching it.
               - "rust/!(Cargo.lock)"
               - "rust/!(sglang-processor)/**/*"
               - "proto/**"
+            vlm:
+              - ".github/workflows/pr-test.yml"
+              - ".github/workflows/_pr-test-stage.yml"
+              - "scripts/ci/rerun_groups.py"
+              - "scripts/ci/rerun_test_groups.json"
+              - "python/sglang/srt/multimodal/**/!(*.md)"
+              - *shared_media
+              - "test/registered/{vlm,unit/multimodal,e2e/multimodal}/**/!(*.md)"
             processor:
               - "rust/sglang-processor/**"
               - "rust/Cargo.lock"
@@ -134,7 +177,9 @@ jobs:
               # test_server_args_docs_coverage.py diffs these against the CLI.
               - "docs/docs/advanced_features/server_arguments.mdx"
               - "docs/docs/advanced_features/server_arguments_undocumented.txt"
-              # test_serve_backends.py parses the generated Cookbook commands.
+            # Gates the cli-test-cpu lane alone: only the cli group's CPU tests read these
+            # files, and server_args_docs would run all of base-a-test-cpu for them.
+            cookbook_commands:
               - "python/sglang/cli/_commands/**"
             simulator:
               - ".github/workflows/pr-test-extra.yml"
@@ -157,6 +202,7 @@ jobs:
               - "python/sglang/multimodal_gen/**/!(*.md|*.ipynb)"
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
+              - *shared_media
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
@@ -183,6 +229,7 @@ jobs:
               - "python/sglang/multimodal_gen/test/unit/**/*/!(*.md|*.ipynb)"
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
+              - *shared_media
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"

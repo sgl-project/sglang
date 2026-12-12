@@ -4,6 +4,7 @@ export const config = (() => {
   const VERIFIED = [
     { hw: "h200", output: "textured" },
     { hw: "h200", output: "shape" },
+    { hw: "xeon", output: "shape" },
   ];
   const defaults = {
     hw: "h200",
@@ -16,7 +17,8 @@ export const config = (() => {
   };
   const config = {
     modelName: "Hunyuan3D-2",
-    supportedHardware: ["h200", "h100", "b200"],
+    supportedHardware: ["h200", "h100", "b200", "xeon"],
+    hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
     groupHardware: false,
     matchDims: [],
     overlayDims: [
@@ -40,8 +42,14 @@ export const config = (() => {
     commandBuilder: {
       defaultSelection: defaults,
       resource: {
-        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
-        verifiedRecipes: [{ ...defaults, id: "h200-1gpu", default: true }],
+        limits: {
+          nodes: { min: 1, max: 1 },
+          gpus_per_node: { min: 1, max: 1, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
+        },
+        verifiedRecipes: [
+          { ...defaults, id: "h200-1gpu", default: true },
+          { ...defaults, id: "xeon-shape", hw: "xeon", output: "shape" },
+        ],
         autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
         validateTopology: (s, t) => {
           const errors = [];
@@ -54,20 +62,22 @@ export const config = (() => {
       },
       resolveDeployment: (s) => {
         const topology =
-          s.topology_mode === "manual"
+          s.topology_mode === "manual" && s.hw !== "xeon"
             ? { tp_size: Number(s.tp_size), ulysses_degree: Number(s.ulysses_degree), ring_degree: Number(s.ring_degree) }
             : { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
         const verified = !errors.length && VERIFIED.some((r) => r.hw === s.hw && r.output === s.output);
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
+        const env = s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [];
         return {
           match: { hw: s.hw },
           nnodes: 1,
           verified,
+          env,
           flags: [`--model-path ${MODEL}`, "--host {{HOST_IP}}", "--port {{PORT}}"],
           builder: {
             topology,
-            topologySummary: "1 GPU",
+            topologySummary: s.hw === "xeon" ? "Intel Xeon CPU" : "1 GPU",
             errors,
             warnings: verified || errors.length ? [] : ["This hardware has not been run end to end."],
             verification: { serve: status, request: status },
