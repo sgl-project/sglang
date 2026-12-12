@@ -37,6 +37,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_reduce,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ulysses_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     gather_seq,
     shard_like,
@@ -60,6 +63,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.usp import ulysses_side_stream
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     set_forward_context,
@@ -75,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.flux3 import (
     rope_cos_sin,
     timestep_embedding,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
@@ -83,6 +90,8 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
+
+_is_rocm = current_platform.is_rocm()
 
 # (cos_sin, positions): fp32 ``(L, head_dim)`` ``[cos | sin]`` rows and the
 # int64 row index of each token, as the fused QK-norm + RoPE kernels consume.
@@ -445,6 +454,9 @@ class Flux3ImageBlock(nn.Module):
             self.local_heads, head_dim, prefix=add_prefix("attention", prefix)
         )
 
+    def _overlaps_mlp(self, x: torch.Tensor, sp) -> bool:
+        return _block_overlaps_mlp(self, x, sp)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -474,19 +486,52 @@ class Flux3ImageBlock(nn.Module):
             self.local_heads,
             quantized,
         )
-        if sp is None and sum(seq_lens) == 0:
-            # A content mode without tokens runs on one placeholder row.
-            attn = torch.zeros_like(v).flatten(2)
-        else:
+        if self._overlaps_mlp(x, sp):
+            # The MLP does not depend on attention: it runs on a side stream
+            # while Q/K/V and the attention output cross the Ulysses group,
+            # which leaves most of the CUs free.
+            main = torch.cuda.current_stream()
+            side = ulysses_side_stream(x.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                mlp_out = flux3_gated_mlp(self.mlp_in, self.mlp_out, x_mod, quantized)
+                mlp_ready = torch.cuda.Event()
+                mlp_ready.record(side)
             attn = self.attention(q, k, v, seq_lens=seq_lens, sp=sp)
-        attn_out = flux3_linear(self.attn_out, attn.squeeze(0))
-        mlp_out = flux3_gated_mlp(self.mlp_in, self.mlp_out, x_mod, quantized)
+            attn_out = flux3_linear(self.attn_out, attn.squeeze(0))
+            main.wait_event(mlp_ready)
+        else:
+            if sp is None and sum(seq_lens) == 0:
+                # A content mode without tokens runs on one placeholder row.
+                attn = torch.zeros_like(v).flatten(2)
+            else:
+                attn = self.attention(q, k, v, seq_lens=seq_lens, sp=sp)
+            attn_out = flux3_linear(self.attn_out, attn.squeeze(0))
+            mlp_out = flux3_gated_mlp(self.mlp_in, self.mlp_out, x_mod, quantized)
         mlp_out = mlp_out.squeeze(0)
         if self.tp_size == 1:
             return residual_gate_add2(x, attn_out, mlp_out, gate)
         # One reduce of the summed partials, not one per branch.
         update = tensor_model_parallel_all_reduce(attn_out + mlp_out)
         return residual_gate_add(x, update, gate)
+
+
+def _block_overlaps_mlp(block: nn.Module, x: torch.Tensor, sp) -> bool:
+    """Whether a block's MLP runs on a side stream during its Ulysses attention.
+
+    ROCm, eager, one sequence shard over a Ulysses group. Blocks with forward
+    hooks (layerwise offload) keep one stream, so the hooks see all the work.
+    """
+    return (
+        _is_rocm
+        and sp is not None
+        and x.is_cuda
+        and get_ulysses_parallel_world_size() > 1
+        and not block._forward_hooks
+        and not block._forward_pre_hooks
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 class _SpStream:

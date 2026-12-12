@@ -640,6 +640,17 @@ def _can_use_packed_qkv_a2a_4d(
     )
 
 
+_SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def ulysses_side_stream(device: torch.device) -> torch.cuda.Stream:
+    """One side stream per device for work that overlaps a Ulysses collective."""
+    stream = _SIDE_STREAMS.get(device)
+    if stream is None:
+        stream = _SIDE_STREAMS[device] = torch.cuda.Stream(device=device)
+    return stream
+
+
 def _usp_input_all_to_all_qkv(
     q: torch.Tensor,
     k: torch.Tensor,
