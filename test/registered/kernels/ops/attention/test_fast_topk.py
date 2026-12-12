@@ -185,6 +185,29 @@ def test_fast_topk_threshold_bin_overflow(topk, fill):
         assert torch.equal(indices.cpu(), expected)
 
 
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("fill", ["distinct", "tied", "overflow"])
+@pytest.mark.parametrize("length", [32769, 65537, 131072])
+def test_fast_topk_rows_past_the_bitmap(topk, fill, length):
+    """Rows longer than the 32768-entry bitmap re-read the input tile by tile: the
+    selection and the tie order must stay exact across tiles."""
+    torch.manual_seed(length + topk)
+    batch = 4
+    if fill == "distinct":
+        score = torch.randn(batch, length, device="cuda")
+    elif fill == "tied":
+        score = torch.randint(0, 64, (batch, length), device="cuda").float() / 8
+    else:  # more than 4096 entries in the threshold's coarse bin
+        score = 1.0 + torch.randint(0, 64, (batch, length), device="cuda").float() / 512
+    lengths = torch.full((batch,), length, dtype=torch.int32, device="cuda")
+    lengths[1] = 32768 + 1
+    row_starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    expected = _reference_topk(score, lengths, topk, row_starts)
+    for _ in range(3):
+        indices = fast_topk(score, lengths, topk)
+        assert torch.equal(indices.cpu(), expected)
+
+
 if __name__ == "__main__":
     import sys
 

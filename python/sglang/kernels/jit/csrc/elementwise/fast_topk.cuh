@@ -1,6 +1,7 @@
 // Radix-select fast top-k: for each row b, select the kTopK largest scores in
 // [row_starts[b], row_starts[b] + lengths[b]) and write their indices relative to
 // row_starts[b] in ascending order; ties at the k-th value keep the lowest indices.
+// Scores are ordered by their bits, so -0.0 ranks below +0.0 and NaNs sort by their bits.
 // Without row_starts, every row starts at 0.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>

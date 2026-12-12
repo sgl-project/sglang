@@ -48,6 +48,7 @@ def fast_topk(
     ``score[b, row_starts[b] : row_starts[b] + lengths[b]]`` and returns their
     indices relative to ``row_starts[b]``. Slots beyond ``lengths[b]`` are -1.
     Indices are in ascending order; ties at the k-th value keep the lowest indices.
+    Scores are ordered by their bits: -0.0 ranks below +0.0.
 
     Parameters
     ----------
