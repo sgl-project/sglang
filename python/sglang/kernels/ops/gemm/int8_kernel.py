@@ -333,3 +333,33 @@ def int8_scaled_mm_via_int_mm(
         num_warps=4,
     )
     return out
+
+
+@functools.cache
+def _cutlass_int8_scaled_mm_supported(device_index: int) -> bool:
+    # sgl_kernel's CUTLASS int8_scaled_mm dispatches SM75 through SM90 only and
+    # raises "No implemented int8_scaled_mm for current compute capability"
+    # elsewhere (SM100/SM103/SM120).
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return 75 <= major * 10 + minor <= 90
+
+
+def cuda_int8_scaled_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scales_a: torch.Tensor,
+    scales_b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``sgl_kernel.int8_scaled_mm`` where its CUTLASS kernel has a dispatch, else
+    the Triton scaled-mm kernel (same contract, any M)."""
+    if _cutlass_int8_scaled_mm_supported(mat_a.device.index or 0):
+        from sgl_kernel import int8_scaled_mm
+
+        return int8_scaled_mm(
+            mat_a, mat_b, scales_a, scales_b, out_dtype=out_dtype, bias=bias
+        )
+    from sglang.kernels.ops.gemm.fp8_kernel import triton_scaled_mm
+
+    return triton_scaled_mm(mat_a, mat_b, scales_a, scales_b, out_dtype, bias=bias)

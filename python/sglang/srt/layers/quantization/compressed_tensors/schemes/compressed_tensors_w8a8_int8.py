@@ -31,7 +31,9 @@ __all__ = [
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 if _is_cuda:
-    from sgl_kernel import int8_scaled_mm
+    from sglang.kernels.ops.gemm.int8_kernel import (
+        cuda_int8_scaled_mm as int8_scaled_mm,
+    )
 
 
 def _requantize_int8_with_max_scale(
