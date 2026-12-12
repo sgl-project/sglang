@@ -27,7 +27,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_size,
     get_cp_sharded_padded_cache_transfer_indices,
 )
-from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, tree_page_retirement
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
@@ -202,6 +202,7 @@ def retire_window(
     """Retire the window rows of a running request behind ``frontier``,
     keeping what the prefix tree still needs of the window."""
     storage = _storage(tree_cache)
+    tree_page = tree_page_retirement(tree_cache)
     for sub_pool, window, floor in tree_cache.window_retention(req):
         storage.advance(
             req,
@@ -212,6 +213,7 @@ def retire_window(
             eviction_interval=eviction_interval,
             window_sub_pool=sub_pool,
             reprefill_tail_tokens=tree_cache.window_reprefill_tail_tokens(req),
+            **tree_page,
         )
 
 

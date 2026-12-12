@@ -123,6 +123,7 @@ class TestComponentPassesReplayTail(unittest.TestCase):
         component = object.__new__(SWAComponent)
         cache = Mock()
         cache.window_reprefill_tail_tokens.return_value = replay
+        cache.page_size = cache.token_to_kv_pool_allocator.page_size = 64
         component.cache = cache
         component.sliding_window_size = 128
         component._window_sub_pool = "swa"
