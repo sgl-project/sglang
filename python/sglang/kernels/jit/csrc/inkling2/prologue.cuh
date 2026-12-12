@@ -66,6 +66,7 @@ struct Params {
   bf16 *out_q, *out_k, *out_v, *out_rel;
   bf16 *k_window, *v_window;
   int64_t swb, swt, sww;
+  int32_t const* window_rows;  // optional window row per sequence
   float qk_threshold, rel_threshold, clip_eps, norm_eps;
   float tau_floor_rcp, tau_alpha;
   int32_t const* seqlens_k;  // FA4 cache_seqlens; non-null: sheared rel rows
@@ -175,6 +176,7 @@ __global__ void __launch_bounds__(kThreads) prologue_kernel(Params p) {
   int64_t const slot = p.indices[seq];
   bool const in_pool = p.mask[seq];
   bool const has_cache = in_pool && slot > 0;
+  int64_t const window_row = DECODE || p.window_rows == nullptr ? int64_t(seq) : int64_t(p.window_rows[seq]);
   float tau = 1.0f;
   if constexpr (TAU) {
     float const ratio = fmaxf(__fmul_rn(float(p.positions[row] + 1), p.tau_floor_rcp), 1.0f);
@@ -259,7 +261,8 @@ __global__ void __launch_bounds__(kThreads) prologue_kernel(Params p) {
           acc[i] = (DYNAMIC && tap == 0) ? __fmul_rn(value[i], wt) : __fmaf_rn(value[i], wt, acc[i]);
         }
         if (!DECODE && lag < W - 1 && in_pool)
-          store2(window[s] + seq * p.swb + int64_t(row - bos) * p.swt + (W - 2 - lag) * p.sww + col, raw.x, raw.y);
+          store2(
+              window[s] + window_row * p.swb + int64_t(row - bos) * p.swt + (W - 2 - lag) * p.sww + col, raw.x, raw.y);
       }
       if constexpr (DECODE) {
         if (has_cache) {
@@ -572,6 +575,7 @@ void run(
     int64_t swb,
     int64_t swt,
     int64_t sww,
+    int64_t window_rows,
     int64_t tokens,
     double qk_threshold,
     double rel_threshold,
@@ -620,6 +624,7 @@ void run(
       swb,
       swt,
       sww,
+      static_cast<int32_t const*>(ptr(window_rows)),
       float(qk_threshold),
       float(rel_threshold),
       float(clip_eps),

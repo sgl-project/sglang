@@ -11,7 +11,7 @@ export const benchmarks = [
     // `sglang.test.run_eval --eval-name gsm8k --api chat` (1314 scored questions,
     // max_tokens 8192), deprecated upstream in #41280 after these runs; the Reproduce
     // command now emits `sgl-eval run gsm8k` (single-shot), so expect a slightly
-    // different number until the cell is re-measured with it — 0.963. Speed: bench_serving random
+    // different number until the cell is re-measured with it — 0.963. Speed: server_traffic random
     // ISL 8192 / OSL 1024, --random-range-ratio 1.0, --warmup-requests 4, --flush-cache; P50.
     accuracy: { gsm8k_pct: 96.3 },
     speed: [
