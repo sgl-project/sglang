@@ -18,7 +18,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-
 from sglang.srt.entrypoints.openai.protocol import PDRoutingFields
 
 
@@ -144,6 +143,25 @@ class SearchResultBlock(BaseModel):
     content: Optional[list[dict[str, Any]]] = None
 
 
+class ServerToolUseBlock(BaseModel):
+    type: Literal["server_tool_use"] = "server_tool_use"
+    id: str
+    name: str
+    input: dict[str, Any] = Field(default_factory=dict)
+
+
+class WebSearchToolResultBlock(BaseModel):
+    type: Literal["web_search_tool_result"] = "web_search_tool_result"
+    tool_use_id: str
+    content: Union[list[dict[str, Any]], dict[str, Any]]
+
+
+class WebFetchToolResultBlock(BaseModel):
+    type: Literal["web_fetch_tool_result"] = "web_fetch_tool_result"
+    tool_use_id: str
+    content: dict[str, Any]
+
+
 class ThinkingBlock(BaseModel):
     type: Literal["thinking"] = "thinking"
     thinking: str
@@ -161,6 +179,9 @@ AnthropicContentBlock = Annotated[
         ImageBlock,
         ToolUseBlock,
         ToolResultBlock,
+        ServerToolUseBlock,
+        WebSearchToolResultBlock,
+        WebFetchToolResultBlock,
         ToolReferenceBlock,
         ToolAdditionBlock,
         ToolRemovalBlock,
@@ -216,6 +237,20 @@ class AnthropicWebSearchTool(BaseModel):
     max_uses: Optional[int] = None
     allowed_domains: Optional[list[str]] = None
     blocked_domains: Optional[list[str]] = None
+    user_location: Optional[dict[str, Any]] = None
+
+
+class AnthropicWebFetchTool(BaseModel):
+    """Anthropic ``web_fetch_*`` server tool family."""
+
+    type: str = Field(pattern=r"^web_fetch_\d{8}$")
+    name: Literal["web_fetch"] = "web_fetch"
+    description: Optional[str] = None
+    defer_loading: Optional[bool] = None
+    max_uses: Optional[int] = None
+    allowed_domains: Optional[list[str]] = None
+    blocked_domains: Optional[list[str]] = None
+    max_content_tokens: Optional[int] = None
 
 
 class AnthropicComputerTool(BaseModel):
@@ -263,6 +298,8 @@ def _tool_discriminator(v) -> str:
         return "custom"
     if t.startswith("web_search_"):
         return "web_search"
+    if t.startswith("web_fetch_"):
+        return "web_fetch"
     if t.startswith("computer_"):
         return "computer"
     if t.startswith("bash_"):
@@ -276,6 +313,7 @@ AnthropicTool = Annotated[
     Union[
         Annotated[AnthropicCustomTool, Tag("custom")],
         Annotated[AnthropicWebSearchTool, Tag("web_search")],
+        Annotated[AnthropicWebFetchTool, Tag("web_fetch")],
         Annotated[AnthropicComputerTool, Tag("computer")],
         Annotated[AnthropicBashTool, Tag("bash")],
         Annotated[AnthropicTextEditorTool, Tag("text_editor")],
@@ -290,6 +328,7 @@ def is_server_tool(tool) -> bool:
         tool,
         (
             AnthropicWebSearchTool,
+            AnthropicWebFetchTool,
             AnthropicComputerTool,
             AnthropicBashTool,
             AnthropicTextEditorTool,
