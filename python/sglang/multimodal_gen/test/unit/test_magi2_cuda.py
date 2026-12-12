@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2PreviewArchConfig
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import Magi2MultiHeadExperts
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGrid,
     Magi2BlockGridAttention,
     cached_block_mask,
 )
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.test.test_utils import CustomTestCase
 
 _HEADS = 4
 _HEAD_DIM = 64
@@ -228,6 +232,54 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         )
         self.assertEqual(got.shape, streams.shape)
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestExpertHeadRange(CustomTestCase):
+    def test_a_lone_head_matches_its_slice_of_the_full_call(self):
+        """A head range returns what those heads return in the full call,
+        down to one head, whose token-major rows reshape to strided views."""
+        heads, experts, head_dim, top_k, tokens = 3, 16, 32, 4, 37
+        module = Magi2MultiHeadExperts(
+            num_heads=heads,
+            num_experts_per_head=experts,
+            head_dim=head_dim,
+            intermediate_size=48,
+        ).cuda()
+        generator = torch.Generator(device="cuda").manual_seed(0)
+
+        def randn(*shape):
+            return torch.randn(shape, generator=generator, device="cuda")
+
+        with torch.no_grad():
+            for param in module.parameters():
+                param.copy_(randn(*param.shape) * param.shape[-1] ** -0.5)
+        module.bfloat16()
+        x = randn(tokens, heads, head_dim).bfloat16()
+        weights, ids = randn(tokens, heads, experts).sigmoid().topk(top_k, dim=-1)
+        ids = ids + torch.arange(heads, device="cuda").view(1, heads, 1) * experts
+
+        # The expert kernels read SRT's configuration and its TP group.
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
+        ):
+            full = module(
+                x.reshape(-1, head_dim),
+                ids.reshape(-1, top_k),
+                weights.reshape(-1, top_k),
+            ).view(tokens, heads, head_dim)
+            for head in range(heads):
+                alone = module.run_heads(
+                    tokens_3d=x,
+                    ids_3d=ids,
+                    weights_3d=weights,
+                    start=head,
+                    stop=head + 1,
+                )
+                self.assertTrue(
+                    torch.equal(alone, full[:, head : head + 1]), f"head {head}"
+                )
 
 
 if __name__ == "__main__":
