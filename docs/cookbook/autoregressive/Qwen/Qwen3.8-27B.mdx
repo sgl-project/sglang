@@ -245,6 +245,19 @@ row back to Auto.
   in `/proc/meminfo` instead; and the BF16 checkpoint takes ~6.5 minutes just
   to load its 18 shards from NVMe, so budget ~10 minutes to READY before
   calling a boot hung.
+- **Faster first launch on RTX PRO 6000**: the RTX PRO 6000 commands set
+  `SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1`
+  ([#55888](https://github.com/sgl-project/sglang/pull/55888)). While the server
+  imports and resolves its arguments, 8 threads read the checkpoint from disk into
+  the Linux page cache (the operating system's in-memory copy of files), so the
+  weight loader no longer waits on one disk read at a time. With the BF16
+  checkpoint not in the page cache, on a cloud persistent disk (0.4 GB/s with one
+  reader, 2.5 GB/s with eight), the server was ready in 54 s instead of 163 s and
+  the weight load took 8.2 s instead of 117.5 s (mean of two launches each, same
+  build). The prefetch is skipped when the checkpoint exceeds half of the free
+  host memory, for checkpoints on network or FUSE filesystems, and on GPUs that
+  use host memory, such as DGX Spark. Drop the variable if the host is shared
+  with other jobs whose cached files should stay in RAM.
 - **H200 (SM90)**: BF16 and FP8 only — the card has no FP4 tensor cores, so an
   NVFP4 checkpoint's MLP would fall back to the Marlin W4A16 weight-only path,
   and all three NVFP4 cells are greyed out. The H200 recipes use 32768-token

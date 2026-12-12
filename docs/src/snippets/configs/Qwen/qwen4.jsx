@@ -1084,7 +1084,7 @@ export const config = {
       match: { hw: "rtxpro6000", variant: "35b-a3b", quant: "nvfp4", strategy: "mtp" },
       nnodes: 1,
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
@@ -1110,7 +1110,7 @@ export const config = {
       match: { hw: "rtxpro6000", variant: "35b-a3b", quant: "nvfp4", strategy: "none" },
       nnodes: 1,
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
@@ -1133,7 +1133,7 @@ export const config = {
       nnodes: 1,
       warn: "DFlash2 needs the Qwen4 DFlash hidden-state capture change, which is not yet in the published qwen4 image. The draft runs with a BF16 KV cache, so the target also uses BF16 KV instead of the default FP4 KV.",
       verified: true,
-      env: [],
+      env: ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1"],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
