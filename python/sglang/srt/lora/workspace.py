@@ -307,14 +307,24 @@ class LoraWorkspace:
 
     def side_stream(self, device: torch.device | str) -> torch.cuda.Stream:
         resolved_device = torch.device(device)
+        if resolved_device.index is None and resolved_device.type == "cuda":
+            resolved_device = torch.device("cuda", torch.cuda.current_device())
         caller = self._caller(resolved_device)
         key = (resolved_device, caller)
         stream = self._streams.get(key)
         if stream is None:
-            # The stream pool can return the caller's stream, preventing overlap.
-            stream = torch.cuda.Stream(device=resolved_device)
-            while stream.cuda_stream == caller:
+            # Keep nested forks and independently active callers on distinct handles.
+            used = {caller}
+            for (stream_device, outer), side in self._streams.items():
+                if stream_device == resolved_device:
+                    used.update((outer, side.cuda_stream))
+            for _ in range(len(used) + 1):
                 stream = torch.cuda.Stream(device=resolved_device)
+                if stream.cuda_stream not in used:
+                    break
+            else:
+                # A full stream pool can still serve this caller in serial order.
+                stream = torch.cuda.current_stream(resolved_device)
             self._streams[key] = stream
         return stream
 
@@ -337,7 +347,9 @@ class LoraWorkspace:
         compute_first: bool = False,
     ) -> _T:
         """Enqueue work on two CUDA streams and join on the caller stream."""
-        if device.type != "cuda":
+        current = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        side_stream = self.side_stream(device) if current is not None else None
+        if side_stream == current:
             if compute_first:
                 result = compute()
                 side()
@@ -345,8 +357,6 @@ class LoraWorkspace:
             side()
             return compute()
 
-        current = torch.cuda.current_stream(device)
-        side_stream = self.side_stream(device)
         ready = self.event(device, f"{name}:ready")
         done = self.event(device, f"{name}:done")
 
