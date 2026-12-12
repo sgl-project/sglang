@@ -312,6 +312,7 @@ def pre_permute_standard_to_triton(
         per_channel_quant=quant_info.per_channel_quant,
         block_shape=quant_info.block_shape,
         w2_block_shape=quant_info.w2_block_shape,
+        has_zp=quant_info.w13_zp is not None or quant_info.w2_zp is not None,
     )
 
     running_state["config"] = config

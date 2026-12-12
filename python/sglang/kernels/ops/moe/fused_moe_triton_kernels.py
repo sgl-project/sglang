@@ -45,6 +45,30 @@ _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 padding_size = get_moe_padding_size(_use_aiter)
 
 
+@functools.lru_cache(maxsize=1)
+def _use_int4_load_packed_once() -> bool:
+    """Whether fused_moe_kernel_gptq_awq loads each packed int4 byte once.
+
+    The original load indexes the packed bytes per logical k (offs_k // 2), so
+    every byte is loaded twice through a pointer with constancy 2 along K. On
+    the measured ROCm Triton 3.9 build (3.9.0+git0a6e13e6) the coalescing pass
+    breaks the contiguity tie with its row-major default and lays that load out
+    along N, which spreads each wave's byte loads over many rows: more
+    cache-line, tag and request pressure, and 2-5x slower int4 MoE GEMMs on
+    MI355X (ROCM-33951). The ROCm 3.8 builds measured (3.8.0+gita3c5afb7,
+    3.8.0+git4cff872c) carry a revert of that tie-break (ROCm/triton
+    df221f0a1364) and lay it out along K. Loading [BLOCK_SIZE_K // 2,
+    BLOCK_SIZE_N] bytes gives a load that is contiguous along K on both.
+
+    Enabled on HIP gfx950, where it was validated (with those two Triton
+    builds; there is no Triton version check). Elsewhere the original load is
+    kept.
+    """
+    if not _is_hip:
+        return False
+    return torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
+
+
 def support_tensor_descriptor():
     return _support_tensor_descriptor
 
@@ -128,6 +152,9 @@ def fused_moe_kernel_gptq_awq(
     use_int4_w4a16: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     even_Ks: tl.constexpr,
+    # int4 only: load each packed byte once and reconstruct logical K from
+    # both nibbles. False keeps the original per-logical-K byte load.
+    INT4_LOAD_PACKED_ONCE: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -203,7 +230,16 @@ def fused_moe_kernel_gptq_awq(
         offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
     )
 
-    if use_int4_w4a16:
+    if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+        # [BLOCK_SIZE_K // 2, BLOCK_SIZE_N] packed bytes, each loaded once.
+        offs_kb = tl.arange(0, BLOCK_SIZE_K // 2)
+        b_ptrs = (
+            b_ptr
+            + off_experts * stride_be
+            + offs_kb[:, None] * stride_bk
+            + offs_bn[None, :] * stride_bn
+        )
+    elif use_int4_w4a16:
         b_ptrs = (
             b_ptr
             + off_experts * stride_be
@@ -248,9 +284,31 @@ def fused_moe_kernel_gptq_awq(
             mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
         )
-        b = tl.load(b_ptrs, mask=k_mask, other=k_other)
-        if use_int4_w4a16:
-            b = (b >> b_shifter) & 0xF
+        if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+            if not even_Ks:
+                # A packed byte is needed if its low nibble (logical k = 2 * byte)
+                # is inside K.
+                b = tl.load(
+                    b_ptrs,
+                    mask=offs_kb[:, None] * 2 < K - k * BLOCK_SIZE_K,
+                    other=0,
+                )
+            else:
+                b = tl.load(b_ptrs)
+            # Reconstruct logical K: [BK/2, BN] bytes -> [BK/2, 2, BN] with the
+            # low nibble at even k -> [BK, BN].
+            b = tl.reshape(
+                tl.permute(tl.join(b & 0xF, (b >> 4) & 0xF), (0, 2, 1)),
+                (BLOCK_SIZE_K, BLOCK_SIZE_N),
+            )
+            if not even_Ks:
+                # Zero the nibbles past K (incl. the high nibble of a partial
+                # last byte), as the per-logical-K masked load does.
+                b = tl.where(k_mask, b, 0)
+        else:
+            b = tl.load(b_ptrs, mask=k_mask, other=k_other)
+            if use_int4_w4a16:
+                b = (b >> b_shifter) & 0xF
 
         b_scale_ptrs = (
             b_scale_ptr
@@ -1047,6 +1105,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a16=use_int8_w8a16,
             # This kernel iterates over logical K, not the int4 packed width.
             even_Ks=A.shape[1] % config["BLOCK_SIZE_K"] == 0,
+            INT4_LOAD_PACKED_ONCE=use_int4_w4a16 and _use_int4_load_packed_once(),
             **config,
         )
 
