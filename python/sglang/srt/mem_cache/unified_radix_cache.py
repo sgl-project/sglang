@@ -827,6 +827,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req,
             token_ids[: req.linker_offload_skip_prefix_len],
             is_bigram=self.tree_core.is_eagle,
+            include_routing_spans=False,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
@@ -2138,6 +2139,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req,
             token_ids[:effective_cache_len],
             is_bigram=self.tree_core.is_eagle,
+            include_routing_spans=False,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             for comp in self._components_tuple:

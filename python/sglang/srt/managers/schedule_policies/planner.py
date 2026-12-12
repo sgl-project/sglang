@@ -405,7 +405,7 @@ class SchedulePlanner:
             candidates.sort(key=lambda c: leader_key(c[0]))
 
         for r, key_ids, threshold in candidates:
-            key = RadixKey.from_req(r, key_ids)
+            key = RadixKey.from_req(r, key_ids, include_routing_spans=False)
             match_result = self._in_batch_prefix_tree.match_prefix(
                 MatchPrefixParams(key=key)
             )

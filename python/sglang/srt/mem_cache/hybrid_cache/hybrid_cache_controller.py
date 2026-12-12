@@ -1453,6 +1453,7 @@ class HybridCacheController(BaseHiCacheController):
                 request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
                 media_identity=prefetch_key.media_identity,
+                mm_routing_spans=prefetch_key.mm_routing_spans,
             ),
             last_hash=last_hash,
             prefix_keys=list(prefix_keys) if prefix_keys else None,

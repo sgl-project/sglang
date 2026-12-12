@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from transformers import ProcessorMixin
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
@@ -594,20 +595,54 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             mm_items, images=images
         )
         if self.hf_config.model_type == "glm5_next":
+            max_patches = envs.SGLANG_GLM5_NEXT_VISION_MAX_PATCHES.get()
+            if max_patches <= 0:
+                return mm_items
+            layouts = [
+                self._glm5_next_video_layout(item) if item.is_video() else None
+                for item in mm_items
+            ]
+            # Evaluate patch and cache budgets across all videos in the request so
+            # mixing short and long clips cannot keep one clip whole and force the
+            # whole request onto uncached monolithic encoding in mm_schedule.
+            out_hidden_size = self.hf_config.vision_config.out_hidden_size
+            total_patches = 0
+            total_embed_bytes = 0
+            for item, layout in zip(mm_items, layouts):
+                if layout is None:
+                    continue
+                t, _h, _w, _patch_rows, span_length = layout
+                total_patches += item.feature.shape[0]
+                total_embed_bytes += (
+                    t * span_length * out_hidden_size * item.feature.element_size()
+                )
+            cache_bytes = envs.SGLANG_VLM_CACHE_SIZE_MB.get() * 1024 * 1024
+            keep_whole = (
+                total_patches <= max_patches
+                and cache_bytes > 0
+                and total_embed_bytes <= cache_bytes
+            )
             expanded = []
             video_index = 0
-            for item in mm_items:
+            for item, layout in zip(mm_items, layouts):
                 if item.is_video():
-                    expanded.extend(self._split_video_item(item, video_index))
+                    if layout is not None:
+                        expanded.extend(
+                            self._split_video_item(
+                                item, video_index, layout, keep_whole=keep_whole
+                            )
+                        )
+                    else:
+                        expanded.append(item)
                     video_index += 1
                 else:
                     expanded.append(item)
             mm_items = expanded
         return mm_items
 
-    def _split_video_item(
-        self, item: MultimodalDataItem, video_index: int
-    ) -> List[MultimodalDataItem]:
+    def _glm5_next_video_layout(
+        self, item: MultimodalDataItem
+    ) -> tuple[int, int, int, int, int] | None:
         # The base processor has already separated videos. Only split the
         # known HF raw-patch layout; extra grid-aligned fields need their own
         # slicing rules, and precomputed embeddings have different row counts.
@@ -625,7 +660,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             or feature.ndim != 2
             or not offsets
         ):
-            return [item]
+            return None
 
         t, h, w = grid[0].tolist()
         merge_size = self.hf_config.vision_config.spatial_merge_size
@@ -644,15 +679,30 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             )
             or any(left[1] >= right[0] for left, right in zip(offsets, offsets[1:]))
         ):
-            return [item]
+            return None
+        return t, h, w, patch_rows, span_length
 
+    def _split_video_item(
+        self,
+        item: MultimodalDataItem,
+        video_index: int,
+        layout: tuple[int, int, int, int, int],
+        *,
+        keep_whole: bool,
+    ) -> List[MultimodalDataItem]:
+        t, h, w, patch_rows, _span_length = layout
         if t == 1:
             # Tag single-slice GLM5-Next videos as grouped too so their pad
             # values stay out of global MM_ROUTING_LABELS and cannot contaminate
             # later multi-slice videos sharing that opening slice.
             item.routing_group_index = video_index
             return [item]
+        if keep_whole:
+            return [item]
 
+        feature = item.feature
+        grid = item.model_specific_data["video_grid_thw"]
+        offsets = item.offsets
         slice_grid = grid.new_tensor([[1, h, w]])
         slices = []
         for offset, patches in zip(offsets, feature.split(patch_rows)):

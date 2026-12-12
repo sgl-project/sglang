@@ -901,6 +901,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             req,
             token_ids,
             is_bigram=self.tree_core.is_eagle,
+            include_routing_spans=False,
         ).page_aligned(self.page_size)
         aligned_len = (
             len(key)

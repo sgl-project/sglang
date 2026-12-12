@@ -78,6 +78,8 @@ class CacheInitParams:
 
     # native MM trees retain full causal media identities in addition to raw tokens
     enable_media_prefix: bool = False
+    # False for text-only servers that can never publish multimodal routing spans.
+    enable_mm_routing_spans: bool = True
 
     @property
     def tree_components(self) -> Optional[tuple[ComponentType, ...]]:

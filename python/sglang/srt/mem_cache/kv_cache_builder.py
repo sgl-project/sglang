@@ -527,6 +527,7 @@ def build_kv_cache(
         enable_media_prefix=_enable_media_prefix_tree(
             model_config, model_impl, disable_radix_cache
         ),
+        enable_mm_routing_spans=model_config.is_multimodal,
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

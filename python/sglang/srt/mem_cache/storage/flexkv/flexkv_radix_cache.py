@@ -418,6 +418,7 @@ class FlexKVRadixCache(RadixCache):
                 key=RadixKey.from_req(
                     req,
                     token_ids,
+                    include_routing_spans=False,
                 )
             )
         )

@@ -469,6 +469,8 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         page_size: int,
         lora_names: KvEventLoraNames,
         dynamo_format: bool = False,
+        *,
+        track_mm_routing_spans: bool = True,
     ):
         self._binding = binding
         self._native_events: list = []
@@ -477,7 +479,10 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         )
         self._block_mediums: dict[int, set[StorageMedium]] = {}
         # End token depth (from root) and resident tiers for stored block hashes
-        # (populated only when dynamo_format is active; pruned on last-tier remove).
+        # (populated only on trees that can publish Dynamo MM routing spans).
+        self._track_mm_routing_spans = (
+            enabled and dynamo_format and track_mm_routing_spans
+        )
         self._block_depth: OrderedDict[int, int] = OrderedDict()
         self._block_depth_mediums: dict[int, set[StorageMedium]] = {}
         super().__init__(
@@ -486,9 +491,6 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
             dynamo_format=dynamo_format,
             lora_names=lora_names,
         )
-
-    def has_routing_spans(self) -> bool:
-        return bool(self._block_routing_spans)
 
     def clear_routing_spans(self) -> None:
         self._block_routing_spans.clear()
@@ -503,18 +505,22 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         block_size: int,
         medium: StorageMedium,
     ) -> None:
-        if not self.dynamo_format or block_size <= 0:
+        if not self._track_mm_routing_spans or block_size <= 0:
             return
         for i, block_hash in enumerate(block_hashes):
             self._block_depth[block_hash] = start_depth + (i + 1) * block_size
             self._block_depth.move_to_end(block_hash)
-            self._block_depth_mediums.setdefault(block_hash, set()).add(medium)
+            mediums = self._block_depth_mediums.get(block_hash)
+            if mediums is None:
+                self._block_depth_mediums[block_hash] = {medium}
+            else:
+                mediums.add(medium)
             if len(self._block_depth) > _BLOCK_ROUTING_SPAN_CAPACITY:
                 evicted_hash, _ = self._block_depth.popitem(last=False)
                 self._block_depth_mediums.pop(evicted_hash, None)
 
     def _prune_block_depths(self, event: tuple) -> None:
-        if not self.dynamo_format:
+        if not self._track_mm_routing_spans:
             return
         tag = event[0]
         if tag == "block_removed":
@@ -543,7 +549,7 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
             return
         if occurrence_key is None:
             for event in tagged:
-                if self.dynamo_format and event[0] == "block_stored":
+                if self._track_mm_routing_spans and event[0] == "block_stored":
                     parent = event[2]
                     start_depth = 0 if parent is None else self._block_depth.get(parent)
                     if start_depth is not None:
@@ -920,6 +926,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             page_size=params.page_size,
             lora_names=params.kv_event_lora_names,
             dynamo_format=params.dynamo_kv_event_format,
+            track_mm_routing_spans=(
+                params.enable_mm_routing_spans and not self.is_eagle
+            ),
         )
         self._active_insert_key: Optional[RadixKey] = None
         # The default-root empty result, prebuilt once from the binding.
@@ -1285,7 +1294,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         track_spans = (
             self.kv_events.enabled
             and self.kv_events.dynamo_format
-            and (bool(key.mm_routing_spans) or self.kv_events.has_routing_spans())
+            and bool(key.mm_routing_spans)
         )
         if track_spans:
             self.kv_events.drain_native()
@@ -1495,7 +1504,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         track_spans = (
             self.kv_events.enabled
             and self.kv_events.dynamo_format
-            and (bool(key.mm_routing_spans) or self.kv_events.has_routing_spans())
+            and bool(key.mm_routing_spans)
         )
         if track_spans:
             self.kv_events.drain_native()

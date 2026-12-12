@@ -246,12 +246,16 @@ def mm_routing_spans_from_items(
     mm_items, max_len: Optional[int] = None
 ) -> tuple[tuple[int, int, str], ...]:
     """Occurrence-scoped half-open ``(start, end, label)`` spans for one prompt."""
-    if not mm_items:
+    if not mm_items or (max_len is not None and max_len <= 0):
         return ()
     spans = []
     for item in mm_items:
-        label = getattr(item, "routing_label", None)
-        offsets = getattr(item, "offsets", None)
+        # Ungrouped items use first-label-wins global MM_ROUTING_LABELS; only
+        # grouped items (e.g. split video slices) need occurrence overrides.
+        if item.routing_group_index is None:
+            continue
+        label = item.routing_label
+        offsets = item.offsets
         if not label or not offsets:
             continue
         for start, end in offsets:
@@ -265,13 +269,18 @@ def mm_routing_spans_from_items(
 
 
 def slice_mm_routing_spans(
-    spans: tuple[tuple[int, int, str], ...], start: int, stop: int
+    spans: tuple[tuple[int, int, str], ...],
+    start: int,
+    stop: int,
+    *,
+    start_index: int = 0,
 ) -> tuple[tuple[int, int, str], ...]:
     """Project occurrence spans onto ``[start, stop)`` with 0-based coordinates."""
-    if not spans or start >= stop:
+    if not spans or start >= stop or start_index >= len(spans):
         return ()
     result = []
-    for span_start, span_end, label in spans:
+    for idx in range(start_index, len(spans)):
+        span_start, span_end, label = spans[idx]
         if span_end <= start:
             continue
         if span_start >= stop:
@@ -557,6 +566,12 @@ class KVCacheEventRecorder:
         is_bigram = node.key.is_bigram
         raw = node.key.token_ids
         node_routing_spans = getattr(node.key, "mm_routing_spans", ())
+        num_node_spans = (
+            len(node_routing_spans)
+            if routing_spans and not is_bigram and node_routing_spans
+            else 0
+        )
+        span_cursor = 0
         for start in range(0, logical_len, self.page_size):
             end = min(start + self.page_size, logical_len)
             if end <= start:
@@ -571,11 +586,17 @@ class KVCacheEventRecorder:
                 hash_str_to_int64(event_hash_values[page_index]),
                 namespace_seed=namespace_seed,
             )
-            page_occurrence_spans = (
-                slice_mm_routing_spans(node_routing_spans, start, end)
-                if routing_spans and not is_bigram and node_routing_spans
-                else ()
-            )
+            if num_node_spans:
+                while (
+                    span_cursor < num_node_spans
+                    and node_routing_spans[span_cursor][1] <= start
+                ):
+                    span_cursor += 1
+                page_occurrence_spans = slice_mm_routing_spans(
+                    node_routing_spans, start, end, start_index=span_cursor
+                )
+            else:
+                page_occurrence_spans = ()
 
             yield BlockStored(
                 block_hashes=[block_hash],

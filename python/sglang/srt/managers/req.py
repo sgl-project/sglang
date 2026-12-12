@@ -1030,10 +1030,18 @@ class Req(ReqDllmMixin):
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""
-        self._session_mm_items.extend(image_inputs.mm_items)
+        prev_len = (
+            len(self.multimodal_inputs.mm_items)
+            if self.multimodal_inputs is not None
+            and self.multimodal_inputs.mm_items is not None
+            else 0
+        )
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
         self._append_mm_after_context(image_inputs)
+        # Track the merged items (including rebased copies) that the encoder updates.
+        if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
+            self._session_mm_items.extend(self.multimodal_inputs.mm_items[prev_len:])
 
     def _append_mm_after_context(self, image_inputs):
         """Append media after context this request did not send (a session's

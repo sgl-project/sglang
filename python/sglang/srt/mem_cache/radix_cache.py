@@ -127,6 +127,7 @@ class RadixKey:
         *,
         is_bigram: bool = False,
         limit: Optional[int] = None,
+        include_routing_spans: bool = True,
     ) -> RadixKey:
         if is_mm_page_proof_namespace(req.cache_salt):
             token_ids = req.cache_key_token_ids(token_ids)
@@ -135,7 +136,8 @@ class RadixKey:
                 req.multimodal_inputs.mm_items,
                 len(token_ids) if limit is None else min(limit, len(token_ids)),
             )
-            if not is_bigram
+            if include_routing_spans
+            and not is_bigram
             and is_mm_routing_labels_enabled()
             and req.multimodal_inputs is not None
             else ()

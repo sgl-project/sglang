@@ -463,12 +463,15 @@ def embed_mm_inputs(
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
 
     # 1. Get multimodal embedding separately, limiting pad-value lookup tables
-    # to items whose spans overlap this prefill chunk.
+    # to items whose spans overlap this prefill chunk and sharing the selection
+    # with per-item cache lookup.
     for modality in Modality.all():
         items = []
         overlapping_items = []
+        overlapping_per_req: List[List[Tuple[int, MultimodalDataItem, int]]] = []
         items_size = [0]
         items_offsets = []
+        num_mm_tokens_in_extend = 0
         for i, mm_inputs in enumerate(mm_inputs_list):
             mm_items = [
                 item
@@ -480,16 +483,30 @@ def embed_mm_inputs(
             items_offsets.append(
                 flatten_nested_list([item.offsets for item in mm_items])
             )
+            req_overlapping: List[Tuple[int, MultimodalDataItem, int]] = []
             if mm_items and i < len(extend_prefix_lens):
                 chunk_start = extend_prefix_lens[i]
                 chunk_end = chunk_start + (
                     extend_seq_lens[i] if i < len(extend_seq_lens) else 0
                 )
-                overlapping_items.extend(
-                    item
-                    for item in mm_items
-                    if _item_overlaps_chunk(item, chunk_start, chunk_end)
-                )
+                for idx, item in enumerate(mm_items):
+                    if not item.offsets:
+                        overlapping_items.append(item)
+                        continue
+                    if chunk_end <= chunk_start:
+                        continue
+                    token_count = mm_schedule._item_overlap(
+                        item, chunk_start, chunk_end
+                    )
+                    if token_count is not None:
+                        overlapping_items.append(item)
+                        req_overlapping.append((idx, item, token_count))
+                        for start, end in item.offsets:
+                            overlap_start = max(start, chunk_start)
+                            overlap_end = min(end + 1, chunk_end)
+                            if overlap_end > overlap_start:
+                                num_mm_tokens_in_extend += overlap_end - overlap_start
+            overlapping_per_req.append(req_overlapping)
         if not items:
             continue
         embedder = (
@@ -520,6 +537,8 @@ def embed_mm_inputs(
             prefix_length=extend_prefix_lens,
             extend_length=extend_seq_lens,
             items_offset_list=items_offsets,
+            overlapping_per_req=overlapping_per_req,
+            num_mm_tokens_in_input_ids=num_mm_tokens_in_extend,
         )
 
         if use_deepstack.get(modality, None) and embedding is not None:

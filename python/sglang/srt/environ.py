@@ -2104,7 +2104,7 @@ class Envs:
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
     # GLM5Next ViT input patches per microbatch. A single attention segment
-    # may exceed the budget. Set to 0 to run the full batch at once.
+    # may exceed the budget. Set to 0 to disable microbatching and video slicing.
     SGLANG_GLM5_NEXT_VISION_MAX_PATCHES = EnvInt(131072)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")

@@ -355,13 +355,34 @@ def test_embed_mm_inputs_limits_pad_table_to_overlapping_slices(monkeypatch):
     mm_utils.embed_mm_inputs([mm], [0], [2], torch.tensor(list(padded[:2])), emb, model)
     assert counts == []
 
-    # Chunk overlapping only slice 10 sorts only that 1 slice (4 pad values).
+    # Chunk overlapping only slice 10 sorts only that 1 slice (4 pad values) and
+    # reuses the overlap selection without rescanning in mm_schedule.
     s10, e10 = items[10].offsets[0]
     win = list(padded[s10 - 1 : e10 + 1])
-    chunk_ids = torch.tensor(win, dtype=torch.long)
-    embeds, _ = mm_utils.embed_mm_inputs([mm], [s10 - 1], [5], chunk_ids, emb, model)
-    assert counts == [1] and chunk_ids.tolist() == [2, 99, 99, 99, 99]
-    torch.testing.assert_close(embeds[1:], torch.full((4, 2), 11.0))
+    overlap_calls, count_calls = [0], [0]
+    real_overlap = mm_schedule._item_overlap
+
+    def spy_overlap(*a, **kw):
+        overlap_calls[0] += 1
+        return real_overlap(*a, **kw)
+
+    def spy_count(*a, **kw):
+        count_calls[0] += 1
+        return 0
+
+    monkeypatch.setattr(mm_schedule, "_item_overlap", spy_overlap)
+    monkeypatch.setattr(mm_schedule, "_count_mm_tokens_in_extend", spy_count)
+    for per_request in (False, True):
+        monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+        counts.clear()
+        overlap_calls[0] = count_calls[0] = 0
+        chunk_ids = torch.tensor(win, dtype=torch.long)
+        embeds, _ = mm_utils.embed_mm_inputs(
+            [mm], [s10 - 1], [5], chunk_ids, emb, model
+        )
+        assert counts == [1] and overlap_calls[0] == 64 and count_calls[0] == 0
+        assert chunk_ids.tolist() == [2, 99, 99, 99, 99]
+        torch.testing.assert_close(embeds[1:], torch.full((4, 2), 11.0))
 
     # Non-first PP rank placeholder restoration also limits pad table to overlap.
     counts.clear()
