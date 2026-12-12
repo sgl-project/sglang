@@ -1842,6 +1842,16 @@ async def benchmark(
                 "Note: TTFT/E2E/ITL above are dispatch-referenced and exclude this "
                 "queue time; --max-concurrency meters dispatch, not arrivals."
             )
+        if (
+            max_concurrency
+            and metrics.max_queue_time_ms > 0
+            and request_rate != float("inf")
+        ):
+            print(
+                "WARNING: --max-concurrency bound under a finite --request-rate, so "
+                "client queueing made this run effectively closed-loop. TTFT/E2E "
+                "exclude the queue time above; interpret open-loop SLO accordingly."
+            )
     if accept_length:
         print("{:<40} {:<10.2f}".format("Accept length:", accept_length))
     if goodput:
