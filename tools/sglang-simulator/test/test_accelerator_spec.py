@@ -42,8 +42,10 @@ def test_fields_not_overridden_keep_the_profile_values():
 
     tflops = {**_h20_fields()["tflops"], "FP8_TENSOR": 300}
     assert asdict(hw) == _h20_fields(hbm_capacity_gb=141, tflops=tflops)
-    # A null field is unset, not an override.
-    unset = _resolve({"name": "h20_sxm", "hbm_capacity_gb": None})
+    # A null field or tflops entry is unset, not an override.
+    unset = _resolve(
+        {"name": "h20_sxm", "hbm_capacity_gb": None, "tflops": {"FP32": None}}
+    )
     assert asdict(unset) == _h20_fields()
 
 
@@ -52,9 +54,17 @@ def test_a_misspelled_field_is_rejected():
         _resolve({"name": "h20_sxm", "hbm_capacity": 141})
 
 
-def test_overrides_never_change_the_registered_profile():
+def test_tflops_that_is_not_a_mapping_is_rejected():
+    with pytest.raises(ValueError, match="tflops must map data types"):
+        _resolve({"name": "h20_sxm", "tflops": 5})
+
+
+@pytest.mark.parametrize("name", [H20, "h20_sxm"])
+def test_the_result_never_aliases_the_registered_profile(name):
     before = _h20_fields()
-    _resolve({"name": H20, "hbm_capacity_gb": 1, "tflops": {"BF16_TENSOR": 1}})
+    hw = _resolve({"name": name, "hbm_capacity_gb": 141})
+    hw.tflops["BF16_TENSOR"] = 1
+    hw.device_alias.append("changed")
 
     assert _h20_fields() == before
 
