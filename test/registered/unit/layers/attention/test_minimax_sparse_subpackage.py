@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -48,6 +48,88 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         )
         subprocess.run([sys.executable, "-c", code], check=True)
 
+    def test_prefill_layers_share_one_plan_and_one_block_layout(self):
+        """One prefill plans its SM90 batch once for all layers. A batch without a
+        plan, or whose layers the plan does not admit (non-unit KV scales), builds
+        the generic block layout once and passes it to every such layer."""
+        ops = "sglang.kernels.ops.attention.minimax_sparse.common.utils"
+        layers = "sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse"
+        lens = torch.tensor([3, 5], dtype=torch.int32)
+        layout = (torch.tensor([0, 3, 8]), 5, 8)
+        for plan, admitted, layouts in (
+            (object(), True, 0),
+            (None, True, 1),
+            (object(), False, 1),
+        ):
+            backend = object.__new__(MiniMaxBF16SparseAttnBackend)
+            workspace = MagicMock()
+            workspace.plan.return_value = plan
+            vars(backend).update(
+                _linear_verify=False,
+                disable_value_layer_ids={0, 1, 2},
+                _prefill_seqblock_meta=None,
+                _max_seqlen_q=5,
+                _max_seqlen_k=5,
+                fp8_attn_gemm=False,
+                req_to_token=None,
+                block_size_q=1,
+                block_size_k=128,
+                topk_blocks=16,
+                init_blocks=0,
+                local_blocks=1,
+                score_type="max",
+                use_msa=False,
+                page_size=128,
+                _loc_mapping=None,
+                _sm90_prefill_workspace=workspace,
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_seq_lens=lens,
+                extend_seq_lens_cpu=lens.tolist(),
+                seq_lens=lens,
+                seq_lens_cpu=lens,
+                extend_prefix_lens=torch.zeros_like(lens),
+                req_pool_indices=torch.arange(2),
+            )
+            q = torch.zeros(8, 8, 128)
+            with (
+                patch.object(
+                    MiniMaxBF16SparseAttnBackend,
+                    "_should_skip_extend_kv_store",
+                    return_value=True,
+                ),
+                patch.object(
+                    MiniMaxBF16SparseAttnBackend,
+                    "_get_layer_caches",
+                    return_value=(None,) * 4,
+                ),
+                patch(
+                    f"{layers}.minimax_sparse_prefill", return_value=(None, q)
+                ) as prefill,
+                patch(f"{ops}.get_cu_seqblocks", return_value=layout * 2) as build,
+                patch(f"{layers}.sm90_prefill_admits", return_value=admitted),
+            ):
+                for layer_id in range(3):
+                    backend.forward_extend(
+                        q,
+                        None,
+                        None,
+                        MagicMock(layer_id=layer_id),
+                        batch,
+                        idx_q=q,
+                        idx_k=None,
+                        idx_v=None,
+                    )
+            workspace.plan.assert_called_once()
+            self.assertEqual(workspace.plan.call_args.kwargs["num_tokens"], 8)
+            self.assertEqual(build.call_count, layouts)
+            fused = plan is not None and admitted
+            for call in prefill.call_args_list:
+                self.assertIs(call.kwargs["sm90_prefill_plan"], plan if fused else None)
+                passed = call.kwargs["cu_seqblocks_q"]
+                self.assertIs(passed, None if fused else layout[0])
+
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,
         which subclasses set after ``super().__init__()``."""
@@ -78,6 +160,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             pool = object.__new__(pool_cls)
             pool.page_size = 128
             pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
+            pool.index_k_pool = SimpleNamespace(dtype=torch.bfloat16)
             runner = SimpleNamespace(
                 token_to_kv_pool=pool,
                 hisparse_coordinator=None,
@@ -87,6 +170,8 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                 model_config=SimpleNamespace(
                     context_len=1024,
                     num_attention_heads=64,
+                    head_dim=128,
+                    dtype=torch.bfloat16,
                     hf_config=hf_config,
                     quantization=None,
                     get_total_num_kv_heads=lambda: 4,
