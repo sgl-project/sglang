@@ -26,8 +26,10 @@ from sglang.srt.managers.cache_controller import HiCacheAck
 from sglang.srt.managers.hisparse_coordinator import HiSparseAct, HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    AttachHiCacheStorageReqInput,
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
+    UpdateWeightFromDiskReqInput,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
@@ -986,6 +988,42 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         )
         self.assertIsNone(req.kv.retraction_backup)
         scheduler.send_abort_output.assert_called_once()
+
+    def test_pp_control_waits_for_inflight_replies(self):
+        """A vote must allow the next PP output or PD queue reply to go through."""
+        for control, pending_pd in (
+            (UpdateWeightFromDiskReqInput(model_path="new", flush_cache=False), False),
+            (AttachHiCacheStorageReqInput(hicache_storage_backend="file"), True),
+        ):
+            with (
+                self.subTest(control=type(control)),
+                patch(
+                    "sglang.srt.managers.scheduler.get_parallel",
+                    return_value=SimpleNamespace(pp_rank=1),
+                ),
+            ):
+                scheduler = self._new_scheduler()
+                scheduler.pp_group = SimpleNamespace(is_first_rank=False)
+                scheduler.mbs = [None if pending_pd else object(), None]
+                abort = AbortReq(rid="previous")
+                later = ContinueGenerationReqInput()
+                inputs = [abort, control, later]
+                requests = iter([inputs, []])
+                scheduler.request_receiver = SimpleNamespace(
+                    recv_requests=lambda local_reqs: next(requests)
+                )
+                dispatched = []
+                scheduler.process_input_requests = dispatched.extend
+
+                self.assertEqual(
+                    scheduler._pp_ingest_requests(pending_pd=pending_pd), inputs
+                )
+                self.assertEqual(dispatched, [abort])
+                self.assertFalse(scheduler.pause_state.may_launch())
+                scheduler.mbs = [None, None]
+                self.assertEqual(scheduler._pp_ingest_requests(), [])
+                self.assertEqual(dispatched, inputs)
+                self.assertTrue(scheduler.pause_state.may_launch())
 
     def test_pp_retract_waits_for_in_flight_then_retracts_every_micro_batch(self):
         class StopLoop(Exception):

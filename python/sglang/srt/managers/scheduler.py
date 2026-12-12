@@ -2613,9 +2613,8 @@ class Scheduler(
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
-        With stop_at_pause, retain the first pause and all following inputs
-        until the caller reaches a scheduling boundary. Receiving and broadcasting
-        continue each pass; all ranks retain the same suffix.
+        During a pipeline drain, all ranks keep receiving and broadcasting
+        while retaining the same suffix for later dispatch.
 
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
