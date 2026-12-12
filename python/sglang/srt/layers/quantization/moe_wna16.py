@@ -205,10 +205,15 @@ class MoeWNA16Config(QuantizationConfig):
             return gptq_config.is_linear_unquantized(prefix)
         return super().is_linear_unquantized(prefix)
 
-    def is_fused_moe_unquantized(self, prefix: str, num_experts: int = 1) -> bool:
+    def is_fused_moe_unquantized(
+        self,
+        prefix: str,
+        num_experts: int = 1,
+        num_fused_shared_experts: int = 0,
+    ) -> bool:
         gptq_config = self._get_gptq_config()
         return gptq_config is not None and gptq_config.is_fused_moe_unquantized(
-            prefix, num_experts
+            prefix, num_experts, num_fused_shared_experts
         )
 
     def get_quant_method(
@@ -241,7 +246,11 @@ class MoeWNA16Config(QuantizationConfig):
         elif isinstance(layer, FusedMoE):
             # The layer's own global routed count: with per-rank fused shared
             # slots, num_experts also holds one shared slot per rank.
-            if self.is_fused_moe_unquantized(prefix, layer.num_global_routed_experts):
+            if self.is_fused_moe_unquantized(
+                prefix,
+                layer.num_global_routed_experts,
+                layer.num_fused_shared_experts,
+            ):
                 return UnquantizedFusedMoEMethod(
                     layer.use_flashinfer_trtllm_moe, layer.use_deep_gemm
                 )

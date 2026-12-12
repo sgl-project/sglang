@@ -44,6 +44,10 @@ from sglang.srt.model_loader.weight_utils import (
     get_quant_config,
     inspect_safetensors_tensor_names,
 )
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    DeepseekV2WeightLoaderMixin,
+)
+from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
@@ -108,6 +112,37 @@ def _make_dummy_loader_module(
             self.pooler = None
 
     return _DummyModel()
+
+
+def _make_dummy_deepseek_moe_module(moe, num_routed_experts=2):
+    """A DeepSeek-shaped module tree whose only MoE block is ``moe``.
+
+    ``DeepseekV2WeightLoaderMixin.do_load_weights`` reads ``config``,
+    ``pp_group`` and ``num_fused_shared_experts`` off the model and walks
+    ``model.layers`` for its post-load pass.
+    """
+
+    class _DummyDeepseekModel(torch.nn.Module, DeepseekV2WeightLoaderMixin):
+        def __init__(self):
+            super().__init__()
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = moe
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([layer])
+            self.model.start_layer = 0
+            self.model.end_layer = 1
+            self.config = SimpleNamespace(
+                n_routed_experts=num_routed_experts,
+                num_hidden_layers=1,
+                tie_word_embeddings=False,
+                encoder_only=False,
+            )
+            self.pp_group = SimpleNamespace(is_last_rank=False)
+            self.quant_config = moe.quant_config
+            self.num_fused_shared_experts = moe.num_fused_shared_experts
+
+    return _DummyDeepseekModel()
 
 
 class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
@@ -935,6 +970,41 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
         )
 
     @staticmethod
+    def _moe_with_fused_shared(quant_config, prefix, num_routed=2):
+        # DeepSeek-style block: 2 routed experts plus the fused shared slot.
+        return FusedMoE(
+            num_experts=num_routed + 1,
+            num_fused_shared_experts=1,
+            hidden_size=256,
+            intermediate_size=256,
+            layer_id=0,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    @staticmethod
+    def _deepseek_fused_moe_tensors(routed_kind, shared_kind, num_routed=2):
+        """DeepSeek checkpoint names for ``model.layers.0.mlp``.
+
+        The fused layer is ``mlp.experts``; the checkpoint keeps the shared
+        expert it folds into it as ``mlp.shared_experts``, and the loader remaps
+        those tensors onto expert id ``num_routed``.
+        """
+        tensors = [
+            f"model.layers.0.mlp.experts.{expert}.{proj}.{routed_kind}"
+            for expert in range(num_routed)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        ]
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            tensors.append(f"model.layers.0.mlp.shared_experts.{proj}.{shared_kind}")
+            if shared_kind == "qweight":
+                tensors.extend(
+                    f"model.layers.0.mlp.shared_experts.{proj}.{aux}"
+                    for aux in ("qzeros", "scales", "g_idx")
+                )
+        return tensors
+
+    @staticmethod
     def _moe_wna16_gptq(dynamic):
         return MoeWNA16Config.from_config(
             {
@@ -1265,6 +1335,130 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
             moe = self._moe(cfg, "model.layers.3.mlp.experts")
         self.assertIsInstance(moe.quant_method, MoeWNA16Method)
 
+    def test_fused_shared_expert_packed_with_dense_routed_experts_is_rejected(self):
+        """A packed shared expert has no slot in a dense fused layer.
+
+        The routed ids are dense, so the layer would allocate ``w13_weight`` and
+        the loader would find no ``w13_qweight`` for the shared expert's packed
+        weights and skip them. Refuse before ``create_weights`` instead.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        tensors = self._deepseek_fused_moe_tensors("weight", "qweight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensors)
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(cfg, prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "mlp.shared_experts.gate_proj.qweight' in the checkpoint", message
+                )
+                self.assertIn("every routed expert is dense", message)
+                self.assertIn("mlp.experts.0.gate_proj", message)
+
+    def test_bin_checkpoint_shared_expert_kept_packed_is_rejected(self):
+        """Without a manifest the dynamic config is the checkpoint's evidence.
+
+        A ``.bin`` GPTQ checkpoint publishes no tensor names, so a rule that
+        excludes every routed expert projection and no shared-expert one leaves
+        the shared expert packed.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        dynamic = {r"-:.*\.experts\.\d+\.": {}}
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(make_cfg(dynamic), prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "no exclusion in the checkpoint's dynamic config covers the "
+                    "shared expert at 'model.layers.0.mlp.shared_experts' / "
+                    "'model.layers.0.mlp.shared_expert'",
+                    message,
+                )
+                self.assertIn("every routed expert is dense", message)
+
+    def test_fused_shared_expert_dense_with_packed_routed_experts_is_rejected(self):
+        """The reverse mixture: a dense shared expert in a quantized fused layer."""
+        prefix = "model.layers.0.mlp.experts"
+        tensors = self._deepseek_fused_moe_tensors("qweight", "weight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensors)
+                with self.assertRaises(ValueError) as caught:
+                    self._moe_with_fused_shared(cfg, prefix)
+                message = str(caught.exception)
+                self.assertIn(
+                    "mlp.shared_experts.gate_proj.weight' in the checkpoint", message
+                )
+                self.assertIn("routed experts are quantized", message)
+
+    def test_fused_shared_expert_dense_with_dense_routed_experts_loads(self):
+        """The control: an all-dense fused layer still loads its shared expert.
+
+        ``mlp.shared_experts.*`` is remapped onto expert id ``num_routed``, so
+        the shared expert must land in that slot's dense parameters.
+        """
+        prefix = "model.layers.0.mlp.experts"
+        dense_tensors = self._deepseek_fused_moe_tensors("weight", "weight")
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="manifest"):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(dense_tensors)
+                moe = self._moe_with_fused_shared(cfg, prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                self._assert_dense_shared_expert_loads(moe)
+        # No manifest: the checkpoint's dynamic config excludes both sides.
+        dynamic = {r"-:.*\.experts\.\d+\.": {}, r"-:.*\.shared_experts\.": {}}
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, evidence="dynamic"):
+                moe = self._moe_with_fused_shared(make_cfg(dynamic), prefix)
+                self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
+                self._assert_dense_shared_expert_loads(moe)
+
+    def _assert_dense_shared_expert_loads(self, moe):
+        params = dict(moe.named_parameters())
+        self.assertIn("w13_weight", params)
+        self.assertNotIn("w13_qweight", params)
+        self.assertEqual(params["w13_weight"].shape[0], 3)
+        params["w13_weight"].zero_()
+        params["w2_weight"].zero_()
+        module = _make_dummy_deepseek_moe_module(moe, num_routed_experts=2)
+        shared = "model.layers.0.mlp.shared_experts"
+        DeepseekV2ForCausalLM.load_weights(
+            module,
+            [
+                (f"{shared}.gate_proj.weight", torch.full((256, 256), 1.0)),
+                (f"{shared}.up_proj.weight", torch.full((256, 256), 2.0)),
+                (f"{shared}.down_proj.weight", torch.full((256, 256), 3.0)),
+            ],
+        )
+        # Expert id 2 is the fused shared slot of this block.
+        torch.testing.assert_close(
+            params["w13_weight"][2, :256], torch.full((256, 256), 1.0)
+        )
+        torch.testing.assert_close(
+            params["w13_weight"][2, 256:], torch.full((256, 256), 2.0)
+        )
+        torch.testing.assert_close(params["w2_weight"][2], torch.full((256, 256), 3.0))
+
     def test_per_rank_shared_slots_are_not_probed_as_routed_experts(self):
         """Probe only the checkpoint's routed experts when ranks own shared slots.
 
@@ -1285,7 +1479,7 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
             moe_dp_size=1,
             moe_tp_size=1,
         )
-        dynamic = {r"-:.*\.experts\.[01]\.": {}}
+        dynamic = {r"-:.*\.experts\.[01]\.": {}, r"-:.*\.shared_experts\.": {}}
         # The DeepEP dispatcher itself needs a GPU, so pin only the layout
         # predicate that decides whether a rank owns its shared slot.
         with (
