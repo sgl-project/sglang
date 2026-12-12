@@ -54,6 +54,9 @@ than restating.
   moved or renamed MDX page, restarts the ratings of every recipe it touches (ids are
   the rating keys — `ratingKey` in `_deployment.jsx`). New pages and new ids are fine;
   for a rename on an existing page, ask the PR body to name the reset recipes.
+  On a page with a `## Community notes` section (`<CommunityNotes />`), a moved or
+  renamed page orphans its notes (ask for the `page_path` migration to be planned),
+  and a renamed id stops older notes tagged with it from matching "This setup".
 - `modelNames` covers every cell (by `hw|variant|quant` triple or `variant|quant` pair).
 - `strategies` count matches the page's operating points — 1 recipe → a single `balanced`;
   2 → `low-latency` + `high-throughput`; 3 → the full trio. Tiers apply per
