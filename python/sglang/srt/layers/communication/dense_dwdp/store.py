@@ -135,8 +135,7 @@ class ShardStore:
         return self.shard[start : start + pc.rows * pc.cols].view(pc.rows, pc.cols)
 
     def tp_views(self, u: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """This rank's shard of unit ``u`` as its TP-sharded weights: the in-proj's row
-        blocks stacked (pieces laid out back to back) and the column-split out-proj."""
+        """This rank's shard of unit ``u`` as its TP-sharded (in-proj, out-proj) weights."""
         layout = self.layouts[u]
         ins = [j for j, pc in enumerate(layout.pieces) if pc.param == 0]
         outs = [j for j, pc in enumerate(layout.pieces) if pc.param == 1]

@@ -62,8 +62,7 @@ class SlotPrefetcher:
         )
 
     def drop_issued(self) -> None:
-        """Forget the issued copies without waiting: each unit's slot is still waited
-        on by ``wait`` before its compute reads it."""
+        # Safe without waiting: ``wait`` still guards each slot before it is read.
         self._issued = []
 
     def wait_issued(self) -> None:

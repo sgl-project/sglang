@@ -99,8 +99,7 @@ class UnitLayout:
 def tp_replica_group_layout(
     ranks: Sequence[int], group_size: int, tp_rank: int
 ) -> Tuple[List[List[int]], int, int]:
-    """``shard_group_layout`` for weights every TP rank holds whole (pure TP, no
-    attention DP): groups of ``group_size`` consecutive TP ranks."""
+    """``shard_group_layout`` for pure TP: groups of ``group_size`` consecutive TP ranks."""
     if group_size < 2 or len(ranks) % group_size != 0:
         raise ValueError(
             f"--dense-dwdp-size {group_size} must be >= 2 and divide the TP size "

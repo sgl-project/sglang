@@ -1,15 +1,8 @@
 """DWDP for Kimi-K3 dense projections (``--dense-dwdp-size N``).
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
-gathered into a rotating slot by copy-engine peer pulls before it runs.
-
-Under attention DP the groups are ranks holding the same attention-TP slice. On a pure-TP
-prefill (no attention DP) only the replicated shared experts are sharded, over groups of N
-consecutive TP ranks: every rank then runs them whole on its own sequence-parallel rows,
-with no all-gather or reduce-scatter, at ~1/N of their replicated weight memory. With N equal
-to the TP size (``tp_split``) each rank's shard is laid out as its TP slice, so passes outside
-sequence parallelism run the TP-sharded shared experts on it directly (no gather), as without
-DWDP; only sequence-parallel passes gather the whole weights.
+gathered into a rotating slot by copy-engine peer pulls before it runs. Without attention
+DP only the replicated shared experts are sharded; with N = TP size only SP passes gather.
 """
 
 from __future__ import annotations
@@ -39,10 +32,8 @@ logger = logging.getLogger(__name__)
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
-# Pure TP: below this many rows a layer's FFN does not wait for the next layer's
-# gather, which overlaps the MoE instead; the next layer's start still waits for it.
-# Measured choice: just above the largest prefill CUDA graph bucket (8192)
-# of the Kimi-K3.1 GB300 recipes, so a graph-captured pass gets no extra break.
+# Pure TP: the FFN waits for the next gather only from this many rows. Measured on
+# GB300 K3.1: just above the largest prefill CUDA graph bucket (8192).
 _PURE_TP_WAIT_MIN_TOKENS = 8193
 
 _ONLINE_UPDATE_ERROR = (
@@ -220,9 +211,6 @@ class DwdpWeights:
         tp_in_proj=None,
         tp_out_proj=None,
     ) -> None:
-        """``tp_in_proj`` / ``tp_out_proj``: TP-sharded linears built on the meta device
-        whose weights become views of this rank's shard at ``build`` (column-split
-        out-proj, group = the TP group in rank order)."""
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
             if isinstance(proj, LinearBase) and not isinstance(
@@ -289,9 +277,7 @@ class DwdpWeights:
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
             if w.is_meta:
-                # Built without storage (never allocated): a meta tensor cannot take
-                # a device tensor's data, so register a parameter over the slot view
-                # that carries the same weight attributes.
+                # A meta tensor cannot take device data; swap in a parameter over the view.
                 slot_w = torch.nn.Parameter(
                     store.param_view(u, idx), requires_grad=False
                 )
@@ -446,10 +432,7 @@ class DenseDwdp:
     ):
         par = get_parallel()
         tp_group = par.tp_group
-        # Pure TP: only the replicated shared experts, over consecutive TP ranks.
         self.tp_only = tp_only
-        # Pure TP with N = TP size: the shard is each rank's TP slice; only
-        # sequence-parallel passes gather (see the module docstring).
         self.tp_split = tp_only and group_size == tp_group.world_size
         if tp_only:
             if kda_layers or mla_layers or latent_layers or not shared_expert_layers:
@@ -531,8 +514,7 @@ class DenseDwdp:
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
                 if self.tp_only:
-                    # A gather the previous layer did not wait for is waited for by
-                    # its own layer's start (``SlotPrefetcher.wait``).
+                    # An unwaited gather is still waited for by its own layer's start.
                     w.drop_issued()
                 w.on_layer_start(layer_idx)
 

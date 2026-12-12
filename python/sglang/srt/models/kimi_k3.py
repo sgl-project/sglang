@@ -571,20 +571,7 @@ def _uses_latent_moe(config: KimiLinearConfig) -> bool:
 
 
 def _uses_ep_a2a() -> bool:
-    """Whether the MoE all-to-all backend is an EP a2a one, which moves each
-    row to its experts directly: the MoE region then consumes whatever rows
-    this rank holds (SP-MoE shard or DP-local batch), with no DP gather and
-    no TP reduce anywhere in it."""
-    _a2a_backend = get_moe_a2a_backend()
-    return (
-        _a2a_backend.is_megamoe()
-        or _a2a_backend.is_flashinfer_megamoe()
-        or _a2a_backend.is_deepep()
-        or _a2a_backend.is_ascend_ops()
-        or _a2a_backend.is_mooncake()
-        or _a2a_backend.is_ascend_fuseep()
-        or _a2a_backend.is_mori()
-    )
+    return get_moe_a2a_backend().is_ep_a2a()
 
 
 def _shared_experts_tp_size() -> Optional[int]:
@@ -806,17 +793,12 @@ class KimiK3MoE(nn.Module):
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
-            # DWDP rebinds both weights to its gather slots: build them without
-            # device storage, so the replicated weights are never allocated (a
-            # transient 264 MB per layer would leave the allocator fragmented).
+            # DWDP rebinds these weights to its slots; never allocating them avoids fragmentation.
             with torch.device("meta") if dwdp_shared else contextlib.nullcontext():
                 self.shared_experts = KimiK3MLP(
                     **mlp_args, parallel_group=shared_experts_parallel_group
                 )
-                # TP-split DWDP: the TP-sharded shared experts, run outside
-                # sequence parallelism on views of this rank's shard (its TP
-                # slice). Not a registered submodule: the checkpoint loads into
-                # the shard through ``shared_experts``.
+                # Unregistered: its weights are views of the shard that ``shared_experts`` loads.
                 tp_mlp = (
                     KimiK3MLP(**mlp_args, parallel_group="tp")
                     if self._dwdp_tp_split
@@ -838,10 +820,8 @@ class KimiK3MoE(nn.Module):
             self.shared_experts = None
             self._dwdp_pure_tp = False
             self._dwdp_tp_split = False
-        # The shared-expert MLP a pass runs (_select_shared_pass); a plain
-        # attribute, not a second registration of a submodule.
+        # Set per pass by _select_shared_pass; not a second submodule registration.
         object.__setattr__(self, "_shared_mlp", self.shared_experts)
-        self._sp_rows_pass = False
         self._shared_serial = False
 
         # SBO (single batch overlap): shared experts are bf16 + tp1-replicated
@@ -1441,15 +1421,9 @@ class KimiK3MoE(nn.Module):
         return output
 
     def _select_shared_pass(self, sp_rows: bool) -> None:
-        """Pure-TP DWDP: a sequence-parallel pass runs the gathered whole shared
-        experts on this rank's rows (no collective), on the current stream.
-        TP-split: any other pass runs the TP-sharded ones on this rank's shard,
-        gathering rows and reduce-scattering the partial sums as without DWDP.
-        Host-side, static per captured graph."""
+        """Pure-TP DWDP: SP passes run the gathered whole MLP, others the TP-sharded one."""
         if self._dwdp_pure_tp:
-            # On this rank's ~2k SP rows the whole shared MLP is a short full-machine
-            # GEMM pair; on the side stream it competes with MegaMoE's persistent
-            # grid and stretches it, so it runs on the current stream instead.
+            # Measured: on the side stream it stretches MegaMoE's persistent grid.
             self._shared_serial = sp_rows
         if not self._dwdp_tp_split:
             return
@@ -1521,10 +1495,7 @@ class KimiK3MoE(nn.Module):
         group = self._shared_experts_tp_group
         shared_on_stream = (
             self._shared_experts_stream is not None
-            # Under pure TP attn_tp_group is tp_group, so TP-split DWDP enables
-            # this stream too. It must run _shared_mlp, and only on TP-sharded
-            # passes: on a non-SP pass the whole MLP's gather slots are never
-            # filled, and on an SP pass the RS would sum N whole outputs.
+            # TP-split DWDP reaches here under pure TP; only its TP-sharded passes may.
             and self._shared_experts_tp_comm
             and hidden_states.is_contiguous()
             and k3_sp_collective.push_covers(
@@ -2082,15 +2053,12 @@ class KimiK3MoE(nn.Module):
         take every row, and their sums are reduce-scattered back."""
         with get_forward().scoped(sp_active=False):
             if _uses_ep_a2a():
-                self._sp_rows_pass = True
-                try:
-                    return self.forward(
-                        hidden_states,
-                        prefix_sum=prefix_sum,
-                        valid_token_count=valid_token_count,
-                    )
-                finally:
-                    self._sp_rows_pass = False
+                return self.forward(
+                    hidden_states,
+                    prefix_sum=prefix_sum,
+                    valid_token_count=valid_token_count,
+                    sp_rows=True,
+                )
             full = k3_sp_collective.sp_all_gather(
                 hidden_states,
                 layernorm_sp.sp_num_tokens(),
@@ -2141,6 +2109,7 @@ class KimiK3MoE(nn.Module):
         prefix_sum: Optional[torch.Tensor] = None,
         cp_shard_rows: bool = False,
         valid_token_count: Optional[torch.Tensor] = None,
+        sp_rows: bool = False,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
@@ -2156,7 +2125,7 @@ class KimiK3MoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
-        self._select_shared_pass(self._sp_rows_pass)
+        self._select_shared_pass(sp_rows)
         if cp_shard_rows:
             return self._forward_cp_shard_rows(hidden_states)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
@@ -3604,8 +3573,6 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         after_gather: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
-        """``after_gather`` runs once the attention input is on every row (the SP
-        all-gather is enqueued), before the attention itself."""
         if not get_forward().sp_active:
             if after_gather is not None:
                 after_gather()
@@ -3671,20 +3638,15 @@ class KimiK3DecoderLayer(nn.Module):
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         dwdp = self._dense_dwdp
-        # The pass's token count: positions are never sequence-sharded.
+        # Positions are never sequence-sharded; sp_active is not set until prepare below.
         num_tokens = positions.shape[0]
-        # Not sp_active: the stack's first attn_boundary.prepare sets it, below.
         if (
             dwdp is not None
             and dwdp.tp_split
             and not layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
         ):
-            # TP-split DWDP: outside sequence parallelism the shared experts run
-            # TP-sharded on this rank's shard; nothing to gather.
             dwdp = None
-        # Pure-TP DWDP starts the next layer's gather after this layer's attention
-        # all-gather (inside _run_self_attn under sequence parallelism), so the
-        # copy-engine pull does not share NVLink with it.
+        # Pure TP: gather after the SP attention all-gather so they do not share NVLink.
         after_gather = None
         if dwdp is not None:
             if dwdp.tp_only:
@@ -3831,9 +3793,7 @@ class KimiK3LinearModel(nn.Module):
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
             moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
-            # Pure TP (no attention DP): only the replicated shared experts are
-            # sharded. The other dense families are TP-sharded there, and
-            # TP-split DWDP gathers on sequence-parallel passes only.
+            # Pure TP: the other dense families are already TP-sharded.
             tp_only = get_parallel().attn_dp_size <= 1
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,
