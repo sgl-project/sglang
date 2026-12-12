@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 import re
-from contextlib import suppress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -13,6 +12,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Set,
     Tuple,
     cast,
 )
@@ -117,6 +117,22 @@ _EXPERT_PROBE_TAILS = tuple(
     for expert in ("experts.0", *_SHARED_EXPERT_NAMES)
     for proj in _EXPERT_PROJS
 )
+# A probed expert projection that loads BF16, as resolved by _probe_scheme.
+_IGNORED = "ignored"
+_UNTARGETED = "untargeted"
+
+
+def _as_loaded(resolved: Any) -> Any:
+    # None stands for BF16.
+    return None if resolved in (_IGNORED, _UNTARGETED) else resolved
+
+
+def _shared_expert_schemes(resolved: List[Any]) -> List[Any]:
+    # A model names its shared expert one way: an ignored name wins,
+    # then the names a target matches; with neither, it loads BF16.
+    if _IGNORED in resolved:
+        return [None]
+    return [r for r in resolved if r != _UNTARGETED] or [None]
 
 
 class CompressedTensorsConfig(QuantizationConfig):
@@ -143,6 +159,8 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.config = config
         self.packed_modules_mapping = packed_modules_mapping or {}
         self.linear_fp8_config = linear_fp8_config
+        # Names of the layers that matched no target; a dict to dedupe in order.
+        self._untargeted_layers: Dict[Optional[str], None] = {}
 
     @property
     def kv_cache_quant_algo(self) -> Optional[str]:
@@ -171,15 +189,37 @@ class CompressedTensorsConfig(QuantizationConfig):
     def can_fuse_shared_expert(self) -> bool:
         """Whether shared experts can fuse into the routed-expert FusedMoE.
 
-        Not where `ignore` gives any projection of a layer's shared expert a
-        different precision from the same projection of its routed experts,
-        in either direction: fusion would load BF16 weights into quantized
-        expert buffers, or quantized weights into BF16 ones. Each projection
-        is resolved per MoE layer with should_ignore_layer, so names and
-        regexes match alike.
+        Not where any projection of a layer's shared expert loads with a
+        different scheme from the same projection of its routed experts:
+        BF16 (in `ignore`, or matched by no target) beside quantized in either
+        direction, or two different quantized schemes. Fusion would load the
+        shared weights into buffers built for the routed scheme. Each
+        projection is resolved per MoE layer, so names, regexes and module
+        types match alike.
         """
+        # Only the class name is read; the meta device allocates nothing.
+        probe_module = torch.nn.Linear(1, 1, bias=False, device="meta")
+        for prefix in self._fusion_probe_prefixes():
+            for proj in _EXPERT_PROJS:
+                routed = _as_loaded(
+                    self._probe_scheme(
+                        layer_name=f"{prefix}.experts.0.{proj}", module=probe_module
+                    )
+                )
+                shared = [
+                    self._probe_scheme(
+                        layer_name=f"{prefix}.{name}.{proj}", module=probe_module
+                    )
+                    for name in _SHARED_EXPERT_NAMES
+                ]
+                if any(s != routed for s in _shared_expert_schemes(shared)):
+                    return False
+        return True
+
+    def _fusion_probe_prefixes(self) -> Set[str]:
+        # The MoE layers where `ignore` or a target can tell the experts apart.
         prefixes = set()
-        for name in self.ignore:
+        for name in (*self.ignore, *self.target_scheme_map):
             match = _LAYER_MLP_PREFIX.match(name)
             if match is not None:
                 prefixes.add(match.group(1))
@@ -190,25 +230,21 @@ class CompressedTensorsConfig(QuantizationConfig):
                 prefixes.update(
                     f"model.layers.{i}.mlp" for i in range(_FUSION_PROBE_LAYERS)
                 )
+        return prefixes
 
-        def ignored(layer_name: str) -> bool:
-            return should_ignore_layer(
-                layer_name,
-                ignore=self.ignore,
-                fused_mapping=self.packed_modules_mapping,
-            )
-
-        for prefix in prefixes:
-            for proj in _EXPERT_PROJS:
-                routed = ignored(f"{prefix}.experts.0.{proj}")
-                # A model names its shared expert one way, so an ignored
-                # projection under either name counts as ignored.
-                shared = any(
-                    ignored(f"{prefix}.{name}.{proj}") for name in _SHARED_EXPERT_NAMES
-                )
-                if shared != routed:
-                    return False
-        return True
+    def _probe_scheme(self, layer_name: str, module: torch.nn.Module) -> Any:
+        # Unlike get_scheme_dict, this neither logs nor records the layer.
+        if should_ignore_layer(
+            layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
+        ):
+            return _IGNORED
+        target = find_matched_target(
+            layer_name=layer_name,
+            module=module,
+            targets=self.target_scheme_map.keys(),
+            fused_mapping=self.packed_modules_mapping,
+        )
+        return _UNTARGETED if target is None else self._loaded_scheme_key(target)
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
@@ -1017,7 +1053,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             for proj_name in [".0.gate_proj", ".0.up_proj", ".0.down_proj"]
         ]
         # TODO: refactor this to use expert_mapping and check all layer numbers
-        all_scheme_dicts = [self.get_scheme_dict(layer, name) for name in unfused_names]
+        all_scheme_dicts = [
+            self.get_scheme_dict(layer, name, report_as=layer_name)
+            for name in unfused_names
+        ]
         scheme_dict = all_scheme_dicts[0] if all_scheme_dicts else None
 
         # multiple schemes found
@@ -1231,14 +1270,15 @@ class CompressedTensorsConfig(QuantizationConfig):
         sparsity_targets = self.sparsity_scheme_map.keys() - set(
             self.sparsity_ignore_list
         )
+        matched_target = find_matched_target(
+            layer_name=layer_name,
+            module=layer,
+            targets=sparsity_targets,
+            fused_mapping=self.packed_modules_mapping,
+        )
+
         sparsity_scheme: Optional[SparsityCompressionConfig] = None
-        with suppress(ValueError):
-            matched_target = find_matched_target(
-                layer_name=layer_name,
-                module=layer,
-                targets=sparsity_targets,
-                fused_mapping=self.packed_modules_mapping,
-            )
+        if matched_target is not None:
             sparsity_scheme = self.sparsity_scheme_map[matched_target]
 
         if self.supports_cutlass_24(
@@ -1290,8 +1330,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         targets like ``Linear`` are not consulted: llm-compressor emits those
         for decoder linears, and checkpoints following the common convention
         leave the head out of both ``targets`` and ``ignore`` — matching by
-        name keeps such heads on the unquantized path instead of tripping
-        ``find_matched_target``'s unmatched-layer error.
+        name keeps such heads on the unquantized path.
         """
         if layer_name is None or not self.target_scheme_map:
             return None
@@ -1354,9 +1393,13 @@ class CompressedTensorsConfig(QuantizationConfig):
         layer: torch.nn.Module,
         layer_name: str | None = None,
         matched_target: str | None = None,
+        report_as: str | None = None,
     ) -> dict[str, QuantizationArgs | str | None] | None:
         """
         Extract the QuantizationArgs for a given layer.
+
+        ``report_as`` is the name an untargeted layer is logged and counted
+        under, for a caller that probes with per-projection names.
 
         A caller that already resolved the layer's target (e.g. via
         suffix-aware matching) passes it as ``matched_target`` to skip
@@ -1385,9 +1428,36 @@ class CompressedTensorsConfig(QuantizationConfig):
                     scheme_key=self._loaded_scheme_key,
                 )
 
+                if matched_target is None:
+                    reported_name = report_as or layer_name
+                    if not self._untargeted_layers:
+                        logger.warning(
+                            "%s matches no compressed-tensors target and is not "
+                            "in `ignore`. Loading it and any other such layer "
+                            "unquantized. If the checkpoint stores them quantized, "
+                            "the model may be missing a `packed_modules_mapping` "
+                            "entry.",
+                            reported_name,
+                        )
+                    self._untargeted_layers[reported_name] = None
+                    return None
+
             return self.target_scheme_map[matched_target]
 
         return None
+
+    def warn_untargeted_layers(self) -> None:
+        """Log how many layers fell back to unquantized, once the model is built.
+
+        A model that builds its layers from a copy of this config is not counted.
+        """
+        if not self._untargeted_layers:
+            return
+
+        logger.warning(
+            "Layers matching no compressed-tensors target and built unquantized: %d.",
+            len(self._untargeted_layers),
+        )
 
     def get_cache_scale(self, name: str) -> Optional[str]:
         """
