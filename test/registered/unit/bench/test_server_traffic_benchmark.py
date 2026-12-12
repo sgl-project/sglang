@@ -166,6 +166,40 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         self.assertEqual(records[-1]["steady_state"], steady_state)
 
 
+class TestServerTrafficOutputDetails(_BenchmarkRunTestCase):
+    def test_e2e_latencies_keep_failed_request_slots(self):
+        """A response can fail validation after the client has timed it."""
+        replies = {
+            "a": traffic_requests.RequestFuncOutput(
+                success=True, latency=0.12, ttft=0.05, output_len=1
+            ),
+            "b": traffic_requests.RequestFuncOutput(
+                success=False, latency=0.08, error="invalid response"
+            ),
+            "c": traffic_requests.RequestFuncOutput(
+                success=True, latency=0.32, ttft=0.05, output_len=1
+            ),
+        }
+        rows = [DatasetRow(prompt=p, prompt_len=1, output_len=1) for p in replies]
+
+        async def reply(request_func_input, pbar):
+            return replies[request_func_input.prompt]
+
+        with patch.dict(traffic_requests.ASYNC_REQUEST_FUNCS, {"vllm-chat": reply}):
+            result = self._run(rows, backend="vllm-chat", output_details=True)
+            self._run(rows, backend="vllm-chat", output_details=False)
+
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            details, summary = map(json.loads, f)
+
+        self.assertEqual(details["completed"], 2)
+        self.assertAlmostEqual(details["mean_e2e_latency_ms"], 220.0)
+        self.assertEqual(details["errors"], ["", "invalid response", ""])
+        self.assertEqual(details["e2e_latencies"], [0.12, None, 0.32])
+        self.assertEqual(result["e2e_latencies"], details["e2e_latencies"])
+        self.assertNotIn("e2e_latencies", summary)
+
+
 class TestTrafficArgs(CustomTestCase):
     def test_defaults_are_the_cli_defaults(self):
         parser = argparse.ArgumentParser()
