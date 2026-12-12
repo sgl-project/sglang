@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, FrozenSet, List
 # to every invocation of that name, including repeated steps.
 _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
     {
+        "handle_disable_cuda_perf_boost",
         "validate_removed_options",
         "handle_mega_moe",
         "validate_rust_server_unsupported_args",
