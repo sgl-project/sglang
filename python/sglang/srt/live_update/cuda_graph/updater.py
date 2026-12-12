@@ -174,7 +174,10 @@ class CudaGraphUpdater:
             if not pairs:
                 continue
             tmp_gs, chains = capture_op_params(
-                impls[op_swap.op], [s for _, s in pairs]
+                impls[op_swap.op],
+                [s for _, s in pairs],
+                warmup=not op_swap.collective_verified,
+                allow_collective=op_swap.collective_verified,
             )
             keep_graphs.extend(tmp_gs)
             for (e, site), chain in zip(pairs, chains, strict=True):

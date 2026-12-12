@@ -25,6 +25,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     OpSwap,
     TopologyEdit,
     is_collective,
+    is_unpatchable_collective,
 )
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -89,12 +90,24 @@ def plan_graph_update(
             if n == 0:
                 votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
                 continue
-            if is_collective(swap.old.name) or is_collective(swap.new.name):
+            if is_unpatchable_collective(swap.old.name) or is_unpatchable_collective(
+                swap.new.name
+            ):
+                votes.append(
+                    (
+                        GraphAction.RECAPTURE,
+                        f"{swap.old.name} -> {swap.new.name} is an external/proxy collective kernel and must recapture",
+                    )
+                )
+                continue
+            if (is_collective(swap.old.name) or is_collective(swap.new.name)) and not (
+                swap.collective_verified and swap.canary_verified
+            ):
                 votes.append(
                     (
                         GraphAction.RECAPTURE,
                         f"{swap.old.name} -> {swap.new.name} is a collective kernel: every rank must "
-                        "change it together",
+                        "verify and change it together",
                     )
                 )
                 continue

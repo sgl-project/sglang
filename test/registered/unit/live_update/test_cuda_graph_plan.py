@@ -18,6 +18,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     TopologyEdit,
     infer_launch_override,
     is_collective,
+    is_unpatchable_collective,
 )
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -362,6 +363,79 @@ class TestCudaGraphPlan(CustomTestCase):
             plan_graph_update(plan=mixed, inventory=inv, op_swaps=[op_ok]).action,
             GraphAction.RECAPTURE,
         )
+
+    def test_collective_verified_allows_jit_collective_but_never_unpatchable(self):
+        # External/proxy collectives are always unpatchable, even if collective_verified=True.
+        nccl_old = KernelRef(name="ncclDevKernel_AllReduce_SUM_f16_RING_LL", func=1)
+        nccl_new = KernelRef(name="ncclDevKernel_AllReduce_SUM_f16_RING_LL", func=2)
+        self.assertTrue(is_unpatchable_collective(nccl_old.name))
+        self.assertTrue(is_unpatchable_collective("nvshmem_alltoall_kernel"))
+        self.assertTrue(is_unpatchable_collective("deepep_dispatch_kernel"))
+        nccl_inv = GraphInventory(graphs=4, kernel_nodes={nccl_old.name: 56})
+        nccl_swap = KernelSwap(
+            old=nccl_old,
+            new=nccl_new,
+            launcher_unchanged=True,
+            pdl_safe=True,
+            canary_verified=True,
+            collective_verified=True,
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=_kernel_plan(), inventory=nccl_inv, swaps=[nccl_swap]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+
+        # JIT custom collectives (custom_all_reduce, dcp_topk_merge) recapture unless
+        # both canary_verified=True and collective_verified=True, then plan PATCH.
+        for cname in (
+            "_ZN6sglang11distributed27all_reduce_2shot_push_kernelEv",
+            "dcp_topk_merge::merge_kernel",
+        ):
+            self.assertTrue(is_collective(cname))
+            self.assertFalse(is_unpatchable_collective(cname))
+            old_r = KernelRef(name=cname, func=10)
+            new_r = KernelRef(name=cname, func=20)
+            inv = GraphInventory(graphs=4, kernel_nodes={cname: 112})
+            unverified = KernelSwap(
+                old=old_r, new=new_r, launcher_unchanged=True, pdl_safe=True
+            )
+            self.assertIs(
+                plan_graph_update(
+                    plan=_kernel_plan(), inventory=inv, swaps=[unverified]
+                ).action,
+                GraphAction.RECAPTURE,
+            )
+            half_verified = KernelSwap(
+                old=old_r,
+                new=new_r,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                collective_verified=True,
+                canary_verified=False,
+            )
+            self.assertIs(
+                plan_graph_update(
+                    plan=_kernel_plan(), inventory=inv, swaps=[half_verified]
+                ).action,
+                GraphAction.RECAPTURE,
+            )
+            verified = KernelSwap(
+                old=old_r,
+                new=new_r,
+                launcher_unchanged=True,
+                pdl_safe=True,
+                canary_verified=True,
+                collective_verified=True,
+            )
+            gp = plan_graph_update(
+                plan=_kernel_plan(), inventory=inv, swaps=[verified]
+            )
+            self.assertIs(gp.action, GraphAction.PATCH)
+            self.assertEqual(
+                msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+            )
 
     def test_heaviest_vote_wins(self):
         plan = Plan(
