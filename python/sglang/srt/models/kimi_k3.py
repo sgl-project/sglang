@@ -1904,8 +1904,11 @@ class KimiK3MoE(nn.Module):
         else:
             buf = partials.flat(hidden_states)
             latent, shared_output = partials.split(buf, num_tokens)
+        use_k3_ar = k3_ar_fusion.enabled() and (
+            scatters or k3_ar_fusion.find_mc_ptr(buf) is not None
+        )
         fused_norm = False
-        if self.alt_stream is not None and k3_ar_fusion.enabled():
+        if self.alt_stream is not None and use_k3_ar:
             defer_finalize = (
                 not scatters
                 and self._defer_moe_finalize
@@ -1991,14 +1994,14 @@ class KimiK3MoE(nn.Module):
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
-            elif self.fuse_ar_norm and k3_ar_fusion.enabled():
+            elif self.fuse_ar_norm and use_k3_ar:
                 fused_norm = True
                 k3_ar_fusion.all_reduce_norm_prefix(
                     buf.view(-1, k3_ar_fusion.NORM_DIM),
                     *self._get_fused_norm_params(),
                     num_tokens=num_tokens,
                 )
-            elif k3_ar_fusion.enabled():
+            elif use_k3_ar:
                 k3_ar_fusion.all_reduce(buf)
             else:
                 buf = self._reduce_latent_and_shared(buf)
@@ -2915,7 +2918,9 @@ class KimiK3DeltaAttention(nn.Module):
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
         )
-        if self._o_proj_out_buffer is not None:
+        if self._o_proj_out_buffer is not None and self._o_proj_out_buffer.fits(
+            core_attn_out.shape[0]
+        ):
             out = self._o_proj_out_buffer.rows(
                 core_attn_out.shape[0], core_attn_out.dtype
             )
@@ -3033,12 +3038,14 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             )
 
             def _symm_o_proj_forward(x, *args, **kwargs):
-                return _symm_inner_o_proj_forward(
-                    x,
-                    *args,
-                    output_tensor=_symm_o_proj_out_buffer.rows(x.shape[0], x.dtype),
-                    **kwargs,
-                )
+                if _symm_o_proj_out_buffer.fits(x.shape[0]):
+                    return _symm_inner_o_proj_forward(
+                        x,
+                        *args,
+                        output_tensor=_symm_o_proj_out_buffer.rows(x.shape[0], x.dtype),
+                        **kwargs,
+                    )
+                return _symm_inner_o_proj_forward(x, *args, **kwargs)
 
             self.o_proj.forward = _symm_o_proj_forward
         else:

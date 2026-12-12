@@ -282,7 +282,9 @@ class SymmBuffer:
         return self._mapped
 
     def fits(self, n: int) -> bool:
-        return n <= _max_buffer_rows() and self.bind()
+        if n <= 0 or n > _max_buffer_rows():
+            return False
+        return self.bind() and n <= self._buf.max_rows
 
     def rows(self, n: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         mapped = self.bind()
@@ -380,6 +382,19 @@ def extend_rows(x: torch.Tensor, rows: int) -> Optional[torch.Tensor]:
     return None
 
 
+def _fallback_all_reduce_inplace(
+    x: torch.Tensor, residual: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+    reduced = tensor_model_parallel_all_reduce(x)
+    if residual is not None:
+        reduced = reduced + residual
+    if reduced.data_ptr() != x.data_ptr():
+        x.copy_(reduced)
+    return x
+
+
 def all_reduce(
     x: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
@@ -393,10 +408,13 @@ def all_reduce(
     if nbytes <= min(_push_max_bytes(), state.push_slot_bytes):
         _k3_push_all_reduce(state.world_size, x, residual)
     else:
+        mc = find_mc_ptr(x)
+        if mc is None:
+            return _fallback_all_reduce_inplace(x, residual)
         _k3_pull_all_reduce(
             state.world_size,
             x,
-            get_mc_ptr(x),
+            mc,
             residual=residual,
             num_blocks_hint=0,
             num_unroll=4,
@@ -417,10 +435,13 @@ def all_reduce_low_sm(
     assert state is not None
     if x.shape[0] == 0:
         return x if residual is None else x + residual
+    mc = find_mc_ptr(x)
+    if mc is None:
+        return _fallback_all_reduce_inplace(x, residual)
     _k3_pull_all_reduce(
         state.world_size,
         x,
-        get_mc_ptr(x),
+        mc,
         residual=residual,
         num_blocks_hint=_LOW_SM_PULL_BLOCKS,
         num_unroll=_LOW_SM_PULL_UNROLL,
@@ -600,6 +621,20 @@ def all_reduce_norm_prefix(
             num_norm_rows=num_tokens,
         )
         return x
+    mc = find_mc_ptr(x)
+    if mc is None:
+        _fallback_all_reduce_inplace(x)
+        if num_tokens > 0:
+            prefix = x.view(-1, norm_weight.shape[0])[:num_tokens]
+            prefix_fp32 = prefix.to(torch.float32)
+            variance = prefix_fp32.pow(2).mean(dim=-1, keepdim=True)
+            normed = (
+                prefix_fp32
+                * torch.rsqrt(variance + eps)
+                * norm_weight.to(torch.float32)
+            ).to(prefix.dtype)
+            prefix.copy_(normed)
+        return x
     num_blocks = (
         _PULL_SMALL_NUM_BLOCKS
         if nbytes <= _PULL_SMALL_MAX_BYTES
@@ -608,7 +643,7 @@ def all_reduce_norm_prefix(
     _k3_pull_all_reduce_norm_prefix(
         world_size=state.world_size,
         x=x,
-        x_mc=get_mc_ptr(x),
+        x_mc=mc,
         norm_weight=norm_weight,
         eps=eps,
         num_norm_rows=num_tokens,
