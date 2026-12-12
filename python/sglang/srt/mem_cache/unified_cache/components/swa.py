@@ -119,6 +119,12 @@ class SWAComponent(TreeComponent):
     pool_name = PoolName.SWA
     _independent = False
 
+    def checkpoint_window_span(self) -> int:
+        """Tokens of live window KV a checkpoint keeps behind its end: the
+        window rounded up to pages, plus the page kept when the insert ends on a
+        page boundary."""
+        return (self.full_window_pages + 1) * self.tree_core.page_size
+
     def restore_buffer_mapping(self, full_indices, window_indices):
         self.cache._apply_cache_action(
             RebuildFullToSWAMapping(

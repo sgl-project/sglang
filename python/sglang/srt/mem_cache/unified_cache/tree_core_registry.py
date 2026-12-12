@@ -75,6 +75,14 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
         return "the configured components require the Python TreeCore"
     if params.component_registry_override:
         return "custom components require the Python TreeCore"
+    if envs.SGLANG_OPT_UNIFIED_CACHE_RELEASE_SUPERSEDED_SWA_WINDOW.get() and (
+        params.sliding_window_size
+        or (
+            params.tree_slots is not None
+            and any(slot.family == TREE_WINDOW for slot in params.tree_slots)
+        )
+    ):
+        return "releasing superseded SWA windows requires the Python TreeCore"
     if sys.platform != "linux":
         return "the Rust TreeCore supports Linux only"
     from sglang.srt.rust_extensions.torch_build import (
