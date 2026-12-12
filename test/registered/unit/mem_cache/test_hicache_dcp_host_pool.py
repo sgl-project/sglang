@@ -164,7 +164,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         with (
             mock.patch(
                 "sglang.srt.managers.cache_controller.get_memory",
-                return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
+                return_value=SimpleNamespace(kv_storage_key_scheme="rank-suffix"),
             ),
             mock.patch(
                 "sglang.srt.managers.cache_controller.get_parallel",
@@ -200,7 +200,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                         get_parallel().override(
                             attn_dcp_size=factor, attn_dcp_rank=rank, dcp_enabled=True
                         ),
-                        get_memory().override(hicache_storage_key_scheme="rank-suffix"),
+                        get_memory().override(kv_storage_key_scheme="rank-suffix"),
                     ):
                         bundle, allocator = build_mamba_pool(page_size=64, mla=True)
                         storage = bundle.storage

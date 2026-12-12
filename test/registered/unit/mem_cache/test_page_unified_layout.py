@@ -215,8 +215,8 @@ class TestDSV4UnifiedPoolPlans(CustomTestCase):
 
         root, group = _dsv4_fixture()
         for field in (
-            "hicache_storage_head_partition",
-            "hicache_storage_layer_partition",
+            "kv_storage_head_partition",
+            "kv_storage_layer_partition",
         ):
             with (
                 self.subTest(field=field),
@@ -343,7 +343,7 @@ class TestDSAUnifiedPoolPlans(CustomTestCase):
             ):
                 self._plans(root, group)
         with self.assertRaisesRegex(NotImplementedError, "unset or 1"):
-            self._plans(root, group, hicache_storage_layer_partition=2)
+            self._plans(root, group, kv_storage_layer_partition=2)
         group.entries.pop()
         with self.assertRaisesRegex(ValueError, "every native host pool"):
             self._plans(root, group)

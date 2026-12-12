@@ -596,7 +596,7 @@ def _dsv4_pool_infos(kvcache: Any) -> dict[PoolName, DevicePoolInfo]:
 
 def _require_unified_native_entries(host_group: HostPoolGroup, label: str) -> None:
     memory = get_memory()
-    for name in ("hicache_storage_head_partition", "hicache_storage_layer_partition"):
+    for name in ("kv_storage_head_partition", "kv_storage_layer_partition"):
         if getattr(memory, name, None) not in (None, 1):
             raise NotImplementedError(
                 f"Unified {label} storage requires whole heads and single layers "

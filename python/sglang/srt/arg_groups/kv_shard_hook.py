@@ -155,7 +155,7 @@ def check_kv_shard_storage(
         )
     if key_scheme != "unified":
         raise ValueError(
-            "--enable-kv-cache-sharding requires --hicache-storage-key-scheme "
+            "--enable-kv-cache-sharding requires --kv-storage-key-scheme "
             f"unified with the {storage_backend} storage backend."
         )
 
@@ -247,7 +247,7 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
         check_kv_shard_storage(
             storage_backend=storage_backend,
             host_memory_mode=cfg.hicache_host_memory_mode,
-            key_scheme=cfg.hicache_storage_key_scheme,
+            key_scheme=cfg.kv_storage_key_scheme,
         )
     if cfg.enable_hierarchical_cache and is_deepseek_dsa(
         model_config_of(server_args).hf_config
