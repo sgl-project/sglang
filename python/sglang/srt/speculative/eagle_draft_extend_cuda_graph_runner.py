@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
@@ -83,10 +86,12 @@ class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     num_correct_drafts: torch.Tensor
     num_accept_tokens: torch.Tensor
     select_index: torch.Tensor
-    next_token_logits_buffer: torch.Tensor
+    next_token_logits_buffer: Optional[torch.Tensor]
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
+    # int64 [max_bs, 1]: the in-graph greedy top-1 of a vocab_shard_draft runner.
+    vocab_shard_topk_index: Optional[torch.Tensor] = None
 
 
 class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
@@ -103,6 +108,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     _runtime_optimization: bool = False
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
+    vocab_shard_draft: bool = False
 
     def __init__(
         self,
@@ -114,6 +120,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Parse args
         self.eagle_worker = eagle_worker
         self.model_runner = model_runner = eagle_worker.draft_runner
+        self.vocab_shard_draft = eagle_worker.vocab_shard_draft
         # An unchanged top-k-1 batch reads these rows before this runner's next
         # replay, so the generic relay lease need not copy them out.
         self.keep_hidden_in_place = spec_relay_bypass_enabled()
@@ -253,10 +260,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else:
                 vocab_size = self.model_runner.model_config.vocab_size
 
+            # The vocab shard logits never leave the graph.
             next_token_logits_buffer = (
-                self.model_runner.graph_shared_output.get_logits_buffer(
+                None
+                if self.vocab_shard_draft
+                else self.model_runner.graph_shared_output.get_logits_buffer(
                     vocab_size, rows=self.max_bs
                 )
+            )
+            vocab_shard_topk_index = (
+                torch.zeros((self.max_bs, 1), dtype=torch.int64)
+                if self.vocab_shard_draft
+                else None
             )
 
         seq_lens_cpu = torch.full(
@@ -296,6 +311,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_tokens_gpu=global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             dsa_seed_topk_capture=dsa_seed_topk_capture,
+            vocab_shard_topk_index=vocab_shard_topk_index,
         )
         # The values depend on captured_req_width, while adaptive speculative
         # decoding owns multiple runners whose select_index buffers all have
@@ -451,7 +467,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_correct_drafts = buffers.num_correct_drafts[:bs]
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
-        next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
+        next_token_logits_buffer = (
+            None
+            if buffers.next_token_logits_buffer is None
+            else buffers.next_token_logits_buffer[:bs]
+        )
 
         # The worker samples only the last accepted row from each request.
         # Keep the full tree width for the draft forward, but run the lm_head
@@ -542,6 +562,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
+            if self.vocab_shard_draft:
+                # torch.argmax NaN rule, as the eager draft extend.
+                buffers.vocab_shard_topk_index[:bs].copy_(
+                    distributed_argmax(
+                        ret.next_token_logits, ret.next_token_logits_layout
+                    )
+                )
+                ret = LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=ret.hidden_states
+                )
             return ret
 
         def run_once():
@@ -779,7 +809,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         out = LogitsProcessorOutput(
-            # None when the megakernel's draft_extend kept the logits
+            # None when the megakernel draft_extend or the vocab shards kept the logits
             next_token_logits=(
                 None
                 if out.next_token_logits is None

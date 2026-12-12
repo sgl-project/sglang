@@ -662,16 +662,31 @@ def reduce_sharded_token_keys(
 
 
 def gather_full_logits(
-    logits: torch.Tensor, shard: VocabShard, tp_group
+    logits: torch.Tensor,
+    shard: VocabShard,
+    tp_group,
+    *,
+    softcap: Optional[float] = None,
 ) -> torch.Tensor:
     """The FP32 [rows, vocab_size] logits the stock verify builds: all-gather, slice
-    to the vocabulary, cast."""
+    to the vocabulary, cast, and optional softcap."""
     tp, rows = tp_group.world_size, logits.shape[0]
+    if rows == 0:
+        return logits.new_empty((0, shard.vocab_size), dtype=torch.float32)
     # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
     # memory, which the post-verify graph capture cannot record
     out = torch.empty(
         (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
     )
     tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
-    full = out.movedim(0, 1).reshape(rows, -1)
-    return full[:, : shard.vocab_size].float()
+    if softcap is not None and out.is_cuda:
+        from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+
+        dst = torch.empty(
+            (rows, shard.vocab_size), dtype=torch.float32, device=logits.device
+        )
+        return gathered_softcap_logits(out, softcap, dst)
+    full = out.movedim(0, 1).reshape(rows, -1)[:, : shard.vocab_size].float()
+    if softcap is not None:
+        full = softcap * torch.tanh(full / softcap)
+    return full
