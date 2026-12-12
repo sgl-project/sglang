@@ -43,9 +43,9 @@ mod tool_call;
 pub use beam_format::preserved_stop_token_ids;
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use beam_format::{
-    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, BeamTemplateInfo,
-    BeamThinkingClosers, apply_continuation_opener, beam_json_param_keys, settle_beam_stop,
-    validate_beam_response_template, validate_beam_response_template_json,
+    BEAM_JSON_ARRAY_PARSER, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
+    BeamTemplateInfo, BeamThinkingClosers, apply_continuation_opener, beam_json_param_keys,
+    settle_beam_stop, validate_beam_response_template, validate_beam_response_template_json,
 };
 #[cfg(any(feature = "render", feature = "openai"))]
 pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
