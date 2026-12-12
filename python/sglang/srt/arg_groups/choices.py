@@ -228,6 +228,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
     "deep_gemm",
+    "flashinfer_cutedsl",
     "flashinfer_megamoe",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
@@ -282,6 +283,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "cutedsl",
     "flashinfer",
     "flashkda",
+    "flydsl",
     "nvidia_kda",
     "ptx_kda",
     "helion",

@@ -1,0 +1,179 @@
+"""Mooncake's Transport Ver 1 (tv1): the body each message type carries, the
+REGISTER export, which travels as its own blob frame, and the conversions
+between the ``Wire*`` bodies and what the handlers take (KVArgsRegisterInfo,
+TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
+"""
+
+from __future__ import annotations
+
+from typing import List, Tuple
+
+import msgspec
+
+from sglang.srt.disaggregation.common import v1 as common_v1
+from sglang.srt.disaggregation.common.header import MsgType
+from sglang.srt.disaggregation.common.messages import (
+    Inbound,
+    WireAuxData,
+    WireError,
+    WireRegister,
+    WireTransfer,
+)
+from sglang.srt.disaggregation.common.peer import PeerLayout
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeExport
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    KVArgsRegisterInfo,
+    TransferInfo,
+)
+from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
+
+TRANSPORT_VER = 1
+
+BODIES = {
+    **common_v1.shared_bodies(TRANSPORT_VER),
+    (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+}
+
+
+_export_encoder = msgspec.msgpack.Encoder()
+_export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
+
+
+def encode_export(export: MooncakeExport) -> bytes:
+    return _export_encoder.encode(export)
+
+
+def decode_export(buf: bytes) -> MooncakeExport:
+    try:
+        return _export_decoder.decode(buf)
+    except ValueError as e:
+        raise WireError(f"REGISTER export does not decode: {e}") from e
+
+
+# ======== REGISTER ========
+
+
+def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+    """The decode rank's own registration: the body and its export blob."""
+    layout = info.layout
+    if layout.staging_total_size < 0:
+        raise ValueError(
+            f"REGISTER has a negative staging size: {layout.staging_total_size}"
+        )
+    if len(info.export.bases) != len(info.import_keys):
+        raise ValueError(
+            f"REGISTER exports {len(info.export.bases)} buffers, "
+            f"its keys say {len(info.import_keys)}"
+        )
+    register = WireRegister(
+        host=info.endpoint,
+        port=info.dst_port,
+        export=0,
+        tp_rank=layout.dst_tp_rank,
+        attn_tp_size=layout.dst_attn_tp_size,
+        kv_item_len=layout.dst_kv_item_len,
+        num_kv_buffers=len(info.keys.kv),
+        num_aux_buffers=len(info.keys.aux),
+        num_state_buffers=[len(keys) for keys in info.keys.state],
+        kv_item_lens=list(layout.dst_kv_item_lens),
+        aux_item_lens=(
+            None if layout.dst_aux_item_lens is None else list(layout.dst_aux_item_lens)
+        ),
+        state_item_lens=[list(lens) for lens in layout.dst_state_item_lens],
+        state_dim_per_tensor=[list(dims) for dims in layout.dst_state_dim_per_tensor],
+        kv_layer_ids=list(layout.dst_kv_layer_ids),
+        state_layer_ids=[list(ids) for ids in layout.dst_state_layer_ids],
+        dcp_size=layout.dst_dcp_size,
+        dcp_rank=layout.dst_dcp_rank,
+        draft_rows_dcp_collapsed=layout.dst_draft_rows_dcp_collapsed,
+        num_draft_entries=layout.num_draft_entries,
+        needs_full_draft_kv=layout.dst_needs_full_draft_kv,
+        staging_total_size=layout.staging_total_size,
+        staging_slot_layer_ids=layout.staging_slot_layer_ids,
+    )
+    return register, [encode_export(info.export)]
+
+
+def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
+    """Raises WireError when the export does not decode or its bases do not
+    match the WireRegister's counts."""
+    register: WireRegister = inbound.body
+    export = decode_export(inbound.blob(register.export))
+    bases = common_v1.split_register_bases(register, export.bases)
+    return KVArgsRegisterInfo(
+        endpoint=register.host,
+        dst_port=register.port,
+        keys=BufferKeys.for_buffers(bases.kv, bases.aux, bases.state),
+        export=export,
+        layout=PeerLayout(
+            dst_aux_item_lens=(
+                None if register.aux_item_lens is None else list(register.aux_item_lens)
+            ),
+            dst_tp_rank=register.tp_rank,
+            dst_attn_tp_size=register.attn_tp_size,
+            dst_kv_item_len=register.kv_item_len,
+            dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
+            dst_state_dim_per_tensor=[
+                list(dims) for dims in register.state_dim_per_tensor
+            ],
+            dst_kv_layer_ids=list(register.kv_layer_ids),
+            dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+            staging_total_size=register.staging_total_size,
+            dst_dcp_size=register.dcp_size,
+            dst_dcp_rank=register.dcp_rank,
+            dst_kv_item_lens=list(register.kv_item_lens),
+            dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
+            num_draft_entries=register.num_draft_entries,
+            dst_needs_full_draft_kv=register.needs_full_draft_kv,
+            staging_slot_layer_ids=register.staging_slot_layer_ids,
+        ),
+    )
+
+
+# ======== TRANSFER ========
+
+
+def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
+    """``session_id`` is the one the sender registered under: a WireTransfer
+    names its sender by (host, port) only."""
+    transfer: WireTransfer = inbound.body
+    indices = common_v1.parse_transfer_indices(inbound)
+    return TransferInfo(
+        room=transfer.room,
+        endpoint=transfer.host,
+        dst_port=transfer.port,
+        mooncake_session_id=session_id,
+        dst_kv_indices=indices.kv,
+        dst_aux_index=indices.aux,
+        dst_state_indices=indices.state,
+        required_dst_info_num=transfer.required_dst_info_num,
+        is_dummy=transfer.is_dummy,
+        decode_prefix_len=transfer.decode_prefix_len,
+        dst_device_kv_indices=indices.device_kv,
+    )
+
+
+# ======== AUX_DATA ========
+
+
+def encode_aux_data(aux: AuxData) -> Tuple[WireAuxData, List[bytes]]:
+    """Unlike legacy, no length frame: the blob frame carries the length."""
+    return (
+        WireAuxData(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=0,
+        ),
+        [aux.data],
+    )
+
+
+def parse_aux_data(inbound: Inbound) -> AuxData:
+    body: WireAuxData = inbound.body
+    return AuxData(
+        room=body.room,
+        buffer_index=body.buffer_index,
+        aux_index=body.aux_index,
+        data=inbound.blob(body.data),
+    )

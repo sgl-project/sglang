@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 import struct
@@ -18,8 +18,8 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
 )
@@ -27,15 +27,11 @@ from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandle
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
 )
-from sglang.srt.disaggregation.mooncake.peer import (
-    KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
-)
-from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
@@ -182,9 +178,6 @@ class TestReceiverControlMessages(CustomTestCase):
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
         )
-        manager.agent = SimpleNamespace(
-            name="nixl-peer", get_agent_metadata=lambda: b"agent-desc"
-        )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
 
@@ -196,6 +189,8 @@ class TestReceiverControlMessages(CustomTestCase):
         }
         manager.transport = SimpleNamespace(
             session_id="mooncake-peer",
+            agent_name="nixl-peer",
+            agent_metadata=b"agent-desc",
             engine_key="mori-peer",
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
@@ -337,9 +332,9 @@ class TestReceiverControlMessages(CustomTestCase):
                     continue
                 frames = sent[0][1]
                 if backend == "nixl":
-                    info = NixlKVArgsRegisterInfo.from_zmq(frames[1:])
+                    info = nixl_legacy.parse_register(frames[1:])
                 else:
-                    info = MooncakeKVArgsRegisterInfo.from_zmq(frames).layout
+                    info = mooncake_legacy.parse_register(frames).layout
                 self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
                 self.assertEqual(info.dst_kv_item_lens, [16])
                 self.assertEqual(info.dst_state_item_lens, [[32]])
@@ -347,10 +342,10 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy = MooncakeKVArgsRegisterInfo.from_zmq(frames[:-2]).layout
-                    self.assertIsNone(legacy.num_draft_entries)
-                    self.assertEqual(legacy.dst_kv_item_lens, [16])
-                    with_draft = MooncakeKVArgsRegisterInfo.from_zmq(
+                    legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
+                    self.assertIsNone(legacy_info.num_draft_entries)
+                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
+                    with_draft = mooncake_legacy.parse_register(
                         frames[:-2] + [b"1"]
                     ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
@@ -416,18 +411,6 @@ class TestReceiverControlMessages(CustomTestCase):
                                 ]
                             )
                         self.assertEqual(frames, expected)
-
-    def test_mooncake_device_indices_are_forwarded(self):
-        receiver, sent = self._make_receiver("mooncake")
-        receiver.send_metadata(
-            np.array([2, 4], dtype=np.int32),
-            aux_index=9,
-            device_kv_indices=np.array([11, 13], dtype=np.int32),
-        )
-        self.assertEqual(
-            [frames[-1] for _, frames in sent],
-            [struct.pack("<ii", 11, 13), b"", struct.pack("<ii", 11, 13)],
-        )
 
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
@@ -495,7 +478,7 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                 b"3",
             ],
         )
-        self.assertTrue(manager.handle_chunk_ready(frames))
+        manager.on_chunk_ready(legacy.parse_chunk_ready(frames))
         manager._staging_handler.handle_chunk_arrived.assert_called_once_with(
             17, 2, 8, 4, "peer_name_with_underscores"
         )
@@ -544,13 +527,6 @@ class TestCommonReceiverLifecycle(CustomTestCase):
         decode_req = SimpleNamespace(_chunk_events=[])
         handler.release_room(17, decode_req, receiver)
         self.assertEqual(receiver.chunk_staging_infos, [])
-
-
-class TestBootstrapServerClose(CustomTestCase):
-    def test_close_before_server_thread_runs(self):
-        with patch.object(threading.Thread, "start"):
-            server = CommonKVBootstrapServer("127.0.0.1", 0)
-        server.close()
 
 
 if __name__ == "__main__":

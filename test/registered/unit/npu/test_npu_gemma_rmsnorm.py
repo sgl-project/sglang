@@ -38,8 +38,8 @@ def test_srt_gemma_residual_reuses_precomputed_weight(
 
     with patch.object(
         layernorm_module,
-        "torch_npu",
-        SimpleNamespace(npu_add_rms_norm=fused_op),
+        "npu_norm_ops",
+        SimpleNamespace(add_rms_norm=fused_op),
         create=True,
     ):
         result = layer.forward_npu(x, residual, post_residual)

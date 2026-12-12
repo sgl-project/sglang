@@ -5,8 +5,8 @@ from typing import Dict, List, Sequence, Tuple
 import msgspec
 import numpy as np
 
+from sglang.srt.disaggregation.mooncake.buffers import MooncakeExport
 from sglang.srt.disaggregation.transport.base import (
-    BufferExport,
     BufferKey,
     Copy,
     Handle,
@@ -31,13 +31,6 @@ class Registration(msgspec.Struct, frozen=True):
 def _joined(parts: List[np.ndarray]) -> np.ndarray:
     """One array of `parts`, without a copy when there is a single part."""
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
-
-
-class MooncakeBufferExport(BufferExport):
-    def __init__(self, session_id: str, bases: Sequence[int]):
-        self.session_id = session_id
-        # One base address per exported key, in export order.
-        self.bases = tuple(bases)
 
 
 class MooncakeRemoteBuffers(RemoteBuffers):
@@ -117,14 +110,14 @@ class MooncakeTransport(Transport):
         if unused_regions:
             self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
 
-    def export_buffers(self, keys: Sequence[BufferKey]) -> MooncakeBufferExport:
-        return MooncakeBufferExport(
+    def export_buffers(self, keys: Sequence[BufferKey]) -> MooncakeExport:
+        return MooncakeExport(
             session_id=self.session_id,
             bases=[self._registrations[key][0] for key in keys],
         )
 
     def import_buffers(
-        self, desc: MooncakeBufferExport, keys: Sequence[BufferKey]
+        self, desc: MooncakeExport, keys: Sequence[BufferKey]
     ) -> MooncakeRemoteBuffers:
         """The first write to the result triggers the engine handshake with
         the peer's session."""

@@ -31,6 +31,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    dp_capacity_for,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_tp_gather,
@@ -60,7 +61,6 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_flags,
-    get_model,
     get_parallel,
     max_speculative_num_draft_tokens,
 )
@@ -170,10 +170,10 @@ def _allocate_decode_buffers(
 
         if require_mlp_tp_gather:
             global_num_tokens_gpu = torch.zeros(
-                (parallel.num_dp_ranks,), dtype=torch.int32
+                (dp_capacity_for(parallel.num_dp_ranks),), dtype=torch.int32
             )
             global_num_tokens_for_logprob_gpu = torch.zeros(
-                (parallel.num_dp_ranks,), dtype=torch.int32
+                (dp_capacity_for(parallel.num_dp_ranks),), dtype=torch.int32
             )
         else:
             global_num_tokens_gpu = torch.zeros((1,), dtype=torch.int32)
@@ -248,10 +248,8 @@ class BaseRunner(ABC):
         self.tbo_plugin = TboCudaGraphRunnerPlugin()
 
     def model_context(self):
-        """Select the layout owned by this runner's current model."""
-        return get_model().override(
-            shared_experts=self.model_runner.model.shared_experts_config
-        )
+        """Select the per-model values of the model this runner executes."""
+        return self.model_runner.model_context()
 
     def warmup(self) -> None:
         with self.model_context():
@@ -699,7 +697,10 @@ class BaseRunner(ABC):
             assert require_mlp_tp_gather_ or require_attn_tp_gather_
 
         if require_mlp_tp_gather_:
-            global_num_tokens_cpu = [num_tokens] * get_parallel().num_dp_ranks
+            # Capture at the ceiling; slots with no live rank replay as zero.
+            global_num_tokens_cpu = [num_tokens] * dp_capacity_for(
+                get_parallel().num_dp_ranks
+            )
         elif require_attn_tp_gather_:
             global_num_tokens_cpu = [num_tokens]
         else:

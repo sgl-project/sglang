@@ -1,6 +1,7 @@
 ---
 title: Anima
 description: "Deploy Anima Base v1.0 with SGLang Diffusion for anime and illustration generation, using native components and single- or multi-GPU execution."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -95,6 +96,10 @@ the two serial CFG branches. It retains only the current step's values, about
 with fresh state. CFG parallelism, guidance 1, layerwise offload, wrapped modules,
 compilation, and graph capture use the original projection path. BCG replay
 continues to use its captured graph.
+
+On CUDA, the resident unquantized eager transformer also reuses the fixed
+positive and negative text keys and values across denoising steps. The
+denoising loop releases both branches before VAE decode.
 
 ## 5. Measured tuning
 
