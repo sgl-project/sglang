@@ -780,7 +780,8 @@ class SchedulerMetricsReporter:
             msg += f"#optimistic-req: {num_optimistic}, "
 
         if (
-            get_disagg().language_only
+            self.scheduler.mm_receiver is not None
+            and get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
         ):
             msg += (
@@ -1031,7 +1032,8 @@ class SchedulerMetricsReporter:
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
 
         if (
-            get_disagg().language_only
+            self.scheduler.mm_receiver is not None
+            and get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
         ):
             msg += (

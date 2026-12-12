@@ -1916,8 +1916,34 @@ class MMReceiverBase(ABC):
         # side has no placement.
         parallel = get_parallel()
         self.tp_rank = parallel.tp_rank if scheduler is not None else None
-        self.tp_size = parallel.tp_size
-        self.tp_group = parallel.tp_group if scheduler is not None else None
+        # Scope receive_count and status/error collectives to the ranks sharing
+        # one waiting queue (one DP shard = attn_tp_size * attn_cp_size when
+        # attn-DP is enabled, otherwise the full tp_group).
+        if parallel.attn_dp_enabled:
+            self.tp_size = parallel.attn_tp_size * parallel.attn_cp_size
+            if scheduler is not None:
+                self._sync_groups = [
+                    grp
+                    for sz, grp in (
+                        (parallel.attn_tp_size, parallel.attn_tp_group),
+                        (parallel.attn_cp_size, parallel.attn_cp_group),
+                    )
+                    if sz > 1 and grp is not None
+                ]
+                self.tp_group = (
+                    self._sync_groups[0] if len(self._sync_groups) == 1 else None
+                )
+            else:
+                self._sync_groups = []
+                self.tp_group = None
+        else:
+            self.tp_size = parallel.tp_size
+            self.tp_group = parallel.tp_group if scheduler is not None else None
+            self._sync_groups = (
+                [self.tp_group]
+                if self.tp_size > 1 and self.tp_group is not None
+                else []
+            )
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
@@ -2266,19 +2292,47 @@ class MMReceiverBase(ABC):
             obj.need_wait_for_mm_inputs = False
             return None
 
-    def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
-        """Share encoder error fields across TP ranks before abort.
+    def _get_sync_groups(self):
+        groups = getattr(self, "_sync_groups", None)
+        if groups is not None:
+            return groups
+        if self.tp_group is not None and getattr(self, "tp_size", 2) > 1:
+            return [self.tp_group]
+        return []
 
-        The encoder sends ZMQ error signals to each TP rank's receive socket,
+    def _all_gather_shard_object(self, value):
+        groups = self._get_sync_groups()
+        if not groups:
+            return [value]
+        if len(groups) == 1:
+            return groups[0].all_gather_object(value)
+        gathered = [value]
+        for grp in groups:
+            nested = grp.all_gather_object(gathered)
+            gathered = [item for chunk in nested for item in chunk]
+        return gathered
+
+    def _all_reduce_shard_min(self, tensor: torch.Tensor) -> None:
+        for grp in self._get_sync_groups():
+            torch.distributed.all_reduce(
+                tensor,
+                op=torch.distributed.ReduceOp.MIN,
+                group=grp.cpu_group,
+            )
+
+    def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
+        """Share encoder error fields across the DP shard's ranks before abort.
+
+        The encoder sends ZMQ error signals to each rank's receive socket,
         but they can arrive at different times. ``all_reduce`` on status makes
         every rank enter FAIL together while only some ranks have populated
         ``error_msg`` / ``error_code``. attn_tp_rank 0 streams the abort to the
         client, so merge the best-known payload from all ranks first.
         """
-        if self.tp_size <= 1 or self.tp_group is None:
+        if self.tp_size <= 1 or not self._get_sync_groups():
             return
 
-        gathered = self.tp_group.all_gather_object(
+        gathered = self._all_gather_shard_object(
             (waiting_req.error_msg, waiting_req.error_code)
         )
         best_msg = waiting_req.error_msg
@@ -2384,12 +2438,12 @@ class MMReceiverBase(ABC):
                         "Failed to start multimodal receive for rid=%s", recv_req.rid
                     )
 
-                # The status all-reduce below requires every TP rank to append
-                # exactly the same requests. Agree on startup before appending.
+                # The status all-reduce below requires every rank in the DP
+                # shard to append the same requests. Agree on startup first.
                 rank_errors = (
                     [local_error]
                     if self.tp_size <= 1
-                    else self.tp_group.all_gather_object(local_error)
+                    else self._all_gather_shard_object(local_error)
                 )
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None
@@ -2451,11 +2505,7 @@ class MMReceiverBase(ABC):
 
         local_status = torch.tensor(local_status, device="cpu", dtype=torch.int32)
 
-        torch.distributed.all_reduce(
-            local_status,
-            op=torch.distributed.ReduceOp.MIN,
-            group=self.tp_group.cpu_group,
-        )
+        self._all_reduce_shard_min(local_status)
 
         new_waiting = []
         for i, waiting_req in enumerate(self.waiting_list):
