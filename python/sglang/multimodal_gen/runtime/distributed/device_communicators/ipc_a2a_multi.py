@@ -1002,9 +1002,17 @@ class IpcA2AMultiState:
                             out_row,
                             n,
                         )
-                self.wait_peers(
-                    pool.fout_ptr[r] + 4 * g * world, call, TIMEOUT_PIPELINE_OUTPUT
-                )
+                if g < groups - 1:
+                    # front-end waits: a wait kernel here holds an SM while the
+                    # next group attends (FA3, Ulysses 4 on H200: +2% denoise)
+                    for p in peers:
+                        mem.wait(stream, pool.fout_ptr[r] + 4 * (g * world + p), call)
+                else:
+                    # bounded, over every group's blocks, once this rank is done
+                    # attending
+                    self.wait_peers(
+                        pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups
+                    )
                 for p in peers:
                     # the block and the merged output both have one row pitch
                     # across the batch, so a single copy covers every batch row
@@ -1178,13 +1186,21 @@ class IpcA2AMultiState:
             )
         return buffers[r][slot]
 
-    def wait_peers(self, flags: int, target: int, code: int) -> None:
-        """Hold the current stream until every peer's entry of this rank's int32
-        [world] flag array at address ``flags`` reaches ``target``: one launch.
-        A wait that outlasts the budget stores ``code`` + the peer in the timeout
-        word, and every wait gives up at once while that word is set."""
+    def wait_peers(self, flags: int, target: int, code: int, rows: int = 1) -> None:
+        """Hold the current stream until every peer's entry of each row of this
+        rank's int32 [rows, world] flag array at address ``flags`` reaches
+        ``target``: one launch. A wait that outlasts the budget stores ``code`` +
+        the peer in the timeout word, and every wait gives up at once while that
+        word is set."""
         self.ops.wait_peers(
-            self.timed_out, flags, self.world, self.rank, target, code, self.budget_ns
+            self.timed_out,
+            flags,
+            rows,
+            self.world,
+            self.rank,
+            target,
+            code,
+            self.budget_ns,
         )
 
     def check_timeout(self) -> None:
