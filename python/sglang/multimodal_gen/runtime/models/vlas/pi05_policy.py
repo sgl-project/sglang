@@ -219,7 +219,9 @@ class Pi05PolicyModel(nn.Module):
         self.graph_runner = VLADenoiseGraphRunner(
             enabled=config.action_cuda_graph_available(),
             max_entries=config.action_cuda_graph_max_entries,
-            evict_on_miss=evict_graphs_on_miss,
+            # Measured on RTX 5090: a recapture adds ~13 ms to one request, an
+            # eager denoise adds ~33 ms to every request whose prefix length missed.
+            evict_on_miss=True,
         )
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
