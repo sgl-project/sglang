@@ -157,20 +157,40 @@ def serving_benchmark_module_name() -> str:
     return "sglang.benchmark.serving"
 
 
+def serving_benchmark_takes_hooks(server_traffic) -> bool:
+    """Whether `run_benchmark` takes the `get_request` and `calculate_metrics`
+    hooks; older releases need them swapped on the module instead."""
+    run_benchmark = getattr(server_traffic, "run_benchmark", None)
+    return run_benchmark is not None and {
+        "get_request",
+        "calculate_metrics",
+    } <= set(inspect.signature(run_benchmark).parameters)
+
+
 def validate_benchmark_runtime() -> None:
     server_traffic = importlib.import_module(serving_benchmark_module_name())
 
-    missing = [
-        name
-        for name in (
-            "BenchmarkMetrics",
-            "calculate_metrics",
-            "cli_main",
-            "get_request",
-            "run_benchmark",
-        )
-        if not hasattr(server_traffic, name)
-    ]
+    if serving_benchmark_takes_hooks(server_traffic):
+        traffic_metrics = importlib.import_module("sglang.benchmark.traffic_metrics")
+        surfaces = [
+            (server_traffic, "get_request"),
+            (server_traffic, "parse_cli_args"),
+            (traffic_metrics, "BenchmarkMetrics"),
+            (traffic_metrics, "calculate_metrics"),
+        ]
+    else:
+        surfaces = [
+            (server_traffic, name)
+            for name in (
+                "ArgumentParser",
+                "BenchmarkMetrics",
+                "calculate_metrics",
+                "cli_main",
+                "get_request",
+                "run_benchmark",
+            )
+        ]
+    missing = [name for module, name in surfaces if not hasattr(module, name)]
     if missing:
         raise SGLangCompatibilityError(
             f"SGLang {_sglang_version()} is missing benchmark surfaces: "

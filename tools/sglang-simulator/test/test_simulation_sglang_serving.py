@@ -13,7 +13,7 @@ from sglang_simulator.compat import serving_benchmark_module_name
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
-BENCH_SERVING = SGLANG_ROOT / "benchmark" / "simulator" / "bench_serving.py"
+SERVER_TRAFFIC_ADAPTER = SGLANG_ROOT / "benchmark" / "simulator" / "server_traffic.py"
 EXAMPLES = Path(__file__).parent.parent / "examples"
 ADMIN_API_KEY = "sk-admin-for-test"
 
@@ -128,7 +128,7 @@ class SGLangServingRunner:
         client = (
             ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
-            else [str(BENCH_SERVING), "--simulator-mode=offline"]
+            else [str(SERVER_TRAFFIC_ADAPTER), "--simulator-mode=offline"]
         )
         cmd = [
             sys.executable,

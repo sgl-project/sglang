@@ -34,7 +34,7 @@ measured:
 
 ```bash
 cd /path/to/sglang
-python3 benchmark/simulator/bench_serving.py \
+python3 benchmark/simulator/server_traffic.py \
   --simulator-mode=offline \
   --backend=sglang \
   --base-url=http://127.0.0.1:30000 \

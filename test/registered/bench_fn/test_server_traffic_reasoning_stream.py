@@ -12,14 +12,13 @@ import socket
 import threading
 import time
 import unittest
-from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.server_traffic import (
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_requests import (
     RequestFuncInput,
     async_request_openai_chat_completions,
-    calculate_metrics,
-    set_global_args,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -110,18 +109,6 @@ class _StrictStringTokenizer:
 
 
 class TestServerTrafficReasoningStream(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        set_global_args(
-            Namespace(
-                disable_stream=False,
-                disable_ignore_eos=True,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-            )
-        )
-
     def _run(self, chunks):
         port = _free_port()
 
@@ -142,6 +129,7 @@ class TestServerTrafficReasoningStream(CustomTestCase):
                 lora_name="",
                 image_data=None,
                 extra_request_body={},
+                args=TrafficArgs(disable_stream=False, disable_ignore_eos=True),
             )
             return asyncio.run(async_request_openai_chat_completions(req))
         finally:
@@ -210,15 +198,6 @@ class TestServerTrafficReasoningStream(CustomTestCase):
 
 class TestServerTrafficReasoningNonStream(CustomTestCase):
     def _run(self, response_body):
-        set_global_args(
-            Namespace(
-                disable_stream=True,
-                disable_ignore_eos=False,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-            )
-        )
         port = _free_port()
 
         class Handler(_JSONHandler):
@@ -239,6 +218,7 @@ class TestServerTrafficReasoningNonStream(CustomTestCase):
                 lora_name="",
                 image_data=None,
                 extra_request_body={},
+                args=TrafficArgs(disable_stream=True),
             )
             return (
                 asyncio.run(async_request_openai_chat_completions(req)),

@@ -1,15 +1,16 @@
 """
 Benchmark the latency of running a single batch with a server.
 
-This script launches a server and uses the HTTP interface.
+This script launches a server, or connects to a running one with --base-url, and uses the HTTP interface.
 It accepts server arguments (the same as launch_server.py) and benchmark arguments (e.g., batch size, input lengths).
+With --base-url, no server is launched and no model is needed: results name the server's model unless --model-path is given.
 
 Usage:
 python3 -m sglang.benchmark.server_batch --model meta-llama/Meta-Llama-3.1-8B --batch-size 1 16 64 --input-len 1024 --output-len 8
 
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --show-report --profile --profile-by-stage
-python3 -m sglang.benchmark.server_batch --model None --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --result-filename results.jsonl --profile
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --show-report --profile --profile-by-stage
+python3 -m sglang.benchmark.server_batch --base-url http://localhost:30000 --batch-size 16 --input-len 1024 --output-len 8 --result-filename results.jsonl --profile
 """
 
 import argparse
@@ -21,6 +22,7 @@ import random
 import re
 import threading
 import time
+import warnings
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from functools import lru_cache
@@ -45,7 +47,6 @@ from sglang.benchmark.options import (
 )
 from sglang.benchmark.stream_metrics import (
     BatchStreamRecorder,
-    SteadyStateWindow,
     validate_finish_reason,
 )
 from sglang.benchmark.utils import dp_listener_urls, get_processor, get_tokenizer
@@ -168,6 +169,9 @@ class ServerBatchArgs(
     dataset_name: str = "random"
     gsp_num_groups: int = 1
 
+    # Accepted for one release; server_batch benchmarks an SGLang server only.
+    backend: Optional[str] = None
+
     client_stream_interval: int = 1
     input_len_step_percentage: float = 0.0
     input_len_list: str = ""
@@ -201,6 +205,13 @@ class ServerBatchArgs(
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser):
         super().add_cli_args(parser)
+        parser.add_argument(
+            "--backend",
+            type=str,
+            choices=["sglang"],
+            default=cls.backend,
+            help="Deprecated and will be removed in the next release.",
+        )
         parser.add_argument(
             "--client-stream-interval",
             type=int,
@@ -371,8 +382,6 @@ def _warmup_cache(
     cache_hit_rate: float,
     dataset_name: str = "random",
     image_data: Optional[List] = None,
-    backend: str = "sglang",
-    model_name: Optional[str] = None,
     trust_env: bool = True,
 ):
     """Warm up the cache by sending prefix tokens to populate the radix/prefix cache.
@@ -384,8 +393,6 @@ def _warmup_cache(
         cache_hit_rate: Fraction of input tokens to cache (0.0-1.0)
         dataset_name: Name of the dataset (used to determine if image data should be included)
         image_data: Optional image data for VLM models
-        backend: Backend server type ("sglang" or "vllm")
-        model_name: Model name (required for vllm backend)
         trust_env: False to skip the environment's proxy (see `_http_session`)
     """
     cached_token_len = int(input_len * cache_hit_rate)
@@ -399,33 +406,22 @@ def _warmup_cache(
     # Create prefix input_ids for cache warming
     cache_warmup_input_ids = [ids[:cached_token_len] for ids in input_ids]
 
-    if backend == "vllm":
-        cache_warmup_payload = {
-            "model": model_name,
-            "prompt": cache_warmup_input_ids,
-            "max_tokens": 1,
+    cache_warmup_payload = {
+        "input_ids": cache_warmup_input_ids,
+        "sampling_params": {
             "temperature": 0.0,
-            "stream": False,
-        }
-        gen_url = url + "/v1/completions"
-    else:
-        cache_warmup_payload = {
-            "input_ids": cache_warmup_input_ids,
-            "sampling_params": {
-                "temperature": 0.0,
-                "max_new_tokens": 1,  # Minimal output, just to populate cache
-                "ignore_eos": True,
-            },
-            "stream": False,
-        }
-        if dataset_name == "mmmu" and image_data is not None:
-            # include image data in cache warmup
-            cache_warmup_payload["image_data"] = image_data
-        gen_url = url + "/generate"
+            "max_new_tokens": 1,  # Minimal output, just to populate cache
+            "ignore_eos": True,
+        },
+        "stream": False,
+    }
+    if dataset_name == "mmmu" and image_data is not None:
+        # include image data in cache warmup
+        cache_warmup_payload["image_data"] = image_data
 
     with _http_session(trust_env) as session:
         warmup_response = session.post(
-            gen_url,
+            url + "/generate",
             json=cache_warmup_payload,
             timeout=DEFAULT_TIMEOUT,
         )
@@ -583,6 +579,15 @@ def _stream_batch(
         failed.result()
 
 
+def _server_info_field(server_info: dict, name: str):
+    """A field of /server_info; a PD router reports its prefill workers' instead."""
+    if name in server_info:
+        return server_info[name]
+    if "prefill" in server_info:
+        return server_info["prefill"][0][name]
+    return None
+
+
 @lru_cache(maxsize=None)
 def _load_hf_config(name_or_path: str):
     if not name_or_path:
@@ -652,8 +657,6 @@ def run_one_case(
     dataset_path: str = ServerBatchArgs.dataset_path,
     parallel_batch: bool = False,
     cache_hit_rate: float = ServerBatchArgs.cache_hit_rate,
-    backend: str = "sglang",
-    model_name: Optional[str] = None,
     gsp_num_groups: int = ServerBatchArgs.gsp_num_groups,
     gsp_system_prompt_len: int = ServerBatchArgs.gsp_system_prompt_len,
     gsp_question_len: int = ServerBatchArgs.gsp_question_len,
@@ -675,17 +678,13 @@ def run_one_case(
     `url`, whose server fans them out to every rank."""
     # Where the batch's prompts go; item i goes to gen_bases[i % len(gen_bases)].
     gen_bases = listener_urls or [url]
-    if backend == "vllm":
-        # You need to have export VLLM_SERVER_DEV_MODE=1 in your environment to use this endpoint.
-        _flush_cache_with_retry(url, "/reset_prefix_cache")
-    else:
-        _flush_cache_with_retry(url, "/flush_cache", admin_api_key=admin_api_key)
-        # /flush_cache resets the radix tree and the host tier; a storage tier
-        # persists across it and would serve the same prompts on the next case.
-        if flush_hicache_storage:
-            _flush_cache_with_retry(
-                url, "/hicache/storage-backend/clear", admin_api_key=admin_api_key
-            )
+    _flush_cache_with_retry(url, "/flush_cache", admin_api_key=admin_api_key)
+    # /flush_cache resets the radix tree and the host tier; a storage tier
+    # persists across it and would serve the same prompts on the next case.
+    if flush_hicache_storage:
+        _flush_cache_with_retry(
+            url, "/hicache/storage-backend/clear", admin_api_key=admin_api_key
+        )
 
     if fixed_prompt_file:
         tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
@@ -718,7 +717,7 @@ def run_one_case(
             random_range_ratio=1.0,
             dataset_path=dataset_path,
             tokenize_prompt=dataset_name in ("random", "random-ids"),
-            backend=backend,
+            backend="sglang",
             sharegpt_output_len=None,
             sharegpt_context_len=None,
             prompt_suffix="",
@@ -736,8 +735,9 @@ def run_one_case(
             gsp_zipf_alpha=None,
         )
         tok_inner = getattr(tokenizer, "tokenizer", tokenizer)
-        dataset_model_id = model_name or getattr(tok_inner, "name_or_path", None)
-        input_requests = get_dataset(dataset_args, tokenizer, model_id=dataset_model_id)
+        input_requests = get_dataset(
+            dataset_args, tokenizer, model_id=getattr(tok_inner, "name_or_path", None)
+        )
 
         if dataset_name == "generated-shared-prefix":
             input_requests = input_requests[:batch_size]
@@ -783,62 +783,45 @@ def run_one_case(
                 ]
                 input_len = sum(lens) // batch_size
 
-    # Build payload based on backend
-    if backend == "vllm":
-        payload = {
-            "model": model_name,
-            "prompt": input_ids,
-            "max_tokens": output_len,
+    payload = {
+        "sampling_params": {
             "temperature": temperature,
-            "stream": True,
+            "max_new_tokens": output_len,
             "ignore_eos": ignore_eos,
-        }
-        if return_logprob:
-            payload["logprobs"] = 1
-        gen_url = url + "/v1/completions"
-    else:
-        payload = {
-            "sampling_params": {
-                "temperature": temperature,
-                "max_new_tokens": output_len,
-                "ignore_eos": ignore_eos,
-                "stream_interval": stream_interval,
-            },
-            "return_logprob": return_logprob,
-            "stream": True,
-            **({"parallel_batch": parallel_batch} if parallel_batch else {}),
-        }
-        payload["input_ids"] = input_ids
-        if image_data is not None:
-            payload["image_data"] = image_data
-        if fake_prefill:
-            payload["bootstrap_host"] = FAKE_BOOTSTRAP_HOST
-            payload["bootstrap_room"] = 0
-        if lora_name:
-            # SGLang /generate accepts lora_path as either a string (applied
-            # to every prompt) or a list matching the batch size (per-prompt
-            # adapter). See io_struct.GenerateReqInput._normalize_lora_path.
-            if len(lora_name) == 1:
-                payload["lora_path"] = lora_name[0]
-            elif lora_request_distribution == "uniform":
-                payload["lora_path"] = [
-                    random.choice(lora_name) for _ in range(batch_size)
-                ]
-            elif lora_request_distribution == "distinct":
-                payload["lora_path"] = [
-                    lora_name[i % len(lora_name)] for i in range(batch_size)
-                ]
-            elif lora_request_distribution == "skewed":
-                weights = np.array([lora_zipf_alpha**-i for i in range(len(lora_name))])
-                probs = weights / np.sum(weights)
-                payload["lora_path"] = list(
-                    np.random.choice(lora_name, size=batch_size, p=probs)
-                )
-            else:
-                raise ValueError(
-                    f"Unexpected lora_request_distribution: "
-                    f"{lora_request_distribution!r}"
-                )
+            "stream_interval": stream_interval,
+        },
+        "return_logprob": return_logprob,
+        "stream": True,
+        **({"parallel_batch": parallel_batch} if parallel_batch else {}),
+    }
+    payload["input_ids"] = input_ids
+    if image_data is not None:
+        payload["image_data"] = image_data
+    if fake_prefill:
+        payload["bootstrap_host"] = FAKE_BOOTSTRAP_HOST
+        payload["bootstrap_room"] = 0
+    if lora_name:
+        # SGLang /generate accepts lora_path as either a string (applied
+        # to every prompt) or a list matching the batch size (per-prompt
+        # adapter). See io_struct.GenerateReqInput._normalize_lora_path.
+        if len(lora_name) == 1:
+            payload["lora_path"] = lora_name[0]
+        elif lora_request_distribution == "uniform":
+            payload["lora_path"] = [random.choice(lora_name) for _ in range(batch_size)]
+        elif lora_request_distribution == "distinct":
+            payload["lora_path"] = [
+                lora_name[i % len(lora_name)] for i in range(batch_size)
+            ]
+        elif lora_request_distribution == "skewed":
+            weights = np.array([lora_zipf_alpha**-i for i in range(len(lora_name))])
+            probs = weights / np.sum(weights)
+            payload["lora_path"] = list(
+                np.random.choice(lora_name, size=batch_size, p=probs)
+            )
+        else:
+            raise ValueError(
+                f"Unexpected lora_request_distribution: {lora_request_distribution!r}"
+            )
 
     # Over several listeners, /metrics catches up with the requests sent through
     # the others only after a delay: count the prompt tokens sent from here on,
@@ -867,8 +850,6 @@ def run_one_case(
                 image_data=(
                     [image_data[i] for i in indices] if image_data is not None else None
                 ),
-                backend=backend,
-                model_name=model_name,
                 trust_env=not listener_urls,
             )
 
@@ -890,9 +871,8 @@ def run_one_case(
     metrics_before = _get_cache_tokens_once_counted(url, prompt_tokens_sent)
 
     # Run the request
-    recorder: Optional[BatchStreamRecorder] = None
     bodies = None
-    if backend != "vllm" and type(_http_session(True)) is requests.Session:
+    if type(_http_session(True)) is requests.Session:
         urls = [gen_base + "/generate" for gen_base in gen_bases]
         parts = _round_robin_parts(len(payload["input_ids"]), len(urls))
         bodies = [
@@ -902,82 +882,38 @@ def run_one_case(
             for i in parts
         ]
     tic = time.perf_counter()
-    if backend == "vllm":
-        with requests.post(
-            gen_url,
-            json=payload,
-            stream=True,
-            timeout=DEFAULT_TIMEOUT,
-        ) as response:
-            response.raise_for_status()
-
-            # Get the TTFT of the last request in the batch
-            last_ttft = 0.0
-            # Parse OpenAI-compatible streaming format from vLLM
-            first_token_indices = set()
-            for chunk in response.iter_lines(decode_unicode=False):
-                chunk = chunk.decode("utf-8")
-                if chunk and chunk.startswith("data:"):
-                    data_str = chunk[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    data = json.loads(data_str)
-                    if "error" in data:
-                        raise RuntimeError(f"Request has failed. {data}.")
-                    for choice in data.get("choices", []):
-                        idx = choice["index"]
-                        if idx not in first_token_indices:
-                            first_token_indices.add(idx)
-                            if len(first_token_indices) == batch_size:
-                                last_ttft = time.perf_counter() - tic
-    else:
-        # mmmu can silently return fewer prompts than requested.
-        recorder = BatchStreamRecorder(batch_size=len(input_ids))
-        _stream_batch(
-            [gen_base + "/generate" for gen_base in gen_bases],
-            payload,
-            recorder,
-            ignore_eos,
-            trust_env=not listener_urls,
-            bodies=bodies,
-        )
-        missing = recorder.missing_indices()
-        if missing:
-            raise RuntimeError(
-                f"No stream chunk received for request indices {missing}."
-            )
-        last_ttft = recorder.all_started_time - tic
+    # mmmu can silently return fewer prompts than requested.
+    recorder = BatchStreamRecorder(batch_size=len(input_ids))
+    _stream_batch(
+        [gen_base + "/generate" for gen_base in gen_bases],
+        payload,
+        recorder,
+        ignore_eos,
+        trust_env=not listener_urls,
+        bodies=bodies,
+    )
+    missing = recorder.missing_indices()
+    if missing:
+        raise RuntimeError(f"No stream chunk received for request indices {missing}.")
+    last_ttft = recorder.all_started_time - tic
 
     # Compute metrics
     latency = time.perf_counter() - tic
-    if recorder is None:
-        # vllm chunks carry no token counts; assume the requested lengths.
-        total_output_tokens = batch_size * output_len
+    total_output_tokens = recorder.total_output_tokens
+    num_early_stopped = recorder.num_early_stopped
+    steady_state_window = recorder.steady_state_window()
+    if ignore_eos and dataset_name not in REPLAY_TEXT_DATASETS:
+        # Historical numerator; CI throughput floors are calibrated to it.
         decode_window_tokens = float(total_output_tokens)
-        num_early_stopped = None
-        steady_state_window: Optional[SteadyStateWindow] = None
     else:
-        total_output_tokens = recorder.total_output_tokens
-        num_early_stopped = recorder.num_early_stopped
-        steady_state_window = recorder.steady_state_window()
-        if ignore_eos and dataset_name not in REPLAY_TEXT_DATASETS:
-            # Historical numerator; CI throughput floors are calibrated to it.
-            decode_window_tokens = float(total_output_tokens)
-        else:
-            # Count only tokens generated inside the denominator's window.
-            decode_window_tokens = (
-                total_output_tokens - recorder.tokens_before_all_started
-            )
+        # Count only tokens generated inside the denominator's window.
+        decode_window_tokens = total_output_tokens - recorder.tokens_before_all_started
     steady_state_output_throughput = (
         steady_state_window.output_throughput
         if steady_state_window is not None
         else None
     )
-    if (
-        ignore_eos
-        and recorder is not None
-        and total_output_tokens != batch_size * output_len
-    ):
+    if ignore_eos and total_output_tokens != batch_size * output_len:
         print(
             f"WARNING: generated {total_output_tokens} tokens but requested "
             f"{batch_size * output_len}; the server clamped max_new_tokens or "
@@ -992,24 +928,19 @@ def run_one_case(
     output_throughput = decode_window_tokens / (latency - last_ttft)
     overall_throughput = (total_input_tokens + total_output_tokens) / latency
 
-    if backend == "vllm":
-        # vLLM does not expose these metrics via API
-        last_gen_throughput = -1
-        acc_length = -1
-    else:
-        response = requests.get(url + "/server_info", timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
-        server_info = response.json()
-        internal_states = server_info.get("internal_states", [])
-        acc_length = -1
-        last_gen_throughput = -1
-        for internal_state in internal_states:
-            val_acc = internal_state.get("avg_spec_accept_length")
-            if val_acc is not None:
-                acc_length = val_acc
-            val_thr = internal_state.get("last_gen_throughput")
-            if val_thr is not None:
-                last_gen_throughput = val_thr
+    response = requests.get(url + "/server_info", timeout=DEFAULT_TIMEOUT)
+    response.raise_for_status()
+    server_info = response.json()
+    internal_states = server_info.get("internal_states", [])
+    acc_length = -1
+    last_gen_throughput = -1
+    for internal_state in internal_states:
+        val_acc = internal_state.get("avg_spec_accept_length")
+        if val_acc is not None:
+            acc_length = val_acc
+        val_thr = internal_state.get("last_gen_throughput")
+        if val_thr is not None:
+            last_gen_throughput = val_thr
 
     # Calculate cache hit rate from before/after metrics delta
     if prompt_tokens_sent is not None:
@@ -1031,7 +962,7 @@ def run_one_case(
         print(f"acc_length: {acc_length:.2f} ")
     if metrics_cache_hit_rate is not None:
         print(f"cache hit rate: {metrics_cache_hit_rate:.4f}")
-    if not ignore_eos and recorder is not None:
+    if not ignore_eos:
         print(
             f"total output tokens: {total_output_tokens} "
             f"(requested {batch_size * output_len})"
@@ -1244,13 +1175,19 @@ def run_benchmark_internal(
     launch_server_func: Callable = launch_server,
 ):
     # Validate flags that depend only on bench_args before launching a server.
-    if bench_args.disable_ignore_eos:
-        if bench_args.backend == "vllm":
+    if bench_args.backend is not None:
+        warnings.warn(
+            "server_batch --backend is deprecated and will be removed in the next "
+            "release; server_batch benchmarks an SGLang server only.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        if bench_args.backend != "sglang":
             raise ValueError(
-                "--disable-ignore-eos requires the sglang backend: vllm stream "
-                "chunks carry no cumulative token counts, so early-stop-aware "
-                "accounting is impossible."
+                f"server_batch benchmarks an SGLang server only, got backend="
+                f"{bench_args.backend!r}."
             )
+    if bench_args.disable_ignore_eos:
         if bench_args.fake_prefill:
             raise ValueError(
                 "--disable-ignore-eos is incompatible with --fake-prefill: "
@@ -1279,12 +1216,6 @@ def run_benchmark_internal(
         )
 
     if bench_args.dataset_name in REPLAY_TEXT_DATASETS:
-        if bench_args.backend == "vllm":
-            raise ValueError(
-                "Replay datasets require the sglang backend: vllm stream "
-                "chunks carry no token counts, so the decode-window token "
-                "accounting replay throughput relies on is impossible."
-            )
         if bench_args.fixed_prompt_file:
             raise ValueError(
                 "--fixed-prompt-file bypasses --dataset-name; drop one of them."
@@ -1317,99 +1248,69 @@ def run_benchmark_internal(
     base_url = endpoint.base_url
 
     # Get tokenizer and server info
-    if bench_args.backend == "vllm":
-        # For vLLM, get model name from /v1/models endpoint
-        print(f"Connecting to vLLM server at {base_url}...")
-        response = requests.get(base_url + "/v1/models", timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
-        model_list = response.json().get("data", [])
-        if not model_list:
-            raise RuntimeError("No models found on vLLM server via /v1/models")
-        model_name = model_list[0]["id"]
-        print(f"Found model: {model_name}")
-        print(f"Loading tokenizer for {model_name}...")
-        if bench_args.dataset_name == "mmmu":
-            tokenizer = get_processor(model_name)
-        else:
-            tokenizer = get_tokenizer(model_name)
-        print("Tokenizer loaded.")
-
-        server_info = {"model_name": model_name}
-        # vLLM does not expose token capacity or max running requests via API
-        skip_token_capacity_threshold = float("inf")
-        skip_max_running_requests_threshold = float("inf")
-        num_dp_ranks = 1
-        listener_urls = []
+    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
+    response.raise_for_status()
+    server_info = response.json()
+    tokenizer_path = bench_args.local_tokenizer_path or _server_info_field(
+        server_info, "tokenizer_path"
+    )
+    if bench_args.dataset_name == "mmmu":
+        # mmmu implies this is a MLLM
+        tokenizer = get_processor(tokenizer_path)
     else:
-        model_name = None
-        response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
-        server_info = response.json()
-        if bench_args.local_tokenizer_path:
-            tokenizer_path = bench_args.local_tokenizer_path
-        elif "tokenizer_path" in server_info:
-            tokenizer_path = server_info["tokenizer_path"]
-        elif "prefill" in server_info:
-            tokenizer_path = server_info["prefill"][0]["tokenizer_path"]
-        if bench_args.dataset_name == "mmmu":
-            # mmmu implies this is a MLLM
-            tokenizer = get_processor(tokenizer_path)
-        else:
-            tokenizer = get_tokenizer(tokenizer_path)
+        tokenizer = get_tokenizer(tokenizer_path)
 
-        internal_states = server_info.get("internal_states", [])
-        internal_state = internal_states[0] if internal_states else {}
-        # Replicas times attention-DP groups, as in `num_dp_ranks_of`.
-        num_dp_ranks = (internal_state.get("dp_size", None) or 1) * (
-            internal_state.get("attn_dp_size", None) or 1
-        )
-        # A server whose DP ranks each have their own listener lists them;
-        # spread every batch over them, as the DP controller would behind one
-        # URL. Empty otherwise, and the batch goes to base_url as one request.
-        listener_urls = dp_listener_urls(server_info)
-        if listener_urls:
-            print(f"Spreading each batch over the DP rank listeners {listener_urls}")
-            # Such a server's internal states may not carry the DP sizes.
-            num_dp_ranks = max(num_dp_ranks, len(listener_urls))
+    internal_states = server_info.get("internal_states", [])
+    internal_state = internal_states[0] if internal_states else {}
+    # Replicas times attention-DP groups, as in `num_dp_ranks_of`.
+    num_dp_ranks = (internal_state.get("dp_size", None) or 1) * (
+        internal_state.get("attn_dp_size", None) or 1
+    )
+    # A server whose DP ranks each have their own listener lists them;
+    # spread every batch over them, as the DP controller would behind one
+    # URL. Empty otherwise, and the batch goes to base_url as one request.
+    listener_urls = dp_listener_urls(server_info)
+    if listener_urls:
+        print(f"Spreading each batch over the DP rank listeners {listener_urls}")
+        # Such a server's internal states may not carry the DP sizes.
+        num_dp_ranks = max(num_dp_ranks, len(listener_urls))
 
-        # Get effective max running requests
-        max_running_requests_per_dp = internal_state.get(
-            "effective_max_running_requests_per_dp", -1
+    # Get effective max running requests
+    max_running_requests_per_dp = internal_state.get(
+        "effective_max_running_requests_per_dp", -1
+    )
+
+    # Get token capacity
+    skip_token_capacity_threshold = 0
+
+    for state in internal_states:
+        skip_token_capacity_threshold += state.get("memory_usage", {}).get(
+            "token_capacity", 1000000000
         )
 
-        # Get token capacity
-        skip_token_capacity_threshold = 0
+    if bench_args.skip_token_capacity_check:
+        skip_token_capacity_threshold = float("inf")
 
-        for state in internal_states:
-            skip_token_capacity_threshold += state.get("memory_usage", {}).get(
-                "token_capacity", 1000000000
-            )
+    # Router /get_server_info responses carry "router_manager"; worker
+    # responses never do, so its presence confirms a router by design.
+    if not internal_states and server_info.get("router_manager"):
+        print(
+            "WARNING: base_url points at a PD router; worker internal "
+            "states are unavailable, so the max-running-requests and "
+            "token-capacity skip guards are disabled."
+        )
+        skip_max_running_requests_threshold = float("inf")
+        skip_token_capacity_threshold = float("inf")
+    else:
+        assert max_running_requests_per_dp > 0, (
+            f"effective_max_running_requests_per_dp is not set, {max_running_requests_per_dp=}"
+        )
+        skip_max_running_requests_threshold = max_running_requests_per_dp * num_dp_ranks
 
-        if bench_args.skip_token_capacity_check:
-            skip_token_capacity_threshold = float("inf")
-
-        # Router /get_server_info responses carry "router_manager"; worker
-        # responses never do, so its presence confirms a router by design.
-        if not internal_states and server_info.get("router_manager"):
-            print(
-                "WARNING: base_url points at a PD router; worker internal "
-                "states are unavailable, so the max-running-requests and "
-                "token-capacity skip guards are disabled."
-            )
-            skip_max_running_requests_threshold = float("inf")
-            skip_token_capacity_threshold = float("inf")
-        else:
-            assert max_running_requests_per_dp > 0, (
-                f"effective_max_running_requests_per_dp is not set, {max_running_requests_per_dp=}"
-            )
-            skip_max_running_requests_threshold = (
-                max_running_requests_per_dp * num_dp_ranks
-            )
-
-        print(f"{max_running_requests_per_dp=}")
-        print(f"{num_dp_ranks=}")
-        print(f"{skip_max_running_requests_threshold=}")
-        print(f"{skip_token_capacity_threshold=}")
+    print(f"{max_running_requests_per_dp=}")
+    print(f"{num_dp_ranks=}")
+    print(f"{skip_max_running_requests_threshold=}")
+    print(f"{skip_token_capacity_threshold=}")
 
     # Under --enable-multi-batch the client intentionally sends more prompts
     # than the server's running cap; surplus requests are queued (no KV
@@ -1492,8 +1393,6 @@ def run_benchmark_internal(
                 dataset_name=bench_args.dataset_name,
                 dataset_path=bench_args.dataset_path,
                 parallel_batch=bench_args.parallel_batch,
-                backend=bench_args.backend,
-                model_name=model_name,
                 fake_prefill=bench_args.fake_prefill,
                 flush_hicache_storage=bench_args.flush_hicache_storage,
                 lora_name=bench_args.lora_name,
@@ -1547,8 +1446,6 @@ def run_benchmark_internal(
                     dataset_path=bench_args.dataset_path,
                     parallel_batch=bench_args.parallel_batch,
                     cache_hit_rate=bench_args.cache_hit_rate,
-                    backend=bench_args.backend,
-                    model_name=model_name,
                     fake_prefill=bench_args.fake_prefill,
                     flush_hicache_storage=bench_args.flush_hicache_storage,
                     lora_name=bench_args.lora_name,
@@ -1614,8 +1511,6 @@ def run_benchmark_internal(
                             profile_prefix=profile_prefix,
                             profile_output_dir=bench_args.profile_output_dir,
                             admin_api_key=server_args.admin_api_key,
-                            backend=bench_args.backend,
-                            model_name=model_name,
                             fake_prefill=bench_args.fake_prefill,
                             flush_hicache_storage=bench_args.flush_hicache_storage,
                             lora_name=bench_args.lora_name,
@@ -1662,7 +1557,7 @@ def run_benchmark(server_args: ServerArgs, bench_args: ServerBatchArgs):
         save_results_as_pydantic_models(
             results,
             pydantic_result_filename=bench_args.pydantic_result_filename,
-            model_path=cfg.model_path,
+            model_path=cfg.model_path or _server_info_field(server_info, "model_path"),
             server_args=bench_args.server_args_for_metrics,
         )
 
@@ -1673,10 +1568,16 @@ def cli_main():
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     ServerBatchArgs.add_cli_args(parser)
+    # A model is required only to launch a server; --base-url connects to one.
+    model_path_action = next(a for a in parser._actions if a.dest == "model_path")
+    model_path_action.required = False
     args = parser.parse_args()
+    if args.base_url is None and args.model_path is None:
+        parser.error("--model-path is required unless --base-url is given")
 
     server_args = ServerArgs.from_cli_args(args)
-    server_args.resolve_once()
+    if server_args.model_path is not None:
+        server_args.resolve_once()
     bench_args = ServerBatchArgs.from_cli_args(args)
 
     run_benchmark(server_args, bench_args)
