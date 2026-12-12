@@ -122,6 +122,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
         vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
         vr._source = b"fake-video-bytes"
         vr._tc_kwargs = {"dimension_order": "NHWC", "device": device}
+        vr._num_decode_threads = 1
         return vr
 
     def _run(self, vr, flag):
@@ -167,25 +168,37 @@ class TestQwenVLCpuFallback(CustomTestCase):
             return torch.from_numpy(_frames(16, 28, 56))
 
         vr.get_frames_as_tensor = mock_decode
+        vr.on_cpu = Mock(return_value=_InMemoryVideo(_frames(16, 28, 56), fps=8.0))
 
-        def mock_wrapper(source, device="cpu", **kw):
-            w = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-            w._source = source
-            return w
-
-        with (
-            patch(
-                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
-                mock_wrapper,
-            ),
-            patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
-        ):
-            # Driven directly: patching the module's VideoDecoderWrapper with a
-            # factory would break preprocess_video_sync's isinstance check.
+        with patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"):
+            # Driven directly: the retry only needs the wrapper's on_cpu, so
+            # no factory patch is required here.
             video = _decode_frames(vr, [0, 1, 2], True)
 
         self.assertEqual(len(calls), 1)
+        vr.on_cpu.assert_called_once_with()
         np.testing.assert_array_equal(video.numpy(), _frames(16, 28, 56)[[0, 1, 2]])
+
+    def test_on_cpu_returns_a_new_cpu_wrapper(self):
+        """on_cpu() builds an independent CPU wrapper, keeping the decode
+        thread count; the caller owns and closes the result."""
+        wrapper = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        wrapper._source = b"video-bytes"
+        wrapper._num_decode_threads = 4
+        sentinel = object()
+
+        built = []
+
+        def fake_wrapper(source, device="cpu", num_decode_threads=0):
+            built.append((source, device, num_decode_threads))
+            return sentinel
+
+        with patch.object(video_decoder, "VideoDecoderWrapper", fake_wrapper):
+            result = wrapper.on_cpu()
+
+        self.assertIs(result, sentinel)
+        self.assertIsNot(result, wrapper)
+        self.assertEqual(built, [(b"video-bytes", "cpu", 4)])
 
     def test_parallel_decode_failure_releases_the_other_chunks(self):
         """A failed parallel-decode chunk's reference cycle must not keep the
@@ -219,24 +232,13 @@ class TestQwenVLCpuFallback(CustomTestCase):
             return VideoDecoderWrapper._parallel_decode(vr, indices, 4)
 
         vr.get_frames_as_tensor = parallel_decode
-
-        def mock_wrapper(source, device="cpu", **kw):
-            w = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-            w._source = source
-            w.get_frames_as_tensor = lambda indices: torch.from_numpy(
-                _frames(16, 28, 56)[indices]
-            )
-            return w
+        vr.on_cpu = Mock(return_value=_InMemoryVideo(_frames(16, 28, 56), fps=8.0))
 
         from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
 
         with (
             patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
             patch.object(video_decoder, "VideoDecoder", _FakeDecoder, create=True),
-            patch(
-                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
-                mock_wrapper,
-            ),
             # A MagicMock would record the failed exception in its call args
             # and pin the very references this test asserts are released.
             patch(
@@ -292,26 +294,15 @@ class TestQwenVLCpuFallback(CustomTestCase):
             raise RuntimeError("Invalid data found when processing input")
 
         vr.get_frames_as_tensor = mock_decode
+        vr.on_cpu = Mock()
 
-        cpu_wrappers = []
-
-        def mock_wrapper(source, device="cpu", **kw):
-            cpu_wrappers.append(1)
-            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-
-        with (
-            patch(
-                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
-                mock_wrapper,
-            ),
-            patch("torch.cuda.empty_cache") as empty_cache,
-        ):
+        with patch("torch.cuda.empty_cache") as empty_cache:
             with self.assertRaises(RuntimeError) as caught:
                 _decode_frames(vr, [0, 1, 2], True)
 
         self.assertIn("Invalid data", str(caught.exception))
         self.assertEqual(len(decode_calls), 1)
-        self.assertEqual(cpu_wrappers, [])
+        vr.on_cpu.assert_not_called()
         empty_cache.assert_not_called()
 
     def test_sticky_cuda_error_keeps_the_decode_failure(self):
@@ -365,21 +356,11 @@ class TestQwenVLCpuFallback(CustomTestCase):
                     return torch.from_numpy(frames[indices])
 
                 vr.get_frames_as_tensor = get_frames
+                vr.on_cpu = Mock(return_value=_InMemoryVideo(frames, fps=8.0))
             return vr
 
-        def mock_wrapper(source, device="cpu", **kw):
-            w = _InMemoryVideo(frames, fps=8.0)
-            w._source = source
-            return w
-
         videos = [make_vr(True), make_vr(False), make_vr(False)]
-        with (
-            patch(
-                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
-                mock_wrapper,
-            ),
-            patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
-        ):
+        with patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"):
             processed = [
                 preprocess_qwen3_vl_video_sync(
                     vr,

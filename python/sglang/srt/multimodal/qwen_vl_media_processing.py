@@ -192,8 +192,8 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
         # A sticky CUDA failure makes empty_cache raise its own error; raise
         # the decode failure it was cleaning up after instead.
         raise failure from cache_error
-    vr = VideoDecoderWrapper(vr._source, device="cpu")
-    return vr.get_frames_as_tensor(indices)
+    with vr.on_cpu() as cpu_decoder:
+        return cpu_decoder.get_frames_as_tensor(indices)
 
 
 def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):

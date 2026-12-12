@@ -244,3 +244,10 @@ class VideoDecoderWrapper:
 
     def __exit__(self, *args):
         self.close()
+
+    def on_cpu(self):
+        return VideoDecoderWrapper(
+            self._source,
+            device="cpu",
+            num_decode_threads=self._num_decode_threads,
+        )
