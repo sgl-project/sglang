@@ -1513,9 +1513,8 @@ class SchedulerBatchResultProcessor:
             )
         self.token_to_kv_pool_allocator.free_group_end()
 
-        self.metrics_reporter.num_generated_tokens += (
-            num_generated_tokens - num_uncommitted_tokens
-        )
+        num_committed_tokens = num_generated_tokens - num_uncommitted_tokens
+        self.metrics_reporter.num_generated_tokens += num_committed_tokens
         self.metrics_reporter.forward_ct_decode = (
             self.metrics_reporter.forward_ct_decode + 1
         ) % (1 << 30)
@@ -1523,6 +1522,7 @@ class SchedulerBatchResultProcessor:
             can_run_cuda_graph,
             running_batch=batch,
             num_generated_tokens=num_generated_tokens,
+            num_committed_tokens=num_committed_tokens,
         )
 
     def _normalize_decode_outputs(
