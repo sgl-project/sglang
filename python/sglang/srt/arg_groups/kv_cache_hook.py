@@ -847,16 +847,23 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     #
     # The FULL backend is the one exception, and not for a unified reason: its
     # metadata path (`_init_full_cg_prefill_metadata`) exists only on the
-    # fa3/fa4 family. Any other backend lands in the decode-shaped
+    # fa3/fa4 family and backends registered with `full_prefill_cuda_graph=True`.
+    # Any other backend lands in the decode-shaped
     # `_apply_cuda_graph_metadata`, which has no EXTEND branch at all. Inkling
     # declares FULL as a MODEL default, indistinguishable here from a flag the
     # user typed, so warn and fall back rather than refuse to boot.
     _cg_cfg = cfg.cuda_graph_config
     if _cg_cfg is not None and _cg_cfg.prefill.backend == Backend.FULL:
-        full_cg_backends = {"fa3", "fa4"}
-        backends = set(attention_backends_of(resolved_view(server_args)))
-        backends.discard(None)
-        if not backends <= full_cg_backends:
+        from sglang.srt.layers.attention.attention_registry import (
+            FULL_PREFILL_CUDA_GRAPH_BACKENDS,
+        )
+
+        full_cg_backends = {"fa3", "fa4"} | FULL_PREFILL_CUDA_GRAPH_BACKENDS
+        # Only EXTEND is captured, which HybridAttnBackend routes to prefill.
+        prefill_attention_backend, _ = attention_backends_of(
+            resolved_view(server_args)
+        )
+        if prefill_attention_backend not in full_cg_backends:
             declare_resolution(
                 server_args,
                 "handle_unified_memory_pool",
@@ -868,10 +875,10 @@ def handle_unified_memory_pool(server_args: Any) -> None:
                 "--enable-unified-memory: disabling the FULL prefill "
                 "cuda-graph backend. It builds its block table in "
                 "_init_full_cg_prefill_metadata, which only %s implement; the "
-                "resolved attention backends are %s. Decode capture and the "
-                "other prefill backends are unaffected.",
+                "resolved prefill attention backend is %s. Decode capture and "
+                "the other prefill backends are unaffected.",
                 sorted(full_cg_backends),
-                sorted(backends),
+                prefill_attention_backend,
             )
 
 
@@ -1054,6 +1061,12 @@ def handle_page_major_kv_layout(server_args: Any):
             "flashinfer",
             "trtllm_mha",
         }
+    from sglang.srt.layers.attention.attention_registry import (
+        PAGE_MAJOR_KV_LAYOUT_BACKENDS,
+    )
+
+    # Backends registered outside SGLang that declare they read these views.
+    allowed_full |= PAGE_MAJOR_KV_LAYOUT_BACKENDS
     backends = set(attention_backends_of(resolved_view(server_args)))
     backends.discard(None)
     assert backends <= allowed_full, (

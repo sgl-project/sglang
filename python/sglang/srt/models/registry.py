@@ -44,6 +44,18 @@ class _ModelRegistry:
                     )
                 self.models[arch] = cls
 
+    def register_class(
+        self, arch: str, cls: Type[nn.Module], overwrite: bool = False
+    ) -> None:
+        """Register ``cls`` under ``arch``: a model class built at runtime, which
+        ``register`` cannot import from a package. An overwrite leaves the
+        built-in models deferred and wins over them once they load."""
+        if not overwrite and self.is_arch_supported(arch):
+            raise ValueError(
+                f"Model architecture {arch} already registered. Set overwrite=True to replace."
+            )
+        self.models[arch] = cls
+
     def get_supported_archs(self) -> AbstractSet[str]:
         self._load_default_models()
         return self.models.keys()

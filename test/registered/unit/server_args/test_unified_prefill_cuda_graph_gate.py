@@ -126,6 +126,32 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
         resolved = resolution_result(sa, "cuda_graph_config")
         self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
 
+    def test_registered_full_prefill_backend_keeps_full(self):
+        """A prefill backend registered with ``full_prefill_cuda_graph=True`` (one
+        defined outside SGLang) keeps FULL, whatever the decode backend; without
+        it, FULL falls back."""
+        from sglang.srt.layers.attention import attention_registry
+
+        names = ("external_full_prefill", "external_unaudited")
+        try:
+            attention_registry.register_attention_backend(
+                names[0], full_prefill_cuda_graph=True
+            )(object)
+            attention_registry.register_attention_backend(names[1])(object)
+            for name, expected in (
+                (names[0], Backend.FULL),
+                (names[1], Backend.DISABLED),
+            ):
+                with self.subTest(backend=name):
+                    cg = _run_handler(
+                        prefill_backend=Backend.FULL, attention_backends=(name, "triton")
+                    )
+                    self.assertEqual(cg.prefill.backend, expected)
+        finally:
+            for name in names:
+                attention_registry.ATTENTION_BACKENDS.pop(name, None)
+                attention_registry.FULL_PREFILL_CUDA_GRAPH_BACKENDS.discard(name)
+
 
 if __name__ == "__main__":
     unittest.main()
