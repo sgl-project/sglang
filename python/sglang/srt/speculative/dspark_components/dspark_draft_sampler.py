@@ -247,6 +247,14 @@ class DsparkDraftSampler:
                 model_hidden
             )
         base_logits = base_logits.view(bs, self.gamma, -1)
+        # The int8 walk kernel's TensorMatcher requires a tight
+        # [bs, steps, vocab] row-major layout, but under attn-DP +
+        # --enable-dp-lm-head the vocab all-gather can hand us a strided
+        # view (e.g. a [bs, steps, dp, V] buffer cropped on the last axis:
+        # strides (steps*dp*V, dp*V, 1)). The eager default walk accepts any
+        # strides, so this only bites the opt-in walker, at graph capture.
+        if not base_logits.is_contiguous():
+            base_logits = base_logits.contiguous()
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
             draft_tokens = self._markov_walker.walk(
