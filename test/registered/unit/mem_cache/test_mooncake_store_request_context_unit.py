@@ -114,6 +114,7 @@ def _make_mooncake_store(binding):
     st.mha_suffix = "r0"
     st.split_factor = 0
     st._use_group_semantics = False
+    st.colocate_write_batches = False
     st.enable_storage_metrics = False
     st.unified_suffixes = None
     st.unified_chunk_spans = None
