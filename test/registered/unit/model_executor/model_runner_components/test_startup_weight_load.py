@@ -4,7 +4,7 @@ import dataclasses
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 from torch import nn
@@ -29,7 +29,7 @@ from sglang.srt.model_executor.model_runner_components.startup_weight_load impor
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -261,6 +261,21 @@ class TestStartupWeightLoadSelector(CustomTestCase):
                 "decode context parallelism is not supported",
             ),
             (
+                "pipeline_parallel",
+                dict(options=_make_options(pp_size=2)),
+                "pipeline parallelism is not supported",
+            ),
+            (
+                "attention_data_parallel",
+                dict(options=_make_options(tp_size=2, num_dp_ranks=2)),
+                "data parallelism is not supported",
+            ),
+            (
+                "expert_parallel",
+                dict(options=_make_options(tp_size=2, ep_size=2)),
+                "expert parallelism is not supported",
+            ),
+            (
                 "quantized_model",
                 dict(model_config=_make_model_config(quantization="fp8")),
                 "quantization is not supported",
@@ -370,6 +385,135 @@ class TestStartupWeightLoadManager(CustomTestCase):
             parallel_state_patch.call_args_list,
             [call(), call(reverse=True)],
         )
+
+    def test_flashinfer_warmup_uses_real_weights(self):
+        from sglang.srt.layers.cp.cp_decode_attn_tp import CpDecodeAttnTpContext
+        from sglang.srt.model_executor.model_runner import ModelRunner
+        from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+        from sglang.srt.model_executor.runner import base_runner
+
+        class TinyDecodeModel(_TiedWeightModel):
+            def __init__(self):
+                super().__init__()
+                self.decode_tp = CpDecodeAttnTpContext.__new__(CpDecodeAttnTpContext)
+                self.decode_tp.decode_tp_rank = 1
+                self.decode_tp.decode_tp_size = 2
+                self.decode_tp._slice_cache = {}
+
+            def forward(self, x):
+                self.decode_tp._activate(self, "weight", dim=1)
+                try:
+                    return torch.nn.functional.linear(x, self.weight)
+                finally:
+                    self.decode_tp._restore(self, "weight")
+
+        trace = []
+        model = TinyDecodeModel()
+        manager = self._manager(_RecordingLoader(model, trace))
+        manager.prepare()
+        manager.start_prefetch()
+        mr = ModelRunner.__new__(ModelRunner)
+        mr.startup_weight_load = manager
+        mr.model = model
+        mr.model_config = _make_model_config()
+        mr.device = "cuda"
+        runner = Mock(model_runner=mr)
+        runner._autotune_buffers.return_value = object(), 1
+        warmed_weights = []
+        token = torch.ones(1, 1)
+
+        def check_warmup(phase):
+            trace.append(phase)
+            self.assertEqual(manager.state, StartupWeightLoadState.READY)
+            self.assertIsNone(mr.startup_weight_load)
+
+        def autotune(**_):
+            check_warmup("decode_autotune")
+            warmed_weights.append(model.weight.detach().clone())
+            model(token)
+
+        def autotune_extend(*_, **__):
+            check_warmup("extend_autotune")
+            torch.testing.assert_close(model(token), torch.full((1, 2), 3.0))
+
+        def eager_runner(model_runner, *, run_warmup):
+            self.assertIs(model_runner, mr)
+            self.assertTrue(run_warmup)
+            base_runner.BaseRunner._warmup(runner)
+            return runner
+
+        def capture_prefill(**_):
+            check_warmup("capture")
+            torch.testing.assert_close(model(token), torch.full((1, 2), 3.0))
+            return Mock()
+
+        runner._flashinfer_autotune.side_effect = autotune
+        mr.is_draft_worker = False
+
+        with (
+            patch.object(cuda_graph_setup.GraphSharedOutput, "create_for_model_runner"),
+            patch.object(cuda_graph_setup, "EagerRunner", side_effect=eager_runner),
+            patch.object(cuda_graph_setup, "refresh_deep_gemm_layout_memory_budget"),
+            patch.object(
+                cuda_graph_setup, "capture_prefill_graph", side_effect=capture_prefill
+            ),
+            patch.object(base_runner, "attach_flashinfer_managed_autotune_cache"),
+            patch.object(base_runner, "prepare_megakernel"),
+            patch.object(base_runner, "hybrid_gdn_config", return_value=None),
+            patch.object(
+                base_runner, "should_run_flashinfer_autotune", return_value=True
+            ),
+            patch.object(
+                base_runner,
+                "maybe_flashinfer_autotune_extend",
+                side_effect=autotune_extend,
+            ),
+            base_runner.envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.override(False),
+            get_parallel().override(tp_rank=0),
+            patch(f"{_STARTUP_MODULE}.monkey_patch_vllm_parallel_state"),
+            patch(f"{_STARTUP_MODULE}.torch.cuda.synchronize"),
+            patch(
+                "sglang.srt.model_executor.model_runner.dist_barrier_after_load",
+                side_effect=lambda **_: trace.append("barrier"),
+            ) as barrier,
+        ):
+            cuda_graph_setup.capture_cuda_graphs(
+                model_runner=mr, capture_decode_cuda_graph=False, finalize=False
+            )
+            mr.finalize_startup_weight_load()
+            torch.testing.assert_close(model(token), torch.full((1, 2), 3.0))
+            torch.testing.assert_close(
+                warmed_weights[0], torch.full_like(model.weight, 3)
+            )
+
+        barrier.assert_called_once()
+        self.assertEqual(
+            trace[-7:],
+            [
+                "commit",
+                "stop_prefetch",
+                "wait_prefetch",
+                "barrier",
+                "decode_autotune",
+                "extend_autotune",
+                "capture",
+            ],
+        )
+        self.assertEqual(manager.state, StartupWeightLoadState.READY)
+        self.assertIsNone(mr.startup_weight_load)
+
+    def test_finalize_without_startup_weights_skips_barrier(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.startup_weight_load = None
+        with patch(
+            "sglang.srt.model_executor.model_runner.dist_barrier_after_load"
+        ) as barrier:
+            runner.finalize_startup_weight_load()
+
+        barrier.assert_not_called()
+        self.assertIsNone(runner.startup_weight_load)
 
     def test_finalize_rejects_graph_visible_storage_rebind(self):
         trace = []
