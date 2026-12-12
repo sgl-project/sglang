@@ -640,6 +640,172 @@ def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind)
             assert (scale[expert, count:] == sentinel).all()
 
 
+@pytest.mark.parametrize("num_tokens", [0, 1, 3, 4, 7, 32])
+@pytest.mark.parametrize("hidden", [512, 768, 1024, 2048])
+def test_silu_and_mul_contig_post_quant_fp32_transposed(num_tokens, hidden):
+    """Column-major TMA-aligned fp32 scales match row-major fp32 scales bit-for-bit."""
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    torch.manual_seed(num_tokens * 1000 + hidden)
+    x = torch.randn(num_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16)
+
+    q_rm = torch.empty(num_tokens, hidden, device="cuda", dtype=fp8_dtype)
+    s_rm = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q_rm.shape,
+        device="cuda",
+        group_size=128,
+        column_major_scales=False,
+        scale_tma_aligned=False,
+        scale_ue8m0=False,
+    )
+    silu_and_mul_contig_post_quant(
+        x, q_rm, s_rm, 128, scale_ue8m0=False, transposed=False, round_bf16=True
+    )
+
+    q_cm = torch.empty(num_tokens, hidden, device="cuda", dtype=fp8_dtype)
+    s_cm = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q_cm.shape,
+        device="cuda",
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=False,
+    )
+    silu_and_mul_contig_post_quant(
+        x, q_cm, s_cm, 128, scale_ue8m0=False, transposed=True, round_bf16=True
+    )
+
+    assert torch.equal(q_rm.view(torch.uint8), q_cm.view(torch.uint8))
+    assert torch.equal(s_rm, s_cm)
+    if num_tokens > 0:
+        from sgl_kernel import silu_and_mul
+
+        ref_act = silu_and_mul(x)
+        ref_q, ref_s = sglang_per_token_group_quant_fp8(
+            ref_act, 128, column_major_scales=True, scale_tma_aligned=True
+        )
+        # With round_bf16=True, the fused kernel matches the two-kernel path
+        # (silu_and_mul -> per_token_group_quant_fp8) tightly (exact scales and
+        # near-100% byte equality, differing only on rare fast-math expf ULP ties).
+        torch.testing.assert_close(s_cm, ref_s, rtol=1e-4, atol=1e-6)
+        byte_match = (q_cm.view(torch.uint8) == ref_q.view(torch.uint8)).float().mean()
+        assert byte_match >= 0.999, (
+            f"Expected >=99.9% FP8 byte match, got {byte_match:.5f}"
+        )
+        deq_cm = (
+            q_cm.float().view(num_tokens, hidden // 128, 128) * s_cm.unsqueeze(-1)
+        ).view(num_tokens, hidden)
+        deq_ref = (
+            ref_q.float().view(num_tokens, hidden // 128, 128) * ref_s.unsqueeze(-1)
+        ).view(num_tokens, hidden)
+        cos = torch.nn.functional.cosine_similarity(
+            deq_cm.reshape(1, -1), deq_ref.reshape(1, -1)
+        ).item()
+        assert cos > 0.9995
+
+
+def test_silu_and_mul_contig_post_quant_preserves_partial_group_nan():
+    from sgl_kernel import silu_and_mul
+
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    hidden = 512
+    x = torch.ones((1, 2 * hidden), device="cuda", dtype=torch.bfloat16)
+    x[0, 17] = float("nan")
+    x[0, hidden + 145] = float("nan")
+    ref_q, ref_s = sglang_per_token_group_quant_fp8(
+        silu_and_mul(x), 128, column_major_scales=False, scale_ue8m0=False
+    )
+    q = torch.empty_like(ref_q)
+    s = torch.empty_like(ref_s)
+    silu_and_mul_contig_post_quant(
+        x, q, s, 128, scale_ue8m0=False, transposed=False, round_bf16=True
+    )
+
+    actual, expected = q.float(), ref_q.float()
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    assert torch.isnan(actual).sum().item() == 2
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+    torch.testing.assert_close(s, ref_s)
+
+
+@pytest.mark.parametrize("round_bf16", [False, True])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    hidden = 512
+    x = torch.ones((3, 2 * hidden), device="cuda", dtype=torch.bfloat16)
+    # Overflow one product with finite BF16 inputs.
+    x[:, 17] = x[:, hidden + 17] = torch.finfo(x.dtype).max
+    q = torch.empty((3, hidden), device="cuda", dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q.shape,
+        device="cuda",
+        group_size=128,
+        column_major_scales=transposed,
+        scale_tma_aligned=transposed,
+        scale_ue8m0=scale_ue8m0,
+    )
+
+    def run():
+        silu_and_mul_contig_post_quant(
+            x,
+            q,
+            s,
+            128,
+            scale_ue8m0=scale_ue8m0,
+            transposed=transposed,
+            round_bf16=round_bf16,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    if round_bf16 and (not scale_ue8m0 or s.dtype == torch.int32):
+        ref_act = (
+            torch.nn.functional.silu(x[:, :hidden].float()) * x[:, hidden:].float()
+        ).bfloat16()
+        ref_q, ref_s = sglang_per_token_group_quant_fp8(
+            ref_act,
+            128,
+            column_major_scales=transposed,
+            scale_tma_aligned=transposed,
+            scale_ue8m0=scale_ue8m0,
+        )
+        # Compare bytes to include NaNs and signed zeros in the infinite-scale group.
+        assert torch.equal(
+            q.view(torch.uint8)[:, :128], ref_q.view(torch.uint8)[:, :128]
+        )
+        torch.testing.assert_close(s, ref_s)
+    actual = q.float()
+    finite_columns = torch.arange(128, device="cuda") != 17
+    if not scale_ue8m0 or not round_bf16:
+        assert (actual[:, :128][:, finite_columns] == 0).all()
+        if round_bf16:
+            assert torch.isnan(actual[:, 17]).all()
+        else:
+            assert (actual[:, 17] == 448).all()
+    else:
+        # Preserve the standalone quantizer's behavior on the rounded path.
+        assert (actual[:, :128] == -448).all()
+    if scale_ue8m0 and transposed:
+        assert (_decode_packed_exp(s, hidden // 128)[:, 0] == 255).all()
+    else:
+        assert torch.isposinf(s[:, 0]).all()
+    assert torch.isfinite(actual[:, 128:]).all()
+    assert (actual[:, 128:] > 0).all()
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):
