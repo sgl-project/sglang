@@ -182,6 +182,18 @@ def contiguous_runs(
     return src[starts], dst[starts], lengths
 
 
+def contiguous_units(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> npt.NDArray[np.uint64]:
+    """Rows of (src start, dst start, length), without one Python list per run."""
+    src_starts, dst_starts, lengths = contiguous_runs(src_indices, dst_indices)
+    units = np.empty((lengths.size, 3), dtype=np.uint64)
+    units[:, 0] = src_starts
+    units[:, 1] = dst_starts
+    units[:, 2] = lengths
+    return units
+
+
 @dataclasses.dataclass(frozen=True)
 class DCPTokenTransferPlan:
     target_src_token_indices: npt.NDArray[np.int64]
