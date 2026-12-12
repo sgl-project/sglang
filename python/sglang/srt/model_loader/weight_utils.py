@@ -1033,7 +1033,43 @@ def filter_duplicate_safetensors_files(
         )
     # Filter out any fields that are not found in the index file.
     hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    if "://" not in hf_folder:
+        _warn_on_tensors_in_several_shards(hf_weights_files, hf_folder, weight_map)
     return hf_weights_files
+
+
+def _warn_on_tensors_in_several_shards(
+    hf_weights_files: List[str], hf_folder: str, weight_map: Dict[str, str]
+) -> None:
+    """Warn when a tensor name occurs in more than one shard.
+
+    Every copy is loaded in turn, so whichever is loaded last wins, which need not
+    be the one ``weight_map`` names. Only the shard headers are read.
+    """
+    shards_by_name: Dict[str, List[str]] = collections.defaultdict(list)
+    for path in hf_weights_files:
+        try:
+            names = _read_safetensors_header_keys(path)
+        except (OSError, ValueError):
+            continue
+        for name in names:
+            shards_by_name[name].append(os.path.basename(path))
+    duplicates = {
+        name: shards for name, shards in shards_by_name.items() if len(shards) > 1
+    }
+    if not duplicates:
+        return
+    examples = "; ".join(
+        f"{name} in {shards} (index: {weight_map.get(name)})"
+        for name, shards in sorted(duplicates.items())[:5]
+    )
+    logger.warning(
+        "%d tensor(s) occur in more than one safetensors shard in %s; the copy "
+        "loaded last wins, which may not be the shard the index lists: %s",
+        len(duplicates),
+        hf_folder,
+        examples,
+    )
 
 
 def maybe_add_mtp_safetensors(
