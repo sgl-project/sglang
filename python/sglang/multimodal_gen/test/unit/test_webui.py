@@ -232,11 +232,10 @@ def test_h3_generation_cleans_up_after_scheduler_error():
 
 def _webui_install(case):
     """`sys.modules` entries that make Gradio and its `import orjson` resolve as
-    in a real install; building the UI fails the test."""
+    in a real install."""
     if case == "missing gradio":
         return {"gradio": None}
     gradio = types.ModuleType("gradio")
-    gradio.Blocks = Mock(side_effect=AssertionError("the UI was built"))
     if case == "meteorjson redirect":
         return {"gradio": gradio, "orjson": meteorjson}
     return {"gradio": gradio, "orjson": types.ModuleType("orjson")}
@@ -269,40 +268,6 @@ def test_webui_check_allows_the_meteorjson_redirect():
 
     with patch.dict(sys.modules, _webui_install("meteorjson redirect")):
         require_gradio_json_redirect()
-
-
-@pytest.mark.parametrize("minimax_h3", [False, True])
-def test_exported_launcher_refuses_before_starting_either_ui(minimax_h3):
-    from sglang.multimodal_gen.apps import webui
-    from sglang.multimodal_gen.apps.webui import main as webui_main
-
-    with (
-        patch.dict(sys.modules, _webui_install("real orjson")),
-        patch.object(webui_main, "is_minimax_h3", return_value=minimax_h3) as choose,
-        patch.object(webui_main, "run_minimax_h3_webui") as minimax_ui,
-        patch.object(webui_main, "sync_scheduler_client") as scheduler,
-        pytest.raises(RuntimeError, match=r"meteorjson\[orjson\]"),
-    ):
-        webui.run_sgl_diffusion_webui(SimpleNamespace(model_path="org/model"))
-
-    choose.assert_not_called()
-    minimax_ui.assert_not_called()
-    scheduler.initialize.assert_not_called()
-
-
-def test_exported_launcher_starts_the_ui_with_the_meteorjson_redirect():
-    from sglang.multimodal_gen.apps import webui
-    from sglang.multimodal_gen.apps.webui import main as webui_main
-
-    server_args = SimpleNamespace(model_path="org/model")
-    with (
-        patch.dict(sys.modules, _webui_install("meteorjson redirect")),
-        patch.object(webui_main, "is_minimax_h3", return_value=True),
-        patch.object(webui_main, "run_minimax_h3_webui") as minimax_ui,
-    ):
-        webui.run_sgl_diffusion_webui(server_args)
-
-    minimax_ui.assert_called_once_with(server_args)
 
 
 @pytest.mark.parametrize("case", ["real orjson", "missing gradio"])

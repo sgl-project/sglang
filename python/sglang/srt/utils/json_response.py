@@ -47,13 +47,7 @@ def orjson_import_is_safe() -> bool:
     return module is meteorjson
 
 
-class SGLangORJSONResponse(Response):
-    """ORJSON response with SGLang-specific serialization options."""
-
-    media_type = "application/json"
-
-    def render(self, content: Any) -> bytes:
-        return dumps_json(content)
+SGLangORJSONResponse = ORJSONResponse
 
 
 def orjson_response(content: Any, status_code: int = 200) -> Response:

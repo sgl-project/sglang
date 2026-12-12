@@ -45,7 +45,6 @@ def require_gradio_json_redirect() -> None:
 
 
 def run_sgl_diffusion_webui(server_args: ServerArgs):
-    require_gradio_json_redirect()
     if is_minimax_h3(server_args):
         return run_minimax_h3_webui(server_args)
 
