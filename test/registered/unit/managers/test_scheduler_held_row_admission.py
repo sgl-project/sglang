@@ -119,6 +119,7 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
+        s.head_prefix_lock = None
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(
