@@ -572,6 +572,29 @@ def check_state_wire(
     )
 
 
+def check_layout_identity(
+    *, prefill: Optional[str], decode: Optional[str], required: bool
+) -> None:
+    """Refuse a prefill whose unified pages have layout identity ``prefill``
+    when this decode's (`KVStorage.layout_identity`; None for static pools)
+    differs. A prefill that states none predates the identity and pairs
+    unless ``required``."""
+    if prefill == decode or (prefill is None and not required):
+        return
+    if prefill is None:
+        raise IncompatiblePrefillError(
+            "it states no layout identity, as servers predating it do, while this "
+            f"decode server's unified pages ({decode}) need one. Upgrade the "
+            "prefill server."
+        )
+    raise IncompatiblePrefillError(
+        f"it lays out its unified pages as {prefill}, this decode server as "
+        f"{decode}. Both servers need the same model, page size, KV cache dtype, "
+        "draft model and unified memory settings; each logs its sub-pools' rows "
+        "at startup ([unified-memory-pool])."
+    )
+
+
 def check_stage_state_wires(
     stage_wires: List[Optional[List[List[Optional[str]]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -2034,9 +2057,10 @@ def setup_state_kv_args(
     corrector_context: Optional[CorrectorContext] = None,
     empty_corrector_context: bool = False,
 ) -> None:
-    """Register the storage's state entries in its wire order, and the flags
-    peers read from its token KV layout. ``window_tails`` gives the tail each
-    window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
+    """Register the storage's state entries in its wire order, the flags peers
+    read from its token KV layout, and its layout identity. ``window_tails``
+    gives the tail each window sub-pool carries
+    (`KVStorage.retained_window_lengths`); peers agree on it.
     A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
     go after the storage's entries: readers that zip against the storage's wire
     entries skip them, and the wire check and the checksum filter find them
@@ -2059,6 +2083,8 @@ def setup_state_kv_args(
     kv_args.state_layer_ids = []
     kv_args.state_conv_shard_groups = []
     kv_args.swa_kv_cache_layout = None
+    kv_args.layout_identity = storage.layout_identity()
+    kv_args.requires_layout_identity = storage.requires_layout_identity()
     owner_view = storage.view(storage.owner)
     # V4's KVCache is organized by compression-ratio buckets rather than by layer.
     kv_args.mla_compression_ratios = (
