@@ -28,6 +28,15 @@ def parse_linker_load_options(
         raise ValueError(f"Invalid linker prefetch_policy: {prefetch_policy!r}.")
     if not isinstance(prefetch_async_lookup, bool):
         raise ValueError("Linker prefetch_async_lookup must be a boolean.")
+    # Mooncake backend: store the pools of a page as one object, or as two
+    # objects cut on an allocator size bin.
+    for key in ("pack_page_objects", "pack_page_split"):
+        if not isinstance(backend_config.get(key, False), bool):
+            raise ValueError(f"Linker {key} must be a boolean.")
+    if backend_config.get("pack_page_split") and not backend_config.get(
+        "pack_page_objects"
+    ):
+        raise ValueError("Linker pack_page_split needs pack_page_objects.")
     return load_mode, prefetch_policy, prefetch_async_lookup, backend_config
 
 
