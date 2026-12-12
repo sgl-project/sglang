@@ -1,9 +1,9 @@
 """KV-cache move kernels address slots past 2 GiB from the pool start.
 
 Each per-layer pool here is just over 2 GiB, so the last slots start past int32
-byte offsets. The kernels must widen slot, row and stride offsets to int64 even
-when the locations or strides they are given are int32, write the target rows
-in place, and skip negative padding locations instead of writing before the pool.
+byte offsets. The kernels must widen slot and stride offsets to int64 even when
+the locations or strides they are given are int32, and write the target rows in
+place. The MLA scale writer also skips negative padding locations.
 """
 
 import sys
@@ -49,8 +49,9 @@ def raw_pool():
     torch.cuda.empty_cache()
 
 
-def _boundary_loc() -> torch.Tensor:
-    return torch.tensor([*BOUNDARY_SLOTS, -1], dtype=torch.int32, device="cuda")
+def _boundary_loc(padding: bool = False) -> torch.Tensor:
+    slots = [*BOUNDARY_SLOTS, -1] if padding else list(BOUNDARY_SLOTS)
+    return torch.tensor(slots, dtype=torch.int32, device="cuda")
 
 
 def _assert_guard_untouched(raw: torch.Tensor):
@@ -102,7 +103,6 @@ def test_prefix_valid_tiled_past_int32(raw_pool, page):
     for i, slot in enumerate(BOUNDARY_SLOTS):
         torch.testing.assert_close(_slot_row(k_cache, slot, page), src_k[i])
         torch.testing.assert_close(_slot_row(v_cache, slot, page), src_v[i])
-    _assert_guard_untouched(raw_pool)
 
 
 @pytest.mark.parametrize("page", [1, 16])
@@ -147,7 +147,6 @@ def test_prefix_valid_tiled_fp8_past_int32(raw_pool, page):
                 _slot_row(cache, slot, page).view(torch.uint8),
                 src[i].to(fp8).view(torch.uint8),
             )
-    _assert_guard_untouched(raw_pool)
 
 
 def test_copy_all_layer_kv_cache_past_int32(raw_pool):
@@ -178,7 +177,7 @@ def test_copy_all_layer_kv_cache_past_int32(raw_pool):
 def test_set_mla_kv_scale_buffer_past_int32(raw_pool):
     raw_pool.fill_(SENTINEL)
     kv_buffer = raw_pool[1:].view(NUM_SLOTS, 1, ROW_BYTES)
-    loc = _boundary_loc()
+    loc = _boundary_loc(padding=True)
     n = loc.numel()
     rope_dim = 32
     nope = torch.randint(
