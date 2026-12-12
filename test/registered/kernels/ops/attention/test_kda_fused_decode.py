@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_kda_packed_decode,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context
@@ -39,7 +40,7 @@ def _randn(shape, dtype, generator, scale=1.0):
     return (torch.randn(shape, device="cuda", generator=generator) * scale).to(dtype)
 
 
-def _make_case(heads: int, seed: int):
+def _make_case(heads: int, seed: int, state_dtype: torch.dtype = torch.float32):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     seg = heads * _HEAD_DIM
     conv_dim = 3 * seg
@@ -54,7 +55,7 @@ def _make_case(heads: int, seed: int):
         (_SLOTS, _CONV_STATE_W, conv_dim), torch.bfloat16, generator, scale=0.2
     )
     ssm_states = _randn(
-        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), torch.float32, generator, scale=0.02
+        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), state_dtype, generator, scale=0.02
     )
     cache_indices = torch.arange(_BATCH, device="cuda", dtype=torch.int32)
 
@@ -139,8 +140,14 @@ def _prebuild_modules() -> None:
     from sglang.kernels.jit.utils import parallel_compile
 
     parallel_compile(
-        partial(kda_fused_decode.precompile_kda_fused_decode, heads, heads in (8, 16))
+        partial(
+            kda_fused_decode.precompile_kda_fused_decode,
+            heads,
+            heads in (8, 16),
+            state_bf16,
+        )
         for heads in (3, 6, 12, 8, 16)
+        for state_bf16 in (False, True)
     )
 
 
@@ -158,7 +165,10 @@ def _prebuild_modules() -> None:
 )
 # Batch 72 takes the 3-stage state staging at H >= 8, on SM90 with streaming at H = 8.
 @pytest.mark.parametrize("batch", [4, _BATCH])
-def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch: int):
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_kda_fused_decode_matches_unfused_chain(
+    heads: int, tp_size: int, batch: int, state_dtype: torch.dtype
+):
     lower_bound = -5.0 if heads in (8, 16) else None
     (
         mixed_qkv,
@@ -173,7 +183,7 @@ def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch:
         a_log,
         dt_bias,
         onorm_weight,
-    ) = _make_case(heads=heads, seed=20260731 + tp_size)
+    ) = _make_case(heads=heads, seed=20260731 + tp_size, state_dtype=state_dtype)
     mixed_qkv, a, b, onorm_g, cache_indices = (
         t[:batch] for t in (mixed_qkv, a, b, onorm_g, cache_indices)
     )
@@ -238,8 +248,32 @@ def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch:
     print(f"K3 fused KDA decode test used fused path: TP{tp_size}, H={heads}")
 
     torch.testing.assert_close(fused, ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(state_fused, state_ref, rtol=2e-2, atol=2e-2)
+    # States stay below 0.07, where one bf16 ulp is at most 2.4e-4 (the largest
+    # error measured); zeroing or skipping the write-back is off by >= 1.7e-2.
+    torch.testing.assert_close(state_fused, state_ref, rtol=0, atol=1e-3)
     torch.testing.assert_close(conv_fused, conv_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_fused_decode_covered_rejects_unlaunchable_state():
+    """covered() must reject inputs the launch would fail on, so decode falls back
+    instead of raising: a misaligned state base, and a device below SM90."""
+    mixed_qkv, a, b, onorm_g, conv_states, ssm_states, cache_indices = _make_case(
+        heads=8, seed=0, state_dtype=torch.bfloat16
+    )[:7]
+    args = (mixed_qkv, a, b, conv_states)
+    assert kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
+
+    # One element in: the slot pitch is still 16B-aligned, the base is not.
+    flat = torch.empty(ssm_states.numel() + 1, dtype=torch.bfloat16, device="cuda")
+    shifted = flat[1:].view(ssm_states.shape)
+    assert not kda_fused_decode.covered(*args, shifted, cache_indices, onorm_g)
+
+    sm80 = SimpleNamespace(
+        is_sm_at_least=lambda major, minor=0: (8, 0) >= (major, minor)
+    )
+    with patch.object(kda_fused_decode, "current_arch", return_value=sm80):
+        assert not kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
 
 
 # A decoder stack of a pipeline-missing layer, one KDA layer and a non-KDA layer.
@@ -322,6 +356,27 @@ def test_glm5_next_weight_loading_publishes_fused_decode_inputs(
     cap = 2048 // heads if device_sm == 90 else float("inf")
     assert attn._kda_fused_decode_max_tokens == cap
     assert attn._direct_weight_update_error is not None
+
+
+@pytest.mark.parametrize(
+    ("device_name", "state_dtype", "max_blocks"),
+    [
+        ("NVIDIA H200", "float32", 2048),
+        ("NVIDIA H200", "bfloat16", 2048),
+        ("NVIDIA H100 NVL", "float32", 2048),
+        ("NVIDIA H100 NVL", "bfloat16", 640),
+    ],
+)
+def test_glm5_next_sm90_fused_decode_cap(
+    device_name: str, state_dtype: str, max_blocks: int
+):
+    """On H100 NVL the fused kernel with a bf16 state is slower than main's bf16
+    unfused chain from 768 (token, head) blocks; on H200 it wins to the fp32 cap."""
+    with (
+        patch.object(torch.cuda, "get_device_name", return_value=device_name),
+        envs.SGLANG_MAMBA_SSM_DTYPE.override(state_dtype),
+    ):
+        assert glm5_next._kda_fused_decode_max_blocks_sm90() == max_blocks
 
 
 if __name__ == "__main__":

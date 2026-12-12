@@ -26,6 +26,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
@@ -189,6 +190,19 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # below this many (token, head) blocks and the unfused packed chain streams the
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
+# bf16 state: the fused kernel wins up to the cap above on H200, but on H100 NVL
+# only to 512 blocks, tying the chain at 640. Other SM90 parts are unmeasured.
+_KDA_FUSED_DECODE_MAX_BLOCKS_SM90_BF16_NON_H200 = 640
+
+
+def _kda_fused_decode_max_blocks_sm90() -> int:
+    # The KDA pool's KimiLinearCacheParams take their state dtype from here too.
+    bf16_state = mamba2_state_dtype(None).temporal == torch.bfloat16
+    name = torch.cuda.get_device_name().removeprefix("NVIDIA ")
+    if bf16_state and not name.startswith("H200"):
+        return _KDA_FUSED_DECODE_MAX_BLOCKS_SM90_BF16_NON_H200
+    return _KDA_FUSED_DECODE_MAX_BLOCKS_SM90
+
 
 # The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
 # one GEMM, so they switch to FP8 together.
@@ -898,7 +912,7 @@ class Glm5NextLinearAttention(nn.Module):
             float(self.o_norm.eps),
         )
         self._kda_fused_decode_max_tokens = (
-            _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 // self.local_num_heads
+            _kda_fused_decode_max_blocks_sm90() // self.local_num_heads
             if _device_sm // 10 == 9
             else math.inf
         )
