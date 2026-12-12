@@ -102,9 +102,12 @@ def kernel_node_payload(node):
     # Verified on B300: driver 590.48.01 needs this fallback; user-space driver
     # 595.58.03 reads preferredClusterDim via the driver API and updates correctly,
     # so matching captures still share executables without a version check.
+    # Verified on H200: on SM 9.0 the launched cluster ignores preferredClusterDim,
+    # so clusterDim (already in attrs) defines the layout there.
     opaque_cluster = (
         any(attr_values.get("clusterDim", (0, 0, 0)))
         and "preferredClusterDim" not in attr_values
+        and torch.cuda.get_device_capability()[0] >= 10
     )
     # Grid dimensions vary across buckets and are validated by the exec update.
     return (
