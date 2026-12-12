@@ -243,7 +243,13 @@ class RayEngine(Engine):
             from sglang.srt.observability.ray_wrappers import build_ray_stat_loggers
 
             kwargs["stat_loggers"] = build_ray_stat_loggers()
-        super().__init__(server_args=ServerArgs(**kwargs))
+        server_args = ServerArgs(**kwargs)
+        # Ray places the scheduler actors, whatever use_ray says, so the driver's
+        # GPUs are not theirs: startup checks that probe the workers' GPUs leave
+        # that to each actor. Bookkeeping, not input (like `_raw_input`): read
+        # only by `handle_attention_backend_compatibility`.
+        server_args._worker_gpus_placed_by_ray = True
+        super().__init__(server_args=server_args)
 
     def shutdown(self):
         """Shutdown the engine — kill Ray scheduler actors then local processes."""

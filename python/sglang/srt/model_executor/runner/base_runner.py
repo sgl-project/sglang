@@ -29,6 +29,9 @@ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
+    pp_parallel_deep_gemm_warmup_runs_decode,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
@@ -231,6 +234,29 @@ def _allocate_decode_buffers(
     )
 
 
+def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
+    return bool(
+        envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_parallel().pp_size > 1
+        and not model_runner.spec_algorithm.is_speculative()
+    )
+
+
+def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
+    """Whether warmup runs a decode-shaped dummy forward, even on a PD prefill
+    worker: the FlashInfer autotune of a generation model, or the PP-parallel
+    DeepGEMM warmup when it sweeps decode. A speculative draft autotunes only
+    inside its own decode graph capture, so it runs no decode here."""
+    mr = model_runner
+    if mr.device != "cuda":
+        return False
+    return (mr.is_generation and should_run_flashinfer_autotune(mr)) or (
+        pp_parallel_deep_gemm_warmup_enabled(mr)
+        and pp_parallel_deep_gemm_warmup_runs_decode(mr)
+    )
+
+
 class BaseRunner(ABC):
     def __init__(self, model_runner: ModelRunner) -> None:
         self.model_runner = model_runner
@@ -301,12 +327,7 @@ class BaseRunner(ABC):
                 self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
             )
 
-        if (
-            envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and get_parallel().pp_size > 1
-            and not mr.spec_algorithm.is_speculative()
-        ):
+        if pp_parallel_deep_gemm_warmup_enabled(mr):
             from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
                 pp_parallel_deep_gemm_warmup,
             )

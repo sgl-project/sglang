@@ -666,6 +666,11 @@ def _deep_gemm_execution_hook(
     yield
 
 
+def pp_parallel_deep_gemm_warmup_runs_decode(model_runner) -> bool:
+    # In PD, prefill-only nodes never decode (indexer would OOM at large bs).
+    return model_runner.is_generation and get_disagg().disaggregation_mode != "prefill"
+
+
 def pp_parallel_deep_gemm_warmup(runner) -> None:
     """Run per-PP-rank dummy DECODE+EXTEND forwards so each rank's
     DeepGEMM JIT compiles in parallel instead of serially via the warmup
@@ -715,10 +720,9 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
         }
     )
 
-    # In PD, prefill-only nodes never decode (indexer would OOM at large
-    # bs) and decode-only nodes never extend.
     disagg_mode = get_disagg().disaggregation_mode
-    run_decode = model_runner.is_generation and disagg_mode != "prefill"
+    run_decode = pp_parallel_deep_gemm_warmup_runs_decode(model_runner)
+    # In PD, decode-only nodes never extend.
     run_extend = disagg_mode != "decode"
 
     logger.info(

@@ -34,8 +34,10 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.cuda_graph_hook import (
     apply_cuda_graph_compatibility,
+    apply_cuda_graph_disaggregation_roles,
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
+    parse_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
@@ -2571,6 +2573,186 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 
         self.assertEqual(args.page_size, 1)  # the field stays pristine
         self.assertEqual(resolved_view(args).page_size, 128)
+
+
+class TestFa4MlaDecodeArchGate(CustomTestCase):
+    """fa4 decode of an MLA model must be refused at startup off SM100/SM110:
+    it would run absorbed MLA, and decode dies on that. The check reads the
+    GPUs the server's ranks are placed on, not GPU 0.
+
+    The platform facts describe GPU 0 and the device_sms map describes every
+    GPU, so each case states one consistent machine."""
+
+    SM90 = dict(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    SM100 = dict(is_sm90=False, is_sm100=True, is_sm100_or_sm110=True)
+
+    def _make_args(
+        self, attention_backend, prefill=None, decode=None, mla=True, **fields
+    ):
+        from sglang.srt.configs.model_config import AttentionArch
+
+        args = ServerArgs(model_path="dummy")
+        args.attention_backend = attention_backend
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = decode
+        for name, value in fields.items():
+            setattr(args, name, value)
+        args._model_config = MagicMock()
+        args._model_config.attention_arch = (
+            AttentionArch.MLA if mla else AttentionArch.MHA
+        )
+        return args
+
+    def _handle(self, args, device_sms):
+        platform = self.SM100 if device_sms[0] // 10 == 10 else self.SM90
+        # The pipeline resolves the CUDA graph roles before the attention hook.
+        parse_cuda_graph_config(args)
+        apply_cuda_graph_disaggregation_roles(args)
+        with (
+            override_platform(**platform),
+            patch(
+                "sglang.srt.arg_groups.attention_hook.get_device_sm",
+                side_effect=lambda device_id: device_sms[device_id],
+            ),
+        ):
+            handle_attention_backend_compatibility(args)
+
+    def test_sm90_mla_combined_fa4_rejected(self):
+        with self.assertRaisesRegex(
+            ValueError, "absorbed MLA, which needs SM100/SM110"
+        ):
+            self._handle(self._make_args("fa4"), {0: 90})
+
+    def test_sm90_mla_decode_fa4_rejected(self):
+        args = self._make_args(None, prefill="fa3", decode="fa4")
+        with self.assertRaisesRegex(ValueError, "--decode-attention-backend fa3"):
+            self._handle(args, {0: 90})
+
+    def test_sm90_mla_prefill_only_fa4_allowed(self):
+        self._handle(self._make_args(None, prefill="fa4", decode="fa3"), {0: 90})
+
+    def test_sm90_mha_fa4_allowed(self):
+        self._handle(self._make_args("fa4", mla=False), {0: 90})
+
+    def test_sm100_mla_fa4_allowed(self):
+        self._handle(self._make_args("fa4"), {0: 100})
+
+    def test_pd_prefill_worker_allowed_unless_it_can_switch_to_decode(self):
+        """A PD prefill worker never decodes, so it may run fa4 on SM90; a decode
+        worker, or a prefill worker that can role-switch to decode, may not."""
+        self._handle(self._make_args("fa4", disaggregation_mode="prefill"), {0: 90})
+        for fields in (
+            dict(disaggregation_mode="decode"),
+            dict(disaggregation_mode="prefill", enable_pd_role_switch=True),
+        ):
+            with (
+                self.subTest(**fields),
+                self.assertRaisesRegex(ValueError, "absorbed MLA"),
+            ):
+                self._handle(self._make_args("fa4", **fields), {0: 90})
+
+    def test_pd_prefill_worker_left_to_its_worker(self):
+        """Whether a PD prefill worker runs fa4 decode -- in decode graph capture,
+        which skips a speculative target such as NGRAM, or in a FlashInfer
+        autotune warmup -- depends on the loaded model. Startup must not guess:
+        build_attention_backends checks the worker with the predicates those
+        passes use."""
+        for fields in (
+            dict(),
+            dict(cuda_graph_backend_decode="full"),
+            dict(cuda_graph_config={"decode": {"backend": "full"}}),
+            dict(cuda_graph_backend_decode="full", speculative_algorithm="NGRAM"),
+            dict(moe_runner_backend="flashinfer_cutlass"),
+        ):
+            with self.subTest(**fields):
+                self._handle(
+                    self._make_args("fa4", disaggregation_mode="prefill", **fields),
+                    {0: 90},
+                )
+
+    def test_checks_the_gpus_the_ranks_are_placed_on(self):
+        """base_gpu_id, gpu_id_step, TP and plain DP place ranks away from GPU 0;
+        the check must read those GPUs and every one of them."""
+        sm90_gpu0 = {0: 90, 1: 100, 2: 100, 3: 100}
+        sm90_gpu1 = {0: 100, 1: 90, 2: 100, 3: 100}
+        self._handle(self._make_args("fa4", base_gpu_id=1), sm90_gpu0)
+        self._handle(self._make_args("fa4", tp_size=2, gpu_id_step=2), sm90_gpu1)
+        for fields in (dict(tp_size=2), dict(dp_size=2), dict(base_gpu_id=1)):
+            with self.subTest(**fields), self.assertRaisesRegex(ValueError, "GPU 1 "):
+                self._handle(self._make_args("fa4", **fields), sm90_gpu1)
+
+    def test_elastic_ep_offset_joiner_checks_its_full_tp_span(self):
+        """An offset joiner launches its whole TP span on this node, whatever
+        nnodes says; tp=1 over nnodes=2 must still check one GPU, not none."""
+        for fields in (
+            dict(ep_join_mode="scale"),
+            dict(ep_join_mode="recover", ep_join_rank_offset=1),
+        ):
+            with (
+                self.subTest(**fields),
+                self.assertRaisesRegex(ValueError, "GPU 0 cannot run it"),
+            ):
+                self._handle(
+                    self._make_args("fa4", tp_size=1, pp_size=1, nnodes=2, **fields),
+                    {0: 90},
+                )
+
+    def test_ray_defers_to_the_worker(self):
+        """Under Ray the placement is unknown at startup, so the driver's GPU 0
+        must not decide; build_attention_backends checks the worker's GPU."""
+        self._handle(self._make_args("fa4", use_ray=True), {0: 90})
+
+    def test_encoder_only_skipped(self):
+        """An encoder-only server never builds the language model, so it never
+        runs fa4 decode and may start on SM90."""
+        self._handle(self._make_args("fa4", encoder_only=True), {0: 90})
+
+    def test_ray_engine_defers_to_the_worker(self):
+        """RayEngine always places schedulers as Ray actors, so a plain TP1
+        RayEngine(attention_backend="fa4") must leave the check to the actor's
+        build_attention_backends, not reject the driver's SM90 GPU 0. It must do
+        so without changing use_ray, which other readers (multimodal transport,
+        gRPC, elastic EP) key on."""
+        import importlib.util
+        import types
+
+        from sglang.srt.entrypoints.engine import Engine
+
+        ray_stubs = {}
+        if importlib.util.find_spec("ray") is None:
+            fake_ray = types.ModuleType("ray")
+            fake_ray.remote = lambda obj: obj
+            fake_pg = types.ModuleType("ray.util.placement_group")
+            fake_pg.PlacementGroup = object
+            fake_sched = types.ModuleType("ray.util.scheduling_strategies")
+            fake_sched.PlacementGroupSchedulingStrategy = object
+            ray_stubs = {
+                "ray": fake_ray,
+                "ray.util": types.ModuleType("ray.util"),
+                "ray.util.placement_group": fake_pg,
+                "ray.util.scheduling_strategies": fake_sched,
+            }
+        captured = []
+        # patch.dict restores sys.modules on exit, dropping whatever the import
+        # below added, with or without the Ray stubs.
+        with (
+            patch.dict(sys.modules, ray_stubs),
+            patch.object(
+                Engine,
+                "__init__",
+                lambda _self, server_args: captured.append(server_args),
+            ),
+        ):
+            from sglang.srt.ray.engine import RayEngine
+
+            RayEngine(model_path="dummy", attention_backend="fa4")
+            # An explicit use_ray=False would still launch Ray actors.
+            RayEngine(model_path="dummy", attention_backend="fa4", use_ray=False)
+        for args in captured:
+            self.assertFalse(args.use_ray)
+            args._model_config = MagicMock()
+            args._model_config.attention_arch = AttentionArch.MLA
+            self._handle(args, {0: 90})
 
 
 class TestContextParallelServerArgs(CustomTestCase):
