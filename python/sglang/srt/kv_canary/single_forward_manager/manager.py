@@ -112,6 +112,20 @@ class SingleForwardManager:
             device=device,
         )
 
+    @staticmethod
+    def allocation_bytes(
+        *, num_tags: int, swa_verify_total_count_shape: tuple[int, ...] | None
+    ) -> int:
+        """The device bytes a manager allocates beside the shared workspace and
+        device state: its phase checker and its post-ops output buffer."""
+        return SimplePhaseChecker.allocation_bytes() + (
+            PostOpsInsideGraphOutputBuffer.allocation_bytes(
+                num_kernel_tags=num_tags,
+                num_slot_tags=num_tags,
+                swa_verify_total_count_shape=swa_verify_total_count_shape,
+            )
+        )
+
     @property
     def phase_checker(self) -> SimplePhaseChecker:
         return self._phase_checker
