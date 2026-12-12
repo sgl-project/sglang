@@ -14,7 +14,7 @@ from sglang.benchmark.datasets.common import (
     first_two_sharegpt_turns,
     tokenize_and_filter_turn_pairs,
 )
-from sglang.benchmark.utils import download_and_cache_hf_file, is_file_valid_json
+from sglang.benchmark.utils import download_and_cache_hf_file
 
 
 @dataclass
@@ -64,20 +64,15 @@ def sample_sharegpt_requests(
     if fixed_output_len is not None and fixed_output_len < 4:
         raise ValueError("output_len too small")
 
-    # Download sharegpt if necessary
-    if not is_file_valid_json(dataset_path) and dataset_path == "":
+    if dataset_path == "":
         dataset_path = download_and_cache_hf_file(
             repo_id=SHAREGPT_REPO_ID,
             filename=SHAREGPT_FILENAME,
         )
 
-    # Load the dataset.
     with open(dataset_path) as f:
-        dataset = json.load(f)
+        dataset = first_two_sharegpt_turns(json.load(f))
 
-    dataset = first_two_sharegpt_turns(dataset)
-
-    # Shuffle the dataset.
     random.shuffle(dataset)
 
     return tokenize_and_filter_turn_pairs(

@@ -310,6 +310,7 @@ class AiterRunnerCore(MoeRunnerCore):
                         runner_input.topk_ids,
                         quant_info.w13_scale,
                         quant_info.w2_scale,
+                        swiglu_limit=quant_info.swiglu_limit,
                     )
                     if out is not None:
                         return AiterRunnerOutput(hidden_states=out)
@@ -319,7 +320,10 @@ class AiterRunnerCore(MoeRunnerCore):
         if (
             quant_info.fp8_activations
             and is_gfx95
-            and runner_input.hidden_states.dtype == torch.bfloat16
+            and (
+                runner_input.hidden_states.dtype == torch.bfloat16
+                or runner_input.a1_scale is not None
+            )
         ):
             from aiter import dtypes
             from aiter.ops.flydsl.moe_common import GateMode
@@ -383,11 +387,21 @@ def pre_permute_standard_to_aiter(
         hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         topk_weights = torch.ones_like(topk_weights)
 
+    # MXFP8 rows (fp8 + group-32 e8m0 scales) take aiter's activation passthrough.
+    mxfp8_scale = dispatch_output.hidden_states_scale
+    mxfp8_rows = (
+        mxfp8_scale is not None
+        and quant_info.quant_type == AiterQuantType.PER_1X32
+        and hidden_states.element_size() == 1
+        and mxfp8_scale.dtype == torch.float8_e8m0fnu
+    )
     return AiterRunnerInput(
         hidden_states=hidden_states,
         topk_ids=topk_ids.to(torch.int32),
         topk_weights=topk_weights,
         quant_type=quant_info.quant_type,
+        a1_scale=mxfp8_scale if mxfp8_rows else None,
+        output_dtype=torch.bfloat16 if mxfp8_rows else None,
     )
 
 
@@ -602,11 +616,15 @@ def _pre_permute_deepep_to_aiter(
         is_w4a4 = weight_quant == AiterQuantType.PER_1X32
         is_fp4_dispatch = hidden_states.dtype == torch.float4_e2m1fn_x2
 
-        # AITER fused_moe Clamped-SwiGLU is dispatched with
-        # gate_mode=INTERLEAVE, for which AITER picks a bf16/fp8 `q_dtype_a`
-        # Refer to https://github.com/ROCm/aiter/blob/a2617c366dc7271a1662ecda2023d19f6ccefcec/aiter/fused_moe.py#L406-L412
-        swiglu_interleave = quant_info.swiglu_limit > 0 and get_bool_env_var(
-            "SGLANG_USE_AITER_MOE_GU_ITLV", "true"
+        # INTERLEAVE makes AITER consume bf16/fp8 activations instead of the
+        # packed FP4 payload, including unclamped models whose quant method
+        # supplies the effective gate mode explicitly.
+        gate_mode = (quant_info.fused_moe_kwargs or {}).get("gate_mode")
+        swiglu_interleave = (
+            str(getattr(gate_mode, "value", gate_mode)).lower() == "interleave"
+            if gate_mode is not None
+            else quant_info.swiglu_limit > 0
+            and get_bool_env_var("SGLANG_USE_AITER_MOE_GU_ITLV", "true")
         )
 
         # MXFP8 dispatch already carries fp8 data with group-32 e8m0 scales,

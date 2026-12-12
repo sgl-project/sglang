@@ -13,6 +13,23 @@
 
 export const popularModels = [
   {
+    name: "Qwen4-35B-A3B",
+    vendor: "Qwen",
+    href: "/cookbook/autoregressive/Qwen/Qwen4-35B-A3B",
+    logo: "/cards/logos/qwen.png",
+    badge: "New",
+    tags: ["11 platforms", "GDN + QSA hybrid", "BF16 / FP8 / NVFP4"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet Qwen4-35B-A3B on SGLang",
+      blurb:
+        "A Mixture-of-Experts model from Qwen4, the next generation of the Qwen family \u2014 35B total parameters with about 3B active, Gated DeltaNet linear attention interleaved with Qwen Sparse Attention, hyper-connections, n-gram embeddings, and an in-checkpoint MTP head. Recipes cover NVIDIA H200 / B200 / B300 / GB300, AMD MI350X / MI355X, Zhenwu PPU, and the local DGX Spark, RTX PRO 6000 and RTX 5090, with MTP and DFlash2 speculative decoding.",
+      tags: ["35B / 3B active", "1M context", "Data center + local devices"],
+      cta: "Open the Qwen4-35B-A3B cookbook",
+      caption: "Qwen4-35B-A3B deployment guide",
+    },
+  },
+  {
     name: "ERNIE-5.5-Flash",
     vendor: "ERNIE",
     href: "/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
@@ -81,23 +98,6 @@ export const popularModels = [
     },
   },
   {
-    name: "Qwen3.8-Flash-Next",
-    vendor: "Qwen",
-    href: "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
-    logo: "/cards/logos/qwen.png",
-    badge: "New",
-    tags: ["6 platforms", "GDN + QSA hybrid", "BF16 / FP8 / NVFP4"],
-    hero: {
-      eyebrow: "Featured model \u00b7 New",
-      headline: "Meet Qwen3.8-Flash-Next on SGLang",
-      blurb:
-        "Qwen's early preview of the Qwen4 architecture \u2014 176B total parameters with 6B active, three of every four layers Gated DeltaNet and the fourth global attention running Qwen Sparse Attention, over an ultra-sparse MoE with an in-checkpoint MTP head. The cookbook covers single-node TP4 serving on H200 / B200 / B300 / GB300 and TP8 on MI350X / MI355X.",
-      tags: ["176B / 6B active", "262K context", "Single-node"],
-      cta: "Open the Qwen3.8-Flash-Next cookbook",
-      caption: "Qwen3.8-Flash-Next deployment guide",
-    },
-  },
-  {
     name: "GLM-5.3-Flash",
     vendor: "Z.ai",
     href: "/cookbook/autoregressive/GLM/GLM-5.3-Flash",
@@ -119,10 +119,9 @@ export const popularModels = [
     vendor: "MiniMax",
     href: "/cookbook/diffusion/MiniMax/MiniMax-H3",
     logo: "/cards/logos/minimax.png",
-    badge: "New",
     tags: ["7 platforms", "Video + audio", "BF16 / FP8"],
     hero: {
-      eyebrow: "Featured model · New",
+      eyebrow: "Featured model",
       headline: "Meet MiniMax-H3 on SGLang",
       blurb:
         "MiniMax's video-and-audio diffusion model — one request returns an MP4 carrying 24 fps video and a synchronized stereo audio track. SGLang Diffusion serves all three task profiles — text, first/last frame, and image / video / audio reference conditioning — with Ulysses × Ring sequence parallelism and recipes across B200, B300, H200, H100, AMD MI300X / MI355X, and 2× RTX 5090.",

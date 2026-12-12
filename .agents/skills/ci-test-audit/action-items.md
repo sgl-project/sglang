@@ -1,31 +1,33 @@
 # CI / Test Action Items
 
-Patterns that have been applied to this repo's tests and CI. Each entry is a general
-rule plus a way to spot it in this repo; the PR numbers are evidence, not definitions,
-and are expected to be replaced as newer examples appear.
-
-Sections follow the order of questions an audit asks about a test: should it exist, is
-it in the right place, does it test the right thing, is it stable. The remaining
-sections are about the pipeline around the tests.
+Patterns applied to this repo's tests and CI. Each entry is a general rule, a way to
+spot it, what is not the pattern, and example PRs; the PRs are evidence, replaced as newer
+examples appear. Sections A-D follow the questions an audit asks about a test (should it
+exist, is it in the right place, does it test the right thing, is it stable); E-H cover
+the pipeline around the tests.
 
 ---
 
 ## A. Should this test exist in this form?
 
 **A1. Every case answers "what future diff would turn this red?"; if the only answer is editing the test, delete it.**
-The admission criteria in `.claude/rules/unit-test-admission.md` apply to existing cases as
-much as new ones. Spot: a test for a code path or kernel that no longer exists;
+The [admission criteria](../../../.claude/rules/unit-test-admission.md) apply to existing
+cases as much as new ones. Spot: a test for a code path or kernel that no longer exists;
 assertions that only check a mock was called; a stress loop that cannot reproduce the
 failure it claims to guard; a case whose every assertion is also made by another case in
-the group. Not this pattern: the rule's own carve-outs -- an external-source literal, or
+the group; a structural assertion written so hackily that no real structure stands behind
+it -- an expression extracted from source and `eval`-ed, a match on literal code text or
+an exact count of call sites, an AST check tied to how one function body is written, a
+`hasattr` check that a monkeypatch did not happen. A structural rule with one
+enforcement point ("only methods of X write field Y", an import ratchet, registry
+completeness) is fine. Not this pattern: the rule's own carve-outs -- an external-source literal, or
 a completeness / negative-branch contract -- are bookkeeping, even when the code is a
 one-liner; and a path that was renamed is not a path that no longer exists, so check
-before declaring a test orphaned. Examples: #34464, #34667, #39013, #38881, #38259.
+before declaring a test orphaned. Examples: #53964, #34464, #34667, #39013, #38881.
 
 **A2. A test earns its cost by what it protects; a guard on a standalone, rarely touched, rarely used surface can be deleted outright.**
-Tests exist to stop other people's changes from breaking code. That value scales with
-how often the code changes, how many users hit it, and how entangled it is with other
-paths. Spot: the module under test has had no non-test commits in months; it has few
+A test's value scales with how often the code changes, how many users hit it, and how
+entangled it is with other paths. Spot: the module under test has had no non-test commits in months; it has few
 importers; the feature sits behind a flag almost nobody enables or serves one model few
 people run. The heavier the test (server launch, multi-GPU), the higher this bar.
 Not this pattern: low churn alone. A stable, load-bearing path (cache eviction, PD
@@ -46,9 +48,13 @@ sharing a helper or fixture, which does not make one variant a subset of another
 variant whose flipped flag is itself the feature under test (e.g. an overlap-loading
 toggle), which fails the additive condition; variants that drive different integration
 layers of the same model (engine input format vs. server endpoint), so neither's
-assertions cover the other's; or a lighter class that is skip-decorated and launches
-nothing, so it costs nothing to keep and its skip is an A6 question instead.
-Examples: #38093, #39544, #33745, #33586, #34070, #33763, #34464, #33752, #39013, #34882.
+assertions cover the other's; a different page size (1 vs. 256), which takes different
+allocation and free paths rather than adding load; a heavier variant whose assertion
+reads a metric the lighter variant's flag leaves unpopulated; or a lighter class that is
+skip-decorated and launches nothing, so it costs nothing to keep and its skip is an A6
+question instead. When the variant is not a subset but re-runs suites its knob does not
+touch, that is A7.
+Examples: #54045, #38093, #39544, #33745, #33586, #34070, #33763, #34464, #33752.
 
 **A4. Classes that can run against one server configuration share the launch.**
 Spot: several classes in a group each launching a server in `setUpClass` with the same
@@ -72,6 +78,17 @@ this pattern: a hardware-conditional skip (`skipUnless` on compute capability), 
 a gate; or a `disabled=` whose linked issue is still open, which is doing its job.
 Examples: #47603, #32324, #39368, #38585, #34377, #33772, #34779, #33654, #34070.
 
+**A7. A variant that changes one knob runs the tests of that knob, not every suite it inherits.**
+Spot: a base class carrying several contract mixins (grammar, logprob, stop, EOS, GSM8K)
+and subclasses that flip one launch knob each, so every subclass re-runs the full
+contract set on its own launch. Split the base into a launch mixin that is not a
+`TestCase` and a contract mixin; the base class runs the full set once, and each variant
+combines the launch mixin with GSM8K plus the test that exercises its knob. Variants
+nobody needs per PR (debug configs, opt-in env vars) move to a nightly file built on the
+same mixins. Not this pattern: a variant that is a strict subset of another, which is A3
+and is deleted; or a knob that changes what the contracts themselves check (a sampling
+backend under the logprob contract), which keeps the contract. Examples: #54045.
+
 ---
 
 ## B. Is it in the right place, at the right cost?
@@ -88,10 +105,13 @@ PR-specific; a nightly job that has been green for weeks, occupies several GPUs 
 and whose coverage a weekly run would hold just as well; a retired platform still
 running daily; a model test on a per-commit or extra tier for a model that is old, little
 used (check its downloads), or superseded by a newer model in its family on the same model
-file. Demoting is not deleting -- the nightly and weekly grids exist to hold this coverage
-at the right cost. The tier policy is in
+file; a perf-budget assertion (an overhead percentage, a throughput floor) on an extra
+tier; twins of a test that differ only by a non-default implementation (a Python fallback
+next to the default Rust core), where one twin stays per PR as the guard and the rest
+run nightly. Demoting is not deleting: the nightly and weekly grids hold this coverage at
+the right cost. The tier policy is in
 [write-sglang-test, Choosing a Tier](../write-sglang-test/SKILL.md#choosing-a-tier).
-Examples: #47619, #38011, #37990, #33809, #36814, #37532, #34204, #37586, #31749.
+Examples: #54045, #47619, #38011, #37990, #33809, #36814, #37532, #34204, #37586.
 
 **B3. Declared cost matches measured cost; shard counts and timeouts derive from it.**
 Spot: an `est_time` off from the measured run by an order of magnitude (the partitioner
@@ -207,7 +227,7 @@ that runs a whole workspace's tests when none of its files moved. Examples: #361
 
 ---
 
-## F. Install and cache cost
+## F. Install, cache, and repeated work
 
 **F1. Build caches persist across jobs and runs, and every cache has a miss path.**
 Spot: caches rebuilt per job; a cache miss that fails the job instead of falling back; a
@@ -221,12 +241,20 @@ from whatever main was at build time rather than the workflow commit; a site-pac
 copy of the package under test taking precedence over the working tree. Examples:
 #33437, #37508, #34768, #34322, #33738, #33441.
 
-**F3. Repeated work inside the test process is cut.**
-Spot: a checker that re-parses the whole package on every scan; a fixture that reloads a
-tokenizer or model per case; independent subprocesses run serially; lint environments
-rebuilt on every run; a suite of short files where each file pays the same import
-(measure the common test import with `python -X importtime` before reading test content).
-Examples: #47592, #36240, #36235, #36241, #37203, #34309.
+**F3. Repeated work inside the test process is cut: a test spends its time on its own work, not on starting interpreters or re-reading the tree.**
+Spot: a checker or AST scan that re-parses the whole package (all of `python/sglang/srt`)
+on every scan; a fixture that reloads a tokenizer or model per case; independent
+subprocesses run serially; lint environments rebuilt on every run; a suite of short files
+where each file pays the same import (measure the common test import with
+`python -X importtime` before reading test content); `torch.multiprocessing.spawn` or a
+`spawn` context in a CPU test, where each child re-imports torch and sglang (about 10 s);
+a per-test `gc.collect()` that walks the whole import-time heap. Use `fork_ranks` /
+`run_in_child` from `sglang.test.test_utils` (each child sets one thread, since the
+parent's OpenMP pool does not survive a fork), skip files that do not contain the scanned
+name before parsing them, and `gc.freeze()` once in `setUpClass`. Not this pattern: a
+process that already runs threads (a server started in an earlier test) must not fork; a
+test that needs CUDA in the child keeps spawn. Examples: #54015, #47592, #36240, #36235,
+#36241, #37203, #34309.
 
 **F4. Work whose precondition already holds is skipped: installs, disk reclamation, cache refreshes.**
 Spot: unconditional installs; a skip check whose matching is too strict to fire on real

@@ -1099,7 +1099,7 @@ pub mod finish_reason {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SamplingParams {
     /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =  128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
-    /// gRPC entry); no limit needs an explicit large value.
+    /// gRPC entry), and no limit is `use_remaining_context`.
     #[prost(int64, optional, tag = "1")]
     pub max_new_tokens: ::core::option::Option<i64>,
     #[prost(message, optional, tag = "2")]
@@ -1163,6 +1163,11 @@ pub struct SamplingParams {
     /// grammar compilation, matching the legacy native gRPC contract.
     #[prost(string, repeated, tag = "28")]
     pub choice: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Protobuf's `"max_new_tokens": null`: no limit when max_new_tokens is unset,
+    /// so generation runs to a stop condition or the context limit. An explicit
+    /// max_new_tokens wins.
+    #[prost(bool, optional, tag = "29")]
+    pub use_remaining_context: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {
@@ -1283,6 +1288,11 @@ pub struct GenerateRequest {
     pub return_sampling_mask: ::core::option::Option<BoolOrList>,
     #[prost(message, optional, tag = "40")]
     pub modalities: ::core::option::Option<OptionalStringList>,
+    /// Private language-only ingress. Names the encoder an external router has
+    /// already asked to encode this request's media, so the worker only registers
+    /// its receive address there. Requires unexpanded input_ids and a rid.
+    #[prost(string, optional, tag = "41")]
+    pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
@@ -1485,14 +1495,15 @@ pub struct CachedTokensDetails {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateResponse {
-    /// JSON key order is FIELD-NUMBER order: text, meta_info, then the
-    /// conditionally-present output_ids and index — matching frame_value's
+    /// JSON key order is FIELD-NUMBER order: text, meta_info, then output_ids
+    /// and the conditionally-present index — matching frame_value's
     /// insertion order byte-for-byte.
     #[prost(string, tag = "1")]
     pub text: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub meta_info: ::core::option::Option<GenerateMetaInfo>,
-    /// Omitted while empty (a text-only frame).
+    /// Set on every frame, as Python's output_ids is: empty when the frame
+    /// carries no tokens (a zero-token finish, a text-only delta).
     #[prost(message, optional, tag = "3")]
     pub output_ids: ::core::option::Option<TokenIds>,
     /// Batch position; only on batch responses/frames.
@@ -2960,13 +2971,34 @@ pub struct OpenAiClassifyRequest {
     pub priority: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpenAiClassifyProbabilityRows {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<DoubleList>,
+}
+/// Sequence probabilities are flat; token classifiers add one row per token.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OpenAiClassifyProbabilities {
+    #[prost(oneof = "open_ai_classify_probabilities::Value", tags = "1, 2")]
+    pub value: ::core::option::Option<open_ai_classify_probabilities::Value>,
+}
+/// Nested message and enum types in `OpenAiClassifyProbabilities`.
+pub mod open_ai_classify_probabilities {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Value {
+        #[prost(message, tag = "1")]
+        Sequence(super::DoubleList),
+        #[prost(message, tag = "2")]
+        PerToken(super::OpenAiClassifyProbabilityRows),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenAiClassifyData {
     #[prost(int64, tag = "1")]
     pub index: i64,
-    #[prost(string, tag = "2")]
-    pub label: ::prost::alloc::string::String,
-    #[prost(double, repeated, tag = "3")]
-    pub probs: ::prost::alloc::vec::Vec<f64>,
+    #[prost(message, optional, tag = "2")]
+    pub label: ::core::option::Option<StringOrList>,
+    #[prost(message, optional, tag = "3")]
+    pub probs: ::core::option::Option<OpenAiClassifyProbabilities>,
     #[prost(int64, tag = "4")]
     pub num_classes: i64,
 }

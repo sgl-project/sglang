@@ -28,10 +28,10 @@ docker run --rm --gpus all --ipc=host \
 </Tab>
 <Tab title="uv">
 
-With uv installed, create a Python environment and install SGLang. Skip this block if you already have an environment with SGLang installed:
+First complete the [pip / source prerequisites](/docs/get-started/install#prerequisites): a CUDA Toolkit with `nvcc`, a C/C++ compiler, and Python development headers. A working NVIDIA driver alone is not enough. With uv installed, create an environment using managed Python (which includes its headers) and install SGLang. Skip this block if you already have an environment with SGLang installed:
 
 ```bash
-uv venv --python 3.12
+uv venv --python 3.12 --managed-python
 source .venv/bin/activate
 uv pip install --prerelease=allow sglang
 ```

@@ -11,32 +11,25 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize(
-    ("effort", "normalized"),
+    ("kwargs", "effort", "expected"),
     [
-        (None, "high"),
-        ("none", "no_think"),
-        ("minimal", "low"),
-        ("low", "low"),
-        ("medium", "high"),
-        ("high", "high"),
-        ("xhigh", "high"),
-        ("max", "high"),
+        ({"enable_thinking": False}, None, "no_think"),
+        ({"enable_thinking": True}, None, "high"),
+        ({"enable_thinking": False}, "high", "high"),
+        ({"enable_thinking": False, "reasoning_effort": "high"}, None, "high"),
     ],
 )
-def test_hunyuan_reasoning_effort_normalization(effort, normalized):
+def test_hunyuan_enable_thinking_alias(kwargs, effort, expected):
     request = ChatCompletionRequest(
         model="x",
         messages=[{"role": "user", "content": "hi"}],
+        chat_template_kwargs=kwargs,
         reasoning_effort=effort,
     )
-
     normalize_hunyuan_reasoning_effort(
-        request,
-        reasoning_parser="hunyuan",
-        reasoning_config=ReasoningToggleConfig(special_case="hunyuan_effort"),
+        request, "hunyuan", ReasoningToggleConfig(special_case="hunyuan_effort")
     )
-
-    assert request.reasoning_effort == normalized
+    assert request.reasoning_effort == expected
 
 
 if __name__ == "__main__":

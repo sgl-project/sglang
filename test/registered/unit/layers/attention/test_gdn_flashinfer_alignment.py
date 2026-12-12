@@ -8,7 +8,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 def _view_with_pointer_mod(
@@ -28,9 +28,10 @@ def _view_with_pointer_mod(
 
 def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     kernel = object.__new__(FlashInferGDNKernel)
-    # Match the SM100 path used by the CPU-only fake prefill tests. Real
-    # instances initialize this from the detected SM architecture in __init__.
+    # Match the SM100 path used by the CPU-only fake prefill and verify tests.
+    # Real instances initialize these from the detected SM architecture in __init__.
     kernel._prefill_needs_fp32_state = False
+    kernel._verify_needs_exact_batch_workspace = True
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}
@@ -41,7 +42,6 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
 class TestFlashInferGDNAlignment(unittest.TestCase):
     def test_extend_writes_directly_to_preallocated_output(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
 
         def fake_prefill(**kwargs):
@@ -127,7 +127,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_decode_repairs_read_only_arguments_before_flashinfer(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
 
         def fake_decode(**kwargs):
@@ -247,7 +246,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mutable_mtp_workspace_falls_back_without_copying(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
         expected = torch.empty(1)
 
@@ -288,7 +286,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_padded_capture_uses_stable_exact_batch_workspace_and_copies_back(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured_ptrs = []
 
         def fake_mtp(**kwargs):
@@ -334,7 +331,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_pool_sized_batch_keeps_zero_copy_fast_path(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         workspace = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
         captured = {}
 
@@ -368,7 +364,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_padded_workspace_is_reused_across_sequential_layer_pools(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured_ptrs = []
         call_value = 0
 

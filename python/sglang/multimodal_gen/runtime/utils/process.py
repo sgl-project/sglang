@@ -3,7 +3,9 @@
 
 import contextlib
 import ctypes
+import functools
 import gc
+import importlib.metadata
 import os
 import signal
 import sys
@@ -70,6 +72,41 @@ def use_thread_lock_for_tqdm() -> None:
     from tqdm import tqdm
 
     tqdm.set_lock(threading.RLock())
+
+
+def hold_nvml() -> None:
+    """Keep one NVML initialization for this process's lifetime.
+
+    NVML counts initializations: while one is held, the nvmlInit / nvmlShutdown
+    pairs of the platform, NUMA and device probes during startup only update
+    the count. Unheld, each pair initializes the driver library again, and the
+    ranks starting together serialize on it (8 ranks x 8 pairs: 2.7 s each on
+    8x B200, 0.07 s with one held).
+    """
+    try:
+        ctypes.CDLL("libnvidia-ml.so.1").nvmlInit_v2()
+    except OSError:
+        pass  # not an NVIDIA host
+
+
+@contextlib.contextmanager
+def cache_package_distributions() -> Iterator[None]:
+    """Share the expensive distribution scan during worker imports only."""
+    original = importlib.metadata.packages_distributions
+    cached = functools.cache(original)
+
+    def snapshot():
+        if cached is None:
+            # An importer may retain a direct reference to the temporary wrapper.
+            return original()
+        return {name: providers.copy() for name, providers in cached().items()}
+
+    importlib.metadata.packages_distributions = snapshot
+    try:
+        yield
+    finally:
+        importlib.metadata.packages_distributions = original
+        cached = None
 
 
 _full_gc_lock = threading.Lock()

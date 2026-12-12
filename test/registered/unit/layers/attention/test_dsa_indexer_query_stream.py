@@ -33,6 +33,7 @@ class TestDSAIndexerQueryStream(CustomTestCase):
         indexer.n_heads = 1
         indexer.head_dim = 4
         indexer.softmax_scale = 1.0
+        indexer.ssmax_scaling_s = None
         query = torch.ones((2, 4), dtype=torch.bfloat16)
         weights = torch.zeros((2, 1), dtype=torch.bfloat16)
         indexer._fused_k_weights = Mock(return_value=(query, weights))

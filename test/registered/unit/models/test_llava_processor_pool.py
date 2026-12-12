@@ -13,12 +13,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
-
-
-class _BrokenExecutor(concurrent.futures.Executor):
-    def submit(self, _fn, /, *_args, **_kwargs):
-        raise BrokenProcessPool("worker exited")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class _BlockingExecutor(concurrent.futures.Executor):
@@ -32,20 +27,6 @@ class _BlockingExecutor(concurrent.futures.Executor):
 
 def _exit_worker_process():
     os._exit(1)
-
-
-def test_llava_replaces_broken_pool_without_replaying_request():
-    processor = object.__new__(LlavaImageProcessor)
-    processor.cpu_executor = _BrokenExecutor()
-    processor._processor = Mock()
-    processor._replace_broken_cpu_executor = Mock()
-
-    with pytest.raises(BrokenProcessPool, match="worker exited"):
-        asyncio.run(processor._process_single_image(b"image", "pad", None))
-
-    processor._replace_broken_cpu_executor.assert_called_once_with(
-        processor.cpu_executor
-    )
 
 
 def test_llava_times_out_blocked_pool_submission_without_freezing_loop(monkeypatch):

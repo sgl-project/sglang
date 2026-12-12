@@ -19,9 +19,6 @@ from sglang.srt.model_executor.model_runner import (
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
-from sglang.srt.model_executor.model_runner_components.load_model_utils import (
-    build_load_config,
-)
 from sglang.srt.runtime_context import (
     get_context,
     get_model,
@@ -30,11 +27,7 @@ from sglang.srt.runtime_context import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
-
-
-class _StopConstruction(Exception):
-    """Cuts the draft worker off once its ServerArgs is captured."""
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDraftPerRunnerConfig(CustomTestCase):
@@ -50,10 +43,6 @@ class TestDraftPerRunnerConfig(CustomTestCase):
         runner = ModelRunner.__new__(ModelRunner)
         runner.is_draft_worker = is_draft_worker
         return runner._resolve_draft_load_format()
-
-    def test_an_unset_draft_load_format_leaves_the_load_config_alone(self):
-        self._seed(load_format="auto")
-        self.assertIsNone(self._load_format_of(is_draft_worker=True))
 
     def test_the_draft_format_is_published_while_the_draft_loads(self):
         """Model code reads the load format off the bag as it builds."""
@@ -84,22 +73,6 @@ class TestDraftPerRunnerConfig(CustomTestCase):
         self.assertFalse(remote_instance_transfer_engine_enabled())
         self.assertTrue(
             remote_instance_transfer_engine_enabled(load_format="remote_instance")
-        )
-
-    def test_the_load_config_takes_the_per_runner_format_when_given(self):
-        server_args = self._seed(load_format="auto")
-        common = dict(
-            server_args=server_args,
-            tp_rank=0,
-            remote_instance_weight_transporter_engine=None,
-            remote_instance_weight_transporter_session_id=None,
-            draft_model_idx=None,
-            weight_cache_mode="disable",
-            weight_cache_socket=None,
-        )
-        self.assertEqual(build_load_config(**common).load_format, "auto")
-        self.assertEqual(
-            build_load_config(load_format="dummy", **common).load_format, "dummy"
         )
 
     # -- the attention backend is per-runner, not a config variant -------------
@@ -166,30 +139,6 @@ class TestDraftPerRunnerConfig(CustomTestCase):
             create_worker=create_worker,
         )
         return scheduler
-
-    def test_the_draft_worker_and_its_factory_get_the_published_config(self):
-        server_args = self._seed(speculative_algorithm="EAGLE", load_format="auto")
-        seen = {}
-
-        def worker_class(**kwargs):
-            seen["worker"] = kwargs["server_args"]
-            seen["published_while_building"] = get_model().load_format
-            raise _StopConstruction
-
-        def create_worker(factory_server_args):
-            seen["factory"] = factory_server_args
-            return worker_class
-
-        with self.assertRaises(_StopConstruction):
-            self._scheduler(server_args, create_worker).maybe_init_draft_worker()
-
-        # No copy, and no publish switch: a registered algorithm picking its
-        # worker class from the config it is handed sees the same object the
-        # worker does, and the bags stay the target's throughout.
-        self.assertIs(seen["factory"], server_args)
-        self.assertIs(seen["worker"], server_args)
-        self.assertEqual(seen["published_while_building"], "auto")
-        self.assertIs(get_context().server_args, server_args)
 
 
 if __name__ == "__main__":

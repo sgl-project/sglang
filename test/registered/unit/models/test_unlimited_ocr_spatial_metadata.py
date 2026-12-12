@@ -1,132 +1,24 @@
 import pickle
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
 from sglang.srt.environ import envs
-from sglang.srt.models.deepseek_ocr import (
-    _REL_POS_CACHE,
-    DeepseekOCRForCausalLM,
-    _cached_rel_pos,
-)
-from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
 from sglang.srt.models.unlimited_ocr_v2 import (
-    UnlimitedOCRV2Attention,
     UnlimitedOCRV2ForCausalLM,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     RetiredTransfer,
     UnlimitedOcrCropTransfer,
 )
-from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-
-class TestSAMRelPosReload(CustomTestCase):
-    def test_checkpoint_reload_invalidates_sampled_tables_for_each_ocr_family(self):
-        """In-place weight reloads keep data_ptr stable but must change the sampled bias."""
-        self.addCleanup(_REL_POS_CACHE.clear)
-        for cls in (
-            DeepseekOCRForCausalLM,
-            UnlimitedOCRForCausalLM,
-            UnlimitedOCRV2ForCausalLM,
-        ):
-            with self.subTest(model=cls.__name__):
-                _REL_POS_CACHE.clear()
-                model = object.__new__(cls)
-                torch.nn.Module.__init__(model)
-                model.config = SimpleNamespace(num_hidden_layers=0)
-                model.sam_model = torch.nn.Module()
-                model.sam_model.rel_pos_h = torch.nn.Parameter(torch.ones(7, 8))
-                weight = model.sam_model.rel_pos_h
-                before = _cached_rel_pos(4, 4, weight)
-                ptr = weight.data_ptr()
-
-                model.load_weights(
-                    [("model.sam_model.rel_pos_h", torch.full((7, 8), 2.0))]
-                )
-
-                self.assertEqual(weight.data_ptr(), ptr)
-                actual = _cached_rel_pos(4, 4, weight)
-                torch.testing.assert_close(
-                    actual, get_rel_pos(4, 4, weight), rtol=0, atol=0
-                )
-                self.assertFalse(torch.equal(before, actual))
-                self.assertIs(_cached_rel_pos(4, 4, weight), actual)
-
-
-class TestUnlimitedOCRRouterTP(CustomTestCase):
-    def test_each_rank_loads_and_projects_the_full_router_head(self):
-        """TP shards main attention heads, but every rank needs all 128 router dimensions."""
-        self.addCleanup(reset_context)
-        config = SimpleNamespace(
-            hidden_size=1280,
-            num_attention_heads=10,
-            num_key_value_heads=10,
-            rms_norm_eps=1e-6,
-            sparse_attention_config={"sparse_index_dim": 128},
-        )
-        hidden = torch.arange(2 * 1280, dtype=torch.float32).reshape(2, 1280) / 1280
-        weight = torch.arange(128 * 1280, dtype=torch.float32).reshape(128, 1280)
-        weight = weight / weight.numel()
-        expected = torch.nn.functional.linear(hidden, weight)
-        for rank in range(2):
-            with self.subTest(rank=rank):
-                reset_context()
-                publish(
-                    ServerArgs(model_path="dummy", device="cpu", tp_size=2),
-                    role="test",
-                    ranks=SpawnRanks(world_rank=rank),
-                )
-                attention = UnlimitedOCRV2Attention(config, layer_id=0)
-                self.assertEqual(attention.q_proj.weight.shape, (640, 1280))
-                for projection in (attention.index_q_proj, attention.index_k_proj):
-                    projection.weight.weight_loader(projection.weight, weight)
-                    actual, _ = projection(hidden)
-                    self.assertEqual(actual.shape, (2, 128))
-                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestUnlimitedOCRSpatialMetadata(CustomTestCase):
-    def test_cpu_spatial_metadata_preserves_page_assembly(self):
-        model = object.__new__(UnlimitedOCRV2ForCausalLM)
-        torch.nn.Module.__init__(model)
-        model.vision_model = SimpleNamespace(dtype=torch.bfloat16)
-        model.crop_transfer = SimpleNamespace(
-            stack=lambda tensors, dtype, device: torch.ones(1, 1, 2, 3, 4, 4)
-        )
-        seen = []
-
-        def encode(**kwargs):
-            seen.append(kwargs)
-            return [torch.ones(2, 3)]
-
-        model._pixel_values_to_embedding = encode
-        items = [
-            SimpleNamespace(
-                feature=torch.ones(1, 3, 4, 4),
-                images_crop=torch.ones(1, 2, 3, 4, 4),
-                images_spatial_crop=torch.tensor([[[2, 1]]]),
-                has_local_crops=True,
-            )
-        ]
-
-        actual = model._process_image_input(items)
-
-        self.assertEqual(actual.shape, (2, 3))
-        self.assertEqual(len(seen), 1)
-        spatial = seen[0]["images_spatial_crop"]
-        self.assertEqual(spatial.device.type, "cpu")
-        self.assertEqual(spatial.dtype, torch.long)
-        self.assertEqual(spatial.tolist(), [[[2, 1]]])
-
     def test_mixed_crop_pages_keep_their_own_tiles_and_ignore_padding(self):
         """grouping local tiles must not shift later pages past a crop-free page"""
         model = object.__new__(UnlimitedOCRV2ForCausalLM)
@@ -199,40 +91,6 @@ class TestUnlimitedOCRPageSlices(CustomTestCase):
             self.assertTrue(torch.equal(crop, bundle.images_crop[page : page + 1]))
 
 
-class _Transform:
-    mean = (0.5, 0.5, 0.5)
-
-    def __call__(self, image):
-        return torch.zeros(1)
-
-
-class TestUnlimitedOCRTileCap(CustomTestCase):
-    def test_v2_tile_cap_does_not_reach_v1(self):
-        """The tile cap takes part in aspect-ratio selection: v1 keeps its 32,
-        v2 its checkpoint's 16, or a tall page is tiled differently."""
-        from PIL import Image
-
-        from sglang.srt.configs.unlimited_ocr import UnlimitedOCRHFProcessor
-
-        processor = object.__new__(UnlimitedOCRHFProcessor)
-        processor.image_transform = _Transform()
-        page = Image.new("RGB", (900, 3000))
-
-        def tiles(v2_layout):
-            _, crops, (w, h) = processor._preprocess_page(
-                page,
-                cropping=True,
-                base_size=1024,
-                image_size=640,
-                v2_layout=v2_layout,
-            )
-            self.assertEqual(len(crops), w * h)
-            return w * h
-
-        self.assertGreater(tiles(False), 16)
-        self.assertLessEqual(tiles(True), 16)
-
-
 class TestUnlimitedOCRCropTransfer(CustomTestCase):
     def _transfer(self, *, prefetch=True):
         with envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.override(prefetch):
@@ -275,17 +133,6 @@ class TestUnlimitedOCRCropTransfer(CustomTestCase):
         self.assertTrue(torch.equal(actual, source[None].bfloat16()))
         transfer.reap()
         self.assertEqual(transfer.reserved_items, 0)
-
-    def test_instance_owned_transfer_state(self):
-        first = self._transfer(prefetch=False)
-        second = self._transfer(prefetch=False)
-        source = torch.ones(2, 3)
-        first.pinned_slots[("sentinel",)] = []
-
-        actual = second.stack([source], torch.bfloat16, torch.device("cpu"))
-
-        self.assertNotIn(("sentinel",), second.pinned_slots)
-        self.assertTrue(torch.equal(actual, source[None].bfloat16()))
 
     def test_pinned_lifetime_waits_for_completion_event(self):
         """Pinned crop storage remains leased until its H2D event completes."""

@@ -2,6 +2,7 @@
 title: DaisyRose-27B
 description: "Deploy DaisyRose-27B with SGLang — RadixArk's reinforcement-learning post-train of Qwen3.8-27B, with BF16/FP8/NVFP4 checkpoints and DSpark speculative decoding, single-GPU on H200, GB300, RTX PRO 6000, RTX 5090 and DGX Spark."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

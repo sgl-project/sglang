@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
@@ -31,7 +31,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cuda_ci(est_time=10, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 
 _CURSORS = ("replayssm_spec_write_pos", "replayssm_cache_base", "replayssm_is_flush")
 # Long enough for the scheduling side of the test to run while it sleeps.
@@ -78,6 +78,7 @@ def _storage():
             state_slots=16,
             max_running_requests=3,
             context_len=64,
+            req_to_token_row_width=64,
             alignment=1,
         ),
     )
@@ -88,7 +89,6 @@ def _storage():
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=3,
-        model_context_len=64,
         lazy_compaction=True,
         enable_mamba_extra_buffer=False,
         state_cache_params=SimpleNamespace(layers=(1, 2)),
@@ -288,7 +288,7 @@ class TestStaticRowStateReset(CustomTestCase):
             size=4,
             mamba_size=4,
             mamba_spec_state_size=4,
-            max_context_len=64,
+            row_width=64,
             device="cuda",
             enable_memory_saver=False,
             cache_params=Mamba2CacheParams(shape=shape, layers=[0]),
@@ -297,7 +297,10 @@ class TestStaticRowStateReset(CustomTestCase):
             speculative_num_draft_tokens=3,
             enable_linear_replayssm_spec=True,
         )
-        allocator = SimpleNamespace(storage=None, state=table.state)
+        pool = SimpleNamespace(reset_request_rows=lambda rows: None)
+        allocator = SimpleNamespace(
+            storage=None, state=table.state, get_kvcache=lambda: pool
+        )
         return table, allocator
 
     def _reuse_dirty_row(self, table, allocator):
@@ -326,7 +329,7 @@ class TestStaticRowStateReset(CustomTestCase):
     def test_reused_row_cursors_reset_when_a_draft_table_forwards_first(self):
         table, allocator = self._static_pools()
         draft_table = ReqToTokenPool(
-            size=4, max_context_len=64, device="cuda", enable_memory_saver=False
+            size=4, row_width=64, device="cuda", enable_memory_saver=False
         )
         row, cursors = self._reuse_dirty_row(table, allocator)
         _forward(draft_table, allocator)

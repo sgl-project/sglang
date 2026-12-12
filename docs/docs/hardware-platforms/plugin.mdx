@@ -79,7 +79,7 @@ entry_points("sglang.srt.platforms")  → Enumerate ALL plugins by name (metadat
   │   └─ activate() returns None      → RuntimeError (hardware unavailable)
   │
   └─ SGLANG_PLATFORM unset (auto-discover, activate all):
-      ├─ 0 activated + SGLANG_USE_CPU_ENGINE=1 → fallback CpuSRTPlatform
+      ├─ 0 activated + supported CPU + (sglang-cpu installed or SGLANG_USE_CPU_ENGINE=1) → fallback CpuSRTPlatform
       ├─ 0 activated + CUDA available          → fallback CudaSRTPlatform
       ├─ 0 activated + ROCm available          → fallback RocmSRTPlatform
       ├─ 0 activated + XPU available           → fallback XpuSRTPlatform
@@ -581,6 +581,16 @@ field defaults to the conservative answer.
       <td><code>False</code></td>
       <td>Model-parallel groups create a PyNccl communicator when the caller does not choose. Set it to True only if the device runs NCCL (or an NCCL-compatible library PyNccl loads).</td>
     </tr>
+    <tr>
+      <td><code>supports_flashinfer</code></td>
+      <td><code>False</code></td>
+      <td>Allows SGLang to consider FlashInfer available when the package is installed (import check) and enabled. (`SGLANG_IS_FLASHINFER_AVAILABLE=1`)</td>
+    </tr>
+    <tr>
+      <td><code>prefill_only_noop_kv_pool</code></td>
+      <td><code>False</code></td>
+      <td><code>--prefill-only-disable-kv-cache</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
+    </tr>
   </tbody>
 </table>
 
@@ -668,7 +678,11 @@ Use the fully qualified backend class name, as in `LinearAttnModelSpec`.
 In-tree platforms and unregistered classes keep their existing backend.
 Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 `_create_kernel_dispatcher()` to customize kernels while reusing cache and
-forward-metadata handling. Your backend owns validation of its supported options.
+forward-metadata handling. Your backend owns validation of its supported options:
+it receives the launch's kernel choices as they are. A `GDNAttnBackend` subclass
+that keeps `_create_kernel_dispatcher()` receives choices already replaced by the
+kernels its GPU can run, as `GDNAttnBackend` does; register the class itself as the
+factory for that, since a factory function is treated as owning its dispatcher.
 
 #### Platform-registered KV cache dtypes
 
@@ -853,6 +867,7 @@ SGLANG_DIFFUSION_PLATFORM_OVERRIDE=my_device python -c \
 - Compile settings affect only `build_torch_compile_kwargs()` callers; audit static `@torch.compile` decorators and other direct compile paths.
 - Explicit attention selectors accept only `AttentionBackendEnum` names. Returning a custom backend works when none is selected; selecting it by name requires a hook or downstream patch.
 - Device-family branches remain outside the interface. Each supported workload needs a native fallback or an actionable unsupported-feature error.
+- `safetensors` accepts only its own device names. For any other device, diffusion reads safetensors checkpoints on CPU and copies each tensor with `.to(device)`.
 - The diffusion `PlatformEnum.OOT` identifies an external provider. Override built-in identity predicates only after auditing every enabled branch.
 
 ---

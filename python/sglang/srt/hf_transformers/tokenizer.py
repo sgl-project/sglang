@@ -25,6 +25,7 @@ from transformers import (
     PreTrainedTokenizer,
     PreTrainedTokenizerFast,
 )
+from transformers.utils import cached_file
 
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, logger
@@ -304,15 +305,19 @@ def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
     if raw_pre and loaded_pre and raw_pre != loaded_pre:
         logger.info(
             "Fixing v5 tokenizer component mismatch for %s: "
-            "pre_tokenizer %s -> %s, decoder %s -> %s",
+            "pre_tokenizer %s -> %s, decoder %s -> %s, normalizer %s -> %s",
             model_name_or_path,
             loaded_pre,
             raw_pre,
             type(backend.decoder).__name__ if backend.decoder else None,
             type(raw.decoder).__name__ if raw.decoder else None,
+            type(backend.normalizer).__name__ if backend.normalizer else None,
+            type(raw.normalizer).__name__ if raw.normalizer else None,
         )
         backend.pre_tokenizer = raw.pre_tokenizer
         backend.decoder = raw.decoder
+        # The class rebuild also drops normalizer steps (XLM-R collapses runs of spaces).
+        backend.normalizer = raw.normalizer
 
 
 def _fix_v5_add_bos_eos_token(tokenizer, model_name_or_path, revision=None):
@@ -520,6 +525,39 @@ def _load_fastokens_over_repaired_backend(tokenizer_name, *args, **kwargs):
     return _shim_fastokens_backend(tokenizer)
 
 
+_ERGO_CLASSES = (_TOKENIZERS_BACKEND, "PreTrainedTokenizerFast", "SentencePieceBackend")
+_HUB_KEYS = (
+    "cache_dir force_download local_files_only proxies repo_type "
+    "resume_download revision subfolder token user_agent"
+).split()
+
+
+def _is_ergo_tokenizer(tokenizer_name, kwargs: dict, tokenizer=None) -> bool:
+    if tokenizer is not None and not kwargs.get("trust_remote_code"):
+        if type(tokenizer).__name__ not in (*_ERGO_CLASSES, "ErgoTokenizer"):
+            return False
+    try:
+        p = Path(tokenizer_name)
+        if p.is_dir():
+            cfg = p / (kwargs.get("subfolder") or "") / "tokenizer_config.json"
+        else:
+            kw = {k: kwargs[k] for k in _HUB_KEYS if k in kwargs}
+            kw |= {"local_files_only": True, "force_download": False}
+            cfg = cached_file(tokenizer_name, "tokenizer_config.json", **kw)
+        data = json.loads(Path(cfg).read_text()) if cfg else None
+        return isinstance(data, dict) and data.get("tokenizer_class") == "ErgoTokenizer"
+    except Exception as e:
+        logger.debug("Ergo tokenizer check skipped for %s: %s", tokenizer_name, e)
+        return False
+
+
+def _load_ergo_tokenizer(tokenizer_name, kwargs: dict):
+    from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+    kw = {k: kwargs[k] for k in _HUB_KEYS if k in kwargs}
+    return ErgoTokenizer.from_pretrained(tokenizer_name, **kw)
+
+
 def get_tokenizer(
     tokenizer_name: str,
     *args,
@@ -575,19 +613,20 @@ def get_tokenizer(
     )
 
     try:
-        if is_bare_tekken_checkpoint(tokenizer_name, revision):
+        if tokenizer_mode == "mistral" or is_bare_tekken_checkpoint(
+            tokenizer_name, revision
+        ):
             from transformers.tokenization_mistral_common import (
                 MistralCommonTokenizer,
             )
 
             logger.info(
-                "Detected bare-tekken checkpoint %s (tekken.json, no "
-                "tokenizer.json); loading via mistral-common MistralCommonTokenizer, "
-                "ignoring tokenizer_backend=%r.",
+                "Loading %s via mistral-common MistralCommonTokenizer "
+                "(tokenizer_mode=%r), ignoring tokenizer_backend=%r.",
                 tokenizer_name,
+                tokenizer_mode,
                 tokenizer_backend,
             )
-
             tokenizer = MistralCommonTokenizer.from_pretrained(
                 tokenizer_name, revision=revision
             )
@@ -599,7 +638,9 @@ def get_tokenizer(
             # With fastokens, the patched TokenizersBackend.from_pretrained already
             # returned a tokenizer whose backend is a fastokens shim. Re-resolving via
             # the declared class (e.g. Qwen2Tokenizer) would discard that work.
-            if (
+            if _is_ergo_tokenizer(tokenizer_name, common_kwargs, tokenizer):
+                tokenizer = None
+            elif (
                 type(tokenizer).__name__ == _TOKENIZERS_BACKEND
                 and tokenizer_backend != "fastokens"
             ):
@@ -607,8 +648,11 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-        return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
+        if tokenizer is not None:
+            return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
     except Exception as e:
+        if _is_ergo_tokenizer(tokenizer_name, kwargs):
+            return _load_ergo_tokenizer(tokenizer_name, kwargs)
         if tokenizer_backend == "fastokens":
             tokenizer = _load_fastokens_over_repaired_backend(
                 tokenizer_name,
@@ -627,6 +671,8 @@ def get_tokenizer(
                 f"Re-run without --tokenizer-backend=fastokens to use the default backend."
             ) from e
         raise
+
+    return _load_ergo_tokenizer(tokenizer_name, kwargs)
 
 
 # ---------------------------------------------------------------------------
