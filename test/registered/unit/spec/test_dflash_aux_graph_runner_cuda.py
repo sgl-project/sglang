@@ -126,6 +126,35 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
             with self.subTest(with_corrector=with_corrector):
                 self._check(with_corrector=with_corrector, batch_sizes=sizes)
 
+    def test_capture_reuses_global_capture_stream(self):
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_or_create_global_graph_capture_stream,
+        )
+
+        device = torch.device("cuda")
+        cap_stream = get_or_create_global_graph_capture_stream()
+        observed_streams = []
+        state = _DraftState(device)
+
+        def tracked_append(*args):
+            observed_streams.append(torch.cuda.current_stream(device).cuda_stream)
+            state.append(*args)
+
+        runner = DFlashAuxGraphRunner(
+            tracked_append,
+            capture_bs=[1, 4],
+            block_size=_BLOCK,
+            hidden_width=_WIDTH,
+            hidden_dtype=torch.bfloat16,
+            with_corrector=False,
+            device=device,
+        )
+        runner.capture()
+        self.assertTrue(observed_streams)
+        self.assertTrue(
+            all(sid == cap_stream.cuda_stream for sid in observed_streams)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
