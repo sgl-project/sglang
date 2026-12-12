@@ -2326,6 +2326,7 @@ class DeepseekV4HipRadixBackend(
             tail_len=SWA_WINDOW,
             device=device,
             whole_extend=late_layer_whole_extend(forward_batch, dspark=self.is_dspark),
+            window_floors=forward_batch.late_window_floors_cpu,
         )
         if self.encoder_row_floor is not None:
             # Folded hits: a tail row never reads below its request's replay start.

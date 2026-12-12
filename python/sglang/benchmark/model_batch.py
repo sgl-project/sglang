@@ -492,6 +492,8 @@ def prepare_synthetic_inputs_for_latency_test(
 
 
 class TreeCacheNamespace(SimpleNamespace):
+    checkpoint_holdback_tokens = 0
+
     def supports_swa(self) -> bool:
         return False
 

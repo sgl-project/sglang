@@ -65,7 +65,7 @@ def _make_req(
 
 def _make_tree_cache() -> BasePrefixCache:
     # The gate under test lives in the scheduler; the cache is a stub.
-    return MagicMock(spec=BasePrefixCache)
+    return MagicMock(spec=BasePrefixCache, checkpoint_holdback_tokens=0)
 
 
 def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:

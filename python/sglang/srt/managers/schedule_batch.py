@@ -508,6 +508,15 @@ def branch_checkpoint(
     return None
 
 
+def carry_late_window_floors(reqs: List[Req]) -> List[int]:
+    """Req.late_window_floor per row: the prefix where the request's SWA window
+    last restarted, kept across its later chunks."""
+    for req in reqs:
+        if resets_swa_window(req):
+            req.late_window_floor = req.prefix_len
+    return [req.late_window_floor for req in reqs]
+
+
 @dataclasses.dataclass
 class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     """Store all information of a batch on the scheduler."""
@@ -602,6 +611,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Per engram layer, the rows the scheduler staged (EngramRowStager).
     engram_staged_rows: Optional[StagedRows] = None
     encoder_swa_reset: Optional[List[bool]] = None
+    # Extend only, under hicache_drops_late_swa_rows: Req.late_window_floor per row.
+    late_window_floors: Optional[List[int]] = None
 
     req_pool_indices: torch.Tensor = None  # shape: [b], int64
     seq_lens: torch.Tensor = None  # shape: [b], int64
@@ -992,6 +1003,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens = seq_lens_tensor
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
+        # Non-zero only when the host tier keeps no decoder-tail SWA rows.
+        if self.tree_cache is not None and self.tree_cache.checkpoint_holdback_tokens:
+            self.late_window_floors = carry_late_window_floors(reqs)
 
         if get_exec().features.enable_encoder_swa_bounded_replay:
             for req in reqs:
@@ -1521,6 +1535,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
         )
+        if self.late_window_floors is not None:
+            # A decode tail's window lies in rows its own extends wrote.
+            self.late_window_floors = self.late_window_floors + [0] * running_bs
         self.is_prefill_only = False
 
     def convert_decode_to_extend(self):
@@ -1541,6 +1558,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # reset no encoder SWA window and fold no replay rows the vote missed.
         if self.encoder_swa_reset is not None:
             self.encoder_swa_reset = [False] * bs
+        self.late_window_floors = None
         # A 1-token extend's position is arange(prefix, prefix + 1), so prefix
         # must be seq_len - 1; output_ids trails the row by one or zero and
         # cannot stand in for it. Rows past bs are a beam tail, not requests.
@@ -1729,6 +1747,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None
         self.mamba_clear_indices = None
+        self.late_window_floors = None
 
         if not self.spec_algorithm.is_none():
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
