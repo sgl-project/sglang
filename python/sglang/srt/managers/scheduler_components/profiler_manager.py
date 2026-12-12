@@ -23,9 +23,15 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_enabled
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import ProfileManager
+from sglang.srt.observability.roctx_profiler import (
+    roctx_profiler_pause,
+    roctx_profiler_resume,
+    start_native_profiler,
+    stop_native_profiler,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_mps, is_npu
+from sglang.srt.utils import is_hip, is_mps, is_npu
 from sglang.srt.utils.common import is_mlu
 from sglang.srt.utils.profile_merger import ProfileMerger
 
@@ -279,9 +285,28 @@ class SchedulerProfilerManager:
                 )
             self.profile_in_progress = True
 
-        if "CUDA_PROFILER" in activities:
-            if get_device().gpu_id == get_device().base_gpu_id:
-                torch.cuda.cudart().cudaProfilerStart()
+        if "ROCPROF" in activities:
+            try:
+                roctx_profiler_resume(0)
+            except RuntimeError as e:
+                if self.torch_profiler is not None:
+                    self.torch_profiler.stop()
+                    self.torch_profiler = None
+                self.profile_in_progress = False
+                return ProfileReqOutput(success=False, message=str(e))
+            self.profile_in_progress = True
+
+        if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
+            try:
+                start_native_profiler(
+                    first_rank_in_node=(get_device().gpu_id == get_device().base_gpu_id)
+                )
+            except RuntimeError as e:
+                if self.torch_profiler is not None:
+                    self.torch_profiler.stop()
+                    self.torch_profiler = None
+                self.profile_in_progress = False
+                return ProfileReqOutput(success=False, message=str(e))
             self.profile_in_progress = True
 
         self._apply_detailed_annotations(self.detailed_annotations)
@@ -398,9 +423,17 @@ class SchedulerProfilerManager:
                 torch.cuda.memory._dump_snapshot(memory_profile_path)
                 torch.cuda.memory._record_memory_history(enabled=None)
 
-        if "CUDA_PROFILER" in self.profiler_activities:
-            if get_device().gpu_id == get_device().base_gpu_id:
-                torch.cuda.cudart().cudaProfilerStop()
+        if self.profiler_activities is not None and "ROCPROF" in self.profiler_activities:
+            roctx_profiler_pause(0)
+
+        if (
+            self.profiler_activities is not None
+            and "CUDA_PROFILER" in self.profiler_activities
+            and not ("ROCPROF" in self.profiler_activities and is_hip())
+        ):
+            stop_native_profiler(
+                first_rank_in_node=(get_device().gpu_id == get_device().base_gpu_id)
+            )
 
         merge_message = self._merge_profile_traces()
 

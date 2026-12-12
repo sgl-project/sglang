@@ -18,9 +18,15 @@ from sglang.srt.model_executor.step_span_utils import (
     set_detailed_annotations_enabled,
 )
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
+from sglang.srt.observability.roctx_profiler import (
+    roctx_profiler_pause,
+    roctx_profiler_resume,
+    start_native_profiler,
+    stop_native_profiler,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.common import is_mlu
 
 _is_mlu = is_mlu()
@@ -267,7 +273,9 @@ class _ProfilerBase(ABC):
             )
         if "MEM" in activities:
             inners.append(_ProfilerMemory(**kwargs))
-        if "CUDA_PROFILER" in activities:
+        if "ROCPROF" in activities:
+            inners.append(_ProfilerRocprof(**kwargs))
+        if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
             inners.append(_ProfilerCudart(**kwargs))
         if "RPD" in activities:  # for ROCM
             inners.append(_ProfilerRPD(**kwargs))
@@ -414,14 +422,20 @@ class _ProfilerMemory(_ProfilerConcreteBase):
 
 class _ProfilerCudart(_ProfilerConcreteBase):
     def start(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStart")
-            torch.cuda.cudart().cudaProfilerStart()
+        start_native_profiler(first_rank_in_node=self.first_rank_in_node)
 
     def stop(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStop")
-            torch.cuda.cudart().cudaProfilerStop()
+        stop_native_profiler(first_rank_in_node=self.first_rank_in_node)
+
+
+class _ProfilerRocprof(_ProfilerConcreteBase):
+    def start(self):
+        logger.info("Call roctxProfilerResume(0)")
+        roctx_profiler_resume(0)
+
+    def stop(self):
+        logger.info("Call roctxProfilerPause(0)")
+        roctx_profiler_pause(0)
 
 
 class _ProfilerRPD(_ProfilerConcreteBase):
