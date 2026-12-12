@@ -1123,20 +1123,25 @@ async def _push_embedding_to_prefill(
 
     if backend == "zmq_to_tokenizer":
         try:
-            await enc.send(
+            sent = await enc.send(
                 req_id=req_id,
                 prefill_host=request["prefill_host"],
                 embedding_port=request["embedding_port"],
             )
         finally:
             await enc.release_request(req_id)
+        if not sent:
+            raise MMError(
+                f"no staged embedding for req_id={req_id}",
+                code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
         return
 
     if backend == "zmq_to_scheduler":
         ports = request["embedding_port"]
         assert isinstance(ports, list)
         try:
-            await asyncio.gather(
+            sent_results = await asyncio.gather(
                 *(
                     enc.send(
                         req_id=req_id,
@@ -1148,6 +1153,11 @@ async def _push_embedding_to_prefill(
             )
         finally:
             await enc.release_request(req_id)
+        if not all(sent_results):
+            raise MMError(
+                f"no staged embedding for req_id={req_id}",
+                code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
 
 
 async def send_staged_embedding(
