@@ -173,5 +173,47 @@ class TestRadixAttentionRopeStore(CustomTestCase):
                 self.assertEqual(self._forward(*args), expected)
 
 
+class TestCudaFusedStoreScaleCompatibility(CustomTestCase):
+    def _create_cuda_arg(self, pool_dtype, *, k_scale, v_scale):
+        buffer = torch.zeros(4, _HEADS, _DIM, dtype=pool_dtype)
+        layer_kv = SimpleNamespace(key=lambda: buffer, value=lambda: buffer)
+        router = SimpleNamespace(read=lambda layer_id: layer_kv)
+        pool = SimpleNamespace(dtype=pool_dtype, layer_router=router)
+        layer = _layer(0, sliding_window_size=-1)
+        layer.k_scale = k_scale
+        layer.v_scale = v_scale
+        loc = torch.tensor([0, 1], dtype=torch.int32)
+        value = torch.zeros(2, _HEADS * _DIM, dtype=torch.bfloat16)
+        with (
+            patch.object(fused_set_kv_buffer, "_is_hip", False),
+            patch.object(
+                fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool
+            ),
+            patch.object(fused_set_kv_buffer, "get_kv_layers", return_value=router),
+        ):
+            return fused_set_kv_buffer.create_fused_set_kv_buffer_arg(
+                value,
+                layer,
+                SimpleNamespace(out_cache_loc=loc),
+            )
+
+    def test_cuda_bf16_fused_store_allows_present_kv_scale_parameters(self):
+        arg = self._create_cuda_arg(
+            torch.bfloat16,
+            k_scale=torch.nn.Parameter(torch.tensor(1.0), requires_grad=False),
+            v_scale=torch.nn.Parameter(torch.tensor(1.0), requires_grad=False),
+        )
+        self.assertEqual(arg.k_buffer.shape, (4, _HEADS * _DIM))
+        self.assertEqual(arg.v_buffer.shape, (4, _HEADS * _DIM))
+
+    def test_cuda_non_bf16_fused_store_still_rejects_kv_scales(self):
+        with self.assertRaisesRegex(AssertionError, "scale not supported"):
+            self._create_cuda_arg(
+                torch.float8_e4m3fn,
+                k_scale=torch.nn.Parameter(torch.tensor(0.5), requires_grad=False),
+                v_scale=torch.nn.Parameter(torch.tensor(0.25), requires_grad=False),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

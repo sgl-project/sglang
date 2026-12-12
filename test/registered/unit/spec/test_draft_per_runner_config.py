@@ -62,6 +62,32 @@ class TestDraftPerRunnerConfig(CustomTestCase):
         with runner._load_format_scope(runner._resolve_draft_load_format()):
             self.assertEqual(get_model().load_format, "auto")
 
+    def test_the_draft_kv_cache_dtype_is_published_while_the_draft_loads(self):
+        """Model constructors read kv_cache_dtype off the bag as they build."""
+        self._seed(kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="bf16")
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.is_draft_worker = True
+
+        with runner._kv_cache_dtype_scope():
+            self.assertEqual(get_model().kv_cache_dtype, "bf16")
+        self.assertEqual(get_model().kv_cache_dtype, "fp8_e4m3")
+
+    def test_the_draft_inherits_target_kv_cache_dtype_when_unset(self):
+        self._seed(kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype=None)
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.is_draft_worker = True
+
+        with runner._kv_cache_dtype_scope():
+            self.assertEqual(get_model().kv_cache_dtype, "fp8_e4m3")
+
+    def test_the_target_load_never_shifts_the_published_kv_cache_dtype(self):
+        self._seed(kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="bf16")
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.is_draft_worker = False
+
+        with runner._kv_cache_dtype_scope():
+            self.assertEqual(get_model().kv_cache_dtype, "fp8_e4m3")
+
     def test_the_transfer_engine_gate_answers_for_the_runner(self):
         """The engine is initialized at the top of initialize(), long before the
         weights load, so the gate has to see the draft's format."""

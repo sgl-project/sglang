@@ -1566,7 +1566,11 @@ class ModelRunner:
                 quantization=self.model_config.quantization,
             )
         try:
-            with self._load_format_scope(draft_load_format), self.model_context():
+            with (
+                self._load_format_scope(draft_load_format),
+                self._kv_cache_dtype_scope(),
+                self.model_context(),
+            ):
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1823,6 +1827,20 @@ class ModelRunner:
         if load_format is None:
             return contextlib.nullcontext()
         return get_model().override(load_format=load_format)
+
+    def _kv_cache_dtype_scope(self):
+        """Make this runner's effective kv_cache_dtype the published one while it loads.
+
+        Model constructors read ``get_model().kv_cache_dtype`` during model
+        building, so a draft runner with ``--speculative-draft-kv-cache-dtype``
+        needs its own value live for the load, and the target's back afterwards.
+        """
+        if not self.is_draft_worker:
+            return contextlib.nullcontext()
+        draft_kv_cache_dtype = get_spec().speculative_draft_kv_cache_dtype
+        if draft_kv_cache_dtype is None:
+            return contextlib.nullcontext()
+        return get_model().override(kv_cache_dtype=draft_kv_cache_dtype)
 
     def _resolve_draft_load_format(self) -> Optional[str]:
         """``--speculative-draft-load-format``, for a draft runner only.

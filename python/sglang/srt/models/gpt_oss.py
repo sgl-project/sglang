@@ -75,9 +75,11 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
+    maybe_remap_kv_scale_name,
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
 )
@@ -162,6 +164,32 @@ class TinyGemmLinear(ReplicatedLinear):
             return out, None
 
         return super().forward(x)
+
+
+def _resolve_kv_cache_quant_config(
+    quant_config: Optional[QuantizationConfig],
+) -> Optional[QuantizationConfig]:
+    """Return ``quant_config`` for RadixAttention only when KV storage is quantized.
+
+    Mirrors ``configure_kv_cache_dtype``: under ``auto``, only checkpoints that
+    declare ``kv_cache_quant_algo == "FP8"`` select an FP8 KV cache; otherwise
+    the cache stays in the model dtype (BF16). Keeping ``k_scale``/``v_scale``
+    unset for BF16 caches avoids applying FP8 calibration scales to unscaled
+    BF16 KV entries.
+    """
+    if quant_config is None:
+        return None
+    kv_cache_dtype = get_model().kv_cache_dtype
+    if kv_cache_dtype in ("bf16", "bfloat16", "fp16", "float16"):
+        return None
+    if kv_cache_dtype == "auto":
+        kv_cache_quant_algo = getattr(quant_config, "kv_cache_quant_algo", None)
+        if not (
+            isinstance(kv_cache_quant_algo, str)
+            and kv_cache_quant_algo.upper() == "FP8"
+        ):
+            return None
+    return quant_config
 
 
 def _resolve_moe_input_pad_multiple(
@@ -384,6 +412,7 @@ class GptOssAttention(nn.Module):
         sliding_window_size: int = -1,  # if -1, normal attention, else, window attention.
         layer_type: str = "",
         params_dtype: torch.dtype = torch.bfloat16,
+        kv_cache_quant_config: Optional[QuantizationConfig] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -461,6 +490,11 @@ class GptOssAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
             sliding_window_size=(sliding_window_size if use_sliding_window else -1),
             rotary_emb=self.rotary_emb,
+            quant_config=(
+                kv_cache_quant_config
+                if kv_cache_quant_config is not None
+                else quant_config
+            ),
         )
         self.layer_id = layer_id
 
@@ -541,6 +575,10 @@ class GptOssDecoderLayer(nn.Module):
             sliding_window_size=self.sliding_window_size,
             layer_type=config.layer_types[layer_id],
             params_dtype=config.dtype,
+            # GPT-OSS keeps attention projections in BF16 even with quantized
+            # experts. Only the cache needs the checkpoint's KV-scale method,
+            # and only when the resolved KV-cache storage dtype is quantized.
+            kv_cache_quant_config=_resolve_kv_cache_quant_config(quant_config),
         )
 
         self.layer_id = layer_id
@@ -1239,6 +1277,10 @@ class GptOssForCausalLM(nn.Module):
 
             if "rotary_emb.inv_freq" in name:
                 continue
+            if name not in params_dict:
+                name = maybe_remap_kv_scale_name(name, params_dict)
+                if name is None:
+                    continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue

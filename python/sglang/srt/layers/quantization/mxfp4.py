@@ -49,6 +49,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.batch_invariant_quant import (
     use_flashinfer_bi_quantizers,
 )
+from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
@@ -375,6 +376,12 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        if isinstance(layer, RadixAttention):
+            # MXFP4 describes expert weights; optional per-tensor KV scales
+            # still calibrate an FP8 cache, with unit defaults when absent.
+            return BaseKVCacheMethod(self)
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
