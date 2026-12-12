@@ -3,7 +3,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Set
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -127,6 +127,7 @@ class HunyuanDetector(BaseFormatDetector):
         def _close(open_tok: str) -> str:
             return "</" + open_tok[1:] if open_tok.startswith("<") else open_tok
 
+        self.think_end_token = _close(t["think"])
         self.bot_token = tool_calls
         self.eot_token = _close(tool_calls)
         self.tool_call_start_token = tool_call
@@ -574,6 +575,77 @@ class HunyuanDetector(BaseFormatDetector):
             end=f"{self.tool_call_end_token}\n{self.eot_token}",
             trigger=self.bot_token,
         )
+
+    def get_structural_tag(
+        self,
+        tools=None,
+        tool_choice="auto",
+        thinking_mode=False,
+        parallel_tool_calls=True,
+    ):
+        named = isinstance(tool_choice, ToolChoice)
+        if self._has_tool_sep or (not named and tool_choice != "required"):
+            return None
+
+        from xgrammar import StructuralTag
+        from xgrammar.structural_tag import (
+            AnyTextFormat,
+            OptionalFormat,
+            OrFormat,
+            SequenceFormat,
+            StarFormat,
+            TagFormat,
+            TagsWithSeparatorFormat,
+        )
+
+        markers = [
+            self.bot_token,
+            self.eot_token,
+            self.tool_call_start_token,
+            self.tool_call_end_token,
+            self.arg_key_start_token,
+            self.arg_key_end_token,
+            self.arg_value_start_token,
+            self.arg_value_end_token,
+        ]
+
+        def field(begin, end):
+            return TagFormat(
+                begin=begin, content=AnyTextFormat(excludes=markers), end=end
+            )
+
+        pair = SequenceFormat(
+            elements=[
+                field(self.arg_key_start_token, self.arg_key_end_token),
+                field(self.arg_value_start_token, self.arg_value_end_token),
+            ]
+        )
+        calls = [
+            TagFormat(
+                begin=self.tool_call_start_token + tool.function.name,
+                content=StarFormat(content=pair),
+                end=self.tool_call_end_token,
+            )
+            for tool in tools or []
+            if not named or tool.function.name == tool_choice.function.name
+        ]
+        if not calls:
+            raise ValueError("Hy4 forced tool choice requires a matching declared tool")
+        if parallel_tool_calls:
+            body = TagsWithSeparatorFormat(tags=calls, separator="", at_least_one=True)
+        else:
+            body = calls[0] if len(calls) == 1 else OrFormat(elements=calls)
+        section = TagFormat(begin=self.bot_token, content=body, end=self.eot_token)
+        if thinking_mode:
+            reasoning = TagFormat(
+                begin="",
+                content=AnyTextFormat(excludes=[self.bot_token]),
+                end=self.think_end_token,
+            )
+            section = SequenceFormat(
+                elements=[OptionalFormat(content=reasoning), section]
+            )
+        return StructuralTag(format=section)
 
     def supports_structural_tag(self) -> bool:
         return False
