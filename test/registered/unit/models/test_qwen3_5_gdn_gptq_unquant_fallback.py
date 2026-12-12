@@ -1459,6 +1459,25 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
         )
         torch.testing.assert_close(params["w2_weight"][2], torch.full((256, 256), 3.0))
 
+    def test_fused_shared_expert_packed_with_packed_routed_experts_stays_quantized(
+        self,
+    ):
+        """A coherently packed fused layer is still built quantized, not refused."""
+        prefix = "model.layers.0.mlp.experts"
+        tensors = self._deepseek_fused_moe_tensors("qweight", "qweight")
+        for name, make_cfg, quantized_cls in (
+            ("marlin", _make_gptq_marlin_config, GPTQMarlinMoEMethod),
+            ("moe_wna16", self._moe_wna16_gptq, MoeWNA16Method),
+        ):
+            with self.subTest(config=name):
+                cfg = make_cfg({})
+                cfg.set_checkpoint_tensor_names(tensors)
+                moe = self._moe_with_fused_shared(cfg, prefix)
+                self.assertIsInstance(moe.quant_method, quantized_cls)
+                names = {n for n, _ in moe.named_parameters()}
+                self.assertIn("w13_qweight", names)
+                self.assertNotIn("w13_weight", names)
+
     def test_per_rank_shared_slots_are_not_probed_as_routed_experts(self):
         """Probe only the checkpoint's routed experts when ranks own shared slots.
 
