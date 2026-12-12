@@ -100,6 +100,7 @@ from sglang.srt.utils.device import (
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +338,9 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    vocab_shard_group: Optional["GroupCoordinator"] = None
+    vocab_shard_local_rows: Optional[int] = None
+
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
 
@@ -357,16 +361,55 @@ class LogitsProcessorOutput:
             ready.record()
         self.customized_info = owned
 
+    def trim_to_batch(self, rows: int, *, is_dllm: bool) -> "LogitsProcessorOutput":
+        """Return a replay view while retaining all peer rows needed for VP exchange."""
+        next_logits = None if is_dllm else self.next_token_logits
+        stacked = (
+            self.next_token_logits_vocab_shard is not None
+            and self.vocab_shard_local_rows is not None
+        )
+        if next_logits is not None and not stacked:
+            next_logits = next_logits[:rows]
+        return dataclasses.replace(
+            self,
+            next_token_logits=next_logits,
+            full_logits=(
+                self.full_logits[:rows]
+                if is_dllm and self.full_logits is not None
+                else None
+            ),
+            vocab_shard_local_rows=(
+                rows if self.vocab_shard_local_rows is not None else None
+            ),
+            hidden_states=(
+                self.hidden_states[:rows] if self.hidden_states is not None else None
+            ),
+            last_hidden_states=(
+                self.last_hidden_states[:rows]
+                if self.last_hidden_states is not None
+                else None
+            ),
+        )
+
     def gather_vocab_shard(self) -> torch.Tensor:
-        """Replace a vocabulary shard of `next_token_logits` with the full FP32
-        logits, gathered over the TP group; returns `next_token_logits`."""
+        """Materialize full FP32 logits using the producing shard group and row layout."""
         shard = self.next_token_logits_vocab_shard
         if shard is not None:
             from sglang.srt.speculative.sharded_verify import gather_full_logits
 
-            self.next_token_logits = gather_full_logits(
-                self.next_token_logits, shard, get_parallel().tp_group
-            )
+            if self.vocab_shard_local_rows is not None:
+                self.next_token_logits = row_all_to_all(
+                    self.vocab_shard_group,
+                    self.next_token_logits,
+                    local_rows=self.vocab_shard_local_rows,
+                    vocab_size=shard.vocab_size,
+                    softcap=None,
+                )
+            else:
+                group = self.vocab_shard_group or get_parallel().tp_group
+                self.next_token_logits = gather_full_logits(
+                    self.next_token_logits, shard, group
+                )
             self.next_token_logits_vocab_shard = None
         return self.next_token_logits
 
@@ -677,6 +720,7 @@ class LogitsProcessor(nn.Module):
         # its verify consumer understands ``next_token_logits_vocab_shard``.
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
         # full-vocabulary gather even when the runtime master switch is on.
+        self.vp_sharded_verify = False
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
         self.final_logit_softcapping = getattr(
@@ -733,6 +777,10 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_vp_sharded_verify(self) -> None:
+        """Opt in a verify consumer that handles LM-head VP vocab-shard outputs."""
+        self.vp_sharded_verify = self._lm_head_vp_group is not None
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -915,6 +963,15 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            vp_output = self._maybe_forward_lm_head_vp_verify(
+                pruned_states=pruned_states,
+                lm_head=lm_head,
+                logits_metadata=logits_metadata,
+                hidden_states_to_store=hidden_states_to_store,
+                last_hidden_states_to_store=last_hidden_states_to_store,
+            )
+            if vp_output is not None:
+                return vp_output
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -978,6 +1035,62 @@ class LogitsProcessor(nn.Module):
             self._lm_head_vp_group is not None
             and isinstance(lm_head, VocabParallelEmbedding)
             and lm_head.tp_group is self._lm_head_vp_group
+        )
+
+    def _maybe_forward_lm_head_vp_verify(
+        self,
+        *,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        hidden_states_to_store: Optional[torch.Tensor],
+        last_hidden_states_to_store: Optional[torch.Tensor],
+    ) -> Optional[LogitsProcessorOutput]:
+        if not (
+            self.vp_sharded_verify
+            and self._is_lm_head_vp(lm_head)
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.final_logit_softcapping is None
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        if self._lm_head_vp_spans_replicas:
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+
+            if not get_is_capture_mode():
+                return None
+            from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+
+            if not require_mlp_tp_gather():
+                return None
+            lm_input = hidden_all_gather(
+                self._lm_head_vp_group,
+                pruned_states,
+                slot_rows=self._lm_head_vp_slot_rows,
+            )
+        else:
+            lm_input = pruned_states
+
+        shard_logits = self._get_shard_logits(lm_input, lm_head, logits_metadata)
+        indices = lm_head.shard_indices
+        return LogitsProcessorOutput(
+            next_token_logits=shard_logits,
+            vocab_shard_group=self._lm_head_vp_group,
+            vocab_shard_local_rows=(
+                pruned_states.shape[0] if self._lm_head_vp_spans_replicas else None
+            ),
+            next_token_logits_vocab_shard=VocabShard(
+                start=indices.org_vocab_start_index,
+                valid=indices.num_org_elements,
+                vocab_size=self.vocab_size,
+            ),
+            hidden_states=hidden_states_to_store,
+            last_hidden_states=last_hidden_states_to_store,
+            mm_input_embeds=logits_metadata.mm_input_embeds,
         )
 
     def _verify_vocab_shard(

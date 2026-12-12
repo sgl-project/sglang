@@ -6,6 +6,7 @@ import torch
 from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
+    LogitsProcessorOutput,
     lm_head_vp_max_rows_for_group,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -57,6 +58,35 @@ class TestRowAllToAll(CustomTestCase):
                     expected = softcap * torch.tanh(expected / softcap)
                 self.assertEqual(out.dtype, torch.float32)
                 torch.testing.assert_close(out, expected)
+
+
+class TestReplayLogits(CustomTestCase):
+    def test_trim_preserves_peer_rows_until_materialization(self):
+        sends = [torch.arange(16).reshape(8, 2).float() + offset for offset in (0, 100)]
+        for rank, rows in enumerate((0, 3)):
+            output = LogitsProcessorOutput(
+                next_token_logits=sends[rank],
+                hidden_states=torch.ones(4, 2),
+                next_token_logits_vocab_shard=SimpleNamespace(vocab_size=4),
+                vocab_shard_group=_FakeGroup(rank, sends),
+                vocab_shard_local_rows=4,
+            )
+            replay = output.trim_to_batch(rows, is_dllm=False)
+            self.assertEqual(replay.hidden_states.shape[0], rows)
+            self.assertIs(replay.next_token_logits, sends[rank])
+            expected = torch.cat([s[rank * 4 : rank * 4 + rows] for s in sends], dim=1)
+            torch.testing.assert_close(replay.gather_vocab_shard(), expected)
+            self.assertEqual(output.vocab_shard_local_rows, 4)
+
+    def test_trim_dense_and_diffusion_logits(self):
+        values = torch.arange(16).reshape(4, 4)
+        output = LogitsProcessorOutput(next_token_logits=values, full_logits=values + 1)
+        dense = output.trim_to_batch(2, is_dllm=False)
+        torch.testing.assert_close(dense.next_token_logits, values[:2])
+        self.assertIsNone(dense.full_logits)
+        diffusion = output.trim_to_batch(2, is_dllm=True)
+        self.assertIsNone(diffusion.next_token_logits)
+        torch.testing.assert_close(diffusion.full_logits, values[:2] + 1)
 
 
 class TestLmHeadVpMaxRows(CustomTestCase):

@@ -6,6 +6,9 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
+    accept_sampling_sharded,
+)
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -28,9 +31,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     build_ring_commit_inject_layout,
     scatter_compact_to_strided_into,
 )
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
-    accept_sampling_sharded,
-)
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
     simulated_bonus_sample_graph,
@@ -38,7 +38,9 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
     offer_future_relay_buffers,
@@ -59,6 +61,10 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    accept_vp_shards,
+    resolve_verify_shards,
+)
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -190,6 +196,8 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        target_sharded: bool = False,
+        vp_stacked_target: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -212,10 +220,16 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_sharded=target_sharded,
+            vp_stacked_target=vp_stacked_target,
+            simulated_num_correct_drafts=(
+                self._simulated_num_correct_drafts if target_sharded else None
+            ),
         )
-        greedy_bonus = (
-            simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
-        )
+        # When target_sharded=True, accept_sampling_sharded already drew the
+        # simulated bonus across all vocab shards.
+        sim_bonus_info = None if target_sharded else simulate_bonus_sampling_info
+        greedy_bonus = sim_bonus_info is None and sampling_info.facts.all_greedy
         sync_site = (
             SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
             if greedy_bonus
@@ -231,9 +245,11 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
-            target_logits=target_logits,
-            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            simulated_num_correct_drafts=(
+                None if target_sharded else self._simulated_num_correct_drafts
+            ),
+            target_logits=None if target_sharded else target_logits,
+            simulate_bonus_sampling_info=sim_bonus_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
         )
 
@@ -256,6 +272,12 @@ class TargetVerifyExecutor:
         *,
         batch: ScheduleBatch,
         idle_layout: Optional[RaggedVerifyLayout],
+        draft_sampler=None,
+        markov_head=None,
+        noise=None,
+        draft_bsg: int = 0,
+        greedy_draft: bool = False,
+        sharded_accept: bool = False,
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
@@ -297,11 +319,59 @@ class TargetVerifyExecutor:
         )
         if not _is_npu:
             verify_forward_batch.mark_forward_metadata_ready()
-        self.target_worker.forward_batch_generation(
+        target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
+        vp_group = lm_head_vp_group()
+        if vp_group is None or not lm_head_vp_spans_replicas():
+            return
+        vp_size = vp_group.world_size
+        logits_output = target_out.logits_output if target_out is not None else None
+        shard_meta = (
+            logits_output.next_token_logits_vocab_shard
+            if logits_output is not None
+            else None
+        )
+        has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
+        slots = self.verify_num_draft_tokens
+        bsg = (
+            logits_output.next_token_logits.shape[0] // (vp_size * slots)
+            if shard_meta is not None
+            else 0
+        )
+        local_can_vp_sharded = (
+            shard_meta is not None
+            and sharded_accept
+            and draft_sampler is not None
+            and markov_head is not None
+            and noise is not None
+            and not self._block_verification
+            and draft_bsg == bsg
+        )
+        use_vp_sharded, _ = resolve_verify_shards(
+            vp_group,
+            logits_output,
+            draft_sampler.step_logits[: vp_size * draft_bsg] if has_draft_vp else None,
+            bs=0,
+            slots=slots,
+            draft_vocab_size=(
+                draft_sampler.model.lm_head.org_vocab_size if has_draft_vp else 0
+            ),
+            can_accept=local_can_vp_sharded,
+            need_full_draft=False,
+        )
+        if use_vp_sharded:
+            accept_vp_shards(
+                vp_group,
+                markov_head.vocab_shard,
+                noise,
+                target_logits=logits_output.next_token_logits,
+                draft_logits=draft_sampler.step_logits,
+                slots=slots,
+                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            )
 
     def run_non_compact(
         self,
@@ -683,6 +753,7 @@ class DsparkVerifyEpilogue:
         if (
             not isinstance(out, LogitsProcessorOutput)
             or out.next_token_logits is None
+            or out.next_token_logits_vocab_shard is not None
             or out.hidden_states is None
         ):
             return
@@ -1269,11 +1340,10 @@ def _accepts_on_shards(
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
-    # A SimpleNamespace stand-in (unit tests) has no vocab_shard.
-    shard = getattr(draft_block, "vocab_shard", None)
     return (
-        shard is not None
-        and not getattr(draft_block, "greedy_draft", False)
+        draft_block.vocab_shard is not None
+        and not draft_block.greedy_draft
+        and not facts.seeded
         and not block_verification
         and not facts.truncates
     )
@@ -1343,6 +1413,9 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_sharded: bool = False,
+    vp_stacked_target: bool = False,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1357,18 +1430,37 @@ def accept_draft_tokens(
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
-        sampled = accept_sampling_sharded(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_logits=draft_block.corrected_logits,
-            temperatures=draft_block.temperatures,
-            vocab_start=shard.start,
-            width=shard.width,
-            gather_stacked=shard.gather.gather_stacked,
-            key=draft_block.noise.key,
-            offset=draft_block.noise.offset,
-            verify_lens=cutoff_verify_lens,
+        vp_group = (
+            lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
         )
+        if vp_group is not None:
+            sampled = accept_vp_shards(
+                vp_group,
+                shard,
+                draft_block.noise,
+                target_logits=target_logits,
+                draft_logits=draft_block.corrected_logits,
+                slots=candidates.shape[1],
+                candidates=candidates,
+                temperatures=draft_block.temperatures,
+                cutoff_verify_lens=cutoff_verify_lens,
+                simulated_num_correct_drafts=simulated_num_correct_drafts,
+            )
+        else:
+            sampled = accept_sampling_sharded(
+                candidates=candidates,
+                target_logits=target_logits,
+                draft_logits=draft_block.corrected_logits,
+                temperatures=draft_block.temperatures,
+                vocab_start=shard.start,
+                width=shard.width,
+                gather_stacked=shard.gather.gather_stacked,
+                key=draft_block.noise.key,
+                offset=draft_block.noise.offset,
+                verify_lens=cutoff_verify_lens,
+                target_sharded=target_sharded,
+                simulated_num_correct_drafts=simulated_num_correct_drafts,
+            )
     elif _blockwise_rejection_applies(
         facts=sampling_info.facts,
         rejection_noise=rejection_noise,

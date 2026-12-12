@@ -63,6 +63,8 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    # Non-zero when corrected_logits are rank-major VP-stacked [vp_size * bsg, gamma, Vs].
+    vp_stacked_bsg: int = 0
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -70,6 +72,7 @@ class DraftForwardResult(msgspec.Struct, frozen=True):
     raw_hidden: torch.Tensor
     draft_hidden_3d: torch.Tensor
     can_run_graph: bool
+    graph_bs: Optional[int] = None
 
 
 class DraftProposal(msgspec.Struct, frozen=True):
@@ -504,6 +507,7 @@ class DraftBlockProposer:
         self._dp_meta_device: Optional[torch.Tensor] = None
         self._dp_meta_copied: list = []
         self._dp_meta_slot = 0
+        self.last_vp_draft_bsg: int = 0
 
     @property
     def noise(self) -> DraftNoise:
@@ -564,10 +568,28 @@ class DraftBlockProposer:
             and fwd.can_run_graph
         ):
             folded = True
+            vp_stacked_bsg = (
+                int(fwd.graph_bs)
+                if (
+                    draft_sampler.vp_size > 1
+                    and not self._greedy_draft
+                    and fwd.graph_bs is not None
+                )
+                else 0
+            )
+            self.last_vp_draft_bsg = vp_stacked_bsg
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
+                    None
+                    if self._greedy_draft
+                    else (
+                        draft_sampler.step_logits[
+                            : draft_sampler.vp_size * vp_stacked_bsg
+                        ]
+                        if vp_stacked_bsg > 0
+                        else draft_sampler.step_logits[:bs]
+                    )
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -578,6 +600,7 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                vp_stacked_bsg=vp_stacked_bsg,
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -588,6 +611,12 @@ class DraftBlockProposer:
             if draft_sampler.verify_ids is not None:
                 verify_ids = draft_sampler.verify_ids[:bs]
         else:
+            self.last_vp_draft_bsg = 0
+            if draft_sampler is not None and draft_sampler.vp_size > 1:
+                raise RuntimeError(
+                    "DP-spanning LM-head VP requires CUDA-graph draft proposal "
+                    f"(got eager batch bs={bs}); increase cuda_graph_max_bs."
+                )
             with self._base_logits_context():
                 base_logits, confidence_features = self.draft_model.compute_base_logits(
                     fwd.raw_hidden
@@ -634,6 +663,7 @@ class DraftBlockProposer:
         )
 
     def run_idle_participation(self, batch: ScheduleBatch) -> None:
+        self.last_vp_draft_bsg = 0
         if not self._dp_moe_sync or batch.global_num_tokens is None:
             return
         device = self.draft_model_runner.device
@@ -657,7 +687,20 @@ class DraftBlockProposer:
         self.draft_model_runner.runner_ids.bind_own_plan(idle_batch)
         self._fill_dp_moe_sync_metadata(idle_batch, batch)
         with torch.inference_mode():
-            self.draft_model_runner.forward(idle_batch)
+            draft_out = self.draft_model_runner.forward(idle_batch)
+        if self._draft_sampler is not None and self._draft_sampler.vp_size > 1:
+            if not (
+                envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get() and draft_out.can_run_graph
+            ):
+                raise RuntimeError(
+                    "DP-spanning LM-head VP requires CUDA-graph draft proposal "
+                    "on idle DP ranks; increase cuda_graph_max_bs."
+                )
+            if not self._greedy_draft:
+                graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+                self.last_vp_draft_bsg = (
+                    int(graph_runner.bs) if graph_runner is not None else 0
+                )
 
     def draft_block_ids_view(self, *, bs: int, device) -> torch.Tensor:
         """The ``[bs, query_token_num]`` draft input ids: mask tokens past column 0."""
@@ -795,6 +838,11 @@ class DraftBlockProposer:
             raw_hidden=model_hidden,
             draft_hidden_3d=draft_hidden_3d,
             can_run_graph=draft_out.can_run_graph,
+            graph_bs=(
+                int(graph_runner.bs)
+                if draft_out.can_run_graph and graph_runner is not None
+                else None
+            ),
         )
 
     def _fill_dp_moe_sync_metadata(
