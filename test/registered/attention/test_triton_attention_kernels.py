@@ -22,7 +22,7 @@ from sglang.kernels.ops.attention.prefill_attention import (
 )
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.utils import get_device
+from sglang.srt.utils import get_device, is_hip
 from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.extend_attention import redundant_attention
@@ -1838,6 +1838,629 @@ class TestTritonAttention(CustomTestCase):
                 )
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
+
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
+    def test_decode_attention_fp4_mx_block16(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        device = get_device()
+        cases = [
+            # (H_Q, H_KV, D, seq_lens, page_size, dtype)
+            (8, 8, 128, [1, 17, 127, 256], 1, torch.bfloat16),  # MHA, page_size=1
+            (32, 8, 128, [1, 17, 127, 513], 1, torch.bfloat16),  # GQA, page_size=1
+            (32, 8, 128, [15, 33, 128, 257], 16, torch.bfloat16),  # GQA, page_size=16
+            (32, 8, 128, [17, 129, 300], 64, torch.bfloat16),  # GQA, page_size=64
+            (8, 8, 64, [7, 64, 193], 16, torch.bfloat16),  # MHA, D=64, page_size=16
+            (32, 8, 256, [15, 130], 1, torch.bfloat16),  # GQA, D=256
+            (32, 8, 96, [13, 131], 16, torch.bfloat16),  # GQA, non-pow2 D=96
+            (32, 8, 128, [17, 257], 1, torch.float16),  # GQA, FP16
+        ]
+        for H_Q, H_KV, D, seq_lens, page_size, dtype in cases:
+            with self.subTest(
+                H_Q=H_Q,
+                H_KV=H_KV,
+                D=D,
+                seq_lens=seq_lens,
+                page_size=page_size,
+                dtype=dtype,
+            ):
+                B = len(seq_lens)
+                total_tokens = sum(seq_lens)
+                pool_tokens = (
+                    (total_tokens + 64 + page_size - 1) // page_size
+                ) * page_size
+                k_bf16 = torch.randn((pool_tokens, H_KV, D), dtype=dtype, device=device)
+                v_bf16 = torch.randn((pool_tokens, H_KV, D), dtype=dtype, device=device)
+                k_fp4, k_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(k_bf16)
+                v_fp4, v_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(v_bf16)
+                k_ref = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                    k_fp4, k_sf, dtype=dtype
+                )
+                v_ref = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                    v_fp4, v_sf, dtype=dtype
+                )
+
+                q = torch.randn((B, H_Q, D), dtype=dtype, device=device)
+                kv_indptr = torch.zeros(B + 1, dtype=torch.int32, device=device)
+                kv_indptr[1:] = torch.cumsum(
+                    torch.tensor(seq_lens, dtype=torch.int32, device=device), dim=0
+                )
+                # Non-contiguous random slot assignment to exercise indirect gather + page math
+                kv_indices = torch.randperm(
+                    pool_tokens, device=device, dtype=torch.int32
+                )[:total_tokens]
+
+                max_kv_splits = 8
+                num_kv_splits = torch.full(
+                    (B,), max_kv_splits, dtype=torch.int32, device=device
+                )
+                sm_scale = 1.0 / (D**0.5)
+
+                o_fp4 = torch.empty_like(q)
+                attn_logits = torch.empty(
+                    (B, H_Q, max_kv_splits, D), dtype=torch.float32, device=device
+                )
+                attn_lse = torch.empty(
+                    (B, H_Q, max_kv_splits), dtype=torch.float32, device=device
+                )
+                decode_attention_fwd(
+                    q,
+                    k_fp4,
+                    v_fp4,
+                    o_fp4,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    num_kv_splits,
+                    max_kv_splits,
+                    sm_scale,
+                    1.0,
+                    1.0,
+                    page_size=page_size,
+                    k_scale_buffer=k_sf,
+                    v_scale_buffer=v_sf,
+                )
+
+                o_ref = torch.empty_like(q)
+                decode_attention_fwd(
+                    q,
+                    k_ref,
+                    v_ref,
+                    o_ref,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    num_kv_splits,
+                    max_kv_splits,
+                    sm_scale,
+                    1.0,
+                    1.0,
+                    page_size=page_size,
+                )
+                # Grouped FP4 decode uses BLOCK_N=64 (vs 32 for BF16), so online-softmax
+                # reduction order can differ by ~1 BF16 ULP (~7.8e-3 rel).
+                atol, rtol = (5e-3, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+                torch.testing.assert_close(o_fp4, o_ref, atol=atol, rtol=rtol)
+
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
+    def test_extend_attention_fp4_mx_block16(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        device = get_device()
+        cases = [
+            # (H_Q, H_KV, D, prefix_lens, extend_lens, page_size, dtype)
+            (8, 8, 128, [0, 17, 65, 130], [1, 13, 32, 77], 1, torch.bfloat16),
+            (32, 8, 128, [16, 33, 129], [5, 32, 67], 1, torch.bfloat16),
+            (32, 8, 128, [15, 64, 145], [8, 19, 64], 16, torch.bfloat16),
+            (8, 8, 64, [11, 48], [9, 33], 16, torch.bfloat16),
+            (32, 8, 96, [17, 65], [11, 33], 16, torch.bfloat16),
+            (32, 8, 128, [19, 80], [7, 35], 1, torch.float16),
+        ]
+        for H_Q, H_KV, D, prefix_lens, extend_lens, page_size, dtype in cases:
+            with self.subTest(
+                H_Q=H_Q,
+                H_KV=H_KV,
+                D=D,
+                prefix_lens=prefix_lens,
+                extend_lens=extend_lens,
+                page_size=page_size,
+                dtype=dtype,
+            ):
+                B = len(prefix_lens)
+                total_prefix = sum(prefix_lens)
+                total_extend = sum(extend_lens)
+                total_tokens = total_prefix + total_extend
+                pool_tokens = (
+                    (total_tokens + 64 + page_size - 1) // page_size
+                ) * page_size
+
+                k_bf16 = torch.randn((pool_tokens, H_KV, D), dtype=dtype, device=device)
+                v_bf16 = torch.randn((pool_tokens, H_KV, D), dtype=dtype, device=device)
+                k_fp4, k_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(k_bf16)
+                v_fp4, v_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(v_bf16)
+                k_ref = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                    k_fp4, k_sf, dtype=dtype
+                )
+                v_ref = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                    v_fp4, v_sf, dtype=dtype
+                )
+
+                perm = torch.randperm(pool_tokens, device=device, dtype=torch.int32)
+                prefix_kv_indices = perm[:total_prefix]
+                extend_kv_indices = perm[total_prefix:total_tokens]
+
+                prefix_indptr = torch.zeros(B + 1, dtype=torch.int32, device=device)
+                prefix_indptr[1:] = torch.cumsum(
+                    torch.tensor(prefix_lens, dtype=torch.int32, device=device), dim=0
+                )
+                qo_indptr = torch.zeros(B + 1, dtype=torch.int32, device=device)
+                qo_indptr[1:] = torch.cumsum(
+                    torch.tensor(extend_lens, dtype=torch.int32, device=device), dim=0
+                )
+                max_len_extend = max(extend_lens)
+                sm_scale = 1.0 / (D**0.5)
+
+                q_ext = torch.randn((total_extend, H_Q, D), dtype=dtype, device=device)
+                k_ext = k_ref[extend_kv_indices].contiguous()
+                v_ext = v_ref[extend_kv_indices].contiguous()
+
+                # 1) 2-stage extend_attention_fwd (prefix from FP4 pool + dense extend)
+                o_fp4 = torch.empty_like(q_ext)
+                extend_attention_fwd(
+                    q_ext,
+                    k_ext,
+                    v_ext,
+                    o_fp4,
+                    k_fp4,
+                    v_fp4,
+                    qo_indptr,
+                    prefix_indptr,
+                    prefix_kv_indices,
+                    None,
+                    True,
+                    None,
+                    max_len_extend,
+                    1.0,
+                    1.0,
+                    sm_scale=sm_scale,
+                    page_size=page_size,
+                    k_scale_buffer=k_sf,
+                    v_scale_buffer=v_sf,
+                )
+                o_ref = torch.empty_like(q_ext)
+                extend_attention_fwd(
+                    q_ext,
+                    k_ext,
+                    v_ext,
+                    o_ref,
+                    k_ref,
+                    v_ref,
+                    qo_indptr,
+                    prefix_indptr,
+                    prefix_kv_indices,
+                    None,
+                    True,
+                    None,
+                    max_len_extend,
+                    1.0,
+                    1.0,
+                    sm_scale=sm_scale,
+                    page_size=page_size,
+                )
+                torch.testing.assert_close(o_fp4, o_ref, atol=1e-3, rtol=1e-3)
+
+                # 2) Unified 1-stage extend_attention_fwd_unified (both prefix & extend from FP4 pool)
+                extend_seq_lens_t = torch.tensor(
+                    extend_lens, dtype=torch.int32, device=device
+                )
+                unified_indptr, unified_indices, prefix_lens_t = (
+                    build_unified_kv_indices(
+                        prefix_indptr,
+                        prefix_kv_indices,
+                        qo_indptr[:-1],
+                        extend_seq_lens_t,
+                        extend_kv_indices,
+                        B,
+                    )
+                )
+                o_uni_fp4 = torch.empty_like(q_ext)
+                extend_attention_fwd_unified(
+                    q_ext,
+                    o_uni_fp4,
+                    k_fp4,
+                    v_fp4,
+                    1.0,
+                    1.0,
+                    qo_indptr,
+                    unified_indptr,
+                    unified_indices,
+                    prefix_lens_t.to(torch.int32),
+                    max_len_extend,
+                    sm_scale=sm_scale,
+                    is_causal=True,
+                    page_size=page_size,
+                    k_scale_buffer=k_sf,
+                    v_scale_buffer=v_sf,
+                )
+                o_uni_ref = torch.empty_like(q_ext)
+                extend_attention_fwd_unified(
+                    q_ext,
+                    o_uni_ref,
+                    k_ref,
+                    v_ref,
+                    1.0,
+                    1.0,
+                    qo_indptr,
+                    unified_indptr,
+                    unified_indices,
+                    prefix_lens_t.to(torch.int32),
+                    max_len_extend,
+                    sm_scale=sm_scale,
+                    is_causal=True,
+                    page_size=page_size,
+                )
+                torch.testing.assert_close(o_uni_fp4, o_uni_ref, atol=1e-3, rtol=1e-3)
+
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
+    def test_triton_backend_fp4_mx_block16_skips_full_pool_dequant(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4MXBlock16KVCacheMethod,
+        )
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        device = get_device()
+        dtype = torch.bfloat16
+        H_Q, H_KV, D = 16, 4, 128
+        pool_size = 256
+        quant_method = FP4MXBlock16KVCacheMethod()
+        pool = MHATokenToKVPool(
+            size=pool_size,
+            page_size=1,
+            dtype=dtype,
+            head_num=H_KV,
+            head_dim=D,
+            layer_num=2,
+            device=device,
+            enable_memory_saver=False,
+            quant_method=quant_method,
+        )
+
+        seq_len = 64
+        loc = torch.arange(1, 1 + seq_len, dtype=torch.int64, device=device)
+        cache_k = torch.randn((seq_len, H_KV, D), dtype=dtype, device=device)
+        cache_v = torch.randn((seq_len, H_KV, D), dtype=dtype, device=device)
+        layer = SimpleNamespace(layer_id=0, qk_head_dim=D, v_head_dim=D)
+        pool.set_kv_buffer(layer, loc, cache_k, cache_v)
+
+        # Build reference BF16 pool before locking down full-pool dequant
+        k_ref = pool.get_key_buffer(0)
+        v_ref = pool.get_value_buffer(0)
+
+        backend = object.__new__(TritonAttnBackend)
+        backend.token_to_kv_pool = pool
+
+        def _forbid_full_pool_dequant(*args, **kwargs):
+            raise AssertionError(
+                "Full-pool _get_key_buffer/_get_value_buffer must not be called for fp4_mx_block16"
+            )
+
+        with (
+            patch.object(
+                pool, "_get_key_buffer", side_effect=_forbid_full_pool_dequant
+            ),
+            patch.object(
+                pool, "_get_value_buffer", side_effect=_forbid_full_pool_dequant
+            ),
+        ):
+            self.assertEqual(pool.get_v_head_dim(), D)
+            k_buf, v_buf, k_sf, v_sf = backend._read_kv_buffers(layer)
+            self.assertEqual(k_buf.dtype, torch.uint8)
+            self.assertEqual(v_buf.dtype, torch.uint8)
+            self.assertEqual(k_buf.shape[-1], D // 2)
+            self.assertIsNotNone(k_sf)
+            self.assertIsNotNone(v_sf)
+
+            q = torch.randn((1, H_Q, D), dtype=dtype, device=device)
+            kv_indptr = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+            kv_indices = loc.to(torch.int32)
+            num_kv_splits = torch.tensor([4], dtype=torch.int32, device=device)
+            attn_logits = torch.empty(
+                (1, H_Q, 4, D), dtype=torch.float32, device=device
+            )
+            attn_lse = torch.empty((1, H_Q, 4), dtype=torch.float32, device=device)
+            o_fp4 = torch.empty_like(q)
+            decode_attention_fwd(
+                q,
+                k_buf,
+                v_buf,
+                o_fp4,
+                kv_indptr,
+                kv_indices,
+                attn_logits,
+                attn_lse,
+                num_kv_splits,
+                4,
+                1.0 / (D**0.5),
+                1.0,
+                1.0,
+                k_scale_buffer=k_sf,
+                v_scale_buffer=v_sf,
+            )
+
+        o_ref = torch.empty_like(q)
+        decode_attention_fwd(
+            q,
+            k_ref,
+            v_ref,
+            o_ref,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            4,
+            1.0 / (D**0.5),
+            1.0,
+            1.0,
+        )
+        torch.testing.assert_close(o_fp4, o_ref, atol=5e-3, rtol=1e-2)
+
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
+    def test_fp4_mx_block16_fp16_q_65504_no_overflow(self):
+        """Regression test for FP16-Q with quantized 65504 -> 65536 dequant values.
+
+        FP4MXBlock16KVCacheMethod's plain KV contract is BF16. Finite FP16 max
+        (65504) quantizes to E2M1 code 6 (4.0) with E8M0 scale 141 (2^14=16384),
+        which dequantizes to 65536 — finite in BF16, but +inf in FP16. Inline
+        dequant must stay in BF16 so FP16 queries match BF16-KV FP32 attention
+        without producing NaN (large K) or inf (large V).
+        """
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        device = get_device()
+        D = 64
+        page_size = 16
+        pool_tokens = 32
+        slots = [29, 2]
+        sm_scale = 1.0 / (D**0.5)
+
+        def _build_sentinel_pool(H_KV, sentinel_kind):
+            k_src = torch.zeros(
+                (pool_tokens, H_KV, D), dtype=torch.float16, device=device
+            )
+            v_src = torch.zeros(
+                (pool_tokens, H_KV, D), dtype=torch.float16, device=device
+            )
+            if sentinel_kind == "large_k":
+                k_src[slots[0], :, 0] = 65504.0
+                v_src[slots[0], :, 0] = 4.0
+            else:
+                v_src[slots[0], :, 0] = 65504.0
+            k_fp4, k_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(k_src)
+            v_fp4, v_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(v_src)
+            k_bf16 = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                k_fp4, k_sf, dtype=torch.bfloat16
+            )
+            v_bf16 = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                v_fp4, v_sf, dtype=torch.bfloat16
+            )
+            if sentinel_kind == "large_k":
+                self.assertEqual(int(k_sf[slots[0], 0].item()), 141)
+                self.assertEqual(int(k_fp4[slots[0], 0, 0].item()) & 0x0F, 6)
+                self.assertEqual(k_bf16[slots[0], 0, 0].float().item(), 65536.0)
+            else:
+                self.assertEqual(int(v_sf[slots[0], 0].item()), 141)
+                self.assertEqual(int(v_fp4[slots[0], 0, 0].item()) & 0x0F, 6)
+                self.assertEqual(v_bf16[slots[0], 0, 0].float().item(), 65536.0)
+            return k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16
+
+        def _fp32_ref(q_fp16, k_bf16_seq, v_bf16_seq):
+            # q_fp16: [1, H_Q, D], k/v_bf16_seq: [2, H_KV, D]
+            group = q_fp16.shape[1] // k_bf16_seq.shape[1]
+            qf = q_fp16.float()
+            kf = k_bf16_seq.float().repeat_interleave(group, dim=1)
+            vf = v_bf16_seq.float().repeat_interleave(group, dim=1)
+            logits = torch.einsum("qhd,khd->hqk", qf, kf) * sm_scale
+            probs = torch.softmax(logits, dim=-1)
+            out = torch.einsum("hqk,khd->qhd", probs, vf)
+            return out.to(torch.float16)
+
+        for sentinel_kind, expected_scalar in (
+            ("large_k", 3.5234375),
+            ("large_v", 32768.0),
+        ):
+            for H_Q, H_KV in ((2, 2), (4, 2)):
+                with self.subTest(
+                    path="decode", sentinel=sentinel_kind, H_Q=H_Q, H_KV=H_KV
+                ):
+                    k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16 = _build_sentinel_pool(
+                        H_KV, sentinel_kind
+                    )
+                    q = torch.zeros((1, H_Q, D), dtype=torch.float16, device=device)
+                    if sentinel_kind == "large_k":
+                        q[:, :, 0] = 2.0**-12
+                    kv_indptr = torch.tensor([0, 2], dtype=torch.int32, device=device)
+                    kv_indices = torch.tensor(slots, dtype=torch.int32, device=device)
+                    num_kv_splits = torch.tensor([1], dtype=torch.int32, device=device)
+                    attn_logits = torch.empty(
+                        (1, H_Q, 1, D), dtype=torch.float32, device=device
+                    )
+                    attn_lse = torch.empty(
+                        (1, H_Q, 1), dtype=torch.float32, device=device
+                    )
+                    o = torch.empty_like(q)
+                    decode_attention_fwd(
+                        q,
+                        k_fp4,
+                        v_fp4,
+                        o,
+                        kv_indptr,
+                        kv_indices,
+                        attn_logits,
+                        attn_lse,
+                        num_kv_splits,
+                        1,
+                        sm_scale,
+                        1.0,
+                        1.0,
+                        page_size=page_size,
+                        k_scale_buffer=k_sf,
+                        v_scale_buffer=v_sf,
+                    )
+                    expected = _fp32_ref(q, k_bf16[slots], v_bf16[slots])
+                    self.assertEqual(expected[0, 0, 0].item(), expected_scalar)
+                    self.assertTrue(torch.isfinite(o).all())
+                    torch.testing.assert_close(o, expected, atol=1e-2, rtol=1e-2)
+
+                with self.subTest(
+                    path="extend_prefix", sentinel=sentinel_kind, H_Q=H_Q, H_KV=H_KV
+                ):
+                    k_fp4, k_sf, v_fp4, v_sf, k_bf16, v_bf16 = _build_sentinel_pool(
+                        H_KV, sentinel_kind
+                    )
+                    q = torch.zeros((1, H_Q, D), dtype=torch.float16, device=device)
+                    if sentinel_kind == "large_k":
+                        q[:, :, 0] = 2.0**-12
+                    k_ext = torch.zeros(
+                        (1, H_KV, D), dtype=torch.float16, device=device
+                    )
+                    v_ext = torch.zeros(
+                        (1, H_KV, D), dtype=torch.float16, device=device
+                    )
+                    qo_indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+                    prefix_indptr = torch.tensor(
+                        [0, 1], dtype=torch.int32, device=device
+                    )
+                    prefix_kv_indices = torch.tensor(
+                        [slots[0]], dtype=torch.int32, device=device
+                    )
+                    o = torch.empty_like(q)
+                    extend_attention_fwd(
+                        q,
+                        k_ext,
+                        v_ext,
+                        o,
+                        k_fp4,
+                        v_fp4,
+                        qo_indptr,
+                        prefix_indptr,
+                        prefix_kv_indices,
+                        None,
+                        True,
+                        None,
+                        1,
+                        1.0,
+                        1.0,
+                        sm_scale=sm_scale,
+                        page_size=page_size,
+                        k_scale_buffer=k_sf,
+                        v_scale_buffer=v_sf,
+                    )
+                    expected = _fp32_ref(q, k_bf16[slots], v_bf16[slots])
+                    self.assertTrue(torch.isfinite(o).all())
+                    torch.testing.assert_close(o, expected, atol=1e-2, rtol=1e-2)
+
+                    # Also verify cross-page prefix slots [29, 2] via skip_extend=True
+                    # and unified extend_attention_fwd_unified, plus BF16 k_extend/v_extend
+                    # (target-verify dequantized path).
+                    if H_Q == 4 and H_KV == 2:
+                        o_skip = torch.empty_like(q)
+                        extend_attention_fwd(
+                            q,
+                            k_ext,
+                            v_ext,
+                            o_skip,
+                            k_fp4,
+                            v_fp4,
+                            qo_indptr,
+                            torch.tensor([0, 2], dtype=torch.int32, device=device),
+                            torch.tensor(slots, dtype=torch.int32, device=device),
+                            None,
+                            True,
+                            None,
+                            1,
+                            1.0,
+                            1.0,
+                            sm_scale=sm_scale,
+                            skip_extend=True,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_skip).all())
+                        torch.testing.assert_close(
+                            o_skip, expected, atol=1e-2, rtol=1e-2
+                        )
+
+                        o_bf16_ext = torch.empty_like(q)
+                        extend_attention_fwd(
+                            q,
+                            k_bf16[slots[0] : slots[0] + 1].contiguous(),
+                            v_bf16[slots[0] : slots[0] + 1].contiguous(),
+                            o_bf16_ext,
+                            k_fp4,
+                            v_fp4,
+                            qo_indptr,
+                            prefix_indptr,
+                            torch.tensor([slots[1]], dtype=torch.int32, device=device),
+                            None,
+                            True,
+                            None,
+                            1,
+                            1.0,
+                            1.0,
+                            sm_scale=sm_scale,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_bf16_ext).all())
+                        torch.testing.assert_close(
+                            o_bf16_ext, expected, atol=1e-2, rtol=1e-2
+                        )
+
+                        o_uni = torch.empty_like(q)
+                        extend_attention_fwd_unified(
+                            q,
+                            o_uni,
+                            k_fp4,
+                            v_fp4,
+                            1.0,
+                            1.0,
+                            qo_indptr,
+                            torch.tensor([0, 2], dtype=torch.int32, device=device),
+                            torch.tensor(slots, dtype=torch.int32, device=device),
+                            torch.tensor([1], dtype=torch.int32, device=device),
+                            1,
+                            sm_scale=sm_scale,
+                            is_causal=True,
+                            page_size=page_size,
+                            k_scale_buffer=k_sf,
+                            v_scale_buffer=v_sf,
+                        )
+                        self.assertTrue(torch.isfinite(o_uni).all())
+                        torch.testing.assert_close(
+                            o_uni, expected, atol=1e-2, rtol=1e-2
+                        )
 
 
 if __name__ == "__main__":

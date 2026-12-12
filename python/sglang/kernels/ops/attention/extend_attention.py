@@ -25,7 +25,12 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+from sglang.kernels.ops.attention.decode_attention import (
+    _extract_fp4_mx_scale_strides,
+    _extract_kv_strides,
+    _fp4_mx_is_aligned,
+    _load_dequant_fp4_mx_block16,
+)
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
@@ -468,6 +473,18 @@ def _fwd_kernel(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    K_Scale_Buffer=None,
+    V_Scale_Buffer=None,
+    stride_sk_bs=0,
+    stride_sk_h=0,
+    stride_sk_page=0,
+    stride_sk_tok=0,
+    stride_sv_bs=0,
+    stride_sv_h=0,
+    stride_sv_page=0,
+    stride_sv_tok=0,
+    IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -618,27 +635,51 @@ def _fwd_kernel(
             # Page-aware KV address math. At PAGE_SIZE==1
             # (legacy / non-shared / shared-at-ps=1), Triton specializes
             # the else-branch away — byte-identical SASS to today.
-            if PAGE_SIZE == 1:
-                # load k in transposed way
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+            if IS_FP4_MX_BLOCK16:
+                k = _load_dequant_fp4_mx_block16(
+                    K_Buffer,
+                    K_Scale_Buffer,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_kbs,
+                    stride_buf_kh,
+                    stride_buf_kpage,
+                    stride_buf_ktok,
+                    stride_sk_bs,
+                    stride_sk_h,
+                    stride_sk_page,
+                    stride_sk_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N_PREFIX,
+                    BLOCK_D=BLOCK_DMODEL,
+                    D_LIMIT=Lq,
+                    PAGE_SIZE=PAGE_SIZE,
+                    TRANSPOSED=True,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+                if PAGE_SIZE == 1:
+                    # load k in transposed way
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=(mask_n[None, :]) & (mask_d[:, None]),
+                    other=0.0,
                 )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(mask_n[None, :]) & (mask_d[:, None]),
-                other=0.0,
-            )
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
             # reused (prefill reads the cached fp8 KV), and the MLA nope dot has K=512,
@@ -647,30 +688,58 @@ def _fwd_kernel(
             # On all other platforms keep the original q.to(k.dtype) downcast, unless
             # BF16_DOT asks for the same upcast so that q and the dots stay BF16.
             # TODO: drop IS_GFX1250 here once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250 or BF16_DOT:
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32))
+            elif IS_GFX1250 or BF16_DOT:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
             if BLOCK_DPE > 0:
-                if PAGE_SIZE == 1:
-                    offs_kpe = (
-                        offs_kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
-                        + offs_dpe[:, None]
+                if IS_FP4_MX_BLOCK16:
+                    kpe = _load_dequant_fp4_mx_block16(
+                        K_Buffer,
+                        K_Scale_Buffer,
+                        offs_kv_loc,
+                        cur_kv_head,
+                        mask_n,
+                        stride_buf_kbs,
+                        stride_buf_kh,
+                        stride_buf_kpage,
+                        stride_buf_ktok,
+                        stride_sk_bs,
+                        stride_sk_h,
+                        stride_sk_page,
+                        stride_sk_tok,
+                        D_START=BLOCK_DMODEL,
+                        BLOCK_N=BLOCK_N_PREFIX,
+                        BLOCK_D=BLOCK_DPE,
+                        D_LIMIT=Lq,
+                        PAGE_SIZE=PAGE_SIZE,
+                        TRANSPOSED=True,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
-                    offs_kpe = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
-                        + offs_dpe[:, None]
+                    if PAGE_SIZE == 1:
+                        offs_kpe = (
+                            offs_kv_loc[None, :] * stride_buf_kbs
+                            + cur_kv_head * stride_buf_kh
+                            + offs_dpe[:, None]
+                        )
+                    else:
+                        offs_kpe = (
+                            page_id[None, :] * stride_buf_kpage
+                            + tok_in_p[None, :] * stride_buf_ktok
+                            + cur_kv_head * stride_buf_kh
+                            + offs_dpe[:, None]
+                        )
+                    kpe = tl.load(
+                        K_Buffer + offs_kpe,
+                        mask=mask_n[None, :],
+                        other=0.0,
                     )
-                kpe = tl.load(
-                    K_Buffer + offs_kpe,
-                    mask=mask_n[None, :],
-                    other=0.0,
-                )
-                if IS_GFX1250 or BF16_DOT:
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                elif IS_GFX1250 or BF16_DOT:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -715,24 +784,48 @@ def _fwd_kernel(
                 p = tl.exp(qk - n_e_max[:, None])
             deno = deno * re_scale + tl.sum(p, 1)
 
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
+            if IS_FP4_MX_BLOCK16:
+                v = _load_dequant_fp4_mx_block16(
+                    V_Buffer,
+                    V_Scale_Buffer,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_vbs,
+                    stride_buf_vh,
+                    stride_buf_vpage,
+                    stride_buf_vtok,
+                    stride_sv_bs,
+                    stride_sv_h,
+                    stride_sv_page,
+                    stride_sv_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N_PREFIX,
+                    BLOCK_D=BLOCK_DV,
+                    D_LIMIT=Lv,
+                    PAGE_SIZE=PAGE_SIZE,
+                    TRANSPOSED=False,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=mask_n[:, None] & mask_dv[None, :],
+                    other=0.0,
                 )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=mask_n[:, None] & mask_dv[None, :],
-                other=0.0,
-            )
             if USE_FP8_PREFIX:
                 p_dot = (p * FP8_MAX).to(v.dtype)
                 acc = acc * re_scale[:, None] + tl.dot(p_dot, v) * (v_scale / FP8_MAX)
@@ -740,7 +833,7 @@ def _fwd_kernel(
                 # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                     dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 elif BF16_DOT:
                     dot = tl.dot(p.to(q.dtype), v.to(q.dtype))
@@ -841,7 +934,10 @@ def _fwd_kernel(
                 K_Extend + offs_k, mask=(mask_n[None, :]) & (mask_d[:, None]), other=0.0
             )
 
-            qk = tl.dot(q, k, out_dtype=tl.float32)
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32), out_dtype=tl.float32)
+            else:
+                qk = tl.dot(q, k, out_dtype=tl.float32)
             if BLOCK_DPE > 0:
                 offs_kpe = (
                     (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
@@ -853,7 +949,10 @@ def _fwd_kernel(
                     mask=mask_n[None, :],
                     other=0.0,
                 )
-                qk += tl.dot(qpe, kpe)
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                else:
+                    qk += tl.dot(qpe, kpe)
 
             if USE_EXP2:
                 qk *= sm_scale * LOG2E
@@ -911,7 +1010,7 @@ def _fwd_kernel(
                 # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
                 # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
                 # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-                if IS_GFX1250:
+                if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                     dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
                 else:
                     dot = tl.dot(p.to(v.dtype), v)
@@ -995,6 +1094,8 @@ def extend_attention_fwd(
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
     block_boundaries=None,
+    k_scale_buffer=None,
+    v_scale_buffer=None,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -1204,11 +1305,40 @@ def extend_attention_fwd(
     if _is_hip:
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
 
+    assert (k_scale_buffer is None) == (v_scale_buffer is None), (
+        "k_scale_buffer and v_scale_buffer must either both be provided or both be None"
+    )
+    is_fp4_mx_block16 = k_scale_buffer is not None
+
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
     v_slot_stride, v_head_stride, v_page_stride, v_tok_stride = _extract_kv_strides(
         v_buffer, page_size
+    )
+    kv_head_num = k_buffer.shape[-2]
+    sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride = (
+        _extract_fp4_mx_scale_strides(k_scale_buffer, kv_head_num, Lk, page_size)
+    )
+    sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
+        _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
+    )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
     )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
@@ -1288,6 +1418,18 @@ def extend_attention_fwd(
         aux0_stride_t=aux0_stride_t,
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
+        K_Scale_Buffer=k_scale_buffer,
+        V_Scale_Buffer=v_scale_buffer,
+        stride_sk_bs=sk_slot_stride,
+        stride_sk_h=sk_head_stride,
+        stride_sk_page=sk_page_stride,
+        stride_sk_tok=sk_tok_stride,
+        stride_sv_bs=sv_slot_stride,
+        stride_sv_h=sv_head_stride,
+        stride_sv_page=sv_page_stride,
+        stride_sv_tok=sv_tok_stride,
+        IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
@@ -1348,6 +1490,18 @@ def _fwd_kernel_unified(
     stride_lse_bs=0,
     stride_lse_h=0,
     STORE_LSE: tl.constexpr = False,
+    K_Scale_Buffer=None,
+    V_Scale_Buffer=None,
+    stride_sk_bs=0,
+    stride_sk_h=0,
+    stride_sk_page=0,
+    stride_sk_tok=0,
+    stride_sv_bs=0,
+    stride_sv_h=0,
+    stride_sv_page=0,
+    stride_sv_tok=0,
+    IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     """
     Unified 1-stage kernel for deterministic extend attention.
@@ -1500,27 +1654,51 @@ def _fwd_kernel_unified(
             ).to(tl.int64)
 
             # Page-aware KV address math (see _fwd_kernel_stage1).
-            if PAGE_SIZE == 1:
-                # Load K
-                offs_buf_k = (
-                    offs_kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+            if IS_FP4_MX_BLOCK16:
+                k = _load_dequant_fp4_mx_block16(
+                    K_Buffer,
+                    K_Scale_Buffer,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_kbs,
+                    stride_buf_kh,
+                    stride_buf_kpage,
+                    stride_buf_ktok,
+                    stride_sk_bs,
+                    stride_sk_h,
+                    stride_sk_page,
+                    stride_sk_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DMODEL,
+                    D_LIMIT=Lq,
+                    PAGE_SIZE=PAGE_SIZE,
+                    TRANSPOSED=True,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
-                offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+                if PAGE_SIZE == 1:
+                    # Load K
+                    offs_buf_k = (
+                        offs_kv_loc[None, :] * stride_buf_kbs
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                else:
+                    page_id = offs_kv_loc // PAGE_SIZE
+                    tok_in_p = offs_kv_loc % PAGE_SIZE
+                    offs_buf_k = (
+                        page_id[None, :] * stride_buf_kpage
+                        + tok_in_p[None, :] * stride_buf_ktok
+                        + cur_kv_head * stride_buf_kh
+                        + offs_d[:, None]
+                    )
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=(mask_n[None, :]) & (mask_d[:, None]),
+                    other=0.0,
                 )
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(mask_n[None, :]) & (mask_d[:, None]),
-                other=0.0,
-            )
 
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
@@ -1529,30 +1707,58 @@ def _fwd_kernel_unified(
             # downcasting q to fp8. No-op for a bf16 cache. (Do NOT revert to q.to(fp8).)
             # On all other platforms keep the original q.to(k.dtype) downcast.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_FP4_MX_BLOCK16 and q.dtype != k.dtype:
+                qk = tl.dot(q.to(tl.float32), k.to(tl.float32))
+            elif IS_GFX1250:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
             if BLOCK_DPE > 0:
-                if PAGE_SIZE == 1:
-                    offs_kpe = (
-                        offs_kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
-                        + offs_dpe[:, None]
+                if IS_FP4_MX_BLOCK16:
+                    kpe = _load_dequant_fp4_mx_block16(
+                        K_Buffer,
+                        K_Scale_Buffer,
+                        offs_kv_loc,
+                        cur_kv_head,
+                        mask_n,
+                        stride_buf_kbs,
+                        stride_buf_kh,
+                        stride_buf_kpage,
+                        stride_buf_ktok,
+                        stride_sk_bs,
+                        stride_sk_h,
+                        stride_sk_page,
+                        stride_sk_tok,
+                        D_START=BLOCK_DMODEL,
+                        BLOCK_N=BLOCK_N,
+                        BLOCK_D=BLOCK_DPE,
+                        D_LIMIT=Lq,
+                        PAGE_SIZE=PAGE_SIZE,
+                        TRANSPOSED=True,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
-                    offs_kpe = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
-                        + offs_dpe[:, None]
+                    if PAGE_SIZE == 1:
+                        offs_kpe = (
+                            offs_kv_loc[None, :] * stride_buf_kbs
+                            + cur_kv_head * stride_buf_kh
+                            + offs_dpe[:, None]
+                        )
+                    else:
+                        offs_kpe = (
+                            page_id[None, :] * stride_buf_kpage
+                            + tok_in_p[None, :] * stride_buf_ktok
+                            + cur_kv_head * stride_buf_kh
+                            + offs_dpe[:, None]
+                        )
+                    kpe = tl.load(
+                        K_Buffer + offs_kpe,
+                        mask=mask_n[None, :],
+                        other=0.0,
                     )
-                kpe = tl.load(
-                    K_Buffer + offs_kpe,
-                    mask=mask_n[None, :],
-                    other=0.0,
-                )
-                if IS_GFX1250:
+                if IS_FP4_MX_BLOCK16 and qpe.dtype != kpe.dtype:
+                    qk += tl.dot(qpe.to(tl.float32), kpe.to(tl.float32))
+                elif IS_GFX1250:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -1591,28 +1797,52 @@ def _fwd_kernel_unified(
             deno = deno * re_scale + tl.sum(p, 1)
 
             # Load V
-            if PAGE_SIZE == 1:
-                offs_buf_v = (
-                    offs_kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
+            if IS_FP4_MX_BLOCK16:
+                v = _load_dequant_fp4_mx_block16(
+                    V_Buffer,
+                    V_Scale_Buffer,
+                    offs_kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_buf_vbs,
+                    stride_buf_vh,
+                    stride_buf_vpage,
+                    stride_buf_vtok,
+                    stride_sv_bs,
+                    stride_sv_h,
+                    stride_sv_page,
+                    stride_sv_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DV,
+                    D_LIMIT=Lv,
+                    PAGE_SIZE=PAGE_SIZE,
+                    TRANSPOSED=False,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
-                offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
-                    + offs_dv[None, :]
+                if PAGE_SIZE == 1:
+                    offs_buf_v = (
+                        offs_kv_loc[:, None] * stride_buf_vbs
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                else:
+                    offs_buf_v = (
+                        page_id[:, None] * stride_buf_vpage
+                        + tok_in_p[:, None] * stride_buf_vtok
+                        + cur_kv_head * stride_buf_vh
+                        + offs_dv[None, :]
+                    )
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=mask_n[:, None] & mask_dv[None, :],
+                    other=0.0,
                 )
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=mask_n[:, None] & mask_dv[None, :],
-                other=0.0,
-            )
             # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
             # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
             # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
-            if IS_GFX1250:
+            if IS_GFX1250 or (IS_FP4_MX_BLOCK16 and q.dtype != v.dtype):
                 dot = tl.dot(p, v.to(tl.float32), out_dtype=tl.float32)
             else:
                 dot = tl.dot(p.to(v.dtype), v)
@@ -1670,6 +1900,8 @@ def extend_attention_fwd_unified(
     score_mod=None,
     aux_tensors=None,
     lse=None,
+    k_scale_buffer=None,
+    v_scale_buffer=None,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1695,7 +1927,12 @@ def extend_attention_fwd_unified(
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
     """
-    Lq, Lv = q.shape[-1], v_buffer.shape[-1]
+    assert (k_scale_buffer is None) == (v_scale_buffer is None), (
+        "k_scale_buffer and v_scale_buffer must either both be provided or both be None"
+    )
+    is_fp4_mx_block16 = k_scale_buffer is not None
+    Lq = q.shape[-1]
+    Lv = v_buffer.shape[-1] * 2 if is_fp4_mx_block16 else v_buffer.shape[-1]
 
     # Get block sizes and configuration
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
@@ -1735,6 +1972,29 @@ def extend_attention_fwd_unified(
     )
     v_slot_stride, v_head_stride, v_page_stride, v_tok_stride = _extract_kv_strides(
         v_buffer, page_size
+    )
+    sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride = (
+        _extract_fp4_mx_scale_strides(k_scale_buffer, kv_head_num, Lq, page_size)
+    )
+    sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
+        _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
+    )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
     )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
@@ -1793,6 +2053,18 @@ def extend_attention_fwd_unified(
         stride_lse_bs=lse.stride(0) if lse is not None else 0,
         stride_lse_h=lse.stride(1) if lse is not None else 0,
         STORE_LSE=lse is not None,
+        K_Scale_Buffer=k_scale_buffer,
+        V_Scale_Buffer=v_scale_buffer,
+        stride_sk_bs=sk_slot_stride,
+        stride_sk_h=sk_head_stride,
+        stride_sk_page=sk_page_stride,
+        stride_sk_tok=sk_tok_stride,
+        stride_sv_bs=sv_slot_stride,
+        stride_sv_h=sv_head_stride,
+        stride_sv_page=sv_page_stride,
+        stride_sv_tok=sv_tok_stride,
+        IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
