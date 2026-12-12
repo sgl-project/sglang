@@ -448,7 +448,9 @@ def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> Tag
         begin=f'{CALL_OPEN} tool="{name}" index="',
         content=SequenceFormat(
             elements=[
-                RegexFormat(pattern=r"[1-9][0-9]*"),
+                # Bound index digits so a reluctant model cannot stall inside
+                # the call header before `<|sep|>`.
+                RegexFormat(pattern=r"[1-9][0-9]{0,3}"),
                 ConstStringFormat(value='"<|sep|>'),
                 arguments_format,
             ]
@@ -492,6 +494,12 @@ _NONEMPTY_RESPONSE = _response(
     SequenceFormat(
         elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _RESPONSE_TEXT]
     )
+)
+
+# Without thinking the prompt already opens the response channel, so a named
+# tool call may close that empty channel before opening the tools section.
+_OPTIONAL_RESPONSE_CLOSE = OptionalFormat(
+    content=ConstStringFormat(value=RESPONSE_CLOSE)
 )
 
 # K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
@@ -637,10 +645,15 @@ def get_kimik3_structural_tag(
     if not selected_tools:
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
+    is_named = isinstance(tool_choice, ToolChoice)
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    if at_least_one:
+    if is_named:
         suffix: Format = SequenceFormat(
+            elements=[_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+        )
+    elif at_least_one:
+        suffix = SequenceFormat(
             elements=[
                 # Only a response may precede the tools section, so a model that
                 # decides no tool is needed cannot close the message or end the
