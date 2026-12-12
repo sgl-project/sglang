@@ -28,6 +28,7 @@ use sglang_processor::dynamo_protocols::types::CreateChatCompletionResponse;
 use tower::ServiceExt;
 
 use super::app::AppState;
+use super::openai::chat::SamplingDefaults;
 use crate::api_server::http::auth::DeclaredRoute;
 use crate::api_server::responses::{Responses, ResponsesFailure};
 
@@ -110,10 +111,15 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         chat_formatter: state.chat_formatter.as_ref(),
         server_args: &state.server_args,
     };
-    let plan = match adapter.plan(&request, stream) {
+    let mut plan = match adapter.plan(&request, stream) {
         Ok(plan) => plan,
         Err(error) => return failure(&error),
     };
+    // The lowered and typed Chat handlers only know the Chat fallback.
+    let model_defaults = &state.server_args.model_config.default_sampling_params;
+    if request.temperature.is_none() && model_defaults.temperature.is_none() {
+        plan.chat_body["temperature"] = SamplingDefaults::RESPONSES.fallback_temperature.into();
+    }
     parts.uri = "/v1/chat/completions".parse::<Uri>().expect("static path");
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -177,9 +183,15 @@ async fn cancel(State(_state): State<Arc<AppState>>, Path(_response_id): Path<St
 #[cfg(test)]
 mod tests {
     use axum::http::{Request as HttpRequest, header::CONTENT_TYPE};
+    use serde_json::json;
+    use sglang_processor::dynamo_tokenizers::Tokenizer;
 
     use super::*;
-    use crate::api_server::http::openai::test_utils::answering_app_state;
+    use crate::api_server::http::openai::test_utils::{
+        answering_app_state, answering_app_state_with_request, chatml_formatter, chunk,
+    };
+    use crate::message::config::{DefaultSamplingParams, ModelConfig, ServerArgs};
+    use crate::message::request::RequestKind;
 
     /// The Responses routes over the chat route, as the app mounts them.
     fn app(state: Arc<AppState>) -> Router {
@@ -206,6 +218,139 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, bytes.to_vec())
+    }
+
+    async fn assert_responses_sampling_defaults(tokenizer: Option<Tokenizer>) {
+        let lowered = tokenizer.is_some();
+        for (model_temperature, model_top_p) in [
+            (None, None),
+            (None, Some(0.875)),
+            (Some(0.375), Some(0.875)),
+        ] {
+            let args = Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                model_config: ModelConfig {
+                    default_sampling_params: DefaultSamplingParams {
+                        temperature: model_temperature,
+                        top_p: model_top_p,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let (tx, rx) = flume::unbounded();
+            let state = answering_app_state_with_request(
+                args,
+                chatml_formatter(),
+                tokenizer.clone(),
+                move |request| {
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generation");
+                    };
+                    tx.send((
+                        generate.input_ids.is_some(),
+                        generate.sampling_params.clone(),
+                    ))
+                    .unwrap();
+                    chunk(request.rid.as_str(), "ok", true)
+                },
+            );
+            let app = app(state);
+            let default_temperature = model_temperature.unwrap_or(0.7);
+            let default_top_p = model_top_p.unwrap_or(1.0);
+            for (body, expected_temperature, expected_top_p) in [
+                (json!({"input": "hi"}), default_temperature, default_top_p),
+                (
+                    json!({"input": "hi", "temperature": null, "top_p": null}),
+                    default_temperature,
+                    default_top_p,
+                ),
+                (
+                    json!({"input": "hi", "top_p": 0.5}),
+                    default_temperature,
+                    0.5,
+                ),
+                (
+                    json!({"input": "hi", "temperature": 0.25, "top_p": 0.5}),
+                    0.25,
+                    0.5,
+                ),
+                (
+                    json!({"input": "hi", "temperature": 0.0}),
+                    1.0,
+                    default_top_p,
+                ),
+            ] {
+                let (status, bytes) = post_json(&app, "/v1/responses", &body.to_string()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let response: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(response["temperature"], body["temperature"]);
+                assert_eq!(response["top_p"], body["top_p"]);
+                let (has_input_ids, sampling) = rx.try_recv().unwrap();
+                assert_eq!(has_input_ids, lowered, "expected lowering to be {lowered}");
+                let (temperature, top_k) = sampling.sampled_temperature_top_k();
+                assert!(
+                    (temperature - expected_temperature).abs() < 1e-6,
+                    "{body}: expected temperature {expected_temperature}, got {temperature}"
+                );
+                assert_eq!(sampling.top_p, expected_top_p, "{body}");
+                if body["temperature"].as_f64() == Some(0.0) {
+                    assert_eq!(top_k, 1, "zero temperature must select greedy sampling");
+                }
+            }
+
+            let (status, bytes) = post_json(
+                &app,
+                "/v1/responses",
+                r#"{"input":"hi","temperature":"invalid"}"#,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+
+            let (status, bytes) = post_json(
+                &app,
+                "/v1/chat/completions",
+                r#"{"model":"model","messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let (has_input_ids, sampling) = rx.try_recv().unwrap();
+            assert_eq!(has_input_ids, lowered, "expected lowering to be {lowered}");
+            assert_eq!(sampling.temperature, model_temperature.unwrap_or(1.0));
+            assert_eq!(sampling.top_p, default_top_p);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_sampling_defaults_through_typed_chat() {
+        assert_responses_sampling_defaults(None).await;
+    }
+
+    #[tokio::test]
+    async fn responses_sampling_defaults_through_lowered_chat() {
+        let tokenizer = Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        ))
+        .unwrap();
+        assert_responses_sampling_defaults(Some(tokenizer)).await;
     }
 
     /// A unary request answers Python's `ResponsesResponse`: one message
