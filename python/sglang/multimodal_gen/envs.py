@@ -175,6 +175,7 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool = False
     SGLANG_USE_ROCM_AITER_TGEMM: bool = False
     SGLANG_USE_NVENC: bool = False
+    SGLANG_USE_ROCM_TRITON_MM: bool = False
 
 
 def get_default_cache_root() -> str:
@@ -648,6 +649,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_USE_ROCM_AITER_TGEMM": _lazy_bool("SGLANG_USE_ROCM_AITER_TGEMM"),
     # Use NVENC to accelerate video output encoding on the GPU.
     "SGLANG_USE_NVENC": _lazy_bool("SGLANG_USE_NVENC"),
+    # ROCm gfx1151: route large unquantized bf16 linears through a Triton matmul.
+    # rocBLAS lands at ~25 TFLOPS on the DiT projections of a 2048x2048 image
+    # model where the tuned Triton kernel reaches ~29, and the path is not
+    # bit-exact with rocBLAS (same fp64 error, different rounding order).
+    "SGLANG_USE_ROCM_TRITON_MM": _lazy_bool("SGLANG_USE_ROCM_TRITON_MM"),
 }
 
 # Add cache-dit Secondary Transformer Env Vars via programmatic generation to reduce duplication
