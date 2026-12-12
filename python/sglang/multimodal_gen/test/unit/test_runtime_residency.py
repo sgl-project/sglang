@@ -65,8 +65,11 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
         self.assertEqual(failed_allocation_bytes(error), int(1.5 * GIB_BYTES))
         self.assertEqual(failed_allocation_bytes("out of memory"), 0)
 
-    def test_a_placement_calibrated_close_to_the_budget_still_fits(self):
+    def test_a_measured_peak_close_to_the_budget_still_fits(self):
         governor = _governor(20.0)
+        governor.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
 
         # the planner reserve is not charged at runtime, only the margin
         self.assertEqual(
@@ -84,28 +87,50 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
             int(4 * GIB_BYTES),
         )
 
-    def test_the_calibrated_budget_is_trusted_for_the_default_workload(self):
-        # warmup ran the placement at this budget although the estimate is larger
-        governor = _governor(25.0, budget_gib=22.0)
+    def test_a_larger_shape_without_a_measurement_keeps_the_placement(self):
+        governor = _governor(20.0, budget_gib=22.0)
+        governor.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
 
+        # the warmup records extrapolate 4x the shape far past the budget
+        self.assertGreater(governor.calibrated_peak_bytes(4 * UNITS), 22 * GIB_BYTES)
+        for budget_gib in (22.0, 12.0):
+            self.assertEqual(
+                governor.shortfall_bytes(
+                    units=4 * UNITS,
+                    budget_bytes=int(budget_gib * GIB_BYTES),
+                    margin_bytes=GIB_BYTES // 4,
+                ),
+                0,
+            )
+
+    def test_a_co_tenant_taking_vram_keeps_a_placement_that_measurably_fits(self):
+        governor = _governor(20.0, budget_gib=22.0)
+        governor.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(12 * GIB_BYTES)
+        )
+        margin = GIB_BYTES // 4
+
+        # 18% of the calibrated budget is gone, and the measured peak still fits
         self.assertEqual(
             governor.shortfall_bytes(
-                units=UNITS, budget_bytes=int(21.5 * GIB_BYTES), margin_bytes=0
+                units=UNITS, budget_bytes=int(18 * GIB_BYTES), margin_bytes=margin
             ),
             0,
         )
-        # a larger request, or a co-tenant taking VRAM, is checked again
-        self.assertGreater(
+        # an unmeasured shape stays too, whatever the estimate says
+        self.assertEqual(
             governor.shortfall_bytes(
-                units=2 * UNITS, budget_bytes=int(22 * GIB_BYTES), margin_bytes=0
+                units=2 * UNITS, budget_bytes=int(18 * GIB_BYTES), margin_bytes=margin
             ),
             0,
         )
         self.assertEqual(
             governor.shortfall_bytes(
-                units=UNITS, budget_bytes=int(18 * GIB_BYTES), margin_bytes=0
+                units=UNITS, budget_bytes=int(12 * GIB_BYTES), margin_bytes=margin
             ),
-            int(7 * GIB_BYTES),
+            margin,
         )
 
     def test_requests_on_the_current_placement_replace_the_estimate(self):
@@ -164,14 +189,32 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
             failed_bytes=int(1 * GIB_BYTES),
         )
 
-        # the calibrated budget no longer vouches for this shape
+        # the OOM is a measurement of this shape on the calibrated placement
         self.assertEqual(
             governor.shortfall_bytes(
                 units=UNITS, budget_bytes=int(21.5 * GIB_BYTES), margin_bytes=0
             ),
             int(0.5 * GIB_BYTES),
         )
-        # and restoring needs room for what the OOM showed, not the estimate
+        # but only a lower bound: restoring needs a completed request too
+        self.assertFalse(
+            governor.calibrated_placement_fits(
+                units=UNITS, budget_bytes=int(30 * GIB_BYTES), margin_bytes=0
+            )
+        )
+
+    def test_restore_after_an_oom_needs_a_measured_peak_of_the_shape(self):
+        governor = _governor(20.0, budget_gib=22.0)
+        governor.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
+        governor.record_oom(
+            units=UNITS,
+            observed_peak_bytes=int(21 * GIB_BYTES),
+            failed_bytes=int(1 * GIB_BYTES),
+        )
+
+        # room for what the OOM showed, with the restore margin to spare
         self.assertFalse(
             governor.calibrated_placement_fits(
                 units=UNITS, budget_bytes=int(22.5 * GIB_BYTES), margin_bytes=0
@@ -180,6 +223,12 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
         self.assertTrue(
             governor.calibrated_placement_fits(
                 units=UNITS, budget_bytes=int(24 * GIB_BYTES), margin_bytes=0
+            )
+        )
+        # an unmeasured larger shape is not restored on the estimate
+        self.assertFalse(
+            governor.calibrated_placement_fits(
+                units=4 * UNITS, budget_bytes=int(200 * GIB_BYTES), margin_bytes=0
             )
         )
 
@@ -346,8 +395,11 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         self.assertEqual(result.error, "out of memory")
         worker._execute_single_forward.assert_called_once()
 
-    def test_shrinking_free_vram_demotes_before_the_request(self):
+    def test_shrinking_free_vram_demotes_a_measured_shape_before_the_request(self):
         worker = _runtime_worker()
+        worker._runtime_residency.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
         worker._auto_residency_budget_bytes = mock.Mock(
             return_value=int(16 * GIB_BYTES)
         )
@@ -369,8 +421,26 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         self.assertEqual(kwargs["workload"].workload_units(), UNITS)
         worker._restore_runtime_residency.assert_not_called()
 
+    def test_an_unmeasured_shape_runs_on_the_current_placement(self):
+        worker = _runtime_worker()
+        worker._runtime_residency.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
+        worker._auto_residency_budget_bytes = mock.Mock(
+            return_value=int(16 * GIB_BYTES)
+        )
+        worker._demote_runtime_residency = mock.Mock(return_value=True)
+
+        # larger than anything measured: an OOM, not the estimate, decides
+        worker._adapt_runtime_residency(_req(width=2048, height=2048))
+
+        worker._demote_runtime_residency.assert_not_called()
+
     def test_a_failed_demotion_is_not_planned_again_at_the_same_budget(self):
         worker = _runtime_worker()
+        worker._runtime_residency.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(20 * GIB_BYTES)
+        )
         budgets = iter([16, 16.5, 12, 18])
         worker._auto_residency_budget_bytes = mock.Mock(
             side_effect=lambda: int(next(budgets) * GIB_BYTES)

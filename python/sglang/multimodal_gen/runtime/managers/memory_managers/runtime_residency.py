@@ -3,13 +3,14 @@
 
 Startup calibration places components for the VRAM that was free at startup.
 Later another process can take part of it, and a request can be larger than
-the calibrated shape. Before each request the worker compares the expected
-peak of the current placement with what the device can give now; when it does
-not fit, the residency planner picks a lower-memory placement for the current
-budget and the worker applies it before the request runs. An out-of-memory
-error inside the forward does the same with the observed shortfall, and the
-request is retried from its pre-forward state. When the VRAM comes back, the
-calibrated placement is restored exactly by rolling the runtime rounds back.
+the calibrated shape. The placement changes only on measurements: an
+out-of-memory error inside the forward, or a request whose shape already ran
+on the current placement with a peak the device can no longer hold. Then the
+residency planner picks a lower-memory placement for the current budget and
+the worker applies it; after an OOM the request is retried from its
+pre-forward state. An estimated peak never moves weights. When the VRAM comes
+back, the calibrated placement is restored exactly by rolling the runtime
+rounds back.
 
 Residency only decides where weights live; the kernels and their inputs are
 the same, so a request produces the same bytes under every placement.
@@ -78,11 +79,12 @@ class RuntimeResidencyGovernor:
     device memory, so planning a further round from those records overstates
     the current usage and errs toward moving more weights off the device.
 
-    Like the startup planner, the governor trusts the calibrated placement for
-    the default workload at the budget it was calibrated with, even where the
-    extrapolated peak exceeds that budget: warmup ran it, and video warmups
-    are shorter than the request they stand for. An OOM withdraws that trust
-    for requests at least as large.
+    Only measurements change the placement. Before a request, that is the
+    allocated peak of the same shape on the current placement, or the need an
+    OOM showed for it. Restoring needs the same: the startup state (the
+    calibrated budget for the default workload, before any OOM at that size),
+    or a measured peak of the calibrated placement at this shape. Estimates
+    from the warmup records may only keep the placement as it is.
     """
 
     def __init__(self) -> None:
@@ -155,11 +157,12 @@ class RuntimeResidencyGovernor:
         return max(0, peaks[reference_units] + calibrated - reference_calibrated)
 
     def expected_peak_bytes(self, units: int) -> int | None:
-        """Allocated peak of a request of ``units`` under the current placement.
+        """Estimated allocated peak of ``units`` under the current placement.
 
-        Completed requests on this placement are the ground truth; the
-        calibrated estimate only contributes the activation difference between
-        their shape and this one.
+        Only sizes the planning correction after an OOM; it never decides to
+        move weights. Completed requests on this placement are the ground
+        truth; the calibrated estimate only contributes the activation
+        difference between their shape and this one.
         """
         if self._measured_peaks:
             return self._shifted(self._measured_peaks, units)
@@ -167,13 +170,9 @@ class RuntimeResidencyGovernor:
             # Not measured since the last change; the request that triggered
             # the change runs next and provides the measurement.
             return None
-        return self.calibrated_need_bytes(units)
-
-    def calibrated_need_bytes(self, units: int) -> int | None:
-        """The calibrated placement's peak for ``units`` on all evidence."""
-        needs = [
-            need
-            for need in (
+        estimates = [
+            estimate
+            for estimate in (
                 self.calibrated_peak_bytes(units),
                 self._shifted(self._calibrated_peaks, units),
                 max(
@@ -185,6 +184,21 @@ class RuntimeResidencyGovernor:
                     default=None,
                 ),
             )
+            if estimate is not None
+        ]
+        return max(estimates) if estimates else None
+
+    def measured_need_bytes(self, units: int) -> int | None:
+        """What the current placement measurably needs for exactly ``units``.
+
+        On the calibrated placement an OOM at this shape also counts: it held
+        what it held plus the allocation that failed.
+        """
+        if self.rounds:
+            return self._measured_peaks.get(units)
+        needs = [
+            need
+            for need in (self._calibrated_peaks.get(units), self._oom_needs.get(units))
             if need is not None
         ]
         return max(needs) if needs else None
@@ -197,22 +211,16 @@ class RuntimeResidencyGovernor:
     def shortfall_bytes(
         self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> int:
-        """How far the current placement exceeds the budget for ``units``.
+        """How far the current placement's measured need for ``units`` exceeds
+        the budget; 0 when this shape has not been measured on it.
 
         The margin is the allocator's own overhead, not the planner's reserve:
         a placement calibrated close to the budget still fits it.
         """
-        if (
-            not self.rounds
-            and self._trusted(units)
-            and budget_bytes
-            >= self.calibrated_budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
-        ):
+        need = self.measured_need_bytes(units)
+        if need is None:
             return 0
-        expected = self.expected_peak_bytes(units)
-        if expected is None:
-            return 0
-        return max(0, expected + margin_bytes - budget_bytes)
+        return max(0, need + margin_bytes - budget_bytes)
 
     def record_oom(
         self, *, units: int, observed_peak_bytes: int, failed_bytes: int
@@ -232,11 +240,17 @@ class RuntimeResidencyGovernor:
     def calibrated_placement_fits(
         self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> bool:
+        """Whether measurements show the calibrated placement fits ``units``.
+
+        An OOM at this shape alone is only a lower bound, so restoring after
+        one also needs a completed request of this shape on that placement.
+        """
         if self._trusted(units) and budget_bytes >= self.calibrated_budget_bytes:
             return True
-        need = self.calibrated_need_bytes(units)
-        if need is None:
+        peak = self._calibrated_peaks.get(units)
+        if peak is None:
             return False
+        need = max(peak, self._oom_needs.get(units, 0))
         return need + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
 
     def should_restore(

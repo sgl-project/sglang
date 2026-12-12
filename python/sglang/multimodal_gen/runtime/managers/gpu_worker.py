@@ -2523,8 +2523,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             correction_bytes=0,
             reason=(
                 f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
-                f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the current "
-                f"placement at {_shape_label(req)}"
+                f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the peak "
+                f"{_shape_label(req)} measured on the current placement"
             ),
         ):
             # the request still runs; an OOM in it gets a corrected attempt
