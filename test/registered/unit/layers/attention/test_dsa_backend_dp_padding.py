@@ -5,6 +5,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import graph_utils
+from sglang.srt.layers.attention.dsa.dsa_dcp import DcpPageTableCache
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -49,6 +50,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         workspace_buffer=None,
         dsa_index_topk=dsa_index_topk,
         _multi_ctas_kv_counter_buffer=None,
+        _attn_out_in_place=False,
         device="cpu",
         num_q_heads=2,
         num_dcp_q_heads=2,
@@ -234,6 +236,165 @@ class TestDSABackendDPPadding(CustomTestCase):
             ),
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
+
+    def _trtllm_attn_out(
+        self,
+        attn_output,
+        *,
+        in_place=True,
+        mode=ForwardMode.EXTEND,
+        is_prefill=True,
+        bs=1,
+        extend_len=4,
+        kernel_heads=None,
+        dcp=False,
+    ):
+        """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
+        writes into out= when given, as the kernel does. Returns the result, the out= it got
+        and whether the DCP route ran."""
+        real_rows = bs * extend_len
+        metadata = SimpleNamespace(
+            cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
+            page_table_1=torch.zeros((real_rows, 12), dtype=torch.int32),
+            dsa_extend_seq_lens_list=[extend_len] * bs,
+            cu_seqlens_q=torch.arange(0, real_rows + 1, extend_len, dtype=torch.int32),
+            max_seq_len_k=12,
+        )
+        backend = _trtllm_backend(
+            metadata,
+            dsa_index_topk=2,
+            _attn_out_in_place=in_place,
+            attn_dcp_size=2 if dcp else 1,
+            attn_dcp_rank=0,
+            _dcp_page_table_cache=DcpPageTableCache(),
+            get_device_int32_arange=lambda n: torch.arange(n, dtype=torch.int32),
+        )
+        layer = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
+        )
+        captured = {}
+
+        def fake_decode(**kwargs):
+            captured["out"] = kwargs.get("out")
+            query = kwargs["query"]
+            out = captured["out"]
+            if out is None:
+                out = torch.empty(
+                    (query.shape[0], 1, query.shape[2], 2), dtype=torch.bfloat16
+                )
+            out.fill_(1)
+            return out
+
+        def fake_dcp(*, query, **kwargs):
+            captured["out"] = kwargs.get("out")
+            captured["dcp_ran"] = True
+            rows, _, heads, _ = query.shape
+            return (
+                torch.ones((rows, 1, heads, 2), dtype=torch.bfloat16),
+                torch.zeros((rows, heads)),
+            )
+
+        flashinfer = ModuleType("flashinfer")
+        flashinfer_decode = ModuleType("flashinfer.decode")
+        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
+        flashinfer.decode = flashinfer_decode
+        backend_module = "sglang.srt.layers.attention.dsa_backend"
+        with (
+            patch.dict(
+                "sys.modules",
+                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer_decode},
+            ),
+            patch(
+                f"{backend_module}.transform_index_page_table_prefill",
+                side_effect=lambda *, output_num_tokens, **_: torch.zeros(
+                    (output_num_tokens, 2), dtype=torch.int32
+                ),
+            ),
+            patch(
+                f"{backend_module}.transform_index_page_table_decode",
+                side_effect=lambda *, topk_indices, **_: torch.zeros(
+                    (topk_indices.shape[0], 2), dtype=torch.int32
+                ),
+            ),
+            patch(f"{backend_module}.dcp_trtllm_sparse_attention", fake_dcp),
+            patch(
+                f"{backend_module}.localize_dcp_page_table",
+                side_effect=lambda _cache, *, page_table, **_: (
+                    page_table,
+                    torch.full((page_table.shape[0],), 2, dtype=torch.int32),
+                ),
+            ),
+            patch(f"{backend_module}.dsa_use_prefill_cp", return_value=False),
+            patch(
+                f"{backend_module}.grow_multi_ctas_kv_counter_buffer_if_needed",
+                return_value=None,
+            ),
+            patch(
+                f"{backend_module}.dsa_cache_seqlens_may_be_padded", return_value=False
+            ),
+            patch(
+                f"{backend_module}.trtllm_padded_heads",
+                side_effect=lambda n: n if kernel_heads is None else kernel_heads,
+            ),
+        ):
+            output = DeepseekSparseAttnBackend._forward_trtllm(
+                backend,
+                q=torch.ones((real_rows, 2, 3)),
+                k=torch.empty((real_rows, 1, 2)),
+                v=torch.empty((real_rows, 1, 2)),
+                layer=layer,
+                forward_batch=SimpleNamespace(
+                    forward_mode=mode, _attn_output=attn_output
+                ),
+                seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
+                save_kv_cache=False,
+                topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
+                is_prefill=is_prefill,
+            )
+        return SimpleNamespace(
+            output=output,
+            out=captured["out"],
+            dcp_ran=captured.get("dcp_ran", False),
+        )
+
+    def test_trtllm_prefill_writes_into_the_attention_output(self):
+        """SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE: an exactly matching bf16 output buffer is
+        trtllm-gen's out=, so the eager attention step has nothing to copy."""
+        buf = torch.zeros((4, 2 * 2), dtype=torch.bfloat16)
+        run = self._trtllm_attn_out(buf)
+        self.assertIsNotNone(run.out)
+        self.assertEqual(run.out.data_ptr(), buf.data_ptr())
+        self.assertEqual(tuple(run.out.shape), (4, 1, 2, 2))
+        self.assertTrue(torch.all(buf == 1))
+        # The eager attention step skips its copy when the result starts at the buffer.
+        self.assertEqual(run.output.data_ptr(), buf.data_ptr())
+
+    def test_trtllm_attention_output_falls_back_to_a_copy(self):
+        """Outside its conditions the kernel allocates (no out=) and leaves the buffer alone. Each buffer
+        is a contiguous bf16 buffer of the kernel output's exact size unless that is the case, so only
+        the named condition declines."""
+        bf16 = dict(dtype=torch.bfloat16)
+        cases = {
+            "flag off": (torch.zeros((4, 4), **bf16), dict(in_place=False)),
+            "no output buffer": (None, {}),
+            "float32 buffer": (torch.zeros((4, 4)), {}),
+            "fewer rows": (torch.zeros((3, 4), **bf16), {}),
+            "non-contiguous buffer": (torch.zeros((4, 4), **bf16).t(), {}),
+            # rows x kernel heads x kv_lora_rank
+            "padded kernel heads": (torch.zeros((4, 8), **bf16), dict(kernel_heads=4)),
+            "decode": (
+                torch.zeros((4, 4), **bf16),
+                dict(mode=ForwardMode.DECODE, is_prefill=False, bs=4, extend_len=1),
+            ),
+            "dcp": (torch.zeros((4, 4), **bf16), dict(dcp=True)),
+        }
+        for name, (buf, kwargs) in cases.items():
+            with self.subTest(name):
+                run = self._trtllm_attn_out(buf, **kwargs)
+                self.assertIsNone(run.out)
+                if buf is not None:
+                    self.assertTrue(torch.all(buf == 0))
+                self.assertEqual(run.dcp_ran, name == "dcp")
 
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(
