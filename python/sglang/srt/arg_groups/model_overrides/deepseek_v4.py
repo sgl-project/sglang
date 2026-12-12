@@ -78,13 +78,23 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
 
     if cfg.moe_runner_backend == "auto":
         model_config = model_config_of(server_args)
-        # nvidia/DeepSeek-V4-Pro-NVFP4 uses the routed TRT-LLM runner.
+        # Hybrid FP8+NVFP4 checkpoints (nvidia/DeepSeek-V4-*-NVFP4) use the
+        # routed TRT-LLM runner on SM100 and CUTLASS on SM110/SM120.
         if model_config.nvfp4_moe_meta is not None:
-            overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
-            logger.info(
-                "Use flashinfer_trtllm_routed as MoE runner backend for "
-                f"{model_arch} hybrid FP8+NVFP4 checkpoint."
-            )
+            if get_platform().is_sm110 or get_platform().is_sm120:
+                # trtllm-gen MoE cubins are SM100-only; CUTLASS runs the NVFP4 experts.
+                overrides["moe_runner_backend"] = "flashinfer_cutlass"
+                logger.info(
+                    "Use flashinfer_cutlass as MoE runner backend on SM110/SM120 "
+                    f"for {model_arch} hybrid FP8+NVFP4 checkpoint "
+                    "(trtllm-gen NVFP4 MoE kernels are SM100-only)."
+                )
+            else:
+                overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
+                logger.info(
+                    "Use flashinfer_trtllm_routed as MoE runner backend for "
+                    f"{model_arch} hybrid FP8+NVFP4 checkpoint."
+                )
         elif (
             cfg.device == "cuda"
             and not get_platform().is_hip
