@@ -31,7 +31,15 @@ class RowwiseFp8Error(ValueError):
 
 
 class RowwiseFp8Config(QuantizationConfig):
-    """Per-layer rowwise FP8 configuration read from safetensors metadata."""
+    """Per-layer rowwise FP8 configuration read from safetensors metadata.
+
+    ``online_fp8_layout`` makes each loaded layer end up exactly as the online
+    ``--quantization fp8`` path leaves a layer it quantized on a CUTLASS GPU:
+    plain parameters, the ``[K, N]`` view of the ``[N, K]`` weight, and the
+    per-row scale as ``[1, N]`` instead of the checkpoint's ``[N]``. The GEMM is
+    the same either way; with it, a checkpoint exported from an online run loads
+    into that run's parameters byte for byte.
+    """
 
     def __init__(
         self,
@@ -42,11 +50,13 @@ class RowwiseFp8Config(QuantizationConfig):
         num_linear_layers: int = 0,
         num_bf16_layers: int = 0,
         num_tensors: int = 0,
+        online_fp8_layout: bool = False,
     ) -> None:
         super().__init__()
         self.format_version = format_version
         self.fp8_layers = fp8_layers
         self.input_scale_layers = input_scale_layers
+        self.online_fp8_layout = online_fp8_layout
         self.is_checkpoint_fp8_serialized = True
         self.weight_qscheme = "per_channel"
         self.weight_block_size = None
@@ -147,6 +157,27 @@ def build_rowwise_fp8_config_from_metadata(
 ) -> RowwiseFp8Config:
     """Build and validate a checkpoint-serialized rowwise FP8 config."""
     return RowwiseFp8Config._from_metadata(config, tensors=tensor_metadata)
+
+
+def verify_rowwise_fp8_layers(model: nn.Module, config: RowwiseFp8Config) -> None:
+    """Fail unless every declared FP8 layer was built as an FP8 linear.
+
+    A declared layer that the model builds without this config (or not at all)
+    would take its FP8 weight into a higher-precision parameter, where the
+    loader dequantizes it instead of failing.
+    """
+    built = {
+        module.prefix
+        for module in model.modules()
+        if isinstance(getattr(module, "quant_method", None), Fp8LinearMethod)
+        and module.quant_method.quant_config is config
+    }
+    missing = config.fp8_layers - built
+    if missing:
+        raise RowwiseFp8Error(
+            f"{len(missing)} {FP8_FORMAT} layer(s) of the checkpoint are not FP8 "
+            f"linear layers of {type(model).__name__}: {sorted(missing)[:5]}"
+        )
 
 
 def _validate_fp8_tensors(tensors: dict, fp8_layers: set[str]) -> set[str]:

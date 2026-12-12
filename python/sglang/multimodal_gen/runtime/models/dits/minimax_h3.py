@@ -361,13 +361,14 @@ def _install_qkv_row_reorder(
 ) -> None:
     """Reorder a per-output-row qkv parameter the same way its rows are reordered.
 
-    Applied to quantization metadata rather than the weight itself. Anything whose
-    leading dim is not the checkpoint's qkv row count is passed through: per-tensor
-    scales are scalars, and a swizzled block-scale layout is not row-indexed.
+    Applied to quantization metadata rather than the weight itself, 2-D or 1-D
+    (a rowwise FP8 scale is one float per row). Anything whose leading dim is not
+    the checkpoint's qkv row count is passed through: per-tensor scales are
+    scalars, and a swizzled block-scale layout is not row-indexed.
     """
 
     def _maybe_reorder(loaded_weight: torch.Tensor) -> torch.Tensor:
-        if loaded_weight.dim() >= 2 and loaded_weight.shape[0] == qkv_rows:
+        if loaded_weight.dim() >= 1 and loaded_weight.shape[0] == qkv_rows:
             return reorder(loaded_weight)
         return loaded_weight
 

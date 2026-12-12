@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     inspect_minimax_h3_safetensors,
     resolve_minimax_h3_checkpoint_quantization,
     validate_minimax_h3_checkpoint_variant,
+    verify_minimax_h3_checkpoint_quantization,
 )
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_load_group,
@@ -657,6 +658,10 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         # post-hooks (e.g., patch scales (nunchaku))
         for post_load_hook in quant_spec.post_load_hooks:
             post_load_hook(model)
+        if is_minimax_h3:
+            verify_minimax_h3_checkpoint_quantization(
+                model=model, quant_config=checkpoint_quant_config
+            )
 
         _warn_if_expected_param_dtype_missing(model, quant_spec.param_dtype)
         if isinstance(quant_spec.runtime_quant_config, MixedPrecisionConfig):
