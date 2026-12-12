@@ -637,7 +637,6 @@ def fp4_index_logits_paged(
         1 < rows_per_request <= 16
         and batch % rows_per_request == 0
         and heads == 32
-        and candidate_mask is None
         and current_arch().is_sm(9)
     ):
         groups = batch // rows_per_request
@@ -651,16 +650,19 @@ def fp4_index_logits_paged(
             req_table,
             lens,
             table,
+            candidate_mask,
             out,
             max_len,
             page_size,
             table.stride(0),
             req_table.stride(0),
+            candidate_mask.stride(0) if candidate_mask is not None else 0,
             out.stride(0),
             q.stride(0),
             q.stride(1),
             weights.stride(0),
             RATIO=ratio,
+            HAS_MASK=candidate_mask is not None,
             GROUP=rows_per_request,
             LANES=triton.next_power_of_2(rows_per_request),
             BLOCK_L=128,
@@ -802,16 +804,19 @@ def _fp4_index_logits_paged_grouped_kernel(
     req_table,
     lens,
     table,
+    mask,
     out,
     width,
     page_size,
     cache_stride,
     req_stride,
+    mask_stride,
     out_stride,
     stride_qb,
     stride_qh,
     stride_wb,
     RATIO: tl.constexpr,
+    HAS_MASK: tl.constexpr,
     GROUP: tl.constexpr,
     LANES: tl.constexpr,
     BLOCK_L: tl.constexpr,
@@ -842,6 +847,10 @@ def _fp4_index_logits_paged_grouped_kernel(
                 q, weights, row, stride_qb, stride_qh, stride_wb, H, HALF_D
             )
             visible = cols < tl.minimum(tl.load(lens + row), width)
+            if HAS_MASK:
+                visible = visible & tl.load(
+                    mask + row * mask_stride + cols, mask=visible, other=False
+                )
             logits = _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, visible)
             tl.store(out + row * out_stride + cols, logits, cols < width)
 
