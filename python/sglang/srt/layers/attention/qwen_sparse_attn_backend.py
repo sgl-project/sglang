@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from copy import copy
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
@@ -463,6 +464,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_dummy_token_slot_table = None
         self._graph_dummy_out_cache_loc = None
         self._graph_row_req_pool_indices = None
+        self._sm90_direct_decode = (
+            os.getenv("SGLANG_ENABLE_QSA_SM90_DIRECT_DECODE") == "1"
+        )
+        self._sm90_direct_scratch = {}
+        self._sm90_eager_partials = None
         self._trtllm_sparse_tables = {}
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
@@ -2465,6 +2471,79 @@ class QwenSparseAttnBackend(AttentionBackend):
         logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
+        if (
+            self._sm90_direct_decode
+            and self._kv_shard_pool is None
+            and forward_batch.forward_mode.is_decode()
+            and forward_batch.spec_info is None
+            and self.compress_ratio == 4
+            and batch > 0
+            and topk > 0
+            and q.shape == (batch, 3, 256)
+            and k_buffer.shape[1:] == (1, 256)
+            and v_buffer.shape == k_buffer.shape
+            and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+            and k_buffer.is_contiguous()
+            and v_buffer.is_contiguous()
+            and self.req_to_token.stride(1) == 1
+            and sequence_lens.shape == (batch,)
+            and sequence_lens.is_contiguous()
+            and layer.scaling == 0.0625
+            and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(q.device) == (9, 0)
+        ):
+            from sglang.srt.layers.attention.qsa.sm90_direct_decode import scratch, skip
+
+            req = metadata.row_req_pool_indices
+            if req is None:
+                req = forward_batch.req_pool_indices
+            if req.shape == (batch,) and req.is_contiguous():
+                if metadata.is_cuda_graph:
+                    # Only graph buckets need stable scratch addresses across calls.
+                    key = (q.device, batch, (topk + 63) // 64)
+                    buf = self._sm90_direct_scratch.get(key)
+                    if buf is None:
+                        buf = scratch(q, topk, (64, 1, 2))
+                        self._sm90_direct_scratch[key] = buf
+                else:
+                    ns = (topk + 63) // 64
+                    from triton.runtime import driver
+
+                    device = q.device
+                    # Read the actual launch stream, not the runner's configured stream.
+                    stream = driver.active.get_current_stream(device.index)
+                    entry = self._sm90_eager_partials
+                    if (
+                        entry is None
+                        or entry[0] != (device, stream)
+                        or entry[1] != ns
+                        or batch > entry[2]
+                    ):
+                        capacity = 1 << (batch - 1).bit_length()
+                        p = torch.empty(
+                            (capacity, 3, ns, 256), device=q.device, dtype=torch.float32
+                        )
+                        s = p.new_empty((capacity, 3, ns, 2))
+                        self._sm90_eager_partials = ((device, stream), ns, capacity, p, s)
+                    else:
+                        p, s = entry[3], entry[4]
+                    # Both kernels launch only active rows. The returned output may
+                    # outlive this call and must not alias reusable partials.
+                    buf = (
+                        p,
+                        s,
+                        torch.empty_like(q, memory_format=torch.contiguous_format),
+                    )
+                return skip(
+                    q.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token,
+                    req,
+                    topk_indices,
+                    sequence_lens,
+                    buf,
+                ).reshape(batch, -1)
         if metadata.is_cuda_graph:
             valid_counts = metadata.topk_valid_counts
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
