@@ -24,6 +24,10 @@ import torch
 
 from sglang.srt.managers import cache_controller
 from sglang.srt.managers.cache_controller import storage_model_name
+from sglang.srt.mem_cache.cache_representation import (
+    native_linear_state_descriptor,
+    representation_fingerprint,
+)
 from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
@@ -47,6 +51,75 @@ def _config(model_name):
 
 
 class TestStorageModelName(CustomTestCase):
+    def test_linear_representation_isolates_file_readers(self):
+        """Equal-sized BF16/FP16 state rows must not share persisted objects."""
+
+        def descriptor(dtype):
+            host = SimpleNamespace(
+                layout="page_first",
+                page_size=1,
+                temporal_buffer=torch.empty((2, 1, 1, 2, 4, 4), dtype=dtype),
+                conv_buffer=[torch.empty((2, 1, 1, 8, 3), dtype=torch.bfloat16)],
+                slot_state_buffers=[],
+            )
+            return native_linear_state_descriptor(
+                host, pool_name="mamba", layer_ids=(3,)
+            )
+
+        a = representation_fingerprint(None, [descriptor(torch.bfloat16)])
+        b = representation_fingerprint(None, [descriptor(torch.float16)])
+        self.assertNotEqual(a, b)
+        with tempfile.TemporaryDirectory() as root:
+
+            def reader(fingerprint):
+                name = storage_model_name(
+                    "org/model",
+                    HostKVCache,
+                    torch.bfloat16,
+                    cache_representation_fingerprint=fingerprint,
+                )
+                return HiCacheFile(_config(name), file_path=root)
+
+            payload = torch.arange(64, dtype=torch.uint8)
+            self.assertTrue(reader(a).set("same-prefix", payload))
+            fresh = reader(a)
+            self.assertTrue(fresh.exists("same-prefix"))
+            restored = fresh.get("same-prefix", torch.empty_like(payload))
+            torch.testing.assert_close(restored, payload)
+            self.assertFalse(reader(b).exists("same-prefix"))
+            self.assertFalse(reader(None).exists("same-prefix"))
+
+    def test_collector_uses_effective_scales_not_file_names(self):
+        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            _kv_cache_scales_to_tensors,
+            get_kv_cache_scale_fingerprint,
+        )
+
+        def model(scale):
+            result = torch.nn.Module()
+            # Avoid backend initialization: the collector needs only layer metadata.
+            layer = RadixAttention.__new__(RadixAttention)
+            torch.nn.Module.__init__(layer)
+            layer.layer_id = 0
+            layer.k_scale = scale
+            layer.v_scale = scale
+            layer.k_scale_float = None
+            layer.v_scale_float = None
+            result.add_module("attention", layer)
+            _kv_cache_scales_to_tensors(result, "cpu")
+            return result
+
+        def fingerprint(instance):
+            return get_kv_cache_scale_fingerprint(instance, kv_cache_dtype="fp8_e4m3")
+
+        a = model(0.25)
+        self.assertEqual(fingerprint(a), fingerprint(model(0.25)))
+        self.assertNotEqual(fingerprint(a), fingerprint(model(0.5)))
+        a.attention.k_scale_float = 0.5
+        self.assertNotEqual(fingerprint(a), fingerprint(model(0.25)))
+        self.assertIsNone(get_kv_cache_scale_fingerprint(a, kv_cache_dtype="bfloat16"))
+
     def test_logical_anchor_pool_uses_the_server_dtype(self):
         """A logical anchor has no physical dtype but still needs isolated keys."""
         pool = LogicalHostPool(size=4, page_size=2)

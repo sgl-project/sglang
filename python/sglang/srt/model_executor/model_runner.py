@@ -204,6 +204,7 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
     dist_barrier_after_load,
+    get_kv_cache_scale_fingerprint,
     load_kv_cache_scales,
     load_model_with_memory_saver,
     maybe_downgrade_dtype_for_legacy_gpu,
@@ -250,6 +251,7 @@ from sglang.srt.runtime_context import (
     assert_published,
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_global_dwdp_manager,
@@ -1614,6 +1616,7 @@ class ModelRunner:
             kv_cache_dtype=get_model().kv_cache_dtype,
             device=self.device,
         )
+        self._init_kv_cache_scale_fingerprint()
 
         self.sliding_window_size = resolve_sliding_window_size(
             self.model, self.model_config
@@ -1693,6 +1696,16 @@ class ModelRunner:
             is_ep_joiner=get_exec().moe.is_ep_joiner,
         )
         self.startup_weight_load = None
+
+    def _init_kv_cache_scale_fingerprint(self) -> None:
+        self.kv_cache_scale_fingerprint = None
+        if get_memory().enable_hierarchical_cache or (
+            get_disagg().disaggregation_mode == "decode"
+            and get_disagg().disaggregation_decode_enable_offload_kvcache
+        ):
+            self.kv_cache_scale_fingerprint = get_kv_cache_scale_fingerprint(
+                self.model, kv_cache_dtype=get_model().kv_cache_dtype
+            )
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
