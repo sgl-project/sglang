@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_q_norm_rope,
     fused_rope_inplace,
 )
+from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import OpusPackedQ
 from sglang.kernels.ops.attention.dsv4.wo_a import MAX_M as _FUSED_WO_A_MAX_TOKENS
 from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
@@ -2603,6 +2604,7 @@ class MQALayer(MqaAttentionBase):
                     unified,
                     use_cp,
                     forward_batch,
+                    attn_backend=attn_backend,
                 )
             else:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
@@ -2670,7 +2672,11 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     attn_backend,
                     qkv_a=qkv_a,
-                    q_rope=q if fuse_q_rope else None,
+                    q_rope=(
+                        (q.q_rope if isinstance(q, OpusPackedQ) else q)
+                        if fuse_q_rope
+                        else None
+                    ),
                 )
                 kv = None
 
