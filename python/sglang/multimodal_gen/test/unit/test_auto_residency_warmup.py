@@ -236,7 +236,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
         )
 
@@ -275,7 +274,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
             step_limit=1,
         )
@@ -395,6 +393,9 @@ class TestAutoResidencyWarmup(unittest.TestCase):
                 server_warmup, "build_client_warmup_reqs", return_value=[req]
             ),
             mock.patch.object(server_warmup, "_degrade_after_oom") as degrade,
+            self.assertRaisesRegex(
+                server_warmup.AutoResidencyProbeOOM, "CUDA out of memory"
+            ),
         ):
             asyncio.run(
                 server_warmup.run_async_client_warmup(
@@ -403,7 +404,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
                         pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2I),
                     ),
                     forward,
-                    fail_open=True,
                 )
             )
 
@@ -474,7 +474,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
         )
 
@@ -694,9 +693,33 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         self.assertIs(apply_static.await_args.args[0], server_args)
         self.assertIs(warmup.await_args.args[0], server_args)
         self.assertIs(refine.await_args.args[0], server_args)
-        self.assertTrue(warmup.await_args.kwargs["fail_open"])
+        self.assertEqual(warmup.await_args.kwargs, {})
         self.assertIs(apply_static.await_args.args[1], warmup.await_args.args[1])
         self.assertIs(apply_static.await_args.args[1], refine.await_args.args[1])
+
+    def test_sync_startup_requires_full_warmup_after_probe_oom(self):
+        args = SimpleNamespace(warmup_resolutions=None)
+        with (
+            mock.patch.object(server_warmup, "maybe_apply_pre_warmup_auto_residency"),
+            mock.patch.object(
+                server_warmup, "should_run_synthetic_server_warmup", return_value=True
+            ),
+            mock.patch.object(
+                server_warmup,
+                "run_async_client_warmup",
+                side_effect=[
+                    server_warmup.AutoResidencyProbeOOM("out of memory"),
+                    RuntimeError("full warmup failed"),
+                ],
+            ) as warmup,
+            mock.patch.object(server_warmup, "maybe_apply_auto_residency") as refine,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "full warmup failed"):
+                server_warmup.run_sync_startup_warmup(args, mock.Mock())
+
+        refine.assert_awaited_once_with(args, warmup.await_args_list[0].args[1])
+        self.assertEqual(warmup.await_count, 2)
+        self.assertTrue(warmup.await_args.kwargs["rewarm"])
 
     def test_sync_startup_static_planning_does_not_require_warmup(self):
         with (

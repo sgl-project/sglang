@@ -516,14 +516,9 @@ def get_available_gpu_memory(
 
         if empty_cache:
             empty_device_cache(torch.xpu)
-        # TODO(XPU): Use `free_gpu_memory, _ = torch.xpu.mem_get_info(gpu_id)` directly
-        # once `torch.xpu.mem_get_info` is reliable across all XPU platforms/drivers
-        # (pytorch/pytorch#157989, #161381, #194576).
-        try:
-            free_gpu_memory, total_gpu_memory = torch.xpu.mem_get_info(gpu_id)
-        except (RuntimeError, AttributeError):
-            total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
-            free_gpu_memory = total_gpu_memory
+        from sglang.srt.platforms.xpu import query_xpu_memory_info
+
+        free_gpu_memory, total_gpu_memory = query_xpu_memory_info(gpu_id)
         allocator_free = max(0, total_gpu_memory - torch.xpu.memory_reserved(gpu_id))
         free_gpu_memory = min(free_gpu_memory, allocator_free)
 

@@ -4,7 +4,7 @@ export const config = {
   supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "mac", "xeon"],
 
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     // RTX 5090 and RTX PRO 6000 are Blackwell-generation but not in the shared
     // HARDWARE_CATALOG (consumer/workstation cards, not the datacenter SKUs
     // that catalog covers), so they need a local vendor override here.
@@ -116,7 +116,6 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     attention: {
       showWhen: (base) => base.hw !== "xeon",
       knobs: [
