@@ -328,13 +328,11 @@ def resolve_hicache_key_scheme(server_args: Any):
             f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} backends; got "
             f"{cfg.hicache_storage_backend!r}."
         )
-    if cfg.speculative_algorithm is not None:
-        # Draft layers are appended to the host pool's layer axis but are not
-        # part of the model-global grid, so they would land inside a named
-        # chunk unnamed.
+    if cfg.speculative_algorithm is not None and cfg.pp_size > 1:
+        # Draft layers are keyed from layer 0 of the final stage only.
         raise NotImplementedError(
             "--hicache-storage-key-scheme unified does not support speculative "
-            "decoding: the draft layers are not part of the L3 layer grid."
+            "decoding with pipeline parallelism."
         )
     if cfg.dcp_size > 1:
         raise NotImplementedError(
