@@ -18,6 +18,8 @@ import tempfile
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
+
 from sglang.srt.distributed.device_communicators.cuda_wrapper import find_loaded_library
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,7 @@ _MAX_NR = 8
 _HIDDEN = 4096
 _TOPK = 8
 _ROW_BYTES = _HIDDEN * 2
+_TP8_SLICE_BYTES = _ROW_BYTES // 8
 _IPC_LAZY_ENABLE_PEER_ACCESS = 0x1
 
 
@@ -56,11 +59,31 @@ class _Args(ctypes.Structure):
     ]
 
 
+class _Tp8ColsArgs(ctypes.Structure):
+    _fields_ = [
+        ("y", ctypes.c_void_p),
+        ("gamma", ctypes.c_void_p),
+        ("scores", ctypes.c_void_p),
+        ("ids", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("peers", ctypes.c_void_p * 8),
+        ("slice_state", ctypes.c_void_p),
+        ("local_start", ctypes.c_int32),
+        ("num_local", ctypes.c_int32),
+        ("eps", ctypes.c_float),
+        ("gain", ctypes.c_float),
+        ("rank", ctypes.c_int32),
+        ("rows", ctypes.c_int32),
+        ("max_rows", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
 class _FillArgs(ctypes.Structure):
     _fields_ = [("p", ctypes.c_void_p), ("n16", ctypes.c_uint64)]
 
 
-assert ctypes.sizeof(_Args) == 144 and ctypes.sizeof(_FillArgs) == 16
+assert ctypes.sizeof(_Args) == 144 and ctypes.sizeof(_Tp8ColsArgs) == 144 and ctypes.sizeof(_FillArgs) == 16
 
 _hip = None
 
@@ -98,13 +121,13 @@ def _check(rc: int, what: str) -> None:
         )
 
 
-def _build(arch: str, sqrt: str, nr: int) -> str:
+def _build(arch: str, sqrt: str, nr: int, src: str = _SRC) -> str:
     out_dir = tempfile.mkdtemp(prefix="sglang_muse_finalize_ar_")
     co = os.path.join(out_dir, "finalize_allreduce.co")
     hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
     # No FMA contraction: the FlyDSL finalize rounds every multiply and add separately.
     cmd = [hipcc, "--genco", f"--offload-arch={arch}", "-O3", "-ffp-contract=off",
-           f"-DMUSE_SQRT={sqrt}", f"-DNR={nr}", "-o", co, _SRC]  # fmt: skip
+           f"-DMUSE_SQRT={sqrt}", f"-DNR={nr}", "-o", co, src]  # fmt: skip
     subprocess.run(cmd, check=True, capture_output=True, text=True)
     return co
 
@@ -119,7 +142,7 @@ class _Kernel:
             name,
         )
 
-    def launch(self, grid: int, args, stream: int) -> None:
+    def launch(self, grid: int, args, stream: int, block: int = 256) -> None:
         size = ctypes.c_size_t(ctypes.sizeof(args))
         extra = (ctypes.c_void_p * 5)(
             1, ctypes.addressof(args), 2, ctypes.addressof(size), 3
@@ -130,7 +153,7 @@ class _Kernel:
                 grid,
                 1,
                 1,
-                256,
+                block,
                 1,
                 1,
                 0,
@@ -149,24 +172,26 @@ class MuseFinalizeAllreduce:
         self,
         cpu_group,
         device: torch.device,
-        max_rows: int = 512,
+        max_rows: int | None = None,
         sqrt: str = "__builtin_amdgcn_sqrtf",
+        tp8_cols: bool | None = None,
     ):
         self.rank = dist.get_rank(group=cpu_group)
         self.nr = dist.get_world_size(group=cpu_group)
         if self.nr not in (4, 8):
             raise ValueError("finalize_allreduce supports TP4 and TP8 only")
-        # TP8 rows where this beats FlyDSL finalize + aiter all-reduce (MI355X graph replay): one-shot at 8 rows
-        # (22.1 -> 19.0 us; aiter's one-stage order there), two-stage from 128 (24.4 -> 22.1 us, 39.7 -> 35.5 at
-        # 512). Between, both forms are slower (one-shot 25.9 vs 19.3 us at 32 rows).
         self.oneshot_below = 16 if self.nr == 8 else 0
         self.twostage_from = 128 if self.nr == 8 else 0
         self.device = device
-        self.max_rows = int(max_rows)
         h = _hip_lib()
         with torch.cuda.device(device):
             arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
-            co = _build(arch, sqrt, self.nr)
+            if tp8_cols is None:
+                tp8_cols = envs.SGLANG_ROCM_MUSE_TP8_COLS_FINALIZE_AR.get()
+            self.tp8_cols = bool(tp8_cols and self.nr == 8 and arch == "gfx950")
+            self.max_rows = int(max_rows) if max_rows is not None else (1024 if self.tp8_cols else 512)
+            src = _SRC_TP8_COLS if self.tp8_cols else _SRC
+            co = _build(arch, sqrt, self.nr, src=src)
             module = ctypes.c_void_p()
             try:
                 _check(
@@ -175,9 +200,14 @@ class MuseFinalizeAllreduce:
             finally:
                 shutil.rmtree(os.path.dirname(co), ignore_errors=True)
             self._module = module
-            self._k = _Kernel(module, "muse_finalize_allreduce")
-            fill = _Kernel(module, "muse_finalize_allreduce_fill")
-            nbytes = 3 * (self.nr + 1) * self.max_rows * _ROW_BYTES
+            if self.tp8_cols:
+                self._k_2s = _Kernel(module, "muse_tp8_2s_coop512")
+                fill = _Kernel(module, "muse_tp8_cols_fill")
+                nbytes = 48 * self.max_rows * _TP8_SLICE_BYTES
+            else:
+                self._k = _Kernel(module, "muse_finalize_allreduce")
+                fill = _Kernel(module, "muse_finalize_allreduce_fill")
+                nbytes = 3 * (self.nr + 1) * self.max_rows * _ROW_BYTES
             ptr = ctypes.c_void_p()
             _check(h.hipMalloc(ctypes.byref(ptr), nbytes), "hipMalloc")
             handle = _IpcHandle()
@@ -202,9 +232,14 @@ class MuseFinalizeAllreduce:
                     "hipIpcOpenMemHandle",
                 )
                 self._peers[i] = peer.value
-            self.row_state = torch.tensor(
-                [0, -1], dtype=torch.int32, device=device
-            ).repeat(self.max_rows)
+            if self.tp8_cols:
+                self.row_state = torch.zeros(
+                    self.max_rows, dtype=torch.int32, device=device
+                )
+            else:
+                self.row_state = torch.tensor(
+                    [0, -1], dtype=torch.int32, device=device
+                ).repeat(self.max_rows)
             fill.launch(
                 1024,
                 _FillArgs(ptr.value, nbytes // 16),
@@ -214,6 +249,8 @@ class MuseFinalizeAllreduce:
         dist.barrier(group=cpu_group)
 
     def applies(self, rows: int) -> bool:
+        if self.tp8_cols:
+            return 0 < rows <= self.max_rows
         return (
             0 < rows <= self.max_rows
             and rows % self.nr == 0
@@ -250,6 +287,15 @@ class MuseFinalizeAllreduce:
             and gamma.is_contiguous()
         )
         out = torch.empty((m, _HIDDEN), dtype=torch.bfloat16, device=y.device)
+        stream = torch.cuda.current_stream(y.device).cuda_stream
+        if self.tp8_cols:
+            args = _Tp8ColsArgs(
+                y.data_ptr(), gamma.data_ptr(), scores.data_ptr(), ids.data_ptr(), out.data_ptr(),
+                self._peers, self.row_state.data_ptr(), int(local_start), int(num_local), float(eps), float(gain),
+                self.rank, m, self.max_rows, 0,
+            )  # fmt: skip
+            self._k_2s.launch(m, args, stream, block=512)
+            return out
         args = _Args(
             y.data_ptr(), gamma.data_ptr(), scores.data_ptr(), ids.data_ptr(), out.data_ptr(),
             self._peers, self.row_state.data_ptr(), int(local_start), int(num_local), float(eps), float(gain),
