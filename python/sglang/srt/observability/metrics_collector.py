@@ -21,6 +21,7 @@ import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
 import msgspec
@@ -1399,12 +1400,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["phase"],
             multiprocess_mode="mostrecent",
         )
-        self.max_running_requests_under_SLO = Gauge(
-            name="sglang:max_running_requests_under_SLO",
-            documentation="The maximum number of running requests under SLO.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
         self.page_size = Gauge(
             name="sglang:page_size",
             documentation="KV cache page size in tokens.",
@@ -1876,6 +1871,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
 
         self.last_log_time = time.perf_counter()
+
+    @cached_property
+    def max_running_requests_under_SLO(self) -> Gauge:
+        from prometheus_client import Gauge as _PromGauge
+
+        gauge_cls = self._gauge_cls or _PromGauge
+        return gauge_cls(
+            name="sglang:max_running_requests_under_SLO",
+            documentation="The maximum number of running requests under SLO.",
+            labelnames=self.labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
 
     def emit_constants(
         self,
