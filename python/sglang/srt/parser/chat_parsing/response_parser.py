@@ -33,6 +33,7 @@ from .response_templates import (
     ResponseTemplateField,
     load_response_template,
 )
+from .token_ids import TokenIdDecoder, strip_markers
 
 
 def _schema_types(schema: Any) -> tuple[str, ...]:
@@ -107,20 +108,21 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
 
 
 def parse_response(
-    text: str,
+    text: str | list[int],
     response_template: dict | ResponseTemplate,
     *,
-    prefix: str | None = None,
+    prefix: str | list[int] | None = None,
     tools: list[dict] | None = None,
+    tokenizer=None,
 ) -> dict:
     """The main function for response parsing when you don't want streaming. Takes generated output
     and the prompt prefix and parses them without streaming any events, then returns the parsed message.
 
     Pass OpenAI-style `tools` dictionaries to cast tool-call arguments
-    using the calling tool's JSON schema.
+    using the calling tool's JSON schema. Pass a fast `tokenizer` to parse token ids, see `ResponseParser`.
     """
     response_template = load_response_template(response_template)
-    stream = ResponseParser(response_template, prefix=prefix, tools=tools)
+    stream = ResponseParser(response_template, prefix=prefix, tools=tools, tokenizer=tokenizer)
     stream.feed(text)
     try:
         message, _ = stream.finalize()
@@ -161,6 +163,12 @@ class ResponseParser:
     `dirty=False` chunks: verbatim pieces of the region's value, whose outer whitespace
     `strip` may still trim at close. Other chunks are raw input parsed on close.
 
+    Pass a fast `tokenizer` to feed token ids instead of text, with the prompt's token ids as `prefix`. Control
+    tokens (the ones `apply_chat_template(..., sanitize_control_tokens=True)` protects) then only match delimiters
+    when they were generated as token ids: when the model spells one out with ordinary tokens, it stays text.
+    `input_text` and event spans then index the decoded text, where spelled-out control tokens carry markers
+    (see `strip_markers`).
+
     ResponseParser requires the chat `prefix` (i.e. the chat history, the prefill before the current generation).
     This is because chat templates or assistant prefills can sometimes write part of the message, and if we
     only see the model output, and not the template, then we can't reliably parse the message in those cases.
@@ -171,10 +179,11 @@ class ResponseParser:
     def __init__(
         self,
         response_template: dict | ResponseTemplate,
-        prefix: str | None = None,
+        prefix: str | list[int] | None = None,
         *,
         tools: list[dict] | None = None,
         constrained: bool = False,
+        tokenizer=None,
     ):
         self._spec = load_response_template(response_template)
         if prefix is None:
@@ -217,6 +226,14 @@ class ResponseParser:
         self._prefix_len: int = 0
         self._malformed: dict[str, Exception] = {}
         self.initial_events: list[dict] = []
+        self._decoder = None
+        if tokenizer is not None:
+            self._decoder = TokenIdDecoder(tokenizer)
+            if isinstance(prefix, str):
+                prefix = tokenizer.encode(prefix, add_special_tokens=False)
+            prefix = self._decoder.feed(list(prefix)) + self._decoder.flush()
+        elif not isinstance(prefix, str):
+            raise TypeError("Pass a `tokenizer` to parse token ids.")
         if prefix:
             self._consume_prefix(prefix)
 
@@ -241,11 +258,20 @@ class ResponseParser:
         self._process(self.initial_events, eos=False)
         self._prefix_len = len(truncated)
 
-    def feed(self, text: str) -> list[dict]:
+    def feed(self, text: str | list[int], decoded: str | None = None) -> list[dict]:
         """Feeds more text/tokens from the model output into the tokenizer, and returns any events that result
-        (regions entered or left). This is the method you want to call after each generation step."""
+        (regions entered or left). This is the method you want to call after each generation step.
+
+        With token ids, pass the text they decode to (with special tokens) as `decoded` if you already have it, to
+        save decoding them again."""
         if self._finalized:
             raise RuntimeError("ResponseParser already finalized")
+        if self._decoder is not None:
+            if isinstance(text, str):
+                raise TypeError("This parser was created with a `tokenizer`, so `feed` takes token ids, not text.")
+            text = self._decoder.feed(list(text), decoded)
+        elif not isinstance(text, str):
+            raise TypeError("Pass a `tokenizer` to parse token ids.")
         if text:
             self._buffer += text
         events: list[dict] = []
@@ -263,6 +289,8 @@ class ResponseParser:
 
         if self._finalized:
             raise RuntimeError("ResponseParser already finalized")
+        if self._decoder is not None:
+            self._buffer += self._decoder.flush()
         events: list[dict] = []
         self._process(events, eos=True)
         missing = [
@@ -472,6 +500,8 @@ class ResponseParser:
         self._body += text
         # Prefix bytes held back as a possible delimiter belong to the prompt, not the chunk.
         text = text[max(0, self._prefix_len - self._pos) :]
+        if self._decoder is not None:
+            text = strip_markers(text)
         if text:
             dirty = field.content not in STREAMABLE_PARSERS or field.transform is not None
             events.append({"type": "region_chunk", "field": self._current, "text": text, "dirty": dirty})
@@ -496,6 +526,8 @@ class ResponseParser:
         field = self._spec.fields[self._current]
         try:
             value = process_field(self._body, field, self._captures, self._json_keys(field))
+            if self._decoder is not None:
+                value = strip_markers(value)
             if self._tool_params:
                 value = self._coerce_tool_calls(value, json_values=_json_valued(field))
             if field.join is not None and not isinstance(value, str):
