@@ -10,6 +10,7 @@ from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+from sglang.srt import batch_invariant_ops
 from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -22,6 +23,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
+    compute_logprobs_from_logits,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -178,15 +180,22 @@ class Sampler(nn.Module):
         if _is_hip and logits.shape[0] == 0:
             return torch.empty((0,), dtype=torch.int64, device=logits.device)
 
+        deterministic = (
+            self.enable_deterministic
+            or batch_invariant_ops.is_batch_invariant_mode_enabled()
+        )
+
         target_logprobs = None
         if logprob_logits is not None:
             if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
-                target_logprobs = torch.nn.functional.log_softmax(
-                    logprob_logits, dim=-1
+                target_logprobs = compute_logprobs_from_logits(
+                    logprob_logits, deterministic=deterministic
                 )
             else:
-                target_logprobs = torch.nn.functional.log_softmax(
-                    logprob_logits / sampling_info.temperatures, dim=-1
+                target_logprobs = compute_logprobs_from_logits(
+                    logprob_logits,
+                    sampling_info.temperatures,
+                    deterministic=deterministic,
                 )
             target_logprobs.clamp_(min=torch.finfo(target_logprobs.dtype).min)
         sampling_mask_batch_indices = sampling_info.sampling_mask_batch_indices
@@ -209,8 +218,8 @@ class Sampler(nn.Module):
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
             if return_logprob:
-                original_logprobs = logprobs = torch.nn.functional.log_softmax(
-                    logits, dim=-1
+                original_logprobs = logprobs = compute_logprobs_from_logits(
+                    logits, deterministic=deterministic
                 )
         else:
             simple_sampling_case = not sampling_info.facts.truncates
@@ -221,7 +230,9 @@ class Sampler(nn.Module):
                 and SGLANG_RETURN_ORIGINAL_LOGPROB
                 and target_logprobs is None
             ):
-                original_logprobs = torch.log_softmax(logits, dim=-1)
+                original_logprobs = compute_logprobs_from_logits(
+                    logits, deterministic=deterministic
+                )
 
             # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
             logprobs_via_logsoftmax_kernel = None
@@ -261,8 +272,11 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
-                if self.enable_deterministic:
-                    logits.div_(sampling_info.temperatures)
+                if deterministic:
+                    upcast = logits.dtype != torch.float32
+                    if upcast:
+                        logits = logits.float()
+                    logits.div_(sampling_info.temperatures.float())
                     # Deterministic inference must derive the returned logprobs
                     # from F.log_softmax — the same kernel prefill rescoring uses —
                     # not log(softmax(x)) below: the two disagree at ~1e-6 despite
@@ -277,7 +291,10 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    if upcast:
+                        logits = torch.softmax(logits, dim=-1)
+                    else:
+                        logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)

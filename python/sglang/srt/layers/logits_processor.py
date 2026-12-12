@@ -67,6 +67,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
+    compute_logprobs_from_logits,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
@@ -2041,7 +2042,7 @@ class LogitsProcessor(nn.Module):
         sliced_hidden = hidden_states[multi_item_indices]
 
         sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
+        sliced_logprobs = compute_logprobs_from_logits(sliced_logits)
 
         # Initialize return values
         input_token_ids_logprobs_val = []
@@ -2133,7 +2134,7 @@ class LogitsProcessor(nn.Module):
 
         sliced_hidden = hidden_states[pooled_indices]
         sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
+        sliced_logprobs = compute_logprobs_from_logits(sliced_logits)
 
         input_token_ids_logprobs_val = []
         input_token_ids_logprobs_idx = []

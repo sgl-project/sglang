@@ -488,16 +488,14 @@ def compute_spec_logprobs(
         batch.sampling_info.facts.all_greedy
         or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
     ):
-        gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
+        gathered_logprobs = compute_logprobs_from_logits(gathered_logits)
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
             width,
             dim=0,
         )
-        gathered_logprobs = torch.nn.functional.log_softmax(
-            gathered_logits / temperatures, dim=-1
-        )
+        gathered_logprobs = compute_logprobs_from_logits(gathered_logits, temperatures)
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
@@ -539,15 +537,47 @@ def compute_spec_logprobs(
 
 
 def _deterministic_inference_enabled() -> bool:
-    """True when serving with --enable-deterministic-inference.
+    """True when serving with --enable-deterministic-inference or inside
+    batch-invariant mode.
 
-    Fails open: bare constructions (unit tests) have no published config
-    namespaces, and plain serving is the not-deterministic case.
+    Fails open on config lookup: bare constructions (unit tests) have no
+    published config namespaces, and plain serving is the not-deterministic case.
     """
+    from sglang.srt import batch_invariant_ops
+
+    if batch_invariant_ops.is_batch_invariant_mode_enabled():
+        return True
     try:
         return bool(get_exec().deterministic.enable_deterministic_inference)
     except ValueError:
         return False
+
+
+def compute_logprobs_from_logits(
+    logits: torch.Tensor,
+    temperatures: Optional[torch.Tensor] = None,
+    *,
+    deterministic: Optional[bool] = None,
+) -> torch.Tensor:
+    """Compute row-wise log-probabilities via ``F.log_softmax``.
+
+    Under deterministic inference / batch-invariant mode, logits (and
+    temperatures, when given) are promoted to FP32 before division and
+    ``log_softmax`` so every logprob path — prefill, decode, speculative
+    verify, and scoring — equals a trainer's ``log_softmax(logits.float() / T)``
+    bit for bit. When logits are already FP32, ``.float()`` is a no-op.
+    """
+    use_fp32 = (
+        _deterministic_inference_enabled() if deterministic is None else deterministic
+    )
+    if use_fp32:
+        scaled = logits.float()
+        if temperatures is not None:
+            scaled = scaled / temperatures.float()
+        return torch.nn.functional.log_softmax(scaled, dim=-1)
+    if temperatures is not None:
+        return torch.nn.functional.log_softmax(logits / temperatures, dim=-1)
+    return torch.nn.functional.log_softmax(logits, dim=-1)
 
 
 # Scratch allocations and caching-allocator segment rounding in the borrow scope.
@@ -608,11 +638,15 @@ class InputLogprobProcessor:
         else:
             chunk_size = self.logprobs_chunk_size
 
+        deterministic = _deterministic_inference_enabled()
+        use_fast_input_logprobs = self.enable_fast_input_logprobs and not deterministic
+
         borrow_logprob_memory = False
         if pruned_states.is_cuda:
             borrow_logprob_memory = self._can_borrow_logprob_memory(
                 chunk_size=chunk_size,
                 borrow_logits=not skip_chunking_for_dp_attn,
+                use_fast_input_logprobs=use_fast_input_logprobs,
                 lm_head_scratch_bytes=lm_head_scratch_bytes,
             )
 
@@ -629,6 +663,8 @@ class InputLogprobProcessor:
             borrow_logits_memory=(
                 borrow_logprob_memory and not skip_chunking_for_dp_attn
             ),
+            use_fast_input_logprobs=use_fast_input_logprobs,
+            deterministic=deterministic,
         )
 
     def _can_borrow_logprob_memory(
@@ -636,6 +672,7 @@ class InputLogprobProcessor:
         chunk_size: int,
         borrow_logits: bool,
         lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
+        use_fast_input_logprobs: Optional[bool] = None,
     ) -> bool:
         """Borrow only when the planned chunk fits on every TP rank.
 
@@ -643,11 +680,14 @@ class InputLogprobProcessor:
         and their rounding. Keep chunk boundaries independent of the graph
         memory layout, including when borrowing is disabled on another runner.
         """
+        fast = (
+            self.enable_fast_input_logprobs
+            if use_fast_input_logprobs is None
+            else use_fast_input_logprobs
+        )
         # A TP gather can hold the local projection, gathered tensor, and its
         # contiguous reshape together. Scoring alone needs at most two matrices.
-        matrices_per_chunk = (
-            3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
-        )
+        matrices_per_chunk = 3 if borrow_logits else (1 if fast else 2)
         # The LM head's own copies share the borrow scope with the logits.
         scratch_bytes, scratch_bytes_per_row = (
             lm_head_scratch_bytes if borrow_logits else (0, 0)
@@ -785,8 +825,16 @@ class InputLogprobProcessor:
         chunk_size: int,
         borrow_logprob_memory: bool = False,
         borrow_logits_memory: bool = False,
+        use_fast_input_logprobs: Optional[bool] = None,
+        deterministic: Optional[bool] = None,
     ) -> Tuple[LogprobResult, torch.Tensor]:
         """Compute input logprobs chunk by chunk to cap peak memory."""
+        if deterministic is None:
+            deterministic = _deterministic_inference_enabled()
+        if use_fast_input_logprobs is None:
+            use_fast_input_logprobs = (
+                self.enable_fast_input_logprobs and not deterministic
+            )
         total_size = pruned_states.shape[0]
         num_chunks = (total_size + chunk_size - 1) // chunk_size
 
@@ -823,7 +871,7 @@ class InputLogprobProcessor:
         split_len_token_ids = 0
 
         fused_kernel, fused_max_k = None, 0
-        if self.enable_fast_input_logprobs and pruned_states.is_cuda:
+        if use_fast_input_logprobs and pruned_states.is_cuda:
             from sglang.srt.layers.logsumexp import (
                 FUSED_TOPK_MAX_K,
                 row_logsumexp_topk,
@@ -875,7 +923,7 @@ class InputLogprobProcessor:
                         input_logprob_indices.shape,
                         dtype=(
                             torch.float32
-                            if self.enable_fast_input_logprobs
+                            if (use_fast_input_logprobs or deterministic)
                             else chunk_logits.dtype
                         ),
                         device="cpu",
@@ -906,7 +954,7 @@ class InputLogprobProcessor:
                 )
 
                 chunk_precomputed_topk = None
-                if self.enable_fast_input_logprobs:
+                if use_fast_input_logprobs:
                     # Every consumer below needs only small gathers / top-k plus a
                     # per-row normalizer, so keep the raw logits and skip the
                     # full-vocab log-softmax materialization entirely. When top-k
@@ -932,8 +980,8 @@ class InputLogprobProcessor:
                     # keeping all three alive is a 3x peak, which OOMs when the
                     # single chunk covers a large batch.
                     chunk_log_normalizer = None
-                    chunk_logprobs = torch.nn.functional.log_softmax(
-                        chunk_logprobs, dim=-1
+                    chunk_logprobs = compute_logprobs_from_logits(
+                        chunk_logprobs, deterministic=deterministic
                     )
 
                 # Get the logprob of top-k tokens
@@ -1114,7 +1162,7 @@ class OutputLogprobProcessor:
         logits = preprocess_fn(next_token_logits)
 
         # Compute logprobs
-        logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
+        logprobs = compute_logprobs_from_logits(logits)
 
         result = LogprobResult()
         # Handle top logprobs if requested
