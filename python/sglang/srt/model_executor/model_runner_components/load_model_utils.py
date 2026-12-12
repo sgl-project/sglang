@@ -314,10 +314,19 @@ def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
     )
 
 
-def build_model_selection_load_config(load_format: str | None) -> LoadConfig:
-    """The load settings that decide which loader builds a model and the quant
-    config it builds it with, available before any runner exists."""
-    return LoadConfig(**_model_selection_load_fields(load_format))
+def build_model_selection_load_config(
+    load_format: str | None, **runner_fields: Any
+) -> LoadConfig:
+    """Build the shared load settings for early model selection and runners."""
+    config = LoadConfig(**_model_selection_load_fields(load_format), **runner_fields)
+    if (
+        config.load_format != LoadFormat.FASTSAFETENSORS
+        and get_model().load_format == LoadFormat.FASTSAFETENSORS
+    ):
+        # GDS belongs to the target fast loader, not a different draft loader.
+        config.model_loader_extra_config = dict(config.model_loader_extra_config or {})
+        config.model_loader_extra_config.pop("enable_gds", None)
+    return config
 
 
 def build_load_config(
@@ -333,8 +342,8 @@ def build_load_config(
     weight_cache_transport: str = "auto",
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> LoadConfig:
-    return LoadConfig(
-        **_model_selection_load_fields(load_format),
+    return build_model_selection_load_config(
+        load_format,
         tp_rank=tp_rank,
         remote_instance_weight_loader_seed_instance_ip=get_model().remote_instance_weight_loader_seed_instance_ip,
         remote_instance_weight_loader_seed_instance_service_port=get_model().remote_instance_weight_loader_seed_instance_service_port,
