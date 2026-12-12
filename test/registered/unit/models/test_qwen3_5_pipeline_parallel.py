@@ -201,6 +201,54 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
         ):
             self.assertTrue(_refreshes_rope_cos_sin(config, 0, is_nextn=True))
 
+    def test_qwen4_exp_relays_mm_embeds_around_a_replayed_language_model(self):
+        """The last stage's MTP draft prefill reads the multimodal embeddings
+        only the first stage composes. A prefill graph replay swaps out the
+        language model's forward and returns the captured text-only proxy, so
+        the relay must happen outside it and leave that proxy unchanged."""
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+        def stage(*, first):
+            model = Qwen4ExpForConditionalGeneration.__new__(
+                Qwen4ExpForConditionalGeneration
+            )
+            torch.nn.Module.__init__(model)
+            model.pp_group = SimpleNamespace(
+                is_first_rank=first, is_last_rank=not first
+            )
+            model.model = SimpleNamespace(last_hc_hidden_states=None)
+            return model
+
+        mm_input_embeds = torch.randn(3, 4)
+        captured = PPProxyTensors({"hidden_states": torch.zeros(3, 4)})
+        with patch.object(
+            Qwen3VLForConditionalGeneration, "forward", lambda *_a, **_k: captured
+        ):
+            sent = stage(first=True).forward(
+                input_ids=None,
+                positions=None,
+                forward_batch=SimpleNamespace(mm_input_embeds=mm_input_embeds),
+            )
+        self.assertIs(sent["mm_input_embeds"], mm_input_embeds)
+        self.assertNotIn("mm_input_embeds", captured.tensors)
+
+        receiving_batch = SimpleNamespace(mm_input_embeds=None)
+        seen = []
+        with patch.object(
+            Qwen3VLForConditionalGeneration,
+            "forward",
+            lambda *_a, forward_batch, **_k: seen.append(forward_batch.mm_input_embeds),
+        ):
+            stage(first=False).forward(
+                input_ids=None,
+                positions=None,
+                forward_batch=receiving_batch,
+                pp_proxy_tensors=sent,
+            )
+        self.assertIs(seen[0], mm_input_embeds)
+
 
 if __name__ == "__main__":
     unittest.main()

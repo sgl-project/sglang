@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -570,7 +571,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner._capture_req_slots = 4
         runner.enable_lora = False
         runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.max_num_tokens = 4
         runner.capture_num_tokens = [4]
@@ -695,6 +695,84 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_qwen_multimodal_batch_replays_on_target_and_draft(self):
+        """Under DP attention the MTP draft inherits the vote cast on the
+        target's runner. A multimodal rule on the draft alone sends the image
+        rank's draft eager while text ranks replay, and their collectives hang."""
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner._captured_attn_metadata_max_bs = None
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = False
+        runner.has_mha_companion_layers = False
+        runner._capture_chunked_prefix = False
+
+        for target in (True, False):
+            with self.subTest(target=target):
+                runner._qwen_bcg_hc_sidechannel = target
+                self.assertTrue(
+                    runner.can_replay_locally(
+                        batch_size=1,
+                        num_tokens=4,
+                        input_embeds=None,
+                        replace_embeds=None,
+                        prefix_lens=[0],
+                        is_target_verify=False,
+                        capture_hidden_mode=None,
+                        return_logprob=False,
+                        contains_mm_inputs=True,
+                    )
+                )
+
+    def test_breakable_draft_tail_reads_multimodal_embeds_at_the_bucket(self):
+        """The MTP draft's eager wrapper fuses the target's multimodal
+        embeddings with draft hidden states padded to the replay bucket, so the
+        embeddings must reach it padded to the bucket as well."""
+        live_embeds = torch.randn(3, 8)
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._is_full_backend = False
+        runner.layer_model = SimpleNamespace(forward=None)
+        runner.model_runner = SimpleNamespace(
+            model=SimpleNamespace(
+                forward=lambda _ids, _positions, batch, **_kwargs: batch.mm_input_embeds
+            )
+        )
+        runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
+
+        tail_embeds = runner._execute_body_capture(
+            SimpleNamespace(mm_input_embeds=live_embeds),
+            SimpleNamespace(input_ids=None, positions=None, mm_input_embeds=None),
+            static_num_tokens=4,
+            raw_num_tokens=3,
+            shape_key=ShapeKey(size=4),
+        )
+
+        self.assertEqual(tuple(tail_embeds.shape), (4, 8))
+        torch.testing.assert_close(tail_embeds[:3], live_embeds)
+
+        # EAGLE3 drafts read the static input_embeds slot, so the live
+        # embeddings pass through without a padded copy.
+        runner._use_draft_input_embeds = True
+        tail_embeds = runner._execute_body_capture(
+            SimpleNamespace(mm_input_embeds=live_embeds),
+            SimpleNamespace(
+                input_ids=None,
+                positions=None,
+                mm_input_embeds=None,
+                input_embeds=torch.zeros(4, 8),
+            ),
+            static_num_tokens=4,
+            raw_num_tokens=3,
+            shape_key=ShapeKey(size=4),
+        )
+        self.assertIs(tail_embeds, live_embeds)
+
     def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._capture_req_slots = 4
@@ -709,7 +787,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner._is_full_backend = False
         runner._fa4_prefill = False
         runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = False
         runner.has_mha_companion_layers = False
         runner._capture_chunked_prefix = False
 
