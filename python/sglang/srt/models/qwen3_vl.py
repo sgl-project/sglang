@@ -1285,6 +1285,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     # a long video is encoded one temporal patch per frame group. Read from this
     # class only: a subclass declares it once validated.
     video_frame_group_temporal_patches = 1
+    # Token embedding overrides of batches with multimodal inputs are applied in
+    # prepare_mm_inputs, after the multimodal embedding step.
+    applies_embed_overrides_in_mm_embedding = True
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
@@ -1632,6 +1635,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        input_embeds: Optional[torch.Tensor] = None,
     ):
         """Run forward pass for Qwen3-VL.
 
@@ -1644,15 +1648,25 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 opensource models), the shape will be `(3, seq_len)`,
                 otherwise it will be `(seq_len,).
                 (Use input_metadata.mrope_positions to replace it)
+            input_embeds: Precomputed token embeddings for a text-only batch,
+                e.g. with token embedding overrides applied by the model runner.
+                Multimodal batches apply overrides in prepare_mm_inputs instead.
         """
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
-        if self.language_model_only:
+        if input_embeds is not None and forward_batch.contains_mm_inputs():
+            raise ValueError(
+                "input_embeds cannot be combined with multimodal inputs; token "
+                "embedding overrides for multimodal batches are applied in "
+                "prepare_mm_inputs"
+            )
+        if self.language_model_only or input_embeds is not None:
             hidden_states = self.model(
                 input_ids=input_ids,
                 forward_batch=forward_batch,
                 positions=positions,
+                input_embeds=input_embeds,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
         else:
