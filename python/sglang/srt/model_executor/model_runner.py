@@ -127,14 +127,14 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
     create_offloader,
     get_offloader,
     set_offloader,
 )
-from sglang.srt.layers.sampler import create_sampler
+from sglang.srt.layers.sampler import Sampler, create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
@@ -895,6 +895,36 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        self.maybe_enable_decode_vocab_shards()
+
+    def maybe_enable_decode_vocab_shards(self):
+        """Let decode steps sample from the LM head's vocabulary shards instead
+        of all-gathering the full logits (sampling/vocab_shard_sampling.py)."""
+        if (
+            self.is_draft_worker
+            or not self.spec_algorithm.is_none()
+            or get_parallel().tp_size == 1
+            # The shard sampler's kernels are Triton on CUDA (ROCm reports
+            # "cuda" too).
+            or self.device != "cuda"
+            or not envs.SGLANG_ENABLE_VOCAB_SHARD_SAMPLING.get()
+            or type(self.sampler) is not Sampler
+            or self.sampler.use_ascend_backend
+            # Readers of the decode logits outside the sampling pipeline that
+            # need the full vocabulary: the greedy argmax recorded in the decode
+            # graph (installed later, at graph capture), and models whose
+            # forward edits the logits by token id.
+            or UocrGreedyGraph.applies_to(self.model_config)
+            or getattr(self.model, "needs_full_vocab_decode_logits", False)
+        ):
+            return
+        enabled = [
+            module.enable_decode_vocab_shards()
+            for module in self.model.modules()
+            if isinstance(module, LogitsProcessor)
+        ]
+        if enabled and all(enabled):
+            logger.info("Decode sampling from vocabulary shards enabled")
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(

@@ -98,6 +98,14 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
+        if logits_output.next_token_logits_vocab_shard is not None:
+            next_token_ids = self._sample_vocab_shards(
+                logits_output,
+                forward_batch,
+                gather=observer is not None or graph_token_ids is not None,
+            )
+            if next_token_ids is not None:
+                return next_token_ids
         observer_state = _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=observer
         )
@@ -162,12 +170,57 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             sampling_info.penalties.commit(next_token_ids)
         return next_token_ids
 
+    def _sample_vocab_shards(
+        self,
+        logits_output: LogitsProcessorOutput,
+        forward_batch: ForwardBatch,
+        *,
+        gather: bool,
+    ) -> Optional[torch.Tensor]:
+        """Sample a decode step whose logits are this rank's vocabulary shard.
+        When the step needs the full logits, gather them into `logits_output`
+        and return None so the stock stages run."""
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.sampling.vocab_shard_sampling import (
+            sample_from_vocab_shards,
+            vocab_shard_top_k,
+        )
+        from sglang.srt.speculative.sharded_verify import gather_full_logits
+
+        logits = logits_output.next_token_logits
+        shard = logits_output.next_token_logits_vocab_shard
+        tp_group = get_parallel().tp_group
+        sampling_info = forward_batch.sampling_info
+        k = None
+        if not gather and self.watermark is None:
+            # The last rank's slice may be the narrowest; every rank must agree.
+            min_valid = shard.vocab_size - (tp_group.world_size - 1) * logits.shape[1]
+            k = vocab_shard_top_k(
+                sampling_info,
+                return_logprob=forward_batch.return_logprob,
+                shard_valid=min(shard.valid, min_valid),
+                allow_random=self.sampler.vocab_shard_random_sampling,
+            )
+        if k is None:
+            logits_output.next_token_logits = gather_full_logits(
+                logits, shard, tp_group
+            )
+            logits_output.next_token_logits_vocab_shard = None
+            return None
+        next_token_ids = sample_from_vocab_shards(
+            logits, shard, sampling_info, k, tp_group
+        )
+        self.sampler._sync_token_ids_across_tp(next_token_ids, sampling_info)
+        return next_token_ids
+
     def compute_logprobs_only(
         self, logits_output: LogitsProcessorOutput, forward_batch: ForwardBatch
     ) -> None:
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
+        if logits_output.next_token_logits_vocab_shard is not None:
+            self._sample_vocab_shards(logits_output, forward_batch, gather=True)
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None

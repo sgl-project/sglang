@@ -15,6 +15,10 @@ from sglang.srt.models.lfm3_vl_vision import Lfm3VlProjector, Lfm3VlVisionEncode
 class Lfm3OmniForConditionalGeneration(
     Lfm3VisionFeaturesMixin, Lfm3AudioForConditionalGeneration
 ):
+    # forward() masks the audio and mixed start token ids in the
+    # full-vocabulary logits.
+    needs_full_vocab_decode_logits = True
+
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config, quant_config, prefix)
         self.vision_encoder = Lfm3VlVisionEncoder(
