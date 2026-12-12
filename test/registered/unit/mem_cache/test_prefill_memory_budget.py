@@ -413,7 +413,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
                         allocator.free(filler)
                         break
 
-                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget))
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
 
