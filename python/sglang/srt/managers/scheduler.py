@@ -385,7 +385,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_grid, window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
@@ -560,6 +560,9 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Deterministic DSA k-pool models: every chunk end, continuing ones too, lies
+    # on this grid; None elsewhere.
+    deterministic_chunk_grid: Optional[int] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -828,6 +831,7 @@ class Scheduler(
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
+        self.init_dsa_deterministic_chunk_grid()
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
@@ -2146,6 +2150,42 @@ class Scheduler(
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, chunk_size
             )
+
+    def init_dsa_deterministic_chunk_grid(self):
+        """Deterministic inference on a DSA k-pool model: a prompt's prefill depends
+        on where it is split, so chunk ends go on the chunked-prefill grid. Runs after
+        every other alignment, so the grid is a multiple of all of them and of the
+        page. The chunk size becomes the grid too, so continuing chunks, which are
+        cut at the chunk size, also end on it."""
+        from sglang.srt.configs.model_config import (
+            get_dsa_index_kpool,
+            is_deepseek_dsa,
+        )
+
+        self.deterministic_chunk_grid = None
+        if not (
+            get_exec().deterministic.enable_deterministic_inference
+            and is_deepseek_dsa(self.model_config.hf_config)
+            and get_dsa_index_kpool(self.model_config.hf_config) > 1
+        ):
+            return
+        grid = chunk_grid(
+            chunk_size=self.chunked_prefill_size,
+            page_size=self.page_size,
+            align=self.truncation_align_size,
+        )
+        if grid is None:
+            return
+        if grid < self.chunked_prefill_size:
+            logger.info(
+                "Deterministic inference: chunked prefill size %d rounded down to %d, "
+                "a multiple of the page and of the prefill alignment.",
+                self.chunked_prefill_size,
+                grid,
+            )
+            self.chunked_prefill_size = grid
+        self.truncation_align_size = grid
+        self.deterministic_chunk_grid = grid
 
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt
@@ -5387,7 +5427,12 @@ class Scheduler(
 
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+        if (
+            self.chunked_req is not None
+            and self.dynamic_chunk_sizer is not None
+            # A deterministic chunk grid fixes the chunk size.
+            and self.deterministic_chunk_grid is None
+        ):
             history_len = self.chunked_req.prefix_len
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
@@ -5421,6 +5466,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            deterministic_chunk_grid=self.deterministic_chunk_grid,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.

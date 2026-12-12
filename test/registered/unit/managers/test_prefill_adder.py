@@ -434,6 +434,39 @@ class TestPrefillAdder(CustomTestCase):
                         (budget.total_offset, budget.current_offset), before
                     )
 
+    def test_deterministic_continuation_ends_on_the_chunk_grid_or_waits(self):
+        """A continuing chunk cut short of a full grid unit, by free memory or by the
+        shortest-prefill cap, waits instead of ending off the grid, so where a prompt
+        is split does not follow the server's load."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = [
+            # (free tokens, chunk cap, grid, expected extend_len; None waits)
+            (100_000, None, 1024, 1024),
+            (700, None, 1024, None),
+            (100_000, 256, 1024, 1024),
+            # Without the grid the chunk takes what memory allows, off the grid.
+            (700, None, None, 700),
+        ]
+        for available, cap, grid, expected in cases:
+            with self.subTest(available=available, cap=cap, grid=grid):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=1024,
+                    deterministic_chunk_grid=grid,
+                )
+                adder.chunked_req_limit = cap
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(100_000))
+                if expected is None:
+                    self.assertIs(adder.add_chunked_req(req), req)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    adder.add_chunked_req(req)
+                    self.assertEqual(req.extend_len, expected)
+
     def test_sharded_continuation_ends_on_a_page(self):
         """Under KV sharding a continuation's chunk ends on a page boundary; a
         chunk budget shorter than the step to the next boundary still runs
@@ -456,6 +489,50 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(req.extend_end % page, 0)
                 else:
                     self.assertEqual(req.extend_len, chunk_budget)
+
+    def test_ignore_eos_chunk_ends_on_the_truncation_alignment(self):
+        """With the radix cache off, an ignore-EOS request's cut also lands on the
+        truncation alignment (the deterministic DSA grid here), so the chunk end
+        does not follow the chunk budget a batchmate left, or the request waits."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.disable = True
+        self.mock_token_allocator.available_size.return_value = 100_000
+        cases = [
+            # (chunk budget left, alignment, expected extend_len; None waits)
+            (3192, 1024, 3072),
+            (700, 1024, None),
+            # No alignment: the cut is the budget (a page multiple, so the
+            # page-floored and the exact chunk fill agree).
+            (3200, None, 3200),
+        ]
+        for (budget, grid, expected), exact_fill in itertools.product(
+            cases, (False, True)
+        ):
+            with (
+                self.subTest(budget=budget, grid=grid, exact_fill=exact_fill),
+                patch.object(
+                    prefill_admission,
+                    "_use_exact_chunk_fill",
+                    return_value=exact_fill,
+                ),
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=budget,
+                )
+                req = self.create_shared_req("long", max_new_tokens=16)
+                req.sampling_params.ignore_eos = True
+                req.full_untruncated_fill_ids = list(range(20_000))
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=grid
+                )
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    self.assertEqual(req.extend_len, expected)
 
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
