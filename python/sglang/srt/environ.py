@@ -2774,6 +2774,12 @@ class Envs:
     # forces the pre-fp8 behavior (bf16 indexer + widening sparse path, bf16 q)
     # even when kv_cache_dtype fp8_e4m3 + trtllm_mha + SM100 would activate it.
     SGLANG_DISABLE_M3_FP8_ATTN_GEMM = EnvBool(False)
+    # TP4 MiniMax-M3.1 decode at 1-16 rows after a deferred MoE finalize: one cluster kernel runs the
+    # finalize + all-reduce + residual add + input norm, the MXFP8 QKV + index projection, the head norms
+    # + RoPE and the NVFP4 K / V / index-K stores of a sparse layer. Any other batch keeps the stock path.
+    SGLANG_MINIMAX_M3_LOW_BATCH_FRONT = EnvBool(False)
+    # Debug: also run the stock kernels on eager front calls and log the difference.
+    SGLANG_MINIMAX_M3_LOW_BATCH_FRONT_COMPARE = EnvBool(False)
     # Vision tokens per block in the ViT MLP and projector; <= 0 runs all at once.
     SGLANG_MINIMAX_VIT_TOKEN_BLOCK = EnvInt(32768)
     # MiniMax-M3 sparse decode indexer: single JIT radix-select kernel replaces the 2-stage split-K Triton topk.
