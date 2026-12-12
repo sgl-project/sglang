@@ -783,7 +783,8 @@ class TestDaemonProtocolVersion(CustomTestCase):
                         self.assertEqual(
                             fetch["config"]["quant_config_hash"], expected_hash
                         )
-                        send_msg(conn, {"status": "ok", "transport_backend": served})
+                        reply = {"status": "ok", "transport_backend": served}
+                        send_msg(conn, {**reply, "config": fetch["config"]})
 
                     response = self._loader_fetch(handle_request, error)
                     if error is None:
@@ -975,6 +976,23 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
             self._fetch(self._daemon(tp_rank=1))
         self.assertIn("Daemon config mismatch", str(ctx.exception))
         self.assertIn("'tp_rank': (1, 0)", str(ctx.exception))
+
+    def test_rejects_a_wrong_rank_reply_before_receiving_storage(self):
+        daemon = self._daemon(tp_rank=1)
+
+        def serve_wrong_rank(conn):
+            recv_msg(conn)
+            send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
+            recv_msg(conn)
+            send_msg(conn, {"status": "ok", "config": daemon.config})
+
+        daemon._handle_connection = serve_wrong_rank
+        with mock.patch.object(
+            TorchIpcTransportBackend, "recv_fetch_state_response"
+        ) as receive:
+            with self.assertRaisesRegex(RuntimeError, "tp_rank"):
+                self._fetch(daemon)
+        receive.assert_not_called()
 
     def test_a_daemon_that_loaded_the_target_refuses_a_draft(self):
         with self.assertRaises(RuntimeError) as ctx:

@@ -255,9 +255,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
     the tensors on top. The driver frees an allocation only after all
     of its mappings and handles are released, so the engine's mappings keep
     its weights valid even if the daemon exits. ``close`` unmaps them and
-    frees the address range; the IPC loader calls it only when a load fails,
-    since the tensors of a loaded model do not own the mappings (they stay
-    until the process exits).
+    frees the address range. The IPC loader only closes it before any tensors
+    may reference its mappings. After that the mappings stay until process exit.
     """
 
     name = VMM_FD_BACKEND
