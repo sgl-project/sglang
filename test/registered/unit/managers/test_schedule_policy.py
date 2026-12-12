@@ -1,8 +1,10 @@
 import itertools
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
 
+from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -30,6 +32,58 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestDetachedHiCachePrefill(CustomTestCase):
+    def test_shared_partial_page_path_survives_owner_abort_until_ack(self):
+        cache = SimpleNamespace(
+            page_size=2,
+            ongoing_load_back={17: object()},
+            ready_to_load_host_cache=lambda: 0,
+        )
+        policy = DetachedHiCachePrefill(cache, min_tokens=2)
+        owner = _make_req("owner", "", range(9))
+        owner.full_untruncated_fill_ids = owner.origin_input_ids
+        owner.best_match_node = 17
+        owner.prefix_len = 2
+        policy.submit(owner, 6)
+        self.assertTrue(policy.is_pending_owner(owner))
+        del owner
+
+        def follower(tokens, **kwargs):
+            req = _make_req("follower", "", tokens, **kwargs)
+            req.full_untruncated_fill_ids = req.origin_input_ids
+            return req
+
+        partial = follower([0, 1, 2, 3, 99])
+        self.assertFalse(policy.is_pending_owner(partial))
+        self.assertTrue(policy.waiting(partial))
+        self.assertFalse(policy.waiting(follower([0, 1, 99, 99])))
+        self.assertFalse(policy.waiting(follower([0, 1, 2, 3, 99], cache_salt="other")))
+        cache.ongoing_load_back.pop(17)
+        self.assertFalse(policy.waiting(partial))
+
+    def test_split_requires_enough_admitted_work_and_eligible_host_tokens(self):
+        cache = SimpleNamespace(
+            cache_controller=SimpleNamespace(load_queue=[], ack_load_queue=[]),
+            full_load_back_tokens=lambda node: 8,
+            has_free_load_back_slot=lambda: True,
+        )
+        policy = DetachedHiCachePrefill(cache, min_tokens=2)
+        req = _make_req("owner", "", range(9))
+        req.host_hit_length = 8
+        self.assertFalse(policy.can_split(req, ready_tokens=0))
+        self.assertTrue(policy.can_split(req, ready_tokens=1))
+        req.host_hit_length = 1
+        self.assertFalse(policy.can_split(req, ready_tokens=1))
+
+    def test_rematch_counts_only_the_retained_prefetch_span(self):
+        req = _make_req("request", "", range(17))
+        req.hicache_prefetched_span = (4, 12)
+        req.prefix_len = 10
+        self.assertEqual(req.materialized_host_hit_len(), 6)
+        req.host_hit_length = req.host_loaded_length = 4
+        self.assertEqual(req.materialized_host_hit_len(), 6)
 
 
 def _make_planner(policy, *, tree_cache=None, priority=False, low_first=False, **kw):

@@ -110,6 +110,13 @@ class Memory(msgspec.Struct):
         bool,
         Arg(help="Enable hierarchical cache", aliases=["--enable-hicache"]),
     ] = False
+    hicache_prefill_admission: A[
+        str,
+        Arg(
+            help="Experimental prefill admission for single-GPU FCFS serving with dense native HiCache. 'prefetch' lets requests whose prefix is on the GPU prefill while a queued request's host KV is restored, and admits that request once the copy is acknowledged. 'normal' batches them together.",
+            choices=["normal", "prefetch"],
+        ),
+    ] = "normal"
     hicache_host_memory_mode: A[
         Optional[str],
         Arg(

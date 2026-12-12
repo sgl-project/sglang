@@ -158,6 +158,7 @@ from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
+from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -566,6 +567,7 @@ class Scheduler(
     _last_stall_publish_ts: float = float("-inf")
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
+    detached_hicache = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
@@ -784,6 +786,7 @@ class Scheduler(
 
         # Init the schedule planner, prefill delayer, priority preemption, and
         # new token estimation
+        self.maybe_init_detached_hicache()
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
@@ -1700,6 +1703,16 @@ class Scheduler(
             metrics_collector=self.metrics_collector,
         )
 
+    def maybe_init_detached_hicache(self):
+        self.detached_hicache = None
+        if get_memory().hicache_prefill_admission != "normal":
+            self.detached_hicache = DetachedHiCachePrefill.for_cache(
+                self.tree_cache,
+                uses_speculation=not self.spec_algorithm.is_none(),
+                uses_diffusion=self.dllm_config is not None,
+                is_multimodal=self.model_config.is_multimodal,
+            )
+
     def init_schedule_planner(self):
         self.schedule_planner = SchedulePlanner(
             self.schedule_policy,
@@ -1715,6 +1728,7 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
+            detached_hicache=self.detached_hicache,
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -5422,6 +5436,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            detached_hicache=self.detached_hicache,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
@@ -5492,10 +5507,17 @@ class Scheduler(
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
-            self.schedule_planner.admission_candidates(self.waiting_queue)
-            if bounded_active
+            self.schedule_planner.admission_candidates(
+                self.waiting_queue,
+                # A continuing chunk keeps the queue in arrival order.
+                free_rows=num_allocatable_reqs if self.chunked_req is None else 0,
+            )
+            if bounded_active or self.detached_hicache is not None
             else self.waiting_queue
         )
+        # Rebuild the reservation from this pass. Removing a queued owner (e.g.
+        # on abort) releases its row even when the physical copy is still pending.
+        reserve_hicache_row = False
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -5529,13 +5551,21 @@ class Scheduler(
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+            allocatable = self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
                 running_batch=running_batch,
                 num_held_rows=num_held_rows,
                 admitted_reqs=adder.can_run_list,
+            )
+            if reserve_hicache_row and (
+                candidate_beam_width is not None
+                or len(adder.can_run_list) + 1 >= allocatable
             ):
+                # A reserved row must be reconsidered next pass, including
+                # while every running request is still decoding.
+                break
+            if len(adder.can_run_list) >= allocatable:
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
@@ -5577,6 +5607,13 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if self.detached_hicache is not None and self.detached_hicache.waiting(req):
+                if self.detached_hicache.is_pending_owner(req):
+                    reserve_hicache_row = True
+                continue
+            if reserve_hicache_row and req.needs_host_load_back():
+                # An ordinary copy would tie this independent batch to the restore stream.
+                continue
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5614,7 +5651,7 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
+                if res == AddReqResult.NO_TOKEN and not reserve_hicache_row:
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
                     )

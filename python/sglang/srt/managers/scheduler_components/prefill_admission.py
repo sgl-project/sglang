@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -240,7 +241,9 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        detached_hicache: Optional[DetachedHiCachePrefill] = None,
     ):
+        self.detached_hicache = detached_hicache
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
@@ -1296,6 +1299,11 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
+                    split = (
+                        self.detached_hicache is not None
+                        and not has_chunked_req
+                        and self.detached_hicache.can_split(req, self.log_input_tokens)
+                    )
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -1306,6 +1314,9 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
+                    return AddReqResult.OTHER
+                if split and loaded[0] > 0:
+                    self.detached_hicache.submit(req, loaded[0])
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
