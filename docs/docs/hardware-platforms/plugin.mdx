@@ -731,6 +731,16 @@ Reject any other combination your platform cannot serve, such as pool kinds, hea
       <td>Set platform-specific defaults</td>
     </tr>
     <tr>
+      <td><code>apply_model_server_args_defaults(server_args, model_config)</code></td>
+      <td>During resolution, after the model-specific adjustments</td>
+      <td>Set values the served model needs on this platform; replacing an explicitly set value logs a warning</td>
+    </tr>
+    <tr>
+      <td><code>validate_model_server_args(server_args, model_config)</code></td>
+      <td>At the end of resolution</td>
+      <td>Raise <code>ValueError</code> for final values the platform cannot serve; <code>server_args</code> is read-only</td>
+    </tr>
+    <tr>
       <td><code>init_backend()</code></td>
       <td>In each worker, before model construction</td>
       <td>One-time backend initialization</td>
@@ -742,6 +752,31 @@ Reject any other combination your platform cannot serve, such as pool kinds, hea
     </tr>
   </tbody>
 </table>
+
+Later resolution steps can still change values set by `apply_model_server_args_defaults` (KV-cache sharding, for example, rounds the chunk size up to a page multiple), so check hard limits in `validate_model_server_args`.
+
+The following is an example, not a requirement: SGLang sets no per-pass token limit, and the number and checks below belong to a hypothetical platform whose prefill forward pass holds at most 8192 tokens.
+
+```python
+# Example only: the 8192-token limit is this hypothetical platform's own.
+MAX_PREFILL_TOKENS = 8192
+
+
+class MySRTPlatform(SRTPlatform, MyDeviceMixin):
+    def validate_model_server_args(self, server_args, model_config):
+        size = server_args.chunked_prefill_size
+        if (
+            size is None
+            or not 0 < size <= MAX_PREFILL_TOKENS
+            or size % server_args.page_size
+        ):
+            raise ValueError(
+                f"chunked_prefill_size must be in (0, {MAX_PREFILL_TOKENS}] "
+                f"and a multiple of page_size, got {size}."
+            )
+```
+
+A platform with such a limit should also reject the configurations where `chunked_prefill_size` does not bound a prefill pass: PP dynamic chunking (`--enable-dynamic-chunking` with `--pp-size` above 1), dLLM models, and multimodal models on the Transformers backend. It should reject `-1`, which disables chunked prefill, rather than replace it, because some models need chunked prefill disabled for correct output.
 
 ### Platform and plugin environment variables
 

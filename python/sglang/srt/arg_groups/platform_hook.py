@@ -7,7 +7,10 @@ import logging
 import os
 from typing import Any
 
+import msgspec
+
 from sglang.kernels.arch import current_arch
+from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     model_config_of,
@@ -21,10 +24,12 @@ from sglang.srt.arg_groups.overrides import (
     register_post_process,
     run_post_process_pass,
 )
+from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.common import parse_connector_type
 from sglang.srt.utils.device import is_host_cpu_arm64
 
 logger = logging.getLogger(__name__)
@@ -212,6 +217,56 @@ def handle_platform_defaults(server_args: Any):
         server_args,
         f"platform:{current_platform.device_name}",
         current_platform.apply_server_args_defaults,
+    )
+
+
+def handle_platform_model_defaults(server_args: Any):
+    """The platform's values for the served model, which replace the model's own.
+
+    Runs right after `handle_model_specific_adjustments`. The values are
+    hardware requirements, so one that replaces an explicit input is kept and
+    logged rather than rejected.
+    """
+    model_config = _platform_model_config(server_args)
+    if model_config is None:
+        return
+    from sglang.srt.platforms import current_platform
+
+    before = resolved_view(server_args)
+    written = record_foreign_defaults(
+        server_args,
+        f"platform-model:{current_platform.device_name}",
+        lambda config: current_platform.apply_model_server_args_defaults(
+            config, model_config
+        ),
+    )
+    for name, value in written.items():
+        given = server_args._raw_input[name]
+        resolved = getattr(before, name)
+        # Matching either is agreement: the resolved value may be a normalized
+        # alias of the input, and the input may be one a model override replaced.
+        if value in (given, resolved) or not _is_explicit_input(server_args, name):
+            continue
+        logger.warning(
+            "Platform %r requires %s=%r for %s; replacing the explicitly set %r%s.",
+            current_platform.device_name,
+            name,
+            value,
+            model_config.hf_config.architectures[0],
+            given,
+            "" if resolved == given else f" (resolved so far to {resolved!r})",
+        )
+
+
+def validate_platform_model_server_args(server_args: Any):
+    """The platform's checks on the final values; it can raise but not write."""
+    model_config = _platform_model_config(server_args)
+    if model_config is None:
+        return
+    from sglang.srt.platforms import current_platform
+
+    current_platform.validate_model_server_args(
+        resolved_view(server_args), model_config
     )
 
 
@@ -512,3 +567,21 @@ def handle_hpu_backends(server_args: Any):
             "_handle_hpu_backends",
             sampling_backend="pytorch",
         )
+
+
+def _platform_model_config(server_args: Any):
+    # An instance connector has no HF config to build a model config from.
+    model_path = resolving_view(server_args).model_path
+    if parse_connector_type(model_path) == ConnectorType.INSTANCE:
+        return None
+    return model_config_of(server_args)
+
+
+def _is_explicit_input(server_args: Any, name: str) -> bool:
+    # An input equal to the field default reads as unset.
+    field = next(f for f in record_fields(type(server_args)) if f.name == name)
+    if field.default_factory is msgspec.NODEFAULT:
+        default = field.default
+    else:
+        default = field.default_factory()
+    return server_args._raw_input[name] != default

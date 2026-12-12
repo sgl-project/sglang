@@ -158,15 +158,17 @@ class _ForeignDefaults:
 
 def record_foreign_defaults(
     server_args: Any, source: str, resolve: Callable[[Any], Any]
-) -> Any:
-    """Run a plugin resolver, declare its field writes, and return its result.
+) -> Dict[str, Any]:
+    """Run a plugin resolver, declare its field writes, and return them.
 
-    Ignore non-field writes. Non-record test objects are passed through directly.
+    Ignore non-field writes. Non-record test objects are passed through directly
+    and report no writes.
     """
     if not is_record(server_args):
-        return resolve(server_args)
+        resolve(server_args)
+        return {}
     recorder = _ForeignDefaults(server_args)
-    result = resolve(recorder)
+    resolve(recorder)
     written = {
         name: value
         for name, value in object.__getattribute__(recorder, "_written").items()
@@ -174,7 +176,7 @@ def record_foreign_defaults(
     }
     if written:
         declare_resolution(server_args, source, **written)
-    return result
+    return written
 
 
 def resolution_result(server_args: Any, field: str, default: Any = None) -> Any:
