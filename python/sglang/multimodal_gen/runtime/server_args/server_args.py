@@ -1888,7 +1888,9 @@ class ServerArgs(DisaggServerArgsMixin):
         """
         from sglang.multimodal_gen.registry import get_model_info
 
-        model_info = get_model_info(self.model_path, self.backend, self.model_id)
+        model_info = get_model_info(
+            self.model_path, self.backend, self.model_id, revision=self.revision
+        )
         if model_info is None:
             return False
         default_params = model_info.sampling_param_cls()
