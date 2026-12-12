@@ -6,7 +6,6 @@ streams are the only mocked boundary; this is not inference certification.
 
 import unittest
 from array import array
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -31,6 +30,7 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import make_inflight_steps
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -55,7 +56,7 @@ def scheduler():
     s = SimpleNamespace(
         disaggregation_mode=SimpleNamespace(value="decode"),
         pause_state=PauseState(),
-        result_queue=deque(),
+        inflight_steps=make_inflight_steps(),
         last_batch=None,
         running_reqs=running,
         waiting_queue=waiting,
@@ -115,7 +116,7 @@ class PausedDecodeTests(CustomTestCase):
         s.running_batch = ScheduleBatch(reqs=[r])
         r.inflight_steps = 1
         s.last_batch = s.running_batch
-        s.result_queue.append((s.last_batch, object()))
+        s.inflight_steps.push(InflightStep(s.last_batch, object()))
         with patch.object(paused, "launch_fenced", return_value=True):
             with patch(
                 "sglang.srt.disaggregation.role_switch.local.role_switch_control.prefill_quiesced",
@@ -130,7 +131,7 @@ class PausedDecodeTests(CustomTestCase):
             paused.progress(s)
             self.assertEqual(len(s.paused_decode_queue), 0)
             # Native overlap processes the outstanding result and clears last.
-            s.result_queue.popleft()
+            s.inflight_steps.popleft()
             s.last_batch = None
             r.inflight_steps = 0
             paused.progress(s)
@@ -296,7 +297,7 @@ def finished_scheduler():
     _leave_owner_list(r)
     r.kv.req_pool_idx = None
     s._pp_microbatches_drained = lambda: True
-    s._pending_results = lambda ignore: len(s.result_queue)
+    s._pending_results = lambda ignore: len(s.inflight_steps)
     s.receiver_pending = False
     s.request_receiver = SimpleNamespace(has_pending=lambda: s.receiver_pending)
     s.uocr_runtime = s.decode_offload_manager = None
@@ -333,13 +334,13 @@ class FinishedBoundaryTests(CustomTestCase):
         self.assertEqual(order, ["forward", "relay", "schedule", "filter", "schedule"])
 
     def test_fence_and_outstanding_results_are_not_bypassed(self):
-        for state in ("unfenced", "last_batch", "result_queue"):
+        for state in ("unfenced", "last_batch", "inflight_steps"):
             with self.subTest(state=state):
                 s = finished_scheduler()
                 if state == "last_batch":
                     s.last_batch = s.running_batch
-                if state == "result_queue":
-                    s.result_queue.append((s.running_batch, object()))
+                if state == "inflight_steps":
+                    s.inflight_steps.push(InflightStep(s.running_batch, object()))
                 with patch.object(
                     paused, "launch_fenced", return_value=state != "unfenced"
                 ):

@@ -196,6 +196,67 @@ def test_page_interleave_dead_apis_stay_deleted():
         PageInterleavePoolAllocator.alloc_decode(object(), None, None, None)
 
 
+def test_role_switch_reads_only_core_scheduler_attributes():
+    """Every ``scheduler.X`` read in role_switch must exist on the Scheduler.
+
+    A core-side rename reaches us as an AttributeError on the first real
+    request, and CPU fakes hide it whenever they still supply the old field.
+    The contract is cheap to check statically, so it is checked here instead.
+    """
+    import pathlib
+
+    import sglang
+    import sglang.srt.disaggregation.role_switch as role_switch_pkg
+
+    role_root = pathlib.Path(role_switch_pkg.__file__).parent
+    srt = pathlib.Path(sglang.__file__).parent / "srt"
+    core_roots = (srt / "managers", srt / "disaggregation")
+
+    def trees(root, skip=None):
+        for path in root.rglob("*.py"):
+            if skip is not None and skip in path.parents:
+                continue
+            yield ast.parse(path.read_text(), filename=str(path))
+
+    reads, written = set(), set()
+    for tree in trees(role_root):
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "scheduler"
+            ):
+                continue
+            (reads if isinstance(node.ctx, ast.Load) else written).add(node.attr)
+
+    # Anything the core Scheduler (and its mixins/helpers) defines: instance
+    # assignments, methods, and module-level names.  Over-approximating the core
+    # side is safe; under-approximating it is not.
+    defined = set()
+    for root in core_roots:
+        for tree in trees(root, skip=role_root):
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                    and not isinstance(node.ctx, ast.Load)
+                ):
+                    defined.add(node.attr)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defined.add(node.name)
+                elif isinstance(node, ast.AnnAssign) and isinstance(
+                    node.target, ast.Name
+                ):
+                    defined.add(node.target.id)
+
+    unknown = sorted(reads - written - defined)
+    assert not unknown, (
+        "role_switch reads Scheduler attributes core does not define: "
+        f"{unknown}; rename the call sites or re-check the core contract"
+    )
+
+
 if __name__ == "__main__":
     import sys
 

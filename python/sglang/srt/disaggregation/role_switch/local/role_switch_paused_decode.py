@@ -28,7 +28,7 @@ def ready(scheduler):
     """Read-only; only the lease-fenced, fully processed pipeline may park."""
     if not launch_fenced(scheduler) or scheduler.pause_state.paused:
         return False
-    if scheduler.result_queue or scheduler.last_batch is not None:
+    if len(scheduler.inflight_steps) or scheduler.last_batch is not None:
         return False
     lists = scheduler.request_lists()
     reqs = list(lists.get(ListKind.DECODING, ())) + list(
