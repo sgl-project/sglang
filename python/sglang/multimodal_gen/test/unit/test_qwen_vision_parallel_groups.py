@@ -38,7 +38,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
-                full_attention=True,
+                allow_fa3=True,
             )
         self.assertEqual(module.num_attention_heads_per_partition, 2)
         tp = Mock(all_reduce=Mock(side_effect=lambda x: x * 2))
@@ -105,7 +105,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
-                full_attention=True,
+                allow_fa3=True,
                 replicated=True,
             )
         # every head stays on this rank, whatever the TP width
@@ -179,24 +179,22 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 with patch.object(
                     qwen_vl_vision.current_platform, "is_hopper", return_value=hopper
                 ):
-                    for full_attention in (True, False):
-                        chosen[hopper, full_attention] = (
-                            qwen_vl_vision._vision_qkv_backend(
-                                full_attention=full_attention, **kwargs
-                            )
+                    for allow_fa3 in (True, False):
+                        chosen[hopper, allow_fa3] = qwen_vl_vision._vision_qkv_backend(
+                            allow_fa3=allow_fa3, **kwargs
                         )
                     # an explicitly forced backend still applies to whole-image layers
                     with global_force_attn_backend_context_manager(
                         AttentionBackendEnum.TORCH_SDPA
                     ):
                         chosen[hopper, "forced"] = qwen_vl_vision._vision_qkv_backend(
-                            full_attention=True, **kwargs
+                            allow_fa3=True, **kwargs
                         )
                     with patch.object(
                         torch, "get_default_dtype", return_value=torch.float32
                     ):
                         chosen[hopper, "fp32"] = qwen_vl_vision._vision_qkv_backend(
-                            full_attention=True, **kwargs
+                            allow_fa3=True, **kwargs
                         )
         self.assertEqual(chosen[True, True], "fa3")
         for key in ((True, False), (False, True), (False, False)):
@@ -225,7 +223,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=4),
                 prefix="visual",
                 model_name="Qwen",
-                full_attention=True,
+                allow_fa3=True,
             )
         self.assertIsInstance(module.qkv_backend, qwen_vl_vision._StridedSdpaAttention)
         self.assertTrue(module.pass_strided_qkv)

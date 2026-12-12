@@ -69,6 +69,8 @@ class Qwen3VLVisionBlock(nn.Module):
         layer_idx: int,
         quant_config: Any = None,
         prefix: str = "visual",
+        *,
+        allow_fa3: bool,
         parallel_group: LinearParallelGroup = "tp",
     ) -> None:
         super().__init__()
@@ -78,7 +80,7 @@ class Qwen3VLVisionBlock(nn.Module):
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
-            full_attention=True,
+            allow_fa3=allow_fa3,
             quant_config=quant_config,
             replicated=parallel_group == "replicated",
         )
@@ -229,7 +231,14 @@ class Qwen3VLVisionTransformer(nn.Module):
         self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2)
         self.blocks = nn.ModuleList(
             Qwen3VLVisionBlock(
-                config, layer_idx, quant_config, prefix, parallel_group=parallel_group
+                config,
+                layer_idx,
+                quant_config,
+                prefix,
+                # H3 video requires native vision math even at TP1, where the
+                # replicated tower uses the ordinary TP projection layout.
+                allow_fa3=not replicated,
+                parallel_group=parallel_group,
             )
             for layer_idx in range(config.depth)
         )

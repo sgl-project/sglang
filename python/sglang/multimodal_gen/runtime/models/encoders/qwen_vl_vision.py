@@ -124,7 +124,7 @@ def _attn_backend_requested() -> bool:
 
 def _vision_qkv_backend(
     *,
-    full_attention: bool,
+    allow_fa3: bool,
     head_dim: int,
     local_heads: int,
     softmax_scale: float,
@@ -133,7 +133,7 @@ def _vision_qkv_backend(
 ) -> str | VisionAttentionBackend:
     dtype = torch.get_default_dtype()
     if (
-        full_attention
+        allow_fa3
         and dtype in (torch.float16, torch.bfloat16)
         and current_platform.is_hopper()
         and not _attn_backend_requested()
@@ -165,7 +165,7 @@ def qwen_vl_vision_attention(
     *,
     prefix: str,
     model_name: str,
-    full_attention: bool,
+    allow_fa3: bool,
     quant_config: Any = None,
     replicated: bool = False,
 ) -> VisionAttention:
@@ -181,7 +181,7 @@ def qwen_vl_vision_attention(
         projection_size=config.hidden_size,
         use_qkv_parallel=True,
         qkv_backend=_vision_qkv_backend(
-            full_attention=full_attention,
+            allow_fa3=allow_fa3,
             head_dim=head_dim,
             local_heads=local_heads,
             softmax_scale=softmax_scale,

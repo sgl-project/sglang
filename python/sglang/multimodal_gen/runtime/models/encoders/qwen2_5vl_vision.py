@@ -70,7 +70,7 @@ class Qwen2_5VLVisionBlock(nn.Module):
             config,
             prefix=f"visual.blocks.{layer_idx}.attn",
             model_name="Qwen2.5-VL",
-            full_attention=full_attention,
+            allow_fa3=full_attention,
         )
         self.mlp = Qwen2_5_VLMLP(
             config.hidden_size,
