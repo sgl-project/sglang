@@ -1060,15 +1060,18 @@ class LogitsProcessor(nn.Module):
             draft_extend_select_index = logits_metadata.draft_extend_select_index
             if draft_extend_select_index is not None:
                 # The draft-extend graph returns LAST hidden states alongside
-                # selected logits. Build selected variants for every hidden-state
-                # representation; FULL capture below still uses the original
-                # unpruned tensors.
-                pruned_states = hidden_states[draft_extend_select_index]
-                pruned_states_before_norm = (
-                    hidden_states_before_norm[draft_extend_select_index]
-                    if hidden_states_before_norm is not None
-                    else None
-                )
+                # selected logits. Skip re-indexing when Draft-Extend Row-Select
+                # already pruned hidden_states after self_attn.
+                if hidden_states.shape[0] == draft_extend_select_index.shape[0]:
+                    pruned_states = hidden_states
+                    pruned_states_before_norm = hidden_states_before_norm
+                else:
+                    pruned_states = hidden_states[draft_extend_select_index]
+                    pruned_states_before_norm = (
+                        hidden_states_before_norm[draft_extend_select_index]
+                        if hidden_states_before_norm is not None
+                        else None
+                    )
             else:
                 pruned_states = hidden_states
                 pruned_states_before_norm = hidden_states_before_norm

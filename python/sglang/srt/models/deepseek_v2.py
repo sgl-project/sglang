@@ -35,6 +35,7 @@ from typing import (
     Union,
 )
 
+import msgspec
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -91,6 +92,7 @@ from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
@@ -101,6 +103,7 @@ from sglang.srt.layers.layer_boundary import (
     is_dense_ffn_fully_dp,
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+from sglang.srt.layers.layer_boundary.output import UnreducedOutput
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -176,7 +179,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
@@ -229,6 +236,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
+from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
@@ -2823,6 +2831,51 @@ def _use_mnnvl_cutedsl_fusion() -> bool:
     return _is_cuda and uses_cutedsl_ar_fusion()
 
 
+def _compute_draft_extend_select_index(
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    if (
+        is_dp_attention_enabled()
+        or get_forward().sp_active
+        or get_attn_tp_context().input_scattered
+        or forward_batch.capture_hidden_mode != CaptureHiddenMode.LAST
+        or forward_batch.return_logprob
+        or not forward_batch.forward_mode.is_draft_extend_v2()
+        or not isinstance(forward_batch.spec_info, EagleDraftExtendInput)
+    ):
+        return None
+    return forward_batch.spec_info.select_index
+
+
+def _prune_draft_extend_rows(
+    hidden_states: Union[torch.Tensor, UnreducedOutput],
+    forward_batch: ForwardBatch,
+) -> Union[torch.Tensor, UnreducedOutput]:
+    sel = _compute_draft_extend_select_index(forward_batch)
+    if sel is None or sel.numel() == 0:
+        return hidden_states
+    if isinstance(hidden_states, torch.Tensor):
+        if sel.numel() >= hidden_states.shape[0]:
+            return hidden_states
+        hidden_states = hidden_states[sel]
+    elif isinstance(hidden_states, UnreducedOutput):
+        if sel.numel() >= hidden_states.partial.shape[0]:
+            return hidden_states
+        hidden_states = msgspec.structs.replace(
+            hidden_states, partial=hidden_states.partial[sel]
+        )
+    else:
+        return hidden_states
+    rs = forward_batch.residual_stream
+    if (
+        rs is not None
+        and rs.residual is not None
+        and rs.residual.shape[0] > sel.numel()
+    ):
+        rs.residual = rs.residual[sel]
+    return hidden_states
+
+
 class DeepseekV2DecoderLayer(nn.Module):
     attention_cls = DeepseekV2AttentionMLA
 
@@ -2856,6 +2909,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
+        self._opt_draft_extend_row_select = (
+            is_nextn and envs.SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT.get()
+        )
         if is_nextn and getattr(config, "mla_nope", False):
             # The NextN draft must match the NoPE target layers, or its Q/K
             # and the KV it verifies against live in different spaces.
@@ -3092,6 +3148,9 @@ class DeepseekV2DecoderLayer(nn.Module):
             forward_batch, next_full_attention_layer_id
         )
 
+        if self._opt_draft_extend_row_select:
+            hidden_states = _prune_draft_extend_rows(hidden_states, forward_batch)
+
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
@@ -3104,6 +3163,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)
+            and hidden_states_orig.shape[0] == hidden_states.shape[0]
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 

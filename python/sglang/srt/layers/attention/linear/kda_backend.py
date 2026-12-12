@@ -667,6 +667,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+        if (
+            envs.SGLANG_OPT_KDA_FOLD_SM103.get()
+            and is_cuda()
+            and current_arch().is_sm(10, 3)
+        ):
+            try:
+                from flashinfer.kda_kernels.kda_replayssm_spec_fold import (
+                    prepare_kda_replayssm_fold_sm103,
+                )
+            except ImportError:
+                pass
+            else:
+                prepare_kda_replayssm_fold_sm103(model_runner.device)
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:

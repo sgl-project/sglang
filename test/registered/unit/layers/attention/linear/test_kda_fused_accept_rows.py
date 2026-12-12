@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
@@ -187,6 +188,104 @@ class TestFusedAcceptGraphRows(CustomTestCase):
         step = torch.arange(_DRAFT_TOKENS, dtype=torch.int32)
         expected = r.rows[:_REQUESTS, None].to(torch.int32) * steps + step
         self.assertTrue(torch.equal(captured[:_REQUESTS], expected))
+
+
+class _FakeTritonKernel:
+    def __init__(self, launches: list):
+        self._launches = launches
+
+    def __getitem__(self, grid):
+        return lambda *a, **kw: self._launches.append(grid)
+
+
+class TestKDAReplaySSMFoldSM103Dispatch(CustomTestCase):
+    def _make_fold_args(self):
+        return dict(
+            checkpoint_state=torch.zeros((2, 4, 8, 128, 128), dtype=torch.float32),
+            rawv_cache=torch.zeros((2, 3, 8, 6, 128), dtype=torch.bfloat16),
+            rawk_cache=torch.zeros((2, 3, 4, 6, 128), dtype=torch.bfloat16),
+            gk_cache=torch.zeros((2, 3, 8, 6, 128), dtype=torch.float32),
+            beta_cache=torch.zeros((2, 3, 8, 6), dtype=torch.float32),
+            ssm_state_indices=torch.tensor([1, 2], dtype=torch.int32),
+            accept_lens=torch.tensor([4, 2], dtype=torch.int32),
+            max_cache_len=6,
+            num_k_heads=4,
+            mamba_track_indices=torch.tensor([3, 0], dtype=torch.int32),
+            mamba_steps_to_track=torch.tensor([2, -1], dtype=torch.int32),
+            use_qk_l2norm_in_kernel=False,
+            null_block_id=-1,
+            ring_indices=torch.tensor([0, 1], dtype=torch.int32),
+        )
+
+    def test_dispatches_to_flashinfer_when_enabled_and_supported(self):
+        from sglang.kernels.ops.attention.linear import (
+            kda_replayssm_spec_decode as mod,
+        )
+
+        args = self._make_fold_args()
+        captured_fi = {}
+        triton_launches = []
+
+        with (
+            envs.SGLANG_OPT_KDA_FOLD_SM103.override(True),
+            envs.SGLANG_OPT_KDA_FOLD_SM103_VARIANT.override(6),
+            patch.object(mod, "kda_replayssm_fold_sm103_supported", return_value=True),
+            patch.object(
+                mod,
+                "commit_kda_replayssm_fold_sm103",
+                lambda **kw: captured_fi.update(kw),
+            ),
+            patch.object(
+                mod,
+                "kda_replayssm_exact_fold_kernel",
+                _FakeTritonKernel(triton_launches),
+            ),
+        ):
+            mod.commit_kda_replayssm_spec_all_layers(**args)
+
+        self.assertEqual(triton_launches, [])
+        self.assertIs(captured_fi["checkpoint_state"], args["checkpoint_state"])
+        self.assertIs(captured_fi["track_state_indices"], args["mamba_track_indices"])
+        self.assertIs(captured_fi["track_steps"], args["mamba_steps_to_track"])
+        self.assertIs(captured_fi["ring_indices"], args["ring_indices"])
+        self.assertEqual(captured_fi["max_cache_len"], 6)
+        self.assertEqual(captured_fi["num_k_heads"], 4)
+        self.assertEqual(captured_fi["null_block_id"], -1)
+        self.assertFalse(captured_fi["use_qk_l2norm_in_kernel"])
+        self.assertEqual(captured_fi["variant"], 6)
+
+    def test_falls_back_to_triton_when_disabled_unavailable_or_unsupported(self):
+        from sglang.kernels.ops.attention.linear import (
+            kda_replayssm_spec_decode as mod,
+        )
+
+        args = self._make_fold_args()
+        for label, enabled, has_fi, supported in (
+            ("flag_disabled", False, True, True),
+            ("flashinfer_unavailable", True, False, True),
+            ("contract_unsupported", True, True, False),
+        ):
+            with self.subTest(case=label):
+                triton_launches = []
+                fi_calls = []
+                fi_commit = (lambda **kw: fi_calls.append(kw)) if has_fi else None
+                fi_supported = (lambda **kw: supported) if has_fi else None
+                with (
+                    envs.SGLANG_OPT_KDA_FOLD_SM103.override(enabled),
+                    patch.object(mod, "commit_kda_replayssm_fold_sm103", fi_commit),
+                    patch.object(
+                        mod, "kda_replayssm_fold_sm103_supported", fi_supported
+                    ),
+                    patch.object(
+                        mod,
+                        "kda_replayssm_exact_fold_kernel",
+                        _FakeTritonKernel(triton_launches),
+                    ),
+                ):
+                    mod.commit_kda_replayssm_spec_all_layers(**args)
+
+                self.assertEqual(fi_calls, [])
+                self.assertEqual(len(triton_launches), 1)
 
 
 if __name__ == "__main__":
