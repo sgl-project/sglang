@@ -5,7 +5,9 @@ band: the full band's at the KV pages a transfer sends (`StateType.KV_CANARY`),
 the window band's at its window pages (`StateType.KV_CANARY_SWA`). Each entry's
 wire key names the label format and the fingerprint recipe, so a peer that
 writes or checks labels another way refuses to pair rather than report every
-row it receives.
+row it receives. A full band's entry that also carries an EAGLE draft's label
+rows, after the target's, says so in its key, so it never pairs with an entry
+of the target's rows alone.
 """
 
 from __future__ import annotations
@@ -30,6 +32,9 @@ _BAND_STATE_TYPES = {
     PoolKind.SWA: StateType.KV_CANARY_SWA,
 }
 
+# Ends the wire key of an entry whose rows are the target's, then a draft's.
+_WITH_DRAFT = "+draft"
+
 
 def label_wire_key(config: CanaryConfig) -> str:
     """The label format, and the bytes the fingerprint covers: K, or K and V,
@@ -47,7 +52,8 @@ def labels_alike_on_every_rank(wire_key: str, *, replicated_rows: bool) -> bool:
     ``wire_key``. The identity fields are the same on every rank; a fingerprint
     covers the rank's own rows, which only replicated rows (MLA latent rows)
     share."""
-    mode = wire_key.removeprefix(f"{_LABEL_FORMAT}.").split(".")[0]
+    recipe = wire_key.removesuffix(_WITH_DRAFT)
+    mode = recipe.removeprefix(f"{_LABEL_FORMAT}.").split(".")[0]
     return replicated_rows or mode == RealKvHashMode.NONE.name.lower()
 
 
@@ -70,7 +76,8 @@ def with_draft_labels(
 ) -> Tuple[LabelStateEntry, ...]:
     """``target``'s entries with a draft's label rows after the target's in the
     same component, as a draft's KV rides after the target's KV: the draft's
-    rows are indexed by the target's token ids."""
+    rows are indexed by the target's token ids. The merged entry's wire key
+    says it carries both, so it pairs only with a peer whose entry does."""
     draft_regions = {entry.state_type: entry.region for entry in draft}
     if set(draft_regions) - {StateType.KV_CANARY}:
         raise ValueError(
@@ -82,6 +89,7 @@ def with_draft_labels(
             msgspec.structs.replace(
                 entry,
                 region=_concat_regions(entry.region, draft_regions[entry.state_type]),
+                wire_key=f"{entry.wire_key}{_WITH_DRAFT}",
             )
             if entry.state_type in draft_regions
             else entry

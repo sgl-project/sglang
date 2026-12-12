@@ -25,14 +25,17 @@ from sglang.srt.disaggregation.utils import (
     state_indices_per_entry,
     state_wire,
 )
+from sglang.srt.kv_canary.pd_labels import with_draft_labels
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
+    Region,
     WindowLayers,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.static_kv_storage import LabelStateEntry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -457,6 +460,68 @@ class TestStateEntryAgreement(CustomTestCase):
                 state_wires=[stage0, [["swa", None], ["kv_canary", "fmt.partial"]]],
             ),
         )
+
+    def test_a_draft_s_labels_pair_only_with_a_draft_s(self):
+        """Under PD an EAGLE draft's label rows ride after the target's in the
+        full band's component. A peer whose component holds the target's rows
+        alone is refused, from either side; the merged key still names the
+        fingerprint recipe, so identity-only labels pair across TP sizes."""
+
+        def wire(key, *, draft):
+            def entry(ptr):
+                return LabelStateEntry(
+                    state_type=StateType.KV_CANARY,
+                    region=Region(ptrs=(ptr,), lens=(64,), item_lens=(32,)),
+                    wire_key=key,
+                )
+
+            entries = (entry(1),)
+            if draft:
+                entries = with_draft_labels(entries, (entry(2),))
+            return [[entry.state_type.value, entry.wire_key] for entry in entries]
+
+        def decode(wire):
+            return SimpleNamespace(
+                attn_tp_size=1,
+                pp_size=1,
+                pp_rank=0,
+                is_mla_backend=False,
+                is_hybrid_mla_backend=False,
+                kv_args=SimpleNamespace(
+                    state_types=[state_type for state_type, _ in wire],
+                    state_wire_keys=[key for _, key in wire],
+                    state_window_tails=[None] * len(wire),
+                ),
+            )
+
+        info = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        check = CommonKVManager._check_prefill_canary_labels
+        partial = "kv_canary.v2.partial.k"
+        target_only = wire(partial, draft=False)
+        with_draft = wire(partial, draft=True)
+        check_state_wire(with_draft, with_draft)
+        check(decode(with_draft), dataclasses.replace(info, state_wire=with_draft))
+        for prefill, ours in ((target_only, with_draft), (with_draft, target_only)):
+            with self.subTest(prefill=prefill, decode=ours):
+                with _refused(self, "KV canary labels"):
+                    check_state_wire(prefill, ours)
+                with _refused(self, "registers canary labels"):
+                    check(decode(ours), dataclasses.replace(info, state_wire=prefill))
+        other_tp = dataclasses.replace(info, attn_tp_size=2)
+        with _refused(self, "--kv-canary-real-data none"):
+            check(
+                decode(with_draft), dataclasses.replace(other_tp, state_wire=with_draft)
+            )
+        identity = wire("kv_canary.v2.none", draft=True)
+        check(decode(identity), dataclasses.replace(other_tp, state_wire=identity))
 
     def test_ranks_of_one_stage_must_agree(self):
         server = CommonKVBootstrapServer("127.0.0.1", 0)
