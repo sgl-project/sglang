@@ -223,6 +223,79 @@ def test_fused_metadata_copy(bs, has_real_page_table, has_flashmla):
             )
 
 
+@pytest.mark.parametrize("forward_mode", [0, 1, 2])
+def test_fused_metadata_copy_without_wide_table(forward_mode):
+    """Without page_indices / page_table_1 every row of the compact real table is still
+    copied: verify / draft-extend take their expanded row count from that table."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+        fused_metadata_copy_cuda,
+    )
+
+    bs, next_n, real_cols = 4, 6, 2049
+    rows = bs if forward_mode == 0 else bs * next_n
+    dev = "cuda"
+
+    def rand(*shape):
+        return torch.randint(1, 1000, shape, dtype=torch.int32, device=dev)
+
+    src = {
+        "cache_seqlens": rand(bs),
+        "cu_seqlens_k": rand(bs + 1),
+        "dsa_cache_seqlens": rand(rows),
+        "seqlens_expanded": rand(rows),
+        "dsa_cu_seqlens_k": rand(rows + 1),
+        "real_page_table": rand(rows, real_cols),
+    }
+    dst = {
+        "cache_seqlens": torch.zeros(bs, dtype=torch.int32, device=dev),
+        "cu_seqlens_k": torch.zeros(bs + 1, dtype=torch.int32, device=dev),
+        "dsa_cache_seqlens": torch.zeros(rows, dtype=torch.int32, device=dev),
+        "seqlens_expanded": torch.zeros(rows, dtype=torch.int32, device=dev),
+        "dsa_cu_seqlens_k": torch.zeros(rows + 1, dtype=torch.int32, device=dev),
+        "real_page_table": torch.zeros(
+            (rows, real_cols + 7), dtype=torch.int32, device=dev
+        ),
+    }
+    fused_metadata_copy_cuda(
+        src["cache_seqlens"],
+        src["cu_seqlens_k"],
+        None,
+        src["dsa_cache_seqlens"],
+        src["seqlens_expanded"] if forward_mode else None,
+        src["dsa_cu_seqlens_k"],
+        src["real_page_table"],
+        None,
+        None,
+        dst["cache_seqlens"],
+        dst["cu_seqlens_k"],
+        None,
+        dst["dsa_cache_seqlens"],
+        dst["seqlens_expanded"] if forward_mode else None,
+        dst["dsa_cu_seqlens_k"],
+        dst["real_page_table"],
+        None,
+        None,
+        forward_mode,
+        bs,
+        4096,
+        4096,
+        rows,
+    )
+    torch.testing.assert_close(dst["cache_seqlens"], src["cache_seqlens"])
+    torch.testing.assert_close(dst["cu_seqlens_k"][1:], src["cu_seqlens_k"][1:])
+    torch.testing.assert_close(dst["dsa_cache_seqlens"], src["dsa_cache_seqlens"])
+    torch.testing.assert_close(dst["dsa_cu_seqlens_k"][1:], src["dsa_cu_seqlens_k"][1:])
+    if forward_mode:
+        torch.testing.assert_close(dst["seqlens_expanded"], src["seqlens_expanded"])
+    torch.testing.assert_close(
+        dst["real_page_table"][:, :real_cols], src["real_page_table"]
+    )
+    assert not dst["real_page_table"][:, real_cols:].any()
+
+
 # =============================================================================
 # Multi-Backend Kernel Tests
 # =============================================================================
@@ -444,6 +517,67 @@ def test_fused_metadata_copy_multi(bs, has_real_page_table, has_flashmla):
     for backend_idx, (expected, actual) in enumerate(zip(dst_ref, dst_fused)):
         for key, tensor in expected.items():
             if tensor is not None:
+                torch.testing.assert_close(
+                    actual[key],
+                    tensor,
+                    rtol=0,
+                    atol=0,
+                    msg=f"Backend {backend_idx} {key}",
+                )
+
+
+def test_fused_metadata_copy_multi_without_wide_table():
+    """The three-backend decode copy without page_indices / page_table_1 still copies
+    every row and column of the compact real table to each backend."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+        fused_metadata_copy_multi_cuda,
+    )
+
+    bs, max_len = 8, 128
+    data = create_test_metadata_multi(
+        bs=bs,
+        max_len=max_len,
+        seqlens_expanded_size=bs,
+        has_real_page_table=True,
+        has_flashmla=False,
+    )
+    dst_ref = [
+        {k: v.clone() if v is not None else None for k, v in data[f"dst{i}"].items()}
+        for i in range(3)
+    ]
+    dst_fused = [
+        {k: v.clone() if v is not None else None for k, v in data[f"dst{i}"].items()}
+        for i in range(3)
+    ]
+    reference_copy_for_loop(data["src"], dst_ref, bs, max_len)
+    args = [
+        data["src"]["cache_seqlens"],
+        data["src"]["cu_seqlens_k"],
+        None,
+        data["src"]["dsa_cache_seqlens"],
+        data["src"]["dsa_cu_seqlens_k"],
+        data["src"]["real_page_table"],
+        None,
+        None,
+    ]
+    for dst in dst_fused:
+        args += [
+            dst["cache_seqlens_int32"],
+            dst["cu_seqlens_k"],
+            None,
+            dst["dsa_cache_seqlens_int32"],
+            dst["dsa_cu_seqlens_k"],
+            dst["real_page_table"],
+            None,
+            None,
+        ]
+    fused_metadata_copy_multi_cuda(*args, bs, max_len, bs)
+    for backend_idx, (expected, actual) in enumerate(zip(dst_ref, dst_fused)):
+        for key, tensor in expected.items():
+            if tensor is not None and key != "page_table_1":
                 torch.testing.assert_close(
                     actual[key],
                     tensor,
