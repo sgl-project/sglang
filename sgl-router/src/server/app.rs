@@ -314,6 +314,18 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
             get(crate::server::routes::cache::kv_snapshot),
         )
         .route(
+            "/v1/kv/capabilities",
+            get(crate::server::routes::kv_control::capabilities),
+        )
+        .route(
+            "/v1/kv/control",
+            post(crate::server::routes::kv_control::control).layer(DefaultBodyLimit::max(1 << 20)),
+        )
+        .route(
+            "/v1/kv/session/events",
+            post(crate::server::routes::kv_control::events).layer(DefaultBodyLimit::max(1 << 20)),
+        )
+        .route(
             "/server_info",
             get(crate::server::routes::worker_info::server_info),
         )
