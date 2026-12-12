@@ -1,13 +1,16 @@
 //! Beam-1.0 Harmony/XML structural-tag grammars
 //! (`function_call/response_template_structural_tag.py`, `parser/response_template.py`).
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use crate::ProcessorError;
 use crate::beam_format::{
     BeamPrefixState, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES,
-    TOOL_OPEN_PREFIX, TOOL_OPEN_SUFFIX, beam_any_parameters, beam_prefix_region_state, st_any_text,
-    st_const, st_const_strings, st_one_of, st_optional, st_sequence, st_tag, strict_xml_arguments,
+    TOOL_OPEN_PREFIX, TOOL_OPEN_SUFFIX, beam_any_parameters, beam_prefix_region_state_with_keys,
+    st_any_text, st_const, st_const_strings, st_json_schema, st_one_of, st_optional, st_sequence,
+    st_tag, strict_xml_arguments,
 };
 use crate::py::python_json;
 
@@ -146,12 +149,35 @@ pub(crate) fn beam_turn_structural_tag(
     Ok(wrap_structural_tag(elements, include_thinking))
 }
 
+pub(crate) fn beam_json_answer_structural_tag(
+    schema_json: &str,
+    tools: &[(&str, Option<&Value>, bool)],
+    parallel_tool_calls: bool,
+    include_thinking: bool,
+) -> Result<Option<String>, ProcessorError> {
+    let schema: Value = serde_json::from_str(schema_json)
+        .map_err(|error| ProcessorError::InvalidRequest(format!("invalid json_schema: {error}")))?;
+    let reply = st_sequence(vec![st_const(CONTENT_OPEN), st_json_schema(schema)]);
+    let elements = if tools.is_empty() {
+        vec![reply]
+    } else {
+        let Some(call_elems) = beam_tool_calls_elements_opt(tools, parallel_tool_calls)? else {
+            return Ok(None);
+        };
+        vec![st_one_of(vec![st_sequence(call_elems), reply])]
+    };
+    Ok(Some(wrap_structural_tag(elements, include_thinking)))
+}
+
 pub(crate) fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option<String> {
-    (beam_prefix_region_state(prefix) == BeamPrefixState::InContent).then(|| {
-        let tag = json!({
-            "type": "structural_tag",
-            "format": st_sequence(beam_answer_text()),
-        });
-        python_json(&tag, true)
-    })
+    let empty = HashMap::new();
+    (beam_prefix_region_state_with_keys(prefix, &empty, false) == BeamPrefixState::InContent).then(
+        || {
+            let tag = json!({
+                "type": "structural_tag",
+                "format": st_sequence(beam_answer_text()),
+            });
+            python_json(&tag, true)
+        },
+    )
 }

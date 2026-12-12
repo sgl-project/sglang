@@ -4,6 +4,8 @@
 
 mod models;
 
+use std::collections::{HashMap, HashSet};
+
 #[cfg(feature = "openai")]
 use serde_json::{Map, Value};
 
@@ -11,8 +13,17 @@ pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 #[cfg(feature = "openai")]
 use crate::beam_format;
+use crate::beam_format::BeamGrammarStart;
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
+
+#[derive(Debug, Clone, Default)]
+pub struct BeamReasoningOptions {
+    pub constrained: bool,
+    /// JSON-typed tool parameter keys per tool when constrained (`parser/chat_parsing/response_parser.py:ResponseParser._json_keys`).
+    pub json_keys: HashMap<String, HashSet<String>>,
+    pub grammar_start: Option<BeamGrammarStart>,
+}
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
@@ -26,6 +37,7 @@ pub struct ReasoningOptions {
     /// detectors (`parser/reasoning_parser.py`).
     pub rendered_prefix: Option<String>,
     pub force_nonempty_content: bool,
+    pub beam: BeamReasoningOptions,
 }
 
 impl Default for ReasoningOptions {
@@ -36,6 +48,7 @@ impl Default for ReasoningOptions {
             previous_content: None,
             rendered_prefix: None,
             force_nonempty_content: false,
+            beam: BeamReasoningOptions::default(),
         }
     }
 }
@@ -112,6 +125,14 @@ impl ThinkDetector {
             Self::Tags(detector) => detector.finish(),
             Self::KimiK3(detector) => detector.finish(),
             Self::Beam(detector) => detector.finish(),
+        }
+    }
+
+    #[cfg(feature = "openai")]
+    pub(crate) fn answer_opened(&self) -> bool {
+        match self {
+            Self::Beam(detector) => detector.answer_opened(),
+            Self::Tags(_) | Self::KimiK3(_) => false,
         }
     }
 }

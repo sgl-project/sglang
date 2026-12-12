@@ -24,7 +24,10 @@ use super::wire::{
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
-use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
+use crate::think::{
+    BeamReasoningOptions, ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector,
+    think_config,
+};
 
 use crate::tool_call::{
     ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
@@ -611,6 +614,7 @@ pub fn lower_chat_with_prompt(
             has_tools,
             tool_choice: &beam_tool_choice,
             tool_definitions: tool_definitions.as_deref(),
+            tool_parsing: tool_parsing.as_ref(),
             parallel_tool_calls,
             thinking,
             continuation_message,
@@ -680,6 +684,11 @@ pub fn lower_chat_with_prompt(
                 rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
+                beam: BeamReasoningOptions {
+                    constrained: beam_lowered.constrained,
+                    json_keys: beam_lowered.json_keys,
+                    grammar_start: beam_lowered.grammar_start,
+                },
             },
         });
     let history_tool_calls = request
@@ -702,7 +711,7 @@ pub fn lower_chat_with_prompt(
         parsing: match deepseek {
             Some(deepseek) => OutputParsing::DeepSeek(deepseek),
             None => OutputParsing::Text {
-                reasoning,
+                reasoning: reasoning.map(Box::new),
                 tools: tool_parsing,
             },
         },
@@ -719,6 +728,7 @@ pub fn lower_chat_with_prompt(
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
         beam_prompt_prefix: beam_lowered.prompt_prefix,
+        beam_constrained: beam_lowered.constrained,
     };
     Ok((lowered, responder))
 }
@@ -1170,7 +1180,7 @@ enum OutputParsing {
     /// The reasoning parser, and the tool parser with the request's tools,
     /// over the output text.
     Text {
-        reasoning: Option<ReasoningConfig>,
+        reasoning: Option<Box<ReasoningConfig>>,
         tools: Option<(String, Vec<Value>)>,
     },
     /// recipe over the output token ids, in place of both parsers.
@@ -1182,7 +1192,7 @@ impl OutputParsing {
     /// recipe parses.
     fn text_parsers(&self) -> (Option<&ReasoningConfig>, Option<&(String, Vec<Value>)>) {
         match self {
-            OutputParsing::Text { reasoning, tools } => (reasoning.as_ref(), tools.as_ref()),
+            OutputParsing::Text { reasoning, tools } => (reasoning.as_deref(), tools.as_ref()),
             OutputParsing::DeepSeek(_) => (None, None),
         }
     }
@@ -1212,6 +1222,7 @@ pub struct ChatResponder {
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
     beam_prompt_prefix: String,
+    beam_constrained: bool,
 }
 
 impl ChatResponder {
@@ -1285,13 +1296,21 @@ impl ChatResponder {
         let (reasoning_config, tools) = self.parsing.text_parsers();
         let mut text = item.text.clone();
         let mut reasoning = String::new();
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
-            (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
+            let mut detector = ThinkDetector::new(config.think, &config.options);
+            (reasoning, text) = detector.parse(&text);
+            answer_opened = detector.answer_opened();
         }
         let mut calls = Vec::new();
-        if let Some((parser, tools)) = tools
-            && let Some(detector) =
-                tool_detector_with_prefix(parser, tools, &self.beam_prompt_prefix)
+        if !answer_opened
+            && let Some((parser, tools)) = tools
+            && let Some(detector) = tool_detector_with_prefix(
+                parser,
+                tools,
+                self.beam_constrained,
+                &self.beam_prompt_prefix,
+            )
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1398,7 +1417,7 @@ impl ChatResponder {
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
         }
-        let (reasoning_config, tools) = self.parsing.text_parsers();
+        let (reasoning_config, _) = self.parsing.text_parsers();
         // `_generate_stream_content`.
         let text = content.text.as_str();
         let mut delta = match self.settings.incremental_streaming_output {
@@ -1413,6 +1432,7 @@ impl ChatResponder {
             }
         };
         let mut remaining_logprobs = logprobs;
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
             let detector = self
                 .detectors
@@ -1424,6 +1444,7 @@ impl ChatResponder {
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            answer_opened = detector.answer_opened();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1435,12 +1456,14 @@ impl ChatResponder {
                 ));
             }
         }
-        if let Some(tools) = tools {
+        let (_, tools) = self.parsing.text_parsers();
+        if let Some(tools) = tools.filter(|_| !answer_opened) {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
+            let constrained = self.beam_constrained;
             let prefix = self.beam_prompt_prefix.as_str();
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector_with_prefix(&tools.0, &tools.1, prefix)
+                tool_detector_with_prefix(&tools.0, &tools.1, constrained, prefix)
                     .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
