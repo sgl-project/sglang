@@ -28,6 +28,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -123,6 +124,7 @@ from sglang.srt.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_weight_name,
     get_gguf_extra_tensor_names,
     get_quant_config,
     gguf_quant_weights_iterator,
@@ -510,6 +512,13 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        is_unused_weight: Optional[Callable[[str], bool]] = None
+        """Optional model rule over original checkpoint names, before remapping.
+
+        True must mean the weight is unused. False may conservatively retain
+        extra weights; the model's load_weights still owns mapping and loading.
+        """
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -524,6 +533,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -698,6 +708,15 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+        # Prefixing and draft layer remapping happen after file iteration.
+        if source.prefix or self.load_config.draft_model_idx is not None:
+            return files
+        return filter_safetensors_files_by_weight_name(
+            hf_weights_files=files,
+            is_unused_weight=source.is_unused_weight,
+        )
+
     def _get_weights_iterator(
         self,
         source: Source,
@@ -724,6 +743,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                hf_weights_files = self._select_safetensors_files(
+                    source=source, files=hf_weights_files
                 )
         else:
             hf_folder = resolved_source.hf_folder
@@ -912,6 +935,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                weight_files = self._select_safetensors_files(
+                    source=source, files=weight_files
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
@@ -3279,6 +3306,8 @@ class GGUFModelLoader(BaseModelLoader):
         # hack: ggufs have a different name than transformers
         if model_type == "cohere":
             model_type = "command-r"
+        elif model_type == "gemma4_text":
+            model_type = "gemma4"
         elif model_type == "qwen3_moe":
             model_type = "qwen3moe"
         arch = None
@@ -3290,13 +3319,20 @@ class GGUFModelLoader(BaseModelLoader):
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
+        dummy_config = config
+        if model_type == "gemma4":
+            dummy_config = copy.deepcopy(config)
+            # SGLang keeps K/V projections in shared-KV layers.
+            dummy_config.num_kv_shared_layers = 0
         with torch.device("meta"):
-            dummy_model = AutoModelForCausalLM.from_config(config)
+            dummy_model = AutoModelForCausalLM.from_config(dummy_config)
         state_dict = dummy_model.state_dict()
 
         gguf_to_hf_name_map = {}
         for hf_name in state_dict:
             name, suffix = hf_name.rsplit(".", 1)
+            if model_type == "gemma4" and suffix == "layer_scalar":
+                name, suffix = hf_name, "weight"
             gguf_name = name_map.get_name(name)
             gguf_to_hf_name_map[f"{gguf_name}.{suffix}"] = hf_name
         return gguf_to_hf_name_map

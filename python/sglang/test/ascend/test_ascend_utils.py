@@ -21,7 +21,7 @@ from typing import Awaitable, Callable, List, NamedTuple, Optional
 
 import requests
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.sgl_eval_utils import run_sgl_eval
@@ -574,7 +574,7 @@ def get_benchmark_args(
     )
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     model,
     num_prompts,
     request_rate,
@@ -600,7 +600,7 @@ def run_bench_serving(
     lora_name: Optional[str] = None,
     timeout_for_server_launch=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
 ):
-    """Launch the server, run bench_serving against it, and return the result."""
+    """Launch the server, run server_traffic against it, and return the result."""
 
     if device == "auto":
         device = auto_config_device()

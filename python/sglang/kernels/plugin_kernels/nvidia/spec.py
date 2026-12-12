@@ -105,6 +105,15 @@ class BuildContext(msgspec.Struct, frozen=True):
     binding: Any = None
 
 
+class WeightRelayout(msgspec.Struct, frozen=True):
+    """Weights a build moves into one new 2-D storage (MegakernelBinding.relayout_weights):
+    the parameters' rows concatenated along dim 0 in this order, each storage row
+    row_pad elements longer than the parameters' (row stride cols + row_pad)."""
+
+    params: tuple[str, ...]  # names in the built model's named_parameters()
+    row_pad: int = 0
+
+
 class Step(msgspec.Struct, frozen=True):
     """A covered step, decided from host state alike on every rank.
 
@@ -204,7 +213,9 @@ class BuiltMegakernel(Protocol):
     SGLang's runtime state reaches a build as BuildContext.binding and a covered
     step as Step.view (sglang.srt.kernel_plugins.nvidia.binding, which also lists
     what else may be called, written or read). The binding is MegakernelBinding
-    unless SGLang has one for the model's architecture.
+    unless SGLang has one for the model's architecture. A build may move weights into
+    storage of its own layout with MegakernelBinding.relayout_weights (WeightRelayout);
+    the model's own forward keeps reading the same values through views of it.
 
     A built object may also offer the EAGLE entries ENTRIES names (None means
     SGLang's own path). A draft model's draft_loop and draft_extend are factories an
@@ -351,6 +362,16 @@ class SupportsDFlashRuntime(Protocol):
     """
 
     dflash_runtime: str
+
+
+@runtime_checkable
+class SupportsDSparkRuntime(Protocol):
+    """A target build naming its whole-round DSpark runtime as module:attribute.
+
+    Empty keeps stock phases; every TP rank must offer the same runtime.
+    """
+
+    dspark_runtime: str
 
 
 @runtime_checkable

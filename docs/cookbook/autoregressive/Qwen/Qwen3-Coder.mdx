@@ -317,7 +317,7 @@ SGLANG_USE_AITER=0 python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \
@@ -374,7 +374,7 @@ Max ITL (ms):                            18.53
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \
@@ -431,7 +431,7 @@ Max ITL (ms):                            995.11
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \

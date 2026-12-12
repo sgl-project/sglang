@@ -217,13 +217,10 @@ class PrefillDelayer:
         self.attn_dp_enabled = parallel.attn_dp_enabled
         dp_size_dim = self.num_dp_ranks if self.attn_dp_enabled else 1
 
-        # Mirror scheduler_dp_attn_mixin's NCCL all-gather path: when the
-        # env flag is on (or overlap scheduling is disabled), ride the NCCL
-        # device group on `device` instead of gloo on CPU.
-        use_nccl = (
-            get_schedule().disable_overlap_schedule
-            or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
-        )
+        # As the DP-attention all-gather does when the env flag is on, ride the
+        # NCCL device group on `device` instead of gloo on CPU. Overlap
+        # scheduling is always on here (asserted below).
+        use_nccl = envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
         tp_group = parallel.tp_group
         if use_nccl:
             self._gather_group = tp_group.device_group
@@ -416,7 +413,6 @@ class PrefillDelayer:
                 # the first merge_batch causes the decoding to fail to reach the maximum batch size.
                 if self.skip_first_delayer:
                     self.skip_first_delayer = False
-                    pass
                 else:
                     # Bound the wait like the "mixed" branch: on a saturated
                     # engine slot_condition may never turn false, so cap the
