@@ -70,7 +70,7 @@ def _is_url(value: str) -> bool:
 
 
 def _resolve_image_paths(value: Any, base_dir: Path, line_number: int) -> Any:
-    if isinstance(value, str):
+    if isinstance(value, str) and value:
         image_paths = [value]
         return_scalar = True
     elif (
