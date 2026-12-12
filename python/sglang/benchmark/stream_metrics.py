@@ -1,4 +1,4 @@
-"""Early-stop-aware accounting for one-batch streaming benchmarks.
+"""Early-stop-aware accounting for server_batch streaming runs.
 
 Steady-state window = last request's first token -> first request's finish.
 Token counts come from the cumulative meta_info["completion_tokens"] (the
