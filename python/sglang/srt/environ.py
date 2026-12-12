@@ -2107,6 +2107,8 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
+    SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
