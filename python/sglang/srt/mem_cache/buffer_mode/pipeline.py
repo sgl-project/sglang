@@ -455,9 +455,87 @@ class BufferModePipeline:
         )
         return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
 
-    def _shared_backup_fits(self, requests, *, empty: bool = False) -> bool:
-        return self._shared_host_domain().can_fit_many_then(
-            requests, self._shared_load_reserve_requests(), empty=empty
+    def _parked_hit_shared_requests(self, operation) -> list[tuple[PoolName, int]]:
+        """Per-pool host token requests that a parked hit will allocate."""
+        kv_tokens = max(0, getattr(operation, "storage_hit_count", 0))
+        cc = self._cache.cache_controller
+        shared_reqs_fn = getattr(cc, "_shared_prefetch_requests", None)
+        if shared_reqs_fn is None:
+            anchor = cc.mem_pool_host.anchor_entry
+            return [(anchor.name, kv_tokens)]
+        requests, _ = shared_reqs_fn(operation, kv_tokens)
+        return requests
+
+    def _parked_hit_units(
+        self,
+        operation,
+        *,
+        shared_requests: Optional[list[tuple[PoolName, int]]] = None,
+    ) -> int:
+        """Anchor-token footprint of a parked hit, including shared-arena aux pools."""
+        kv_tokens = max(0, getattr(operation, "storage_hit_count", 0))
+        cc = self._cache.cache_controller
+        anchor_entry = cc.mem_pool_host.anchor_entry
+        anchor = anchor_entry.host_pool
+        if self._shared_host_domain() is None:
+            if shared_requests is None:
+                shared_reqs_fn = getattr(cc, "_shared_prefetch_requests", None)
+                if shared_reqs_fn is None:
+                    return kv_tokens
+                shared_requests, _ = shared_reqs_fn(operation, kv_tokens)
+            entry_map = cc.mem_pool_host.entry_map
+            return sum(
+                tokens
+                for name, tokens in shared_requests
+                if name == anchor_entry.name
+                or (name in entry_map and entry_map[name].host_pool is anchor)
+            )
+        if shared_requests is None:
+            shared_requests = self._parked_hit_shared_requests(operation)
+        num_bytes = sum(
+            tokens * cc.mem_pool_host.entry_map[name].host_pool.size_per_token
+            for name, tokens in shared_requests
+        )
+        return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
+
+    def _shared_live_load_reserves(
+        self,
+        parked_requests: Optional[list[tuple[PoolName, int]]] = None,
+    ) -> tuple[list[tuple[str, int]], ...]:
+        """Independent read reservations that a shared-arena write must leave
+        room for (each read checked separately against the post-write capacity):
+        always the minimum load reserve, plus the parked hit head when present."""
+        base = self._shared_load_reserve_requests()
+        if parked_requests is None and self.pending_hit_allocs:
+            parked_requests = self._parked_hit_shared_requests(
+                self.pending_hit_allocs[0]
+            )
+        if not parked_requests:
+            return (base,)
+        entry_map = self._cache.cache_controller.mem_pool_host.entry_map
+        parked = [
+            (entry_map[name].host_pool.pool_label, tokens)
+            for name, tokens in parked_requests
+        ]
+        return (base, parked)
+
+    def _shared_backup_fits(
+        self,
+        requests,
+        *,
+        empty: bool = False,
+        reserves: Optional[tuple[list[tuple[str, int]], ...]] = None,
+    ) -> bool:
+        domain = self._shared_host_domain()
+        if empty:
+            return domain.can_fit_many_then(
+                requests, self._shared_load_reserve_requests(), empty=True
+            )
+        if reserves is None:
+            reserves = self._shared_live_load_reserves()
+        return all(
+            domain.can_fit_many_then(requests, reserve, empty=False)
+            for reserve in reserves
         )
 
     def _shared_load_reserve_requests(self) -> list[tuple[str, int]]:
@@ -566,6 +644,18 @@ class BufferModePipeline:
         """Beliefs plus content past a D2H launch (republished content must
         not re-write while the original write drains)."""
         return self._cache.storage_existence_cache.pool(pool).covered(keys)
+
+    def _intent_covered(self, intent: _UnifiedBackupIntent) -> bool:
+        """True when an intent's pool and every sidecar riding it are already
+        believed stored or in flight."""
+        if not self._pool_covered(intent.pool, intent.keys):
+            return False
+        for spec in getattr(self._cache, "sidecar_pool_specs", ()):
+            if spec.indices_from_pool == intent.pool and not self._pool_covered(
+                spec.pool_name, intent.keys
+            ):
+                return False
+        return True
 
     def _transfer_keys(
         self, transfer: PoolTransfer, hash_values: list[str]
@@ -946,12 +1036,34 @@ class BufferModePipeline:
         states = self._refresh_pending_backup_intents()
         # Loads have priority (writes are deferrable): the write window is
         # the pool minus prefetch occupancy minus a 10% margin, floored at
-        # the configured fraction.
+        # the configured fraction. When a confirmed hit is parked waiting for
+        # staging, reserve at least its head span so write refills cannot
+        # starve hits larger than the 10% margin, while still letting writes
+        # use surplus staging when parking is due to anchor-cap pressure.
         pool_tokens = cc.mem_pool_host.size
-        live_cap = max(
-            int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
-            pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
-        )
+        shared_domain = self._shared_host_domain()
+        parked_shared = None
+        shared_reserves = None
+        if self.pending_hit_allocs:
+            head = self.pending_hit_allocs[0]
+            if shared_domain is not None:
+                parked_shared = self._parked_hit_shared_requests(head)
+                parked_need = self._parked_hit_units(
+                    head, shared_requests=parked_shared
+                )
+            else:
+                parked_need = self._parked_hit_units(head)
+            live_cap = max(
+                0,
+                pool_tokens
+                - cc.prefetch_tokens_occupied
+                - max(pool_tokens // 10, parked_need),
+            )
+        else:
+            live_cap = max(
+                int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
+                pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
+            )
         while self.pending_write_queue:
             intent = self.pending_write_queue[0]
             snapshot = intent.snapshot
@@ -963,10 +1075,24 @@ class BufferModePipeline:
                 # a permanent storage hole.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
-            if (
-                self.write_staged_tokens_ >= live_cap
-                and self._host_request_units(*self._sizing(intent.pool, intent.keys))
-                > 0
+            if self._intent_covered(intent):
+                # Covered since admission (e.g. confirmed by a hit query or
+                # sibling ack before this flush): retire before capacity gates
+                # so it cannot block smaller writes behind it.
+                self._drop_queue_head(intent_tokens, dropped=False)
+                continue
+            if self.write_staged_tokens_ >= live_cap:
+                if (
+                    self._host_request_units(*self._sizing(intent.pool, intent.keys))
+                    > 0
+                ):
+                    # Wait for current copies to free staging before rebuilding the head.
+                    break
+            elif (
+                (shared_domain is not None or self.pending_hit_allocs)
+                and intent.pool == PoolName.KV
+                and intent_tokens > 0
+                and self.write_staged_tokens_ + intent_tokens > live_cap
             ):
                 # Wait for current copies to free staging before rebuilding the head.
                 break
@@ -986,19 +1112,31 @@ class BufferModePipeline:
                 # A permanently unstageable head must not block the queue.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
-            shared_domain = self._shared_host_domain()
-            staging_at_limit = (
-                self.write_staged_tokens_
-                + self._host_request_units(kv_tokens, sizing_xfers)
-                > live_cap
-                if shared_domain is not None
-                else self.write_staged_tokens_ >= live_cap
-                and self._host_request_units(kv_tokens, sizing_xfers) > 0
-            )
+            if shared_domain is not None:
+                staging_at_limit = (
+                    self.write_staged_tokens_
+                    + self._host_request_units(kv_tokens, sizing_xfers)
+                    > live_cap
+                )
+            elif self.pending_hit_allocs:
+                incoming_units = self._host_request_units(kv_tokens, sizing_xfers)
+                staging_at_limit = (
+                    incoming_units > 0
+                    and self.write_staged_tokens_ + incoming_units > live_cap
+                )
+            else:
+                staging_at_limit = (
+                    self.write_staged_tokens_ >= live_cap
+                    and self._host_request_units(kv_tokens, sizing_xfers) > 0
+                )
             if staging_at_limit:
                 # Yield to live fetch demand; retry next round.
                 break
-            if self._aux_budget_blocked(kv_tokens, sizing_xfers):
+            if shared_domain is not None and shared_reserves is None:
+                shared_reserves = self._shared_live_load_reserves(parked_shared)
+            if self._aux_budget_blocked(
+                kv_tokens, sizing_xfers, shared_reserves=shared_reserves
+            ):
                 # An aux pool lacks staging headroom: yield at the gate
                 # instead of failing the alloc inside cc.write; acks free
                 # aux staging, retry next round.
@@ -1182,7 +1320,13 @@ class BufferModePipeline:
         self._release_queued_span(intent)
         return True
 
-    def _aux_budget_blocked(self, kv_tokens: int, aux: list[PoolTransfer]) -> bool:
+    def _aux_budget_blocked(
+        self,
+        kv_tokens: int,
+        aux: list[PoolTransfer],
+        *,
+        shared_reserves: Optional[tuple[list[tuple[str, int]], ...]] = None,
+    ) -> bool:
         """True when an aux pool cannot stage this intent right now (free
         minus the loads-priority margin falls short of the need): defer at
         the gate instead of failing the alloc inside cc.write and blocking
@@ -1194,7 +1338,9 @@ class BufferModePipeline:
         cc = self._cache.cache_controller
         shared_requests = self._shared_host_requests(kv_tokens, aux)
         if shared_requests is not None:
-            return not self._shared_backup_fits(shared_requests)
+            return not self._shared_backup_fits(
+                shared_requests, reserves=shared_reserves
+            )
         anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
         for t in aux:
             entry = cc.mem_pool_host.entry_map.get(t.name)
@@ -1274,6 +1420,36 @@ class BufferModePipeline:
             )
         return list(merged.values())
 
+    def release_storage_write_staging(
+        self, operation_id: int
+    ) -> Optional[_UnifiedBufferBackupEntry]:
+        """Pop an acked backup entry and synchronously free its host staging so
+        hits drained later in the same tick can reuse the capacity. Call
+        ``commit_storage_write_ack`` after hit/prefetch drains so an older miss
+        in the same tick cannot erase newly confirmed beliefs."""
+        entry = self.ongoing_backup.pop(operation_id, None)
+        if entry is None:
+            return None
+        self._free_staging_now(entry.host_indices, entry.aux_xfers)
+        self.write_staged_tokens_ -= entry.occupied_units
+        return entry
+
+    def commit_storage_write_ack(
+        self,
+        entry: Optional[_UnifiedBufferBackupEntry],
+        written_pages: Optional[int] = None,
+    ) -> None:
+        """Apply existence beliefs and clear in-flight tracking for a backup
+        entry whose host staging was already released."""
+        if entry is None:
+            return
+        beliefs = self._cache.storage_existence_cache
+        for pool, keys in entry.keys_by_pool.items():
+            pool_beliefs = beliefs.pool(pool)
+            pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
+            pool_beliefs.untrack_inflight(keys)
+        self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
+
     def finish_storage_write_ack(
         self, operation_id: int, written_pages: Optional[int] = None
     ) -> None:
@@ -1284,17 +1460,8 @@ class BufferModePipeline:
         on every rank keeps admission TP-deterministic under per-rank backend
         failures. The in-flight marks are dropped for the whole span, so an
         un-backed tail reads as absent until a later write-through covers it."""
-        entry = self.ongoing_backup.pop(operation_id, None)
-        if entry is None:
-            return
-        beliefs = self._cache.storage_existence_cache
-        for pool, keys in entry.keys_by_pool.items():
-            pool_beliefs = beliefs.pool(pool)
-            pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
-            pool_beliefs.untrack_inflight(keys)
-        self._free_staging_now(entry.host_indices, entry.aux_xfers)
-        self.write_staged_tokens_ -= entry.occupied_units
-        self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
+        entry = self.release_storage_write_staging(operation_id)
+        self.commit_storage_write_ack(entry, written_pages=written_pages)
 
     def _free_staging_now(
         self, host_indices: torch.Tensor, aux_xfers: list[PoolTransfer]
