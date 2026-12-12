@@ -1,6 +1,6 @@
 ---
 title: Muse Spark Open
-description: "Deploy Muse Spark Open with SGLang — launch recipes, feature compatibility, and tuning notes for GB300, B300, B200, H200, MI355X, Intel Xeon"
+description: "Deploy Muse Spark Open with SGLang — launch recipes, feature compatibility, and tuning notes for GB300, B300, B200, H200, MI355X, MI455X, Intel Xeon"
 tag: NEW
 modalities: [text]
 ---
@@ -539,6 +539,58 @@ SGLANG_USE_AITER_AG=0 \
 ```
 
 At concurrency 24–36, omit `SGLANG_USE_AITER_AG=0`, set `--mem-fraction-static 0.86`, and set `--max-running-requests` and `--cuda-graph-max-bs-decode` to 48 (concurrency 24), 56 (concurrency 28), or 72 (concurrency 36), with `--prefill-decode-interval 80`, `--scheduler-recv-interval 1`, and `--swa-full-tokens-ratio 0.3` at concurrency 24–28 or `--prefill-decode-interval 48` at concurrency 36.
+
+### MI455X deployment
+
+DFlash V2 on MI455X (gfx1250) with the A8W4 TDM MoE, the gfx1250 extend and verify attention kernels, and sequence-parallel prefill. A node with four MI455X GPUs runs TP4·EP4 with the GPUs in SPX mode (one device per GPU) or TP8·EP8 in DPX mode (two devices per GPU).
+
+- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm101-mi45x-20261208`. It already sets `SGLANG_USE_AITER=1` and `HIP_FORCE_DEV_KERNARG=1`, so TP4 needs no other environment.
+- **Partition mode.** Check it with `amd-smi static --partition`. SPX shows 4 devices and DPX shows 8.
+- **Prefill CUDA graphs.** `--cuda-graph-backend-prefill breakable` with `--cuda-graph-max-bs-prefill 8192` replays prefill batches up to 8192 tokens. Plain prefill batches of 2048 tokens or more also run sequence-parallel (Ulysses attention) across the TP ranks.
+
+```bash TP4·EP4 (SPX)
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tp-size 4 \
+  --ep-size 4 \
+  --attention-backend aiter \
+  --page-size 16 \
+  --kv-cache-dtype fp8_e4m3 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests 128 \
+  --swa-full-tokens-ratio 0.2 \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-prefill 8192 \
+  --cuda-graph-backend-prefill breakable \
+  --prefill-decode-interval 0 \
+  --scheduler-recv-interval 1 \
+  --stream-interval 20 \
+  --tokenizer-worker-num 4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-attention-backend triton \
+  --speculative-num-draft-tokens 8 \
+  --speculative-draft-window-size 2048 \
+  --mm-attention-backend triton_attn \
+  --reasoning-parser muse \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+TP8·EP8 in DPX mode adds the TP8/EP8-tuned grouped MoE tiles and the communication settings that `docker/muse_gfx1250/launch.sh` exports:
+
+```bash TP8·EP8 (DPX)
+NCCL_CUMEM_ENABLE=1 \
+AITER_CUSTOM_AR_FORCE_VMM=1 \
+AITER_CUSTOM_AR_MAX_SIZE=1048576 \
+SGLANG_USE_AITER_AG=0 \
+SGLANG_OPT_SCHEDULER_SHM_SYNC=1 \
+AITER_CONFIG_GROUPED_FMOE=/sgl-workspace/sglang/docker/muse_gfx1250/muse_gfx1250_tp8_ep8_tuned_grouped_fmoe.csv \
+  --tp-size 8 \
+  --ep-size 8
+```
 
 ### TPU v7 deployment measured with SemiAnalysis InferenceX
 

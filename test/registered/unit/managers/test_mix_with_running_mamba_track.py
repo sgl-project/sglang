@@ -8,6 +8,7 @@ whatever the slot held before.
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -68,6 +69,7 @@ class _Req:
         self.prefix_len = 0
         self.extend_end = origin_len
         self.mamba_branching_seqlen = None
+        self.shares_history = False
         self.decode_batch_idx = 3
         self.bidir_prefix_len = -1
         self.kv = SimpleNamespace(
@@ -285,6 +287,9 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             request_retirer=SimpleNamespace(
                 release=lambda req, checkpoint: released.append(checkpoint)
             ),
+        )
+        processor._release_finished_req = partial(
+            brp.SchedulerBatchResultProcessor._release_finished_req, processor
         )
         with (
             patch.object(brp, "get_exec", return_value=_settings(lazy=True)),
