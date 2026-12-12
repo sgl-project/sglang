@@ -3,7 +3,7 @@ import importlib
 import logging
 import math
 import threading
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -2680,6 +2680,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     hc_eps: float,
     hc_mult: int = 4,
     decode_grid: bool = False,
+    sm103_packed: Optional[torch.Tensor] = None,
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
@@ -2697,6 +2698,36 @@ def hc_mix_stats_sinkhorn_bf16x3(
         w.shape == (mix, k) and w.dtype == torch.bfloat16 and w.is_contiguous()
         for w in weight_parts
     )
+    if (
+        decode_grid
+        and sm103_packed is not None
+        and current_arch().is_sm(10, 3)
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        and not is_batch_invariant_mode_enabled()
+        and x.is_cuda
+        and 0 < m <= 256
+        and hc_mult == 4
+        and k == 20480
+        and sinkhorn_iters == 20
+        and scale.dtype == torch.float32
+        and base.dtype == torch.float32
+        and scale.is_contiguous()
+        and base.is_contiguous()
+        and (x.data_ptr() & 15) == 0
+    ):
+        from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+            hc_mix_stats_sinkhorn_sm103,
+        )
+
+        return hc_mix_stats_sinkhorn_sm103(
+            x,
+            sm103_packed,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+        )
+
     part_mix = torch.empty((slices, m, mix), device=x.device, dtype=torch.float32)
     sq = torch.empty((slices, m), device=x.device, dtype=torch.float32)
     pre = torch.empty((m, hc_mult), device=x.device, dtype=torch.float32)

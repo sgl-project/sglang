@@ -3424,6 +3424,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.ffn_hc: Optional[mhc.HcSubLayer] = None
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        self._hc_attn_sm103_packed = self._hc_ffn_sm103_packed = None
         self._init_hyper_connections()
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
@@ -3469,6 +3470,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.input_layernorm,
             self._hc_attn_tf32_parts,
             self._hc_attn_bf16_parts,
+            self._hc_attn_sm103_packed,
         )
         self.ffn_hc = mhc.HcSubLayer(
             self.hc_cfg,
@@ -3478,6 +3480,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.post_attention_layernorm,
             self._hc_ffn_tf32_parts,
             self._hc_ffn_bf16_parts,
+            self._hc_ffn_sm103_packed,
         )
 
     def refresh_mhc_norm_weight_cache(self):
@@ -3494,6 +3497,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        self._hc_attn_sm103_packed = self._hc_ffn_sm103_packed = None
         if (
             self.hc_pre_from_prev_sublayer
             and (
@@ -3537,6 +3541,22 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
+                        if (
+                            get_platform().device_sm == 103
+                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+                        ):
+                            from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+                                pack_hc_weight_sm103,
+                            )
+
+                            self._hc_attn_sm103_packed = pack_hc_weight_sm103(
+                                self._hc_attn_bf16_parts[0],
+                                self._hc_attn_bf16_parts[1],
+                            )
+                            self._hc_ffn_sm103_packed = pack_hc_weight_sm103(
+                                self._hc_ffn_bf16_parts[0],
+                                self._hc_ffn_bf16_parts[1],
+                            )
         if self.hc_pre_from_prev_sublayer:
             self._init_hyper_connections()
         # The fuse gates and boundaries snapshot load-time facts; weight updates

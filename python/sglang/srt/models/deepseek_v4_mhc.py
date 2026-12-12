@@ -146,6 +146,7 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
+    sm103_packed: Optional[torch.Tensor] = None
 
 
 # ---------------------------------------------------------------------------
@@ -399,9 +400,14 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    min_bf16_rows = (
+        16
+        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        else 32
+    )
     if (
         x.is_cuda
-        and x_flat.shape[0] >= 32
+        and x_flat.shape[0] >= min_bf16_rows
         and x_flat.is_contiguous()
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
@@ -445,6 +451,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
                 decode_grid=bf16_decode_grid,
+                sm103_packed=hc.sm103_packed,
             )
         elif parts is not None:
             from sglang.kernels.ops.layernorm.mhc import (
