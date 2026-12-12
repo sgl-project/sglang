@@ -239,7 +239,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers.load_snapshot import (
+    LoadSnapshot,
+    create_load_snapshot_writer,
+)
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -6640,21 +6643,37 @@ class Scheduler(
         snapshot = self.publish_load_snapshot(force=force_publish)
         # Router-facing gauge on the dedicated PUB socket, reusing the
         # snapshot above rather than walking the queues again.
-        self.load_publisher.publish_load_stat(
+        published_snapshot = self.load_publisher.publish_load_stat(
             self.load_inquirer.get_loads,
             force=force_publish,
             snapshot=snapshot,
         )
+        if isinstance(published_snapshot, LoadSnapshot):
+            snapshot = published_snapshot
+
+        step_waiting_tokens = (
+            snapshot.num_waiting_uncached_tokens
+            if isinstance(snapshot, LoadSnapshot)
+            else None
+        )
 
         if batch.forward_mode.is_decode():
-            self.batch_result_processor.process_batch_result_decode(batch, result)
+            self.batch_result_processor.process_batch_result_decode(
+                batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+            )
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
-                self.process_batch_result_dllm(batch, result)
+                self.process_batch_result_dllm(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.process_batch_result_disagg_prefill(batch, result)
+                self.process_batch_result_disagg_prefill(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
             else:
-                self.batch_result_processor.process_batch_result_prefill(batch, result)
+                self.batch_result_processor.process_batch_result_prefill(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end
@@ -6664,6 +6683,14 @@ class Scheduler(
                 copy_done.synchronize()
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
+            if self.metrics_reporter.current_scheduler_metrics_enabled:
+                # Attention-DP ranks running idle batches to join collectives
+                # never hit on_idle(), so refresh the Prometheus backlog gauge
+                # here too, bounding fallback scans to the 50 ms stall cadence.
+                self.metrics_reporter.refresh_waiting_uncached_tokens(
+                    step_waiting_tokens,
+                    min_fallback_interval_s=LOAD_STALL_REFRESH_S,
+                )
             self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
 
@@ -6874,9 +6901,17 @@ class Scheduler(
             if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:
                 self._last_stall_publish_ts = now
                 snapshot = self.publish_load_snapshot(force=True)
-                self.load_publisher.publish_load_stat(
+                published_snapshot = self.load_publisher.publish_load_stat(
                     self.load_inquirer.get_loads, force=True, snapshot=snapshot
                 )
+                if isinstance(published_snapshot, LoadSnapshot):
+                    snapshot = published_snapshot
+                if self.metrics_reporter.current_scheduler_metrics_enabled:
+                    self.metrics_reporter.refresh_waiting_uncached_tokens(
+                        snapshot.num_waiting_uncached_tokens
+                        if isinstance(snapshot, LoadSnapshot)
+                        else None
+                    )
             if (
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL

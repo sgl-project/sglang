@@ -1351,6 +1351,7 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ) -> None:
         """
         Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
@@ -1627,6 +1628,7 @@ class SchedulerDisaggregationPrefillMixin:
             prefill_stats=batch.prefill_stats,
             can_run_cuda_graph=can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
+            num_waiting_uncached_tokens=num_waiting_uncached_tokens,
         )
         self.maybe_send_health_check_signal()
 
