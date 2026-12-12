@@ -30,7 +30,9 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
+    sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -2514,6 +2516,121 @@ def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
             torch.softmax(q[row].double() @ keys.T * head_dim**-0.5, dim=-1) @ values
         )
         torch.testing.assert_close(actual[row].double(), expected, rtol=2e-2, atol=2e-2)
+
+
+def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU required")
+    torch.manual_seed(101)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    num_q_heads, num_kv_heads, head_dim, topk = 16, 2, 256, 64
+    scale = head_dim**-0.5
+
+    q = torch.randn(3, num_q_heads, head_dim, dtype=dtype, device=device)
+    k = torch.randn(192, num_kv_heads, head_dim, dtype=dtype, device=device)
+    v = torch.randn(192, num_kv_heads, head_dim, dtype=dtype, device=device)
+
+    # Row 0: normal valid prefix; Row 1: kv_len == 0 (empty/padding row);
+    # Row 2: kv_len > 0 with leading all-(-1) tile followed by valid tokens in [32, 40).
+    indices = torch.full((3, topk), -1, dtype=torch.int32, device=device)
+    indices[0, :12] = torch.arange(12, dtype=torch.int32, device=device)
+    indices[2, 32:40] = torch.arange(8, dtype=torch.int32, device=device)
+    cu_q = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 64, 64, 128], dtype=torch.int32, device=device)
+    kv_lens = torch.tensor([12, 0, 64], dtype=torch.int32, device=device)
+
+    out_decode = sparse_gqa_packed_decode_triton(
+        q, k, v, indices, cu_q, cu_k, kv_lens, scale
+    )
+    assert torch.isfinite(out_decode).all()
+    assert torch.equal(out_decode[1], torch.zeros_like(out_decode[1]))
+
+    # Compare row 2 (leading all-(-1) tile) against exact FP64 reference over valid tokens [0..8).
+    group_size = num_q_heads // num_kv_heads
+    for g in range(num_kv_heads):
+        q_g = q[2, g * group_size : (g + 1) * group_size].double()
+        k_g = k[64 : 64 + 8, g].double()
+        v_g = v[64 : 64 + 8, g].double()
+        ref_g = torch.softmax(q_g @ k_g.T * scale, dim=-1) @ v_g
+        torch.testing.assert_close(
+            out_decode[2, g * group_size : (g + 1) * group_size].double(),
+            ref_g,
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+    # All-(-1) row with kv_len > 0 in both chunk-prefill and prefill kernels must emit exact zeros.
+    indices_all_neg = torch.full((2, topk), -1, dtype=torch.int32, device=device)
+    indices_all_neg[0, :8] = torch.arange(8, dtype=torch.int32, device=device)
+    out_ck = sparse_gqa_fwd_interface_triton_ck(
+        q[:2],
+        k[:64],
+        v[:64],
+        indices_all_neg,
+        torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        torch.tensor([0, 32, 64], dtype=torch.int32, device=device),
+        torch.tensor([8, 8], dtype=torch.int32, device=device),
+        scale,
+    )
+    assert torch.isfinite(out_ck).all()
+    assert torch.equal(out_ck[1], torch.zeros_like(out_ck[1]))
+
+    out_pf = sparse_gqa_fwd_interface_triton(
+        q[:2],
+        k[:2],
+        v[:2],
+        2,
+        indices_all_neg,
+        torch.tensor([0, 2], dtype=torch.int32, device=device),
+        scale,
+    )
+    assert torch.isfinite(out_pf).all()
+    assert torch.equal(out_pf[1], torch.zeros_like(out_pf[1]))
+
+
+def test_qsa_triton_masks_trailing_columns_past_row_topk():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU required")
+    torch.manual_seed(102)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    num_q_heads, num_kv_heads, head_dim, topk = 16, 2, 256, 64
+    scale = head_dim**-0.5
+
+    # Chunk-prefill / packed decode: row_topk=5 with unmasked non-negative indices in [5, 64).
+    q = torch.randn(1, num_q_heads, head_dim, dtype=dtype, device=device)
+    k = torch.randn(topk, num_kv_heads, head_dim, dtype=dtype, device=device)
+    v = torch.empty(topk, num_kv_heads, head_dim, dtype=dtype, device=device)
+    v[:5].fill_(1.0)
+    v[5:].fill_(100.0)
+    unmasked_indices = torch.arange(topk, dtype=torch.int32, device=device).unsqueeze(0)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, topk], dtype=torch.int32, device=device)
+    kv_lens = torch.tensor([5], dtype=torch.int32, device=device)
+
+    out_ck = sparse_gqa_packed_decode_triton(
+        q, k, v, unmasked_indices, cu_q, cu_k, kv_lens, scale
+    )
+    torch.testing.assert_close(out_ck, torch.ones_like(out_ck), rtol=1e-2, atol=1e-2)
+
+    # Prefill: row 0 has row_topk = query_relative + 1 = 1 with non-negative trailing indices.
+    q_pf = torch.randn(4, num_q_heads, head_dim, dtype=dtype, device=device)
+    k_pf = torch.randn(4, num_kv_heads, head_dim, dtype=dtype, device=device)
+    v_pf = torch.empty(4, num_kv_heads, head_dim, dtype=dtype, device=device)
+    v_pf[0].fill_(1.0)
+    v_pf[1:].fill_(100.0)
+    idx_pf = (
+        torch.arange(4, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(4, 4)
+        .contiguous()
+    )
+    cu_pf = torch.tensor([0, 4], dtype=torch.int32, device=device)
+    out_pf = sparse_gqa_fwd_interface_triton(q_pf, k_pf, v_pf, 4, idx_pf, cu_pf, scale)
+    torch.testing.assert_close(
+        out_pf[0], torch.ones_like(out_pf[0]), rtol=1e-2, atol=1e-2
+    )
 
 
 if __name__ == "__main__":
