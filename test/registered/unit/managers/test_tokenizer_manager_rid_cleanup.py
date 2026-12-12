@@ -861,6 +861,7 @@ class TestRequestTpotGating(CustomTestCase):
         *,
         stream=False,
         prefill_finished_time=0.0,
+        key="time_per_output_token",
         scheduler_time_stats=None,
     ):
         tm = _make_tokenizer_manager(self)
@@ -889,7 +890,7 @@ class TestRequestTpotGating(CustomTestCase):
             ]
             asyncio.run(tm._handle_batch_output(batch_output))
         (call,) = tm.metrics_collector.observe_one_finished_request.call_args_list
-        return call.kwargs["time_per_output_token"]
+        return call.kwargs[key]
 
     def test_single_batch_finish(self):
         produced = time.perf_counter() - 0.5
@@ -947,6 +948,13 @@ class TestRequestTpotGating(CustomTestCase):
                     self.assertGreater(tpot, 0.0)
                 else:
                     self.assertIsNone(tpot)
+                # TTFT, which goodput needs, is passed for the same requests as TPOT.
+                ttft = self._run(
+                    [(1, _NOT_FINISHED), (3, finished_reason)],
+                    disaggregation_mode=mode,
+                    key="time_to_first_token",
+                )
+                self.assertEqual(ttft is not None, recorded)
 
 
 class TestNonStreamingFirstTokenTime(CustomTestCase):
@@ -1003,6 +1011,15 @@ class TestPdDecodeTimeToFirstToken(CustomTestCase):
         asyncio.run(tm._handle_batch_output(batch_output))
         ((_, ttft), kwargs) = tm.metrics_collector.observe_time_to_first_token.call_args
         self.assertEqual(kwargs, {"stream": True})
+        finish_output = _make_batch_str_output(
+            obj.rid, finished_reason={"type": "stop"}
+        )
+        finish_output.request_stats = [_request_stats()]
+        asyncio.run(tm._handle_batch_output(finish_output))
+        finish_kwargs = (
+            tm.metrics_collector.observe_one_finished_request.call_args.kwargs
+        )
+        self.assertEqual(finish_kwargs["time_to_first_token"], ttft)
         return ttft - state.time_stats.get_first_token_latency(), setup
 
     def test_counts_from_the_prefill_receipt(self):
