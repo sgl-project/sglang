@@ -1073,8 +1073,9 @@ class _ForwardEvent:
 
 
 class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
-    def __init__(self, is_last_rank):
+    def __init__(self, is_last_rank, is_eagle=False):
         self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+        self.spec_algorithm = SimpleNamespace(is_eagle=lambda: is_eagle)
         self.model_config = SimpleNamespace(num_hidden_layers=8)
         self.forward_stream_ctx = nullcontext()
         self.device_module = SimpleNamespace(
@@ -1225,6 +1226,26 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 self.assertFalse(last.disagg_prefill_early_send_pending)
                 self.assertEqual(last.sent, [])
 
+    def test_eagle_last_stage_keeps_the_result_path_for_its_aux(self):
+        self.enterContext(published_topology(pp_size=2))
+        req = _early_req("done", 1)
+        batch = _launched([req], 5)
+        launch_event = _ForwardEvent()
+
+        # The aux carries the draft hidden states, which only the result has: the
+        # last stage sends nothing early, the stages before it still send KV.
+        last = _PPEarlySendScheduler(is_last_rank=True, is_eagle=True)
+        last._pp_pd_early_send_last_chunks(batch, _sampled(7), launch_event)
+        self.assertFalse(last.disagg_prefill_early_send_pending)
+        self.assertEqual(last.sent, [])
+
+        stage = _PPEarlySendScheduler(is_last_rank=False, is_eagle=True)
+        stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
+        no_aux = dict(first_output_id=None, send_aux=False)
+        self.assertEqual(
+            stage.sent, [("done", len(req.origin_input_ids), no_aux, launch_event)]
+        )
+
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
         # A decode rank that never pulls the last stage reads its aux from this
         # stage, so the request keeps the result path, which sends the aux.
@@ -1247,7 +1268,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 transfer_infos={7: infos},
                 decode_kv_args_table={
                     f"s{i}": SimpleNamespace(
-                        dst_kv_layer_ids=layers, dst_kv_ptrs=[0] * 2 * len(layers)
+                        dst_kv_layer_ids=layers,
+                        dst_kv_ptrs=[0] * 2 * len(layers),
+                        num_draft_entries=None,
                     )
                     for i, layers in enumerate(peer_layers)
                 },
@@ -1271,15 +1294,19 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Positional pairing (no layer ids): decode PP is 1 or matches prefill's,
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
-        def positional(num_dst_ptrs):
+        def positional(num_dst_ptrs, num_draft=None):
             peer = manager([])
             peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
+            peer.decode_kv_args_table["s0"].num_draft_entries = num_draft
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
         self.assertFalse(positional(2 * 2))  # a PP-matched rank's layers
         self.assertFalse(positional(3 * 8))  # an extra pointer per layer
-        self.assertFalse(positional(2 * 8 + 2))  # draft entries appended
+        self.assertFalse(positional(2 * 8 + 2))  # draft entries of an unknown count
+        # Draft entries the peer reports are not target layers.
+        self.assertTrue(positional(2 * 8 + 2, num_draft=2))
+        self.assertFalse(positional(2 * 2 + 2, num_draft=2))
 
     def test_gate_needs_the_flag_and_a_verified_layout(self):
         self.enterContext(
@@ -1290,8 +1317,14 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, is_hybrid_mla=False, state_types=(), tree_cache=None):
-            stage = _PPEarlySendScheduler(is_last_rank=False)
+        def enabled(
+            is_mla=False,
+            is_hybrid_mla=False,
+            state_types=(),
+            tree_cache=None,
+            is_eagle=False,
+        ):
+            stage = _PPEarlySendScheduler(is_last_rank=False, is_eagle=is_eagle)
             stage.tree_cache = (
                 UnifiedRadixCache.__new__(UnifiedRadixCache)
                 if tree_cache is None
@@ -1307,10 +1340,10 @@ class TestPPPrefillEarlySend(CustomTestCase):
             stage.kv_checksum_computer = None
             stage.enable_staging = False
             stage.enable_unified_cache_external_linker = False
-            stage.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
             return stage._pp_pd_early_send_enabled()
 
         self.assertTrue(enabled())  # on by default
+        self.assertTrue(enabled(is_eagle=True))
         with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False):
             self.assertFalse(enabled())
 
