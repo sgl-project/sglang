@@ -6458,7 +6458,7 @@ class Scheduler(
                             stream=self.forward_stream,
                             written_tokens=batch.out_cache_loc,
                         )
-                    ret.copy_to_cpu()
+                    ret.copy_to_cpu(copy_worker=self.async_d2h_worker)
             else:
                 self.resolve_forward_inputs(batch, self.future_map)
                 pooler_output, can_run_cuda_graph = (

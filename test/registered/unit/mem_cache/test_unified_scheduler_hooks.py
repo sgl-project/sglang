@@ -130,6 +130,7 @@ class TestEmbeddingForwardRecords(_Bands):
         scheduler.forward_stream_ctx = contextlib.nullcontext()
         scheduler.forward_stream = mock.Mock()
         scheduler.future_map = None
+        scheduler.async_d2h_worker = None
         scheduler.resolve_forward_inputs = mock.Mock()
         scheduler.tp_worker = SimpleNamespace(
             forward_batch_embedding=lambda batch: (
