@@ -20,6 +20,8 @@ from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
     ncclDataTypeEnum,
     ncclRedOpTypeEnum,
     ncclUniqueId,
+    ncclWaitSignalDesc_t,
+    ncclWindow_t,
 )
 from sglang.srt.distributed.utils import StatelessProcessGroup
 from sglang.srt.utils.device import get_current_device_stream_fast
@@ -35,6 +37,7 @@ class PyNcclCommunicator:
         library_path: Optional[str] = None,
         is_symmetric_memory_enabled: bool = False,
         cta_policy: Optional[int] = None,
+        num_rma_ctx: Optional[int] = None,
     ):
         """
         Args:
@@ -48,6 +51,9 @@ class PyNcclCommunicator:
             cta_policy: ncclConfig_t.CTAPolicy for this communicator, e.g.
                 NCCL_CTA_POLICY_ZERO; None keeps the NCCL default.
                 The global NCCL_CTA_POLICY environment variable overrides it.
+            num_rma_ctx: ncclConfig_t.numRmaCtx, the number of one-sided RMA
+                contexts (put_signal / signal / wait_signal); None keeps the
+                NCCL default.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -114,7 +120,11 @@ class PyNcclCommunicator:
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
         with torch.cuda.device(device):
-            if is_symmetric_memory_enabled or cta_policy is not None:
+            if (
+                is_symmetric_memory_enabled
+                or cta_policy is not None
+                or num_rma_ctx is not None
+            ):
                 config = ncclConfig_t.create()
                 if is_symmetric_memory_enabled:
                     # When symmetric memory is enabled, disable internal
@@ -122,6 +132,8 @@ class PyNcclCommunicator:
                     config.graphUsageMode = 1
                 if cta_policy is not None:
                     config.CTAPolicy = cta_policy
+                if num_rma_ctx is not None:
+                    config.numRmaCtx = num_rma_ctx
                 self.comm: ncclComm_t = self.nccl.ncclCommInitRankConfig(
                     self.world_size, self.unique_id, self.rank, config
                 )
@@ -406,6 +418,75 @@ class PyNcclCommunicator:
 
     def deregister_comm_window(self, window):
         return self.nccl.ncclCommWindowDeregister(self.comm, window)
+
+    @property
+    def supports_rma(self) -> bool:
+        return self.available and self.nccl.supports_rma
+
+    # The one-sided RMA calls ignore `disabled`: a skipped put or signal would
+    # leave the peer's wait_signal blocking its stream forever.
+    def put_signal(
+        self,
+        src: torch.Tensor,
+        *,
+        peer: int,
+        peer_window: ncclWindow_t,
+        peer_offset: int,
+        sig_idx: int = 0,
+        ctx: int = 0,
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        """Write the bytes of contiguous `src` into `peer`'s registered window
+        at `peer_offset`, then post one signal to `peer`; enqueued on `stream`."""
+        assert src.device == self.device, (
+            f"this nccl communicator is created to work on {self.device}, "
+            f"but the source tensor is on {src.device}"
+        )
+        assert src.is_contiguous(), "put_signal needs a contiguous source"
+        stream = stream if stream is not None else self._resolve_stream()
+        self.nccl.ncclPutSignal(
+            buffer_type(src.data_ptr()),
+            src.numel() * src.element_size(),
+            ncclDataTypeEnum.ncclUint8,
+            peer,
+            peer_window,
+            peer_offset,
+            sig_idx,
+            ctx,
+            self.comm,
+            cudaStream_t(stream.cuda_stream),
+        )
+
+    def signal(
+        self,
+        *,
+        peer: int,
+        sig_idx: int = 0,
+        ctx: int = 0,
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        """Post one signal to `peer` without data; enqueued on `stream`."""
+        stream = stream if stream is not None else self._resolve_stream()
+        self.nccl.ncclSignal(
+            peer, sig_idx, ctx, self.comm, cudaStream_t(stream.cuda_stream)
+        )
+
+    def wait_signal(
+        self,
+        *,
+        peer: int,
+        op_cnt: int = 1,
+        sig_idx: int = 0,
+        ctx: int = 0,
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        """Make `stream` wait for `op_cnt` more signals from `peer`."""
+        stream = stream if stream is not None else self._resolve_stream()
+        self.nccl.ncclWaitSignal(
+            [ncclWaitSignalDesc_t(opCnt=op_cnt, peer=peer, sigIdx=sig_idx, ctx=ctx)],
+            self.comm,
+            cudaStream_t(stream.cuda_stream),
+        )
 
     def group_start(self):
         self.nccl.ncclGroupStart()
