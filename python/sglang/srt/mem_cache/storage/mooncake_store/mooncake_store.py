@@ -1405,11 +1405,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not restorable:
             return PoolTransferResult(0, hit_count, [])
 
+        sidecar_page_keys = keys[:kv_pages] if kv_pages < len(keys) else keys
         prepared = []
         all_component_keys = []
         for transfer in pool_transfers or []:
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+                sidecar_page_keys, transfer
             )
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
