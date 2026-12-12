@@ -1,4 +1,4 @@
-"""Regression tests for bench_serving's benchmark() run, against a stub server."""
+"""Regression tests for server_traffic's benchmark() run, against a stub server."""
 
 import asyncio
 import json
@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.serving import benchmark, set_global_args
+from sglang.benchmark.server_traffic import benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,7 +68,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.output_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.output_dir.cleanup)
 
-    def _run(self, rows, backend, use_trace_timestamps=False):
+    def _run(self, rows, backend, use_trace_timestamps=False, **extra_args):
         set_global_args(
             Namespace(
                 backend=backend,
@@ -89,6 +89,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 random_range_ratio=None,
                 output_file=os.path.join(self.output_dir.name, "result.jsonl"),
                 output_details=False,
+                **extra_args,
             )
         )
         base_url = f"http://127.0.0.1:{self.server.server_port}"
@@ -114,7 +115,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         )
 
 
-class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
+class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):
     def test_requests_are_sent_at_their_trace_timestamps(self):
         """With use_trace_timestamps, benchmark() must send each request at its trace
         offset, not all at once at the request rate while reporting a "trace" run."""
@@ -136,7 +137,7 @@ class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
         )
 
 
-class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
+class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
     def test_ci_flag_is_read_as_the_declared_boolean(self):
         """In CI an sglang backend's cache is flushed before the measured run;
         SGLANG_IS_IN_CI must count for every spelling the declared boolean takes."""
@@ -149,6 +150,26 @@ class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
                 self.server.flushes.clear()
                 self._run([row], backend="sglang-oai-chat")
                 self.assertEqual(len(self.server.flushes), flushes)
+
+
+class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
+    def test_ratio_adds_a_steady_state_report(self):
+        rows = [
+            DatasetRow(prompt=f"p{i}", prompt_len=1, output_len=1) for i in range(4)
+        ]
+
+        result = self._run(rows, backend="vllm-chat")
+        self.assertNotIn("steady_state", result)
+
+        result = self._run(
+            rows, backend="vllm-chat", steady_state_concurrency_ratio=0.5
+        )
+        steady_state = result["steady_state"]
+        self.assertEqual(steady_state["concurrency_ratio"], 0.5)
+        self.assertIsNotNone(steady_state["total_input"])
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            records = [json.loads(line) for line in f]
+        self.assertEqual(records[-1]["steady_state"], steady_state)
 
 
 if __name__ == "__main__":

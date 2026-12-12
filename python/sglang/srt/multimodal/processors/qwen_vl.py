@@ -168,6 +168,10 @@ def _keep(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def _each_to_cpu(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
+    return [copy_to_host(tensor) for tensor in tensors]
+
+
 def _chunk_by_byte_budget(
     costs: list[int], budget: int
 ) -> list[tuple[list[int], bool]]:
@@ -725,9 +729,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     ):
         """Run the HF image processor under a bounded GPU memory budget.
 
-        Images are split into byte-capped chunks, and each image's output is
-        moved to CPU on its own. Single images over budget, and chunks that hit
-        a GPU OOM, are retried on CPU. Returns one feature per image.
+        Images are split into byte-capped chunks. Outputs stay on GPU wherever a
+        one-chunk request's would, up to the feature transport pool's size; a chunk
+        past it moves to CPU, each image on its own. Single images over budget, and
+        chunks that hit a GPU OOM, are retried on CPU. Returns one feature per image.
         """
         on_gpu = processor_device is not None and str(processor_device) != "cpu"
         if not on_gpu:
@@ -771,6 +776,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return self._split_per_image(features, grid, len(entries), _keep)
 
         feature_parts, grid_parts = [], []
+        offload_chunk = self._chunk_output_offload()
         for indices, oversized in groups:
             chunk = [entries[i] for i in indices]
             done = False
@@ -780,7 +786,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         f, g = self._run_image_processor(
                             processor, chunk, image_kwargs, processor_device
                         )
-                        f, g = self._split_per_image(f, g, len(chunk), copy_to_host)
+                        f, g = self._split_per_image(f, g, len(chunk), _keep)
+                        f = offload_chunk(f)
                     done = True
                 except RuntimeError as e:
                     if not is_cuda_out_of_memory(e):
@@ -821,6 +828,28 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return [
             offload(part.contiguous()) for part in features.split(feature_lengths)
         ], image_grid_thw
+
+    def _chunk_output_offload(self):
+        if (
+            self.mm_preprocess_cache.enabled
+            or not self.keep_mm_features_on_device
+            or self.precompute_hash_before_cpu_transfer
+        ):
+            return _each_to_cpu
+        # Features past the transport pool's size reach the scheduler by value anyway;
+        # holding them on GPU would only add to the request's peak.
+        remaining = self._feature_transport.device_feature_budget_bytes()
+
+        def keep_chunks_within_pool(features: list[torch.Tensor]) -> list[torch.Tensor]:
+            nonlocal remaining
+            # A chunk's features are views of one output; keeping any holds it all.
+            chunk_bytes = sum(feature.nbytes for feature in features)
+            if chunk_bytes > remaining:
+                return _each_to_cpu(features)
+            remaining -= chunk_bytes
+            return features
+
+        return keep_chunks_within_pool
 
     def _run_image_processor_on_cpu(self, processor, entries, image_kwargs):
         features, grid = self._run_image_processor(

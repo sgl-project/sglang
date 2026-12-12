@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     auto_config_device,
     get_benchmark_args,
-    run_bench_serving_multi,
+    run_bench_server_traffic_multi,
 )
 
 
@@ -63,7 +63,7 @@ def check_vlm_serving_perf(
     # 50 is enough for a stable median against these loose ceilings.
     online = get_benchmark_args(num_prompts=50, request_rate=1, **common)
 
-    (_, res_offline), (_, res_online) = run_bench_serving_multi(
+    (_, res_offline), (_, res_online) = run_bench_server_traffic_multi(
         DEFAULT_SMALL_VLM_MODEL_NAME_FOR_TEST,
         DEFAULT_URL_FOR_TEST,
         other_server_args=[

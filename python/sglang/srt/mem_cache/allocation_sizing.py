@@ -93,6 +93,28 @@ def get_max_decode_ahead(page_size: int) -> int:
     return get_decode_ahead() + page_size - 1
 
 
+def spec_decode_headroom_pages() -> int:
+    """Pages a DFlash-family decode step takes past its page-aligned need when
+    the pool has room (SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES, at most 8)."""
+    from sglang.srt.environ import envs
+
+    return min(max(envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.get(), 0), 8)
+
+
+def get_spec_decode_headroom(page_size: int) -> int:
+    """Rows a request can hold past `get_max_decode_ahead(page_size)`: the
+    headroom pages of the speculative algorithms that take them."""
+    spec = get_spec()
+    if spec.speculative_algorithm is None or page_size == 1:
+        return 0
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if not algorithm.is_dflash_family():
+        return 0
+    return spec_decode_headroom_pages() * page_size
+
+
 def get_req_to_token_row_width(context_len: int) -> int:
     """Row width for a model context: admission keeps the committed length
     within context_len, and the columns past it cover the furthest

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from sglang_simulator.compat import serving_benchmark_module_name
 from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
     ForwardTiming,
@@ -700,7 +701,7 @@ class _PPServingRunner:
 
     def benchmark(self, output_file: Path) -> dict:
         client = (
-            ["-m", "sglang.benchmark.serving"]
+            ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
             else [str(BENCH_SERVING), "--simulator-mode=offline"]
         )
