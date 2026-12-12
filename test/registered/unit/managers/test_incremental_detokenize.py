@@ -43,6 +43,19 @@ class _Tokenizer:
         return [self.decode(ids, **kwargs) for ids in ids_list]
 
 
+class _ByteTokenizer:
+    """One token per byte, decoded as UTF-8: a character split across steps
+    reads as U+FFFD until its last byte arrives."""
+
+    is_fast = True
+
+    def decode(self, ids, skip_special_tokens, spaces_between_special_tokens):
+        return bytes(ids).decode("utf-8", errors="replace")
+
+    def batch_decode(self, ids_list, **kwargs):
+        return [self.decode(ids, **kwargs) for ids in ids_list]
+
+
 def _header(prompt_tail_ids, *, skip_special_tokens=True, ipc="worker-a"):
     return DetokenizeHeader(
         prompt_tail_ids=array("q", prompt_tail_ids),
@@ -318,6 +331,28 @@ class TestDetokenizeState(CustomTestCase):
                 self.assertEqual(out.output_strs, ["7."])
                 out = detok.handle_batch_token_id_out(beam)
             self.assertEqual(out.output_strs, ["8."])
+
+    def test_text_sent_before_a_split_character_completes_is_not_resent(self):
+        """Streamed text is sent once when two steps in a row end mid-character.
+
+        After "油" plus half of "條", the next step ends in "，" plus half of
+        "魚": its printable prefix is "", since the fullwidth comma is not CJK.
+        The step that completes "魚" must still skip the "油" already sent.
+        """
+        detok = _detokenizer()
+        detok.tokenizer = _ByteTokenizer()
+        sent = {}
+        text = "搭配油條，魚肉".encode()
+        # 搭配 | 油 + 2 bytes of 條 | last byte of 條 + ， + 2 bytes of 魚 | the rest
+        steps = [text[:6], text[6:11], text[11:17], text[17:], b""]
+
+        outputs = []
+        for i, chunk in enumerate(steps):
+            header = _header(list(b"Q:")) if i == 0 else None
+            row = ("r", list(chunk), header, i == len(steps) - 1)
+            outputs += detok.handle_batch_token_id_out(_output(sent, [row])).output_strs
+
+        self.assertEqual(outputs, ["搭配", "油", "", "條，魚肉", ""])
 
 
 if __name__ == "__main__":
