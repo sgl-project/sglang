@@ -122,8 +122,9 @@ class Qwen2MLP(nn.Module):
         if get_exec().deterministic.rl_on_policy_target is not None:
             x = x.bfloat16()
 
-        if self.dual_gemm.can_run(x, self.gate_up_proj):
-            x = self.dual_gemm(x, self.gate_up_proj)
+        choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+        if choice is not None:
+            x = self.dual_gemm(x, self.gate_up_proj, choice)
         else:
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):

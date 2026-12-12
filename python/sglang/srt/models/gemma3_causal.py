@@ -31,6 +31,7 @@ from transformers import (
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.hf_transformers.common import _resolve_local_or_cached_file
 from sglang.srt.layers.activation import GeluAndMul
+from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.layernorm import Gemma3RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -102,14 +103,26 @@ class Gemma3MLP(nn.Module):
                 "`gelu_pytorch_tanh`."
             )
         self.act_fn = GeluAndMul()
+        # SM100 / SM90: QuACK gate_up GEMM with GeGLU in its epilogue, prefill batches only.
+        self.dual_gemm = DualGemm(
+            self.gate_up_proj,
+            self.down_proj,
+            hidden_size,
+            prefill_only=True,
+            activation="geglu",
+        )
         self.prefix = prefix
 
     def forward(
         self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """``output_tensor``: optional caller-owned storage for down_proj's result."""
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+        if choice is not None:
+            x = self.dual_gemm(x, self.gate_up_proj, choice)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
         x, _ = self.down_proj(x, **kwargs)

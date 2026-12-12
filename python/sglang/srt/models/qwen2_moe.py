@@ -47,6 +47,7 @@ from sglang.srt.layers.aux_hidden_states import (
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -261,6 +262,10 @@ class Qwen2MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        # SM100 / SM90: QuACK gate_up GEMM with SwiGLU in its epilogue, prefill batches only.
+        self.dual_gemm = DualGemm(
+            self.gate_up_proj, self.down_proj, hidden_size, prefill_only=True
+        )
         # Set externally (see qwen3_5.py) when both projections are NVFP4 and
         # the FlashInfer fused SiLU+mul+FP4-quant kernel is available. The
         # fused path replaces act_fn + the down_proj input quantization with a
@@ -275,6 +280,10 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+        if choice is not None:
+            x, _ = self.down_proj(self.dual_gemm(x, self.gate_up_proj, choice))
+            return x
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))

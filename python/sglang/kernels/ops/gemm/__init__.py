@@ -325,6 +325,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.quack_swiglu_gemm_prefill",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.quack_swiglu_gemm:quack_swiglu_gemm_prefill",
+        capabilities=_SM10X | _SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.dual_gemm_swiglu_fp8",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.cutedsl_dual_gemm:dual_gemm_swiglu_fp8",
@@ -447,6 +455,17 @@ def dual_gemm_swiglu_quack(
     )
 
 
+def dual_gemm_swiglu_quack_prefill(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    activation: str = "swiglu",
+) -> torch.Tensor:
+    """SM100/SM90 BF16 gate/up projection with SwiGLU (or GeGLU) in the GEMM epilogue (QuACK)."""
+    return get_kernel("gemm.quack_swiglu_gemm_prefill", KernelBackend.CUTE_DSL)(
+        x, gate_up_weight, activation
+    )
+
+
 def bmm_fp8(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -506,6 +525,7 @@ __all__ = [
     "dual_gemm_swiglu",
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
+    "dual_gemm_swiglu_quack_prefill",
     "fp8_scaled_mm",
     "kimi_k3_tiny_gemm",
     "npu_w8a8_block_fp8_grouped_matmul",
