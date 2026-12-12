@@ -42,7 +42,7 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
+from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant, quantize_rows
 from sglang.srt.runtime_context import get_parallel
 
 SP_MIN_TOKENS = 2048
@@ -61,6 +61,12 @@ _PREFILL_SP = envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 _PREFILL_ULYSSES = envs.SGLANG_ROCM_MUSE_PREFILL_ULYSSES.get()
 _ULYSSES_LOCAL_GATE = envs.SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE.get()
 _ULYSSES_PIPELINE = envs.SGLANG_ROCM_MUSE_ULYSSES_PIPELINE.get()
+# MXFP4 SP prefill experts from SP_EARLY_GATHER_MIN_ROWS padded rows: the expert input's FP4 rows gather under the
+# router and the scales travel with the routing in one packed gather (SPExpertGather); =0 keeps the four gathers
+# after the router. Measured on MI355X TP4 (16K-token chunks, 90K cached): the router-to-experts stretch of a layer
+# drops from ~650 to ~555 us; at 4.6K-token batches the router (~45 us) barely covers anything, so they keep it.
+_EARLY_GATHER = os.environ.get("SGLANG_ROCM_MUSE_SP_EARLY_GATHER", "1") == "1"
+SP_EARLY_GATHER_MIN_ROWS = 8192
 _comm_stream = None
 _VERIFY_SP = os.environ.get("SGLANG_ROCM_MUSE_VERIFY_SP", "1") == "1"
 # From 128-row verify widths; narrower ones keep the all-reduce path.
@@ -650,6 +656,75 @@ def _sp_comm_stream() -> torch.cuda.Stream:
         # deadlock on ROCm (measured 10-23; the same sequence completes at priority 0).
         _comm_stream = torch.cuda.Stream()
     return _comm_stream
+
+
+def _gather_into(out: torch.Tensor, shard: torch.Tensor, group) -> None:
+    """``sp_gather``'s collective into a preallocated ``out`` [world * rows, ...] (byte rows as BF16 words)."""
+    if shard.dtype == torch.uint8 and shard.dim() == 2 and shard.shape[1] % 2 == 0:
+        shard, out = shard.view(torch.bfloat16), out.view(torch.bfloat16)
+    group.all_gather_into_tensor(out, shard)
+
+
+def sp_early_gather_applies(sp: SPShape | None) -> bool:
+    """``SPExpertGather`` for this batch: plain prefill SP from SP_EARLY_GATHER_MIN_ROWS padded rows."""
+    return (
+        _EARLY_GATHER
+        and sp is not None
+        and not sp.verify
+        and sp.padded >= SP_EARLY_GATHER_MIN_ROWS
+    )
+
+
+class SPExpertGather:
+    """Prefill SP MXFP4 expert-input gathers around the router. The MoE's route calls ``start`` with the expert
+    input before it runs the router: the shard is quantized to MXFP4 and its FP4 rows are all-gathered on the side
+    stream, under the router and top-k. ``finish`` then gathers the scales together with the routing as one packed
+    byte row ([scales | ids | scores]): two collectives instead of four, one of them hidden. Gathers move bytes,
+    so the results equal the separate gathers'. The side stream's buffers are allocated on the main stream and stay
+    referenced until the main stream waits for it (stream-ordered frees); only one collective is in flight."""
+
+    def __init__(self, rows: int):
+        self.rows = rows
+        self._pending = None
+
+    @property
+    def started(self) -> bool:
+        return self._pending is not None
+
+    def start(self, expert_input: torch.Tensor) -> None:
+        group = get_parallel().tp_group
+        a1, a1s = quantize_rows(expert_input)
+        shard = a1.view(torch.uint8)
+        out = shard.new_empty((shard.shape[0] * group.world_size, shard.shape[1]))
+        main, comm = torch.cuda.current_stream(), _sp_comm_stream()
+        comm.wait_stream(main)
+        with torch.cuda.stream(comm):
+            _gather_into(out, shard, group)
+        self._pending = (a1.dtype, a1s, shard, out)
+
+    def finish(self, topk_ids: torch.Tensor, topk_scores: torch.Tensor):
+        """((FP4 rows, scales), ids, scores) of all ``rows`` gathered rows."""
+        # ``shard`` (read by the side stream) stays referenced until the main stream waits for it below.
+        dtype, scales, shard, out = self._pending
+        self._pending = None
+        n = scales.shape[0]
+        parts = [
+            scales.view(torch.uint8),
+            topk_ids.contiguous().view(torch.uint8).view(n, -1),
+            topk_scores.contiguous().view(torch.uint8).view(n, -1),
+        ]
+        side = torch.cat(parts, dim=1)
+        torch.cuda.current_stream().wait_stream(_sp_comm_stream())
+        del shard
+        side = sp_gather(side, self.rows)
+        a, b = parts[0].shape[1], parts[0].shape[1] + parts[1].shape[1]
+        ids = side[:, a:b].contiguous().view(topk_ids.dtype)
+        scores = side[:, b:].contiguous().view(topk_scores.dtype)
+        return (
+            (out[: self.rows].view(dtype), side[:, :a].contiguous().view(scales.dtype)),
+            ids.view(self.rows, *topk_ids.shape[1:]),
+            scores.view(self.rows, *topk_scores.shape[1:]),
+        )
 
 
 def ulysses_enabled() -> bool:
