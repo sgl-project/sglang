@@ -41,10 +41,16 @@ def fused_fp8_qkv_kv_cache(
     cache_loc: torch.Tensor,
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
+    *,
+    reserved_skip_index: int = 0,
 ) -> torch.Tensor | None:
     """Fused FP8 quant of K/V (+ optional Q) + paged KV-cache write.
 
     ``k_cache``/``v_cache`` are slot rows, or HND pages [pages, heads, page_size, head_dim].
+
+    KV writes targeting ``reserved_skip_index`` are skipped. Slot 0 is reserved
+    for CUDA-graph padding by default; pass -1 to disable skipping. Q (when
+    given) is still written for every token, padded lanes included.
     """
     if k.dtype not in (torch.bfloat16, torch.float16):
         raise RuntimeError(f"Unsupported dtype {k.dtype}. Supported: bfloat16, float16")
@@ -70,6 +76,17 @@ def fused_fp8_qkv_kv_cache(
 
     module = _jit_fused_fp8_qkv_kv_cache_module(k.dtype, is_arch_support_pdl())
     module.fused_fp8_qkv_kv_cache(
-        q2, k2, v2, q_out, k_cache2, v_cache2, cache_loc, ks, vs, page_size, head_dim
+        q2,
+        k2,
+        v2,
+        q_out,
+        k_cache2,
+        v_cache2,
+        cache_loc,
+        ks,
+        vs,
+        page_size,
+        head_dim,
+        reserved_skip_index,
     )
     return q_out

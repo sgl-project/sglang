@@ -27,6 +27,10 @@ struct FusedQkvParams {
   // Elements between consecutive cache slots; may exceed kv_dim (strided per-layer views).
   int64_t k_cache_stride;
   int64_t v_cache_stride;
+  // Slot reserved for CUDA-graph padding: KV writes targeting it are dropped so
+  // its bytes stay whatever the allocator left (padded lanes carry NaN). -1
+  // disables the skip. Q is written for every token regardless.
+  int64_t reserved_skip_index;
   // HND pools ([pages, heads, page_size, head_dim]) pass page_size > 1: a slot is
   // (slot / page_size, :, slot % page_size, :). NHD pools pass page_size = 1.
   uint32_t page_size;
@@ -91,26 +95,30 @@ __global__ void fused_fp8_qkv_kv_cache_kernel(const __grid_constant__ FusedQkvPa
         params.q_dim,
         params.q_dim);
   }
-  // HND: page base + token offset, heads page_size * head_dim apart (page_size 1 = slot rows).
-  const int64_t page = static_cast<int64_t>(slot) / params.page_size;
-  const int64_t off = static_cast<int64_t>(slot) % params.page_size;
-  const int64_t k_row = page * params.page_size * params.k_cache_stride + off * params.head_dim;
-  const int64_t v_row = page * params.page_size * params.v_cache_stride + off * params.head_dim;
-  const uint32_t head_stride = params.page_size * params.head_dim;
-  quant_row<T, kVecN>(
-      static_cast<const T*>(params.k) + static_cast<size_t>(token) * params.k_stride,
-      static_cast<fp8_e4m3_t*>(params.k_cache) + k_row,
-      params.kv_dim,
-      inv_k,
-      params.head_dim,
-      head_stride);
-  quant_row<T, kVecN>(
-      static_cast<const T*>(params.v) + static_cast<size_t>(token) * params.v_stride,
-      static_cast<fp8_e4m3_t*>(params.v_cache) + v_row,
-      params.kv_dim,
-      inv_v,
-      params.head_dim,
-      head_stride);
+  // Slot is block-uniform, so this skips the whole K/V store for the block. Q
+  // above and the PDL trigger below stay outside: neither depends on the slot.
+  if (static_cast<int64_t>(slot) != params.reserved_skip_index) {
+    // HND: page base + token offset, heads page_size * head_dim apart (page_size 1 = slot rows).
+    const int64_t page = static_cast<int64_t>(slot) / params.page_size;
+    const int64_t off = static_cast<int64_t>(slot) % params.page_size;
+    const int64_t k_row = page * params.page_size * params.k_cache_stride + off * params.head_dim;
+    const int64_t v_row = page * params.page_size * params.v_cache_stride + off * params.head_dim;
+    const uint32_t head_stride = params.page_size * params.head_dim;
+    quant_row<T, kVecN>(
+        static_cast<const T*>(params.k) + static_cast<size_t>(token) * params.k_stride,
+        static_cast<fp8_e4m3_t*>(params.k_cache) + k_row,
+        params.kv_dim,
+        inv_k,
+        params.head_dim,
+        head_stride);
+    quant_row<T, kVecN>(
+        static_cast<const T*>(params.v) + static_cast<size_t>(token) * params.v_stride,
+        static_cast<fp8_e4m3_t*>(params.v_cache) + v_row,
+        params.kv_dim,
+        inv_v,
+        params.head_dim,
+        head_stride);
+  }
 
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -145,7 +153,8 @@ struct FusedFp8QkvKvCache {
       const tvm::ffi::TensorView k_scale,
       const tvm::ffi::TensorView v_scale,
       int64_t page_size,
-      int64_t head_dim) {
+      int64_t head_dim,
+      int64_t reserved_skip_index) {
     using namespace host;
     const bool quantize_q = q.has_value();
     RuntimeCheck(
@@ -225,6 +234,7 @@ struct FusedFp8QkvKvCache {
         .v_stride = v_stride,
         .k_cache_stride = k_cache_stride,
         .v_cache_stride = v_cache_stride,
+        .reserved_skip_index = reserved_skip_index,
         .page_size = static_cast<uint32_t>(page_size),
         .head_dim = static_cast<uint32_t>(head_dim),
         .num_tokens = num_tokens,
