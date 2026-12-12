@@ -270,7 +270,13 @@ async def generations(
         )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
-        raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
+        raw_request,
+        request.prompt,
+        enabled=request.enhance_prompt,
+        task="image",
+        size=request.size,
+        width=request.width,
+        height=request.height,
     )
 
     write_output_files = (

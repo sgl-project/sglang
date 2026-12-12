@@ -116,6 +116,7 @@ def pcg_dsa_indexer_prefill_split(
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
