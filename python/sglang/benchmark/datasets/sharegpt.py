@@ -25,10 +25,10 @@ class ShareGPTDataset(BaseDataset):
     context_len: Optional[int]
     prompt_suffix: str
     apply_chat_template: bool
+    tokenize_prompt: bool = False
 
     @classmethod
     def from_args(cls, args: Namespace) -> "ShareGPTDataset":
-        assert not getattr(args, "tokenize_prompt", False)
         return cls(
             dataset_path=args.dataset_path,
             num_requests=args.num_prompts,
@@ -36,6 +36,7 @@ class ShareGPTDataset(BaseDataset):
             context_len=args.sharegpt_context_len,
             prompt_suffix=args.prompt_suffix,
             apply_chat_template=args.apply_chat_template,
+            tokenize_prompt=getattr(args, "tokenize_prompt", False),
         )
 
     def load(
@@ -49,6 +50,7 @@ class ShareGPTDataset(BaseDataset):
             context_len=self.context_len,
             prompt_suffix=self.prompt_suffix,
             apply_chat_template=self.apply_chat_template,
+            tokenize_prompt=self.tokenize_prompt,
         )
 
 
@@ -60,6 +62,7 @@ def sample_sharegpt_requests(
     context_len: Optional[int] = None,
     prompt_suffix: Optional[str] = "",
     apply_chat_template=False,
+    tokenize_prompt: bool = False,
 ) -> List[DatasetRow]:
     if fixed_output_len is not None and fixed_output_len < 4:
         raise ValueError("output_len too small")
@@ -83,4 +86,5 @@ def sample_sharegpt_requests(
         context_len=context_len,
         prompt_suffix=prompt_suffix,
         apply_chat_template=apply_chat_template,
+        tokenize_prompt=tokenize_prompt,
     )

@@ -134,6 +134,7 @@ def tokenize_and_filter_turn_pairs(
     context_len: Optional[int],
     prompt_suffix: Optional[str],
     apply_chat_template: bool,
+    tokenize_prompt: bool = False,
 ) -> List[DatasetRow]:
     # Filter out sequences that are too long or too short
     filtered_dataset: List[DatasetRow] = []
@@ -154,16 +155,17 @@ def tokenize_and_filter_turn_pairs(
             prompt = tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}],
                 add_generation_prompt=True,
-                tokenize=False,
+                tokenize=tokenize_prompt,
                 return_dict=False,
             )
-            if tokenizer.bos_token:
+            if not tokenize_prompt and tokenizer.bos_token:
                 prompt = prompt.replace(tokenizer.bos_token, "")
+        elif tokenize_prompt:
+            prompt = tokenizer.encode(prompt)
 
-        prompt_token_ids = tokenizer.encode(prompt)
+        prompt_len = len(prompt) if tokenize_prompt else len(tokenizer.encode(prompt))
         completion = dataset[i][1]
         completion_token_ids = tokenizer.encode(completion)
-        prompt_len = len(prompt_token_ids)
         output_len = (
             len(completion_token_ids) if fixed_output_len is None else fixed_output_len
         )
