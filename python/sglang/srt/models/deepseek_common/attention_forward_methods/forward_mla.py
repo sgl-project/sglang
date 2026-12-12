@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
@@ -517,6 +518,7 @@ class DeepseekMLAForwardMixin:
         q_pe = None
         k_pe = None
         q_nope_out_alt = None
+        q_all = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         if self.q_lora_rank is not None:
             q, latent_cache = (
@@ -722,13 +724,40 @@ class DeepseekMLAForwardMixin:
             born_q_backend = self._q8kv8_born_fp8_q_backend(
                 forward_batch, llama_4_scaling
             )
+        non_absorb_core = (
+            self.current_attention_backend not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        )
+        can_prealloc_q_all = (
+            non_absorb_core
+            and born_q_backend is None
+            and not _is_cpu
+            and not _is_musa
+            and not self.needs_unfused_mla_qkv
+            and cp_overlap is None
+            and not (
+                self.dcp_size > 1
+                and self.is_dcp_mla_decode_phase(forward_batch)
+                and not q_replicate_active
+            )
+        )
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
             # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
-            q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
-                0, 1
-            )
+            if can_prealloc_q_all:
+                q_all = q_nope.new_empty(
+                    q_nope.shape[:2] + (self.kv_lora_rank + self.qk_rope_head_dim,)
+                )
+                torch.bmm(
+                    q_nope.transpose(0, 1),
+                    self.w_kc_qrep,
+                    out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
+                )
+                q_nope_out = q_all[..., : self.kv_lora_rank]
+            else:
+                q_nope_out = torch.bmm(
+                    q_nope.transpose(0, 1), self.w_kc_qrep
+                ).transpose(0, 1)
         elif getattr(self, "_kimi_split_gguf_kv_b", False):
             from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
 
@@ -808,9 +837,24 @@ class DeepseekMLAForwardMixin:
                         torch.bfloat16,
                     )
             else:
-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+                if can_prealloc_q_all and not (
+                    _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    or kv_b_lora_correction(self) is not None
+                ):
+                    q_all = q_nope.new_empty(
+                        q_nope.shape[:2] + (self.kv_lora_rank + self.qk_rope_head_dim,)
+                    )
+                    torch.bmm(
+                        q_nope.transpose(0, 1),
+                        self.w_kc,
+                        out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
+                    )
+                    q_nope_out = q_all[..., : self.kv_lora_rank]
+                else:
+                    q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
 
-            q_nope_out = q_nope_out.transpose(0, 1)
+            if q_all is None:
+                q_nope_out = q_nope_out.transpose(0, 1)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
                 from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
                     kv_b_lora_q_apply,
@@ -911,6 +955,35 @@ class DeepseekMLAForwardMixin:
                 logger.warning(
                     f"not supported forward_mode {forward_batch.forward_mode}"
                 )
+
+        if (
+            non_absorb_core
+            and born_q_backend is None
+            and q_pe is not None
+            and q_nope_out is not None
+        ):
+            if (
+                q_all is not None
+                and q_nope_out.data_ptr() == q_all.data_ptr()
+                and q_nope_out.shape == q_all.shape[:2] + (self.kv_lora_rank,)
+            ):
+                q_pe_dst = q_all[..., self.kv_lora_rank :]
+                if q_pe.data_ptr() != q_pe_dst.data_ptr():
+                    q_pe_dst.copy_(q_pe)
+            elif (
+                _is_cuda
+                and q_nope_out.is_cuda
+                and q_nope_out.dtype == torch.bfloat16
+                and q_pe.dtype == torch.bfloat16
+                and q_nope_out.shape[-1] == 512
+                and q_pe.shape[-1] == 64
+                and q_nope_out.shape[0] > 0
+            ):
+                q_all = concat_mla_absorb_q(q_nope_out, q_pe)
+            else:
+                q_all = torch.cat([q_nope_out, q_pe], dim=-1)
+            q_nope_out = q_all
+            q_pe = None
 
         return (
             q_pe,
@@ -1019,7 +1092,7 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
         else:
-            q = torch.cat([q_nope_out, q_pe], dim=-1)
+            q = q_nope_out if q_pe is None else torch.cat([q_nope_out, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe], dim=-1)
 
             # Apply llama 4 scaling if provided
