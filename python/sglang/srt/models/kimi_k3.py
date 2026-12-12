@@ -614,17 +614,13 @@ class KimiK3MoE(nn.Module):
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
-        # K3 allocates one weight slot per logical expert, so EPLB relocates
-        # experts but cannot add replicas.
-        if get_exec().moe.ep_num_redundant_experts:
-            raise ValueError("Kimi-K3 does not support redundant experts.")
+        num_physical_experts = (
+            config.num_experts + get_exec().moe.ep_num_redundant_experts
+        )
         if get_moe_a2a_backend().is_megamoe() and not _is_hip:
             from sglang.srt.layers.moe.mega_moe import check_mega_moe_num_experts
 
-            check_mega_moe_num_experts(
-                getattr(config, "n_routed_experts", config.num_experts),
-                get_parallel().moe_ep_size,
-            )
+            check_mega_moe_num_experts(num_physical_experts, get_parallel().moe_ep_size)
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         moe_renormalize = config.moe_renormalize
@@ -673,7 +669,7 @@ class KimiK3MoE(nn.Module):
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
         self.experts = get_moe_impl_class(moe_quant_config)(
-            num_experts=getattr(config, "n_routed_experts", config.num_experts),
+            num_experts=num_physical_experts,
             top_k=config.num_experts_per_token,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
