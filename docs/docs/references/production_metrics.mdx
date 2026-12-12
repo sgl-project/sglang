@@ -145,6 +145,10 @@ sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instru
 sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
 
+You can filter `/metrics` to a subset of series using repeated `name[]` query parameters (for example, `curl -G http://localhost:30000/metrics --data-urlencode 'name[]=sglang:num_queue_reqs' --data-urlencode 'name[]=sglang:prompt_tokens_total'`).
+Matching is performed by Prometheus sample name: use the `_total` suffix for counters (e.g., `sglang:prompt_tokens_total`) and `_bucket`, `_sum`, or `_count` for histogram samples.
+Note that the opt-in Rust HTTP frontend (`sglang-server`) currently ignores query parameters on `/metrics` and always returns the full payload.
+
 ## Request-level time per output token (TPOT)
 
 `sglang:request_time_per_output_token_seconds` records TPOT once per successfully finished request:
