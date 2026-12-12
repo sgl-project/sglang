@@ -324,14 +324,30 @@ class MinimaxM3Detector(BaseFormatDetector):
         return True
 
     def _consume_scalar_param(self, calls: List[ToolCallItem]) -> bool:
-        end_token = self._parameter_end_token(self._current_param_name)
-        end = self._buffer.find(end_token)
-        if end == -1:
-            flush_length = self._flushable_prefix_length(self._buffer, end_token)
+        close_prefix = MINIMAX_NS_TOKEN + "</"
+        end = self._buffer.find(close_prefix)
+        gt = self._buffer.find(">", end + len(close_prefix)) if end != -1 else -1
+        if end == -1 or gt == -1:
+            flush_length = (
+                end
+                if end != -1
+                else self._flushable_prefix_length(self._buffer, close_prefix)
+            )
             text = self._buffer[:flush_length]
             self._buffer = self._buffer[flush_length:]
             self._stream_scalar_text(text, calls)
             return False
+
+        close_tag = self._buffer[end + len(close_prefix) : gt].strip()
+        end_token = self._buffer[end : gt + 1]
+        if close_tag in ("invoke", "tool_call"):
+            end_token = ""
+        elif close_tag != self._current_param_name:
+            logger.warning(
+                "lenient MiniMax M3 close: </%s> closes <%s>",
+                close_tag,
+                self._current_param_name,
+            )
 
         self._stream_scalar_text(self._buffer[:end], calls)
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
@@ -521,6 +537,12 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         if child_tag in parent_value:
             existing_value = parent_value[child_tag]
+            # An empty repeated element (<a>x</a><a></a>) does not make a list.
+            if child_value in ("", {}, []):
+                return
+            if existing_value in ("", {}, []):
+                parent_value[child_tag] = child_value
+                return
             if isinstance(existing_value, list):
                 existing_value.append(child_value)
             else:
@@ -545,7 +567,8 @@ class MinimaxM3Detector(BaseFormatDetector):
             }
         ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
+        chunks = body.split(MINIMAX_NS_TOKEN)
+        for index, chunk in enumerate(chunks):
             chunk = chunk.strip()
             if not chunk:
                 continue
@@ -556,9 +579,25 @@ class MinimaxM3Detector(BaseFormatDetector):
                 if len(stack) == 1:
                     raise ValueError(f"unexpected closing tag: {tag}")
                 if stack[-1]["tag"] != tag:
-                    raise ValueError(
-                        f"mismatched closing tag: expected {stack[-1]['tag']}, got {tag}"
-                    )
+                    if not any(frame["tag"] == tag for frame in stack[1:]):
+                        if self._close_follows(chunks[index + 1 :], stack[-1]["tag"]):
+                            logger.warning(
+                                "lenient MiniMax M3 close: dropped stray </%s> in <%s>",
+                                tag,
+                                stack[-1]["tag"],
+                            )
+                            continue
+                        logger.warning(
+                            "lenient MiniMax M3 close: </%s> closes <%s>",
+                            tag,
+                            stack[-1]["tag"],
+                        )
+                        tag = stack[-1]["tag"]
+                    while stack[-1]["tag"] != tag:
+                        frame = stack.pop()
+                        self._assign_child(
+                            stack[-1]["value"], frame["tag"], frame["value"]
+                        )
 
                 frame = stack.pop()
                 self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
@@ -569,6 +608,20 @@ class MinimaxM3Detector(BaseFormatDetector):
                 tag = chunk[1:gt].strip()
                 text = chunk[gt + 1 :]
                 parent_frame = stack[-1]
+                if not isinstance(parent_frame["value"], (dict, list)):
+                    # A tag inside a value parsed as a scalar. Without text, the
+                    # schema guess was wrong (anyOf branches merge first-wins, so
+                    # an array `default` can be typed string): it is a container.
+                    # With text, the value ended without its closing tag.
+                    if parent_frame["value"] in ("", None):
+                        parent_frame["value"] = {}
+                        parent_frame["schema"] = None
+                    else:
+                        frame = stack.pop()
+                        self._assign_child(
+                            stack[-1]["value"], frame["tag"], frame["value"]
+                        )
+                        parent_frame = stack[-1]
                 if self._is_untyped_schema(parent_frame["schema"]):
                     self._infer_untyped_container(parent_frame, tag)
                 child_schema = self._get_child_schema(
@@ -588,7 +641,24 @@ class MinimaxM3Detector(BaseFormatDetector):
                     }
                 )
 
+        while len(stack) > 1:
+            frame = stack.pop()
+            self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
         return stack[0]["value"]
+
+    def _close_follows(self, chunks: List[str], tag: str) -> bool:
+        # True when </tag> comes before any new <tag>: the open element's own
+        # close is still ahead, so a stray close before it can be dropped.
+        for chunk in chunks:
+            chunk = chunk.strip()
+            if not chunk.startswith("<"):
+                continue
+            closing = chunk.startswith("</")
+            gt = chunk.find(">")
+            name = chunk[2 if closing else 1 : gt if gt != -1 else len(chunk)]
+            if name.strip() == tag:
+                return closing
+        return False
 
     def _is_untyped_schema(self, schema: Any) -> bool:
         # No schema to resolve XML children against, e.g. the members of a

@@ -450,11 +450,227 @@ class TestMinimaxM3Malformed(CustomTestCase):
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, text)
 
-    def test_mismatched_closing_tag(self):
-        text = _wire(
+    def test_misnamed_closing_tag_recovers_the_call(self):
+        # Every structural tag carries the namespace token, so a misnamed close
+        # still marks where the open parameter ends. Recover the call instead of
+        # returning the markup to the client as text.
+        segments = (
             "<tool_call>",
             '<invoke name="get_weather">',
             "<city>Beijing",
+            "</wrong>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, normal_text = _parse_segments(segments, self.tools)
+        self.assertEqual(calls, [{"name": "get_weather", "args": {"city": "Beijing"}}])
+        self.assertEqual(normal_text, "")
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+    def test_close_named_after_another_parameter(self):
+        # Seen in practice: <file_text>...</content>, where "content" belongs to
+        # a different tool's schema.
+        segments = (
+            "<tool_call>",
+            '<invoke name="search">',
+            "<query>pizza",
+            "</count>",
+            "<count>7",
+            "</count>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(
+            calls, [{"name": "search", "args": {"query": "pizza", "count": 7}}]
+        )
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+    def test_closing_an_outer_element_closes_the_inner_one(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="create_event">',
+            "<location>",
+            "<city>NYC",
+            "</location>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(
+            calls,
+            [{"name": "create_event", "args": {"location": {"city": "NYC"}}}],
+        )
+
+    def test_parameter_left_open_until_invoke_end(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="get_weather">',
+            "<city>Beijing",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(calls, [{"name": "get_weather", "args": {"city": "Beijing"}}])
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+    def test_stray_close_inside_a_nested_object_is_dropped(self):
+        # Seen in practice in a nested form argument: fields closed with </item>
+        # or another field's name, an empty repeat of a field, and a stray close
+        # whose element's own close still follows. Previously the stray close
+        # closed <fields> early and the call was returned as text.
+        field = {"type": "object", "properties": {"title": {"type": "string"}}}
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="ask",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "form": {
+                                "type": "object",
+                                "properties": {
+                                    "fields": {
+                                        "type": "object",
+                                        "additionalProperties": field,
+                                    }
+                                },
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        segments = (
+            "<tool_call>",
+            '<invoke name="ask">',
+            "<form>",
+            "<fields>",
+            "<trigger>",
+            "<title>Which changes?",
+            "</title>",
+            "</item>",
+            "<cost>",
+            "<title>How to show cost?",
+            "</title>",
+            "</implementation>",
+            "<cost>",
+            "</cost>",
+            "</implementation>",
+            "</fields>",
+            "</form>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, normal_text = _parse_segments(segments, tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "ask",
+                    "args": {
+                        "form": {
+                            "fields": {
+                                "trigger": {"title": "Which changes?"},
+                                "cost": {"title": "How to show cost?"},
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        self.assertEqual(normal_text, "")
+        self.assertEqual(_stream_segments(segments, tools), calls)
+
+    def test_children_inside_a_scalar_typed_value(self):
+        # anyOf branches are merged first-wins, so `default` is typed string here
+        # although the array branch allows a list. Stock raised TypeError ('str'
+        # object does not support item assignment) and returned the call as text.
+        field = {
+            "anyOf": [
+                {"type": "object", "properties": {"default": {"type": "string"}}},
+                {
+                    "type": "object",
+                    "properties": {
+                        "default": {"type": "array", "items": {"type": "string"}}
+                    },
+                },
+            ]
+        }
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="ask",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "fields": {
+                                "type": "object",
+                                "additionalProperties": field,
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        segments = (
+            "<tool_call>",
+            '<invoke name="ask">',
+            "<fields>",
+            "<channels>",
+            "<default>",
+            "<item>email",
+            "</item>",
+            "<item>sms",
+            "</item>",
+            "</default>",
+            "</channels>",
+            "</fields>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "ask",
+                    "args": {"fields": {"channels": {"default": ["email", "sms"]}}},
+                }
+            ],
+        )
+        self.assertEqual(_stream_segments(segments, tools), calls)
+
+    def test_tag_inside_a_text_value_ends_it(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="create_event">',
+            "<location>",
+            "<city>NYC",
+            "<zip>10001",
+            "</zip>",
+            "</location>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "create_event",
+                    "args": {"location": {"city": "NYC", "zip": 10001}},
+                }
+            ],
+        )
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+    def test_stray_closing_tag_outside_any_parameter_stays_text(self):
+        text = _wire(
+            "<tool_call>",
+            '<invoke name="get_weather">',
             "</wrong>",
             "</invoke>",
             "</tool_call>",
