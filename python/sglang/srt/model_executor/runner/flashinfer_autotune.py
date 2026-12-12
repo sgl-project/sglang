@@ -399,6 +399,23 @@ def uses_flashinfer_capture_replay(runner: DecodeCudaGraphRunner) -> bool:
     )
 
 
+@contextlib.contextmanager
+def _managed_autotune_v2(**kwargs):
+    from flashinfer import autotune_v2
+    from flashinfer.autotuner import autotune
+
+    # Strict replay checks the winner's profiling policy. Use the same replay
+    # count for lookups and for tuning misses, leaving tuning mode to v2.
+    replays = envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.get()
+    policy = (
+        autotune(False, cuda_graph_profile_replays=replays)
+        if replays is not None
+        else contextlib.nullcontext()
+    )
+    with policy, autotune_v2(**kwargs) as report:
+        yield report
+
+
 def capture_with_flashinfer_replay(
     runner: DecodeCudaGraphRunner,
     capture: Callable[[], None],
@@ -409,7 +426,6 @@ def capture_with_flashinfer_replay(
     if not uses_flashinfer_capture_replay(runner):
         capture()
         return
-    from flashinfer import autotune_v2
 
     # The process's own store, selected for these contexts only.
     store = dict(
@@ -417,18 +433,18 @@ def capture_with_flashinfer_replay(
         cache_scope="context",
         skip_ops=get_flashinfer_autotune_skip_ops(),
     )
-    miss = _capture_strictly(autotune_v2, store, capture)
+    miss = _capture_strictly(store, capture)
     if miss is None:
         return
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
     try:
-        with autotune_v2(mode="tune", **store):
+        with _managed_autotune_v2(mode="tune", **store):
             forward_fn()
     finally:
         if post_warmup_hook is not None:
             post_warmup_hook()
-    miss = _capture_strictly(autotune_v2, store, capture)
+    miss = _capture_strictly(store, capture)
     if miss is None:
         return
     # A bug, not an expected state; capture as without this check rather than fail.
@@ -441,12 +457,12 @@ def capture_with_flashinfer_replay(
 
 
 def _capture_strictly(
-    autotune_v2, store: dict, capture: Callable[[], None]
+    store: dict, capture: Callable[[], None]
 ) -> Optional[RuntimeError]:
     """Capture under strict replay; return FlashInfer's miss error instead of raising it."""
     report = None
     try:
-        with autotune_v2(mode="replay", strict_replay=True, **store) as report:
+        with _managed_autotune_v2(mode="replay", strict_replay=True, **store) as report:
             capture()
     except RuntimeError as exc:
         if report is None or not report.misses:
@@ -488,6 +504,26 @@ def _autotune_process_group(group: Optional[torch.distributed.ProcessGroup]):
 
 
 @contextlib.contextmanager
+def _profile_captures_on_current_stream():
+    """Profiles captured while tuning use the current stream, not a pool stream.
+
+    The first ``torch.cuda.graph()`` without a stream draws a pool stream for its
+    class-wide capture stream. Only a launch that tunes (a cold tactic cache) captures
+    here, so it would draw that stream earlier than a launch served from the cache, and
+    every pool stream drawn afterwards would land on another slot and hardware queue.
+    """
+    graph_cls = torch.cuda.graph
+    if graph_cls.default_capture_stream is not None:
+        yield
+        return
+    graph_cls.default_capture_stream = torch.cuda.current_stream()
+    try:
+        yield
+    finally:
+        graph_cls.default_capture_stream = None
+
+
+@contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
@@ -506,6 +542,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             tuning,
             _megamoe_autotune(mr, managed=root is not None),
             autotune_dummy_run_mode(run_lm_head=run_lm_head),
+            _profile_captures_on_current_stream(),
         ):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
@@ -558,13 +595,11 @@ def _managed_cache_autotune(root: Path):
     for serving after warmup; it is not reloaded, so serving keeps the winners
     the group agreed on.
     """
-    from flashinfer import autotune_v2
-
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
     logger.info("Running FlashInfer autotune with managed cache: %s", root)
     with (
         _autotune_process_group(sync_group),
-        autotune_v2(
+        _managed_autotune_v2(
             mode="tune",
             cache_root=root,
             skip_ops=get_flashinfer_autotune_skip_ops(),
@@ -618,6 +653,9 @@ def _json_cache_autotune(model_runner: ModelRunner):
             True,
             cache=None if reuse_cache else str(autotune_cache),
             skip_ops=skip_ops,
+            cuda_graph_profile_replays=(
+                envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.get()
+            ),
         ),
         autotune_v2(mode="tune", persistent_cache=False),
     ):
