@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import dataclasses
 import io
 import itertools
@@ -22,9 +23,15 @@ from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     build_cosmos3_action_sampling_params,
     cosmos3_action_metadata,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.srt.multimodal.media_budget import (
+    charge_base64,
+    check_decoded_bytes,
+    ensure_media_budget,
+)
 
 
 def pack_numpy_payload(obj):
@@ -81,10 +88,15 @@ def _decode_b64_image(payload: dict[str, Any]) -> Image.Image:
         raise ValueError("image payload requires b64_json")
     if isinstance(data, str) and "," in data and data.startswith("data:"):
         data = data.split(",", 1)[1]
+    if not isinstance(data, (str, bytes, bytearray)):
+        raise ValueError("invalid base64 image payload")
+    charge_base64(data)
     try:
-        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
-    except (OSError, TypeError, SyntaxError) as exc:
-        raise ValueError(f"invalid base64 image payload: {exc}") from exc
+        with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+            check_decoded_bytes(image.width * image.height * 3)
+            return image.convert("RGB")
+    except (OSError, binascii.Error, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("invalid base64 image payload") from None
 
 
 def _decode_tensor_payload(payload: dict[str, Any]) -> Any:
@@ -138,7 +150,11 @@ def _pixel_list_to_array(value: list) -> Any:
 
 
 def _normalize_image_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return admit_media(value)
     if isinstance(value, list):
+        if any(isinstance(item, (str, dict)) for item in value):
+            return [_normalize_image_value(item) for item in value]
         return _pixel_list_to_array(value)
     if not isinstance(value, dict):
         return value
@@ -149,6 +165,7 @@ def _normalize_image_value(value: Any) -> Any:
     return value
 
 
+@ensure_media_budget()
 def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(observation)
     images = normalized.get("images")
@@ -167,6 +184,9 @@ def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(value, (list, tuple))
                 else _normalize_image_value(value)
             )
+    for name in ("video", "video_path"):
+        if name in normalized:
+            normalized[name] = admit_media(normalized[name])
     state = normalized.get("state")
     if isinstance(state, dict):
         normalized["state"] = _decode_tensor_payload(state)

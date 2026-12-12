@@ -674,7 +674,7 @@ outstanding scheduler requests fail, and new POST requests are rejected with
 restart the whole server. `--scheduler-rpc-timeout` is a different bound: it
 fails one caller's wait, queue time included, and leaves `/health` unchanged.
 
-### Client media URLs
+### Client media sources
 
 Requests can name input media by HTTP(S) URL (`image_path`, `video_path`,
 `input_reference`, `control_path`, model-specific condition URIs, and so on).
@@ -700,10 +700,24 @@ media origins in `NO_PROXY`, or their downloads fail.
 The request-level check covers `image_path`, `video_path`, `video_url`,
 `input_reference`, `reference_url`, and `control_path`: other schemes such as
 `file:` or `ftp:`, and FFmpeg protocol strings such as `subfile,...:http:...`,
-are rejected with HTTP 400. Local paths and `data:` URLs are not governed by
-these flags. MiniMax-H3 `conditions[].uri` is not covered by that check: it
-still accepts local `file:`, `data:`, and tar URIs, while its http(s) URIs go
-through the same policy and flags as above.
+are rejected with HTTP 400. MiniMax-H3 condition URIs also accept local
+`file:`, inline data, and tar-member references.
+
+For client-supplied local media, use these Diffusion server flags:
+
+- `--allowed-local-media-paths PATH [PATH ...]` permits individual files or
+  directories and their descendants. An explicit empty list denies local files.
+- `--no-allow-local-media-files` denies client-supplied local files, including
+  files under configured roots. By default local files are enabled. Setting
+  `--allowed-media-domains` disables them unless you also specify local roots.
+- `--media-url-max-file-size-mb` also caps each client-supplied local file.
+
+The frontend reads an authorized file through the shared media policy and
+gives the decoder a request-owned copy. Background video jobs keep their copy
+until job cleanup. Configure `TMPDIR` on storage accessible to every process
+that consumes these files. Multipart uploads remain available when local files
+are disabled. An uploaded file's path grants no access to a subsequent request.
+Model assets configured by the operator remain available to the pipeline.
 
 ### Cloud Storage
 
