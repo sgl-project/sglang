@@ -88,18 +88,21 @@ class TestComputeLaunchCapacities(CustomTestCase):
         beside it: each band's label rows with their padding page and its
         verify plan, which grow with the pool, and each manager's workspace and
         device state, the expected-token table included when the token check is
-        on. A field added to any of them without its count would leave the
-        canary to run out of memory beside a full pool."""
+        on. Each draft pool has its own canary manager, so multi-layer EAGLE's
+        steps each bring one; past the first they keep no token table. A field
+        added to any of them without its count would leave the canary to run
+        out of memory beside a full pool."""
         device = torch.device("cpu")
         page_size, slots, req_rows, row_width = 4, 64, 6, 16
-        for window_slots, labels_draft_pool, token_check, sweep in (
-            (0, False, False, False),
-            (0, False, True, False),
-            (32, True, True, True),
+        for window_slots, num_draft_pools, token_check, sweep in (
+            (0, 0, False, False),
+            (0, 0, True, False),
+            (32, 1, True, True),
+            (0, 3, True, False),
         ):
             with self.subTest(
                 window_slots=window_slots,
-                labels_draft_pool=labels_draft_pool,
+                num_draft_pools=num_draft_pools,
                 token_check=token_check,
                 sweep=sweep,
             ):
@@ -114,11 +117,12 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     max_total_num_tokens=slots,
                     req_pool_size=req_rows,
                 )
-                # One manager for the target's bands, one for a draft pool's.
-                managers = [[slots] + ([window_slots] if window_slots else [])]
-                managers += [[slots]] if labels_draft_pool else []
+                # (band slots, token check) per manager: the target's bands,
+                # then each draft pool's one, as install_canary sets them up.
+                managers = [([slots] + ([window_slots] if window_slots else []), True)]
+                managers += [([slots], step == 0) for step in range(num_draft_pools)]
                 allocated = 0
-                for band_slots in managers:
+                for band_slots, manager_token_check in managers:
                     workspace = ForwardWorkspace.allocate(
                         num_bands=len(band_slots),
                         verify_capacity=capacities.per_forward_verify_capacity,
@@ -127,7 +131,11 @@ class TestComputeLaunchCapacities(CustomTestCase):
                         device=device,
                     )
                     state = CanaryDeviceState.allocate(
-                        config=config,
+                        config=dataclasses.replace(
+                            config,
+                            enable_verify_token_assert=token_check
+                            and manager_token_check,
+                        ),
                         device=device,
                         num_tags=len(CanaryLaunchTag),
                         req_to_token_alloc_size=req_rows + 1,
@@ -151,7 +159,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     # The target's, at its largest chunk: a pool past 65,536 slots.
                     allocated += _nbytes(
                         SweepWorkspace.allocate(
-                            num_bands=len(managers[0]),
+                            num_bands=len(managers[0][0]),
                             chunk_rows=1 << 16,
                             device=device,
                         )
@@ -159,12 +167,12 @@ class TestComputeLaunchCapacities(CustomTestCase):
                 reserved = pool_proportional_bytes(
                     full_slots=slots,
                     window_slots=window_slots,
-                    draft_slots=slots if labels_draft_pool else 0,
+                    num_draft_pools=num_draft_pools,
                     page_size=page_size,
                 ) + fixed_canary_bytes(
                     config=config,
-                    num_target_bands=len(managers[0]),
-                    labels_draft_pool=labels_draft_pool,
+                    num_target_bands=len(managers[0][0]),
+                    num_draft_pools=num_draft_pools,
                     req_pool_size=req_rows,
                     req_to_token_rows=req_rows + 1,
                     req_to_token_row_width=row_width,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, TypeVar
@@ -39,7 +40,7 @@ def size_pool_beside_canary(
     config_from_budget: Callable[[int], _Config],
     *,
     available_bytes: int,
-    labels_draft_pool: bool,
+    num_draft_pools: int,
     page_size: int,
     fixed_bytes: Callable[[_Config], int],
 ) -> _Config:
@@ -58,7 +59,7 @@ def size_pool_beside_canary(
         return pool_proportional_bytes(
             full_slots=config.max_total_num_tokens,
             window_slots=config.swa_max_total_num_tokens or 0,
-            draft_slots=config.max_total_num_tokens if labels_draft_pool else 0,
+            num_draft_pools=num_draft_pools,
             page_size=page_size,
         )
 
@@ -88,13 +89,18 @@ def _budget_exhausted(*, fixed: int, available_bytes: int) -> ValueError:
 
 
 def pool_proportional_bytes(
-    *, full_slots: int, window_slots: int, draft_slots: int, page_size: int
+    *, full_slots: int, window_slots: int, num_draft_pools: int, page_size: int
 ) -> int:
     """The canary's device bytes that grow with the KV pool's slots: each
     band's label rows, one per slot and a padding page, and each band's verify
-    plan, sized from the target's full slots. A draft pool brings one band of
-    each."""
-    band_slots = [slots for slots in (full_slots, window_slots, draft_slots) if slots]
+    plan, sized from the target's full slots. Each draft pool (one per step of
+    multi-layer EAGLE) has its own canary manager and brings one band of each,
+    at most the target's full slots."""
+    band_slots = [
+        full_slots,
+        *([window_slots] if window_slots else []),
+        *[full_slots] * num_draft_pools,
+    ]
     labels = sum(CANARY_SLOT_BYTES * (slots + page_size) for slots in band_slots)
     verify_plans = len(band_slots) * VerifyPlan.allocation_bytes(
         _verify_capacity(full_slots)
@@ -106,7 +112,7 @@ def fixed_canary_bytes(
     *,
     config: CanaryConfig,
     num_target_bands: int,
-    labels_draft_pool: bool,
+    num_draft_pools: int,
     req_pool_size: int,
     req_to_token_rows: int,
     req_to_token_row_width: int,
@@ -115,8 +121,8 @@ def fixed_canary_bytes(
 ) -> int:
     """The canary's device bytes that do not grow with the pool's slots, beside
     a request table of ``req_pool_size`` requests: each canary manager's (the
-    target's, and a labelled draft pool's) forward workspace but its verify
-    plans, its device state, the expected-token table included, its
+    target's, and each draft pool's) forward workspace but its verify plans,
+    its device state, the expected-token table included, its
     ``forward_managers_per_runner`` single-forward managers, and the window
     divergence reporter when its statistics are on; and with the sweep on, the
     target's sweep workspace at its largest chunk."""
@@ -126,12 +132,24 @@ def fixed_canary_bytes(
         # Only the verify plans read it, and they grow with the pool.
         pool_slot_count=1,
     )
-    state = CanaryDeviceState.allocation_bytes(
-        config=config,
-        num_tags=len(CanaryLaunchTag),
-        req_to_token_alloc_size=req_to_token_rows,
-        req_to_token_row_width=req_to_token_row_width,
-    )
+
+    def state(*, token_check: bool) -> int:
+        return CanaryDeviceState.allocation_bytes(
+            config=dataclasses.replace(
+                config,
+                enable_verify_token_assert=config.enable_verify_token_assert
+                and token_check,
+            ),
+            num_tags=len(CanaryLaunchTag),
+            req_to_token_alloc_size=req_to_token_rows,
+            req_to_token_row_width=req_to_token_row_width,
+        )
+
+    # (bands, device state) per manager. Multi-layer EAGLE's steps past the
+    # first skip the token check (install_canary), so keep no table.
+    managers = [(num_target_bands, state(token_check=True))] + [
+        (1, state(token_check=step == 0)) for step in range(num_draft_pools)
+    ]
     per_runner = forward_managers_per_runner * SingleForwardManager.allocation_bytes(
         num_tags=len(CanaryLaunchTag),
         swa_verify_total_count_shape=(
@@ -140,7 +158,6 @@ def fixed_canary_bytes(
     )
     if swa_divergence_report:
         per_runner += SwaDivergenceReporter.allocation_bytes()
-    bands_per_manager = (num_target_bands, *((1,) if labels_draft_pool else ()))
     sweep = (
         SweepWorkspace.allocation_bytes(
             num_bands=num_target_bands, chunk_rows=_SWEEP_CHUNK_ROWS
@@ -154,9 +171,9 @@ def fixed_canary_bytes(
             write_req_capacity=capacities.per_forward_write_req_capacity,
             write_entry_capacity=capacities.per_forward_write_entry_capacity,
         )
-        + state
+        + device_state
         + per_runner
-        for num_bands in bands_per_manager
+        for num_bands, device_state in managers
     )
 
 

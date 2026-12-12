@@ -138,9 +138,7 @@ def _spec_refusals(config: CanaryGateConfig) -> list[str]:
             f"--speculative-algorithm {algorithm}: its draft writes KV unchecked"
         )
     if config.enable_multi_layer_eagle:
-        reasons.append(
-            "--enable-multi-layer-eagle: its draft forwards write KV unchecked"
-        )
+        reasons += _untested_with("multi-layer EAGLE", config=config, pd=True, pp=True)
     if (config.speculative_eagle_topk or 1) > 1:
         reasons.append(
             "--speculative-eagle-topk > 1: tree drafting moves accepted KV "

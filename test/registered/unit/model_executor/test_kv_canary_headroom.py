@@ -20,6 +20,7 @@ from sglang.srt.kv_canary.capacities import (
     size_pool_beside_canary,
 )
 from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -36,6 +37,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=4, stage="base-a", runner_config="cpu")
 
 _GIB = 1 << 30
+
+
+class _Sized(Exception):
+    """Ends a pool config resolution once the canary has sized the pool."""
 
 
 class TestCanaryHeadroom(CustomTestCase):
@@ -180,13 +185,19 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
         they would not fit beside a pool sized from the whole budget."""
         available = 64 * _GIB
         # Bytes per slot of a two-layer MLA mock, a hybrid's one MHA layer, a
-        # window model; with and without a labelled draft pool.
-        for slot_bytes, window_ratio, labels_draft_pool in (
-            (2304, None, False),
-            (512, None, True),
-            (4096, 0.5, False),
+        # window model; with no draft pool, one, or one per step of a
+        # three-step multi-layer EAGLE.
+        for slot_bytes, window_ratio, num_draft_pools in (
+            (2304, None, 0),
+            (512, None, 1),
+            (512, None, 3),
+            (4096, 0.5, 0),
         ):
-            with self.subTest(slot_bytes=slot_bytes, window_ratio=window_ratio):
+            with self.subTest(
+                slot_bytes=slot_bytes,
+                window_ratio=window_ratio,
+                num_draft_pools=num_draft_pools,
+            ):
 
                 def config_from_budget(budget: int) -> MemoryPoolConfig:
                     tokens = budget // slot_bytes
@@ -200,7 +211,7 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
                 config = size_pool_beside_canary(
                     config_from_budget,
                     available_bytes=available,
-                    labels_draft_pool=labels_draft_pool,
+                    num_draft_pools=num_draft_pools,
                     page_size=1,
                     fixed_bytes=lambda config: 0,
                 )
@@ -208,7 +219,7 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
                 used = tokens * slot_bytes + pool_proportional_bytes(
                     full_slots=tokens,
                     window_slots=config.swa_max_total_num_tokens or 0,
-                    draft_slots=tokens if labels_draft_pool else 0,
+                    num_draft_pools=num_draft_pools,
                     page_size=1,
                 )
                 self.assertLessEqual(used, available)
@@ -221,13 +232,13 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
         config = size_pool_beside_canary(
             config_from_budget,
             available_bytes=available,
-            labels_draft_pool=False,
+            num_draft_pools=0,
             page_size=16,
             fixed_bytes=lambda config: fixed,
         )
         tokens = config.max_total_num_tokens
         reserved = pool_proportional_bytes(
-            full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+            full_slots=tokens, window_slots=0, num_draft_pools=0, page_size=16
         )
         return tokens * slot_bytes + reserved + fixed, tokens
 
@@ -271,7 +282,7 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
         config = size_pool_beside_canary(
             config_from_budget,
             available_bytes=available,
-            labels_draft_pool=False,
+            num_draft_pools=0,
             page_size=16,
             fixed_bytes=lambda config: (
                 asked.append(config.max_total_num_tokens) or fixed
@@ -283,11 +294,42 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
             tokens * slot_bytes
             + fixed
             + pool_proportional_bytes(
-                full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+                full_slots=tokens, window_slots=0, num_draft_pools=0, page_size=16
             )
         )
         self.assertLessEqual(used, available)
         self.assertGreater(used, 0.999 * available)
+
+    def test_each_draft_pool_is_reserved(self):
+        """Multi-layer EAGLE runs a draft pool per step, each with its own
+        labels and canary workspace: reserving one would leave the other steps'
+        canaries to run out of memory."""
+        for algorithm, multi_layer, num_draft_pools in (
+            (SpeculativeAlgorithm.NONE, False, 0),
+            (SpeculativeAlgorithm.EAGLE, False, 1),
+            (SpeculativeAlgorithm.EAGLE, True, 3),
+        ):
+            with self.subTest(algorithm=algorithm.name, multi_layer=multi_layer):
+                configurator = Mock(
+                    post_capture_kv_active=False, spec_algorithm=algorithm
+                )
+                configurator.model_config.is_multi_layer_eagle = multi_layer
+                with (
+                    get_context().override_server_args(
+                        kv_canary="log", speculative_num_steps=3
+                    ),
+                    patch(
+                        "sglang.srt.kv_canary.capacities.size_pool_beside_canary",
+                        side_effect=_Sized,
+                    ) as size,
+                    self.assertRaises(_Sized),
+                ):
+                    KVCacheConfigurator._resolve_memory_pool_config(
+                        configurator, pre_model_load_memory=0
+                    )
+                self.assertEqual(
+                    size.call_args.kwargs["num_draft_pools"], num_draft_pools
+                )
 
 
 class TestCanaryFixedCostsNearTheCap(CustomTestCase):
@@ -314,7 +356,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
                 CanaryConfig.from_env(), enable_verify_token_assert=True
             ),
             num_target_bands=1,
-            labels_draft_pool=False,
+            num_draft_pools=0,
             req_pool_size=64,
             req_to_token_rows=66,
             req_to_token_row_width=4096,
@@ -329,7 +371,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
             cap * slot_bytes
             + fixed
             + pool_proportional_bytes(
-                full_slots=cap, window_slots=0, draft_slots=0, page_size=16
+                full_slots=cap, window_slots=0, num_draft_pools=0, page_size=16
             )
             - 1
         )
@@ -340,7 +382,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
         config = size_pool_beside_canary(
             capped,
             available_bytes=available,
-            labels_draft_pool=False,
+            num_draft_pools=0,
             page_size=16,
             fixed_bytes=self._fixed,
         )
@@ -349,7 +391,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
             tokens * slot_bytes
             + fixed
             + pool_proportional_bytes(
-                full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+                full_slots=tokens, window_slots=0, num_draft_pools=0, page_size=16
             )
         )
         self.assertLessEqual(used, available)
@@ -363,7 +405,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
             size_pool_beside_canary(
                 config_from_budget,
                 available_bytes=self._fixed(None),
-                labels_draft_pool=False,
+                num_draft_pools=0,
                 page_size=16,
                 fixed_bytes=self._fixed,
             )
@@ -391,7 +433,7 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
                     size_pool_beside_canary(
                         spy,
                         available_bytes=self._fixed(None) + 1,
-                        labels_draft_pool=False,
+                        num_draft_pools=0,
                         page_size=16,
                         fixed_bytes=self._fixed,
                     )

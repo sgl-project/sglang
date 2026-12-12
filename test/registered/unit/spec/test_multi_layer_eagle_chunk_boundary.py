@@ -52,6 +52,7 @@ class _StepRunner:
     def __init__(self, step, seen):
         self.step, self.seen = step, seen
         self.req_to_token_pool = self.token_to_kv_pool = None
+        self.canary_manager = None
 
     def forward(self, forward_batch):
         self.seen.append(forward_batch.input_ids.tolist())

@@ -124,12 +124,12 @@ class TestReservationCoversAConstructedManager(CustomTestCase):
                 reserved = pool_proportional_bytes(
                     full_slots=self.SLOTS,
                     window_slots=self.WINDOW_SLOTS if window else 0,
-                    draft_slots=0,
+                    num_draft_pools=0,
                     page_size=self.PAGE,
                 ) + fixed_canary_bytes(
                     config=config,
                     num_target_bands=len(bands),
-                    labels_draft_pool=False,
+                    num_draft_pools=0,
                     req_pool_size=self.REQS,
                     req_to_token_rows=self.REQS + 1,
                     req_to_token_row_width=self.WIDTH,

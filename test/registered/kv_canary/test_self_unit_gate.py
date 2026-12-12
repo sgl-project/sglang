@@ -123,6 +123,22 @@ class TestInstallGate(CustomTestCase):
                 CanaryGateConfig(disaggregation_mode="decode"),
             ),
             (_hybrid_linear_pool(_bare(MLATokenToKVPool)), CanaryGateConfig()),
+            # Multi-layer EAGLE over a window pool (MiMo-V2), and an MLA pool
+            # with its NextN draft (DeepSeek-V3).
+            (
+                _window_pool(full=_mha_pool(), window=_mha_pool()),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                ),
+            ),
+            (
+                _bare(MLATokenToKVPool),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE", speculative_eagle_topk=1
+                ),
+            ),
         ):
             with self.subTest(pool=type(pool).__name__, config=config):
                 refuse_unsupported_at_install(pool=pool, config=config)
@@ -138,10 +154,6 @@ class TestInstallGate(CustomTestCase):
             (dict(enable_nvidia_megakernel=True), "--enable-nvidia-megakernel"),
             (dict(speculative_algorithm="DFLASH"), "--speculative-algorithm DFLASH"),
             (dict(speculative_algorithm="NGRAM"), "--speculative-algorithm NGRAM"),
-            (
-                dict(speculative_algorithm="EAGLE", enable_multi_layer_eagle=True),
-                "--enable-multi-layer-eagle",
-            ),
             (
                 dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
                 "--speculative-eagle-topk",
@@ -209,9 +221,25 @@ class TestInstallGate(CustomTestCase):
 
     def test_families_without_an_end_to_end_test_refuse_their_features(self):
         """Window over MLA has unit coverage only; hybrid linear pools are not
-        run with pipeline stages or a draft (a stage may hold no KV layer)."""
+        run with pipeline stages or a draft (a stage may hold no KV layer);
+        multi-layer EAGLE is run on one server only."""
         hybrid = _hybrid_linear_pool(_mha_pool())
+        multi_layer = dict(
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            enable_multi_layer_eagle=True,
+        )
         cases = (
+            (
+                _mha_pool(),
+                dict(**multi_layer, disaggregation_mode="decode"),
+                "multi-layer EAGLE with PD disaggregation",
+            ),
+            (
+                _mha_pool(),
+                dict(**multi_layer, pp_size=2),
+                "multi-layer EAGLE with --pp-size > 1",
+            ),
             (
                 _mla_window_pool(),
                 dict(disaggregation_mode="prefill"),
