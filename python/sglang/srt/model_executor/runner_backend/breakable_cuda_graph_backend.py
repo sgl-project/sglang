@@ -51,9 +51,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    release_global_graph_memory_pool,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_cuda_alike, is_npu, is_xpu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -124,7 +125,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+            self._pool = get_or_create_global_graph_memory_pool(
+                self._device_module, holder=self
+            )
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         self._shared_output_buffer = None
@@ -318,8 +321,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
 
     def cleanup(self) -> None:
         self.close()
+        if is_cuda_alike():
+            # Unverified on other devices, whose graphs are left to the GC.
+            for graph in self._graphs.values():
+                graph.reset()
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()
+        release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None
         self._shared_output_buffer = None
