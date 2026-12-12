@@ -72,7 +72,9 @@ void fused_experts_int8_kernel_impl<at::BFloat16>(
   float* out = out_buffer.data_ptr<float>();
 
   // iterate used experts
-  for (const auto& [eid, rows] : x_per_expert) {
+  for (const auto& expert : x_per_expert) {
+    const auto eid = expert.first;
+    const auto& rows = expert.second;
     const int64_t n_agg = rows.size();
 
     // copy input rows using this expert to contiguous buffer
