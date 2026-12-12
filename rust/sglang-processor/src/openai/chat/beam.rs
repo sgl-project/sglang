@@ -1,12 +1,15 @@
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::SamplingParams;
+use std::collections::{HashMap, HashSet};
 
 use super::super::beam_tag::{
     REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag_for_prefix,
-    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag,
+    beam_json_answer_structural_tag, beam_tool_choice_structural_tag_opt, beam_turn_structural_tag,
 };
 use super::{OpenAiSettings, Unsupported};
-use crate::beam_format::{CONTENT_OPEN, START_ANCHOR, beam_starts_message};
+use crate::beam_format::{
+    BeamGrammarStart, CONTENT_OPEN, START_ANCHOR, beam_json_param_keys, beam_starts_message,
+};
 
 pub(super) enum BeamToolChoice {
     Auto,
@@ -98,6 +101,7 @@ pub(super) struct BeamLowerContext<'a> {
     pub(super) has_tools: bool,
     pub(super) tool_choice: &'a BeamToolChoice,
     pub(super) tool_definitions: Option<&'a [Value]>,
+    pub(super) tool_parsing: Option<&'a (String, Vec<Value>)>,
     pub(super) parallel_tool_calls: bool,
     pub(super) thinking: bool,
     pub(super) continuation_message: Option<&'a Value>,
@@ -106,6 +110,9 @@ pub(super) struct BeamLowerContext<'a> {
 
 pub(super) struct BeamLowering {
     pub(super) clear_require_reasoning: bool,
+    pub(super) constrained: bool,
+    pub(super) json_keys: HashMap<String, HashSet<String>>,
+    pub(super) grammar_start: Option<BeamGrammarStart>,
     pub(super) prompt_prefix: String,
 }
 
@@ -204,6 +211,32 @@ fn apply_forced_tool_grammar(
     Ok(())
 }
 
+fn apply_json_schema_grammar(
+    ctx: &BeamLowerContext<'_>,
+    schema: &str,
+    starts_message: bool,
+    sampling: &mut SamplingParams,
+) -> Result<BeamGrammarStart, Unsupported> {
+    let beam_tools = extract_beam_tools(ctx);
+    let tag = beam_json_answer_structural_tag(
+        schema,
+        &beam_tools,
+        ctx.parallel_tool_calls,
+        starts_message,
+    )
+    .map_err(|_| Unsupported("invalid_request"))?;
+    if let Some(tag) = tag {
+        sampling.json_schema = None;
+        sampling.structural_tag = Some(tag);
+        if starts_message {
+            set_reasoning_in_grammar(sampling);
+        }
+        Ok(BeamGrammarStart::AtAnswer)
+    } else {
+        Ok(BeamGrammarStart::AfterReasoning)
+    }
+}
+
 fn apply_turn_grammar(
     ctx: &BeamLowerContext<'_>,
     prompt_prefix: &str,
@@ -226,6 +259,8 @@ fn apply_turn_grammar(
 }
 
 struct GrammarOutcome {
+    grammar_start: Option<BeamGrammarStart>,
+    tool_grammar: bool,
     clear_require_reasoning: bool,
 }
 
@@ -253,6 +288,8 @@ fn apply_beam_grammar(
         return Err(Unsupported("tool_choice"));
     }
     let mut outcome = GrammarOutcome {
+        grammar_start: None,
+        tool_grammar: false,
         clear_require_reasoning: false,
     };
     let is_forced_tool = ctx.tool_call_parser == Some("beam")
@@ -260,23 +297,30 @@ fn apply_beam_grammar(
             ctx.tool_choice,
             BeamToolChoice::Required | BeamToolChoice::Named(_)
         );
-    let has_json_schema = sampling
+    let non_empty_schema = sampling
         .json_schema
         .as_deref()
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if is_forced_tool {
         apply_forced_tool_grammar(ctx, starts_message, sampling)?;
+        outcome.tool_grammar = true;
     } else if ctx.reasoning_parser == Some("beam")
         && sampling.structural_tag.is_none()
-        && has_json_schema
+        && let Some(schema) = non_empty_schema
     {
-        return Err(Unsupported("response_format"));
+        outcome.grammar_start = Some(if ctx.thinking {
+            apply_json_schema_grammar(ctx, &schema, starts_message, sampling)?
+        } else {
+            BeamGrammarStart::FromStart
+        });
     } else if ctx.tool_call_parser == Some("beam")
         && has_no_output_constraint(sampling)
         && turn_grammar_enabled(ctx, explicit_non_parallel)
     {
         outcome.clear_require_reasoning =
             apply_turn_grammar(ctx, prompt_prefix, starts_message, sampling)?;
+        outcome.tool_grammar = true;
     }
     Ok(outcome)
 }
@@ -292,8 +336,20 @@ pub(super) fn lower(
     }
     let prompt_prefix = resolve_prompt_prefix(&ctx);
     let outcome = apply_beam_grammar(&ctx, &prompt_prefix, sampling)?;
+    let constrained =
+        outcome.tool_grammar || outcome.grammar_start == Some(BeamGrammarStart::AtAnswer);
+    let json_keys = if constrained {
+        ctx.tool_parsing
+            .map(|(_, defs)| beam_json_param_keys(defs))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     Ok(BeamLowering {
         clear_require_reasoning: outcome.clear_require_reasoning,
+        constrained,
+        json_keys,
+        grammar_start: outcome.grammar_start,
         prompt_prefix,
     })
 }
