@@ -59,14 +59,37 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        self.render_template_with_generation_prompt(request, args, None)
+    }
+
+    pub fn render_template_with_generation_prompt(
+        &self,
+        request: &CreateChatCompletionRequest,
+        args: &TemplateArgs,
+        add_generation_prompt: Option<bool>,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         let continuing = args
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if continuing && add_generation_prompt == Some(false) {
+            return Err(TemplateError::Renderer {
+                message:
+                    "continue_final_message cannot be combined with add_generation_prompt=False"
+                        .into(),
+            });
+        }
         let (messages, continuation) = match self {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
+            _ if add_generation_prompt.is_some() && !continuing => None,
             _ => last_assistant_message(request, continuing)?,
         }
         .unzip();
@@ -83,6 +106,7 @@ impl ChatFormatter {
             args: args.kwargs.clone(),
             messages,
             tools: jinja.then(|| args.tools.clone()),
+            add_generation_prompt,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))

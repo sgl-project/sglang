@@ -6,7 +6,7 @@
 //! behavior is not reproduced here come back as [`Unsupported`], and the host
 //! sends them to the engine's own OpenAI route.
 
-mod beam_tag;
+pub(crate) mod beam_tag;
 mod chat;
 mod completions;
 mod kimi_k3_tag;
@@ -19,7 +19,7 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
 pub use chat::{
     ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
-    lower_chat, lower_chat_with_prompt, valid_chat_message,
+    lower_chat, lower_chat_with_prompt, valid_chat_message, validate_beam_tokenize_request,
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
@@ -136,6 +136,10 @@ pub trait OpenAiTokenizer: Send + Sync {
     /// The bytes of `tokenizer.convert_ids_to_tokens(id)` for a byte-level
     /// BPE tokenizer, else `None`.
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>>;
+    /// Single-token ID for a special token string (`tokenizer.encode(tok, add_special_tokens=False)`).
+    fn token_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Why a request is left to the engine's own OpenAI route.

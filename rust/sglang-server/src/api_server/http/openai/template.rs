@@ -23,20 +23,40 @@ pub(super) fn render_chat(
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, TemplateError> {
+    render_chat_with_generation_prompt(formatter, body, request, defaults, None)
+}
+
+pub(super) fn render_chat_with_generation_prompt(
+    formatter: &ChatFormatter,
+    body: Value,
+    request: &CreateChatCompletionRequest,
+    defaults: &ChatTemplateKwargs,
+    add_generation_prompt: Option<bool>,
+) -> Result<RenderedChat, TemplateError> {
     let args = TemplateArgs::new(&body, defaults);
-    let ids = formatter
-        .encode_request(body.clone(), defaults)
-        .transpose()?;
-    let (rendered, ids) = match formatter.render_request(body, defaults) {
-        Err(TemplateError::NeedsRenderFallback { .. }) => {
-            (formatter.render_template(request, &args), None)
-        }
+    let ids = if add_generation_prompt.is_none() {
+        formatter
+            .encode_request(body.clone(), defaults)
+            .transpose()?
+    } else {
+        None
+    };
+    let (rendered, ids) = match formatter.render_request_with_generation_prompt(
+        body,
+        defaults,
+        add_generation_prompt,
+    ) {
+        Err(TemplateError::NeedsRenderFallback { .. }) => (
+            formatter.render_template_with_generation_prompt(request, &args, add_generation_prompt),
+            None,
+        ),
         rendered => (rendered, ids),
     };
     rendered.map(|(prompt, continuation)| RenderedChat {
         prompt,
         continuation,
         ids,
+        add_special_tokens: false,
     })
 }
 

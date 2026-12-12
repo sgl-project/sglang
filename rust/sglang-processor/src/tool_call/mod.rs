@@ -4,8 +4,8 @@
 
 mod models;
 
-pub(crate) use self::models::tool_detector;
 #[cfg(feature = "openai")]
+pub(crate) use self::models::tool_detector;
 pub(crate) use self::models::tool_detector_with_prefix;
 
 /// One parsed call: `ToolCallItem`.
@@ -26,7 +26,6 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn parse_non_stream(&self, text: &str) -> Parsed;
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         false
     }

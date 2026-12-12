@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dynamo_parsers::parsers::get_tool_parser_map;
 use dynamo_parsers::tool_calling::jail::{Annotated, apply_tool_calling_jail};
@@ -20,7 +22,7 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{ToolDetector, tool_call_id, tool_detector_with_prefix};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -54,9 +56,13 @@ pub fn chat_tool_definitions(
 }
 
 fn definition(function: FunctionObject) -> ToolDefinition {
+    let parameters = function.parameters.map(|mut parameters| {
+        crate::schema_types::prepare_tool_schema(&mut parameters);
+        parameters
+    });
     ToolDefinition {
         name: function.name,
-        parameters: function.parameters,
+        parameters,
         strict: function.strict,
     }
 }
@@ -198,7 +204,11 @@ fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
         .map(|tool| {
             serde_json::json!({
                 "type": "function",
-                "function": {"name": tool.name, "parameters": tool.parameters},
+                "function": {
+                    "name": tool.name,
+                    "parameters": tool.parameters,
+                    "strict": tool.strict,
+                },
             })
         })
         .collect()
@@ -216,8 +226,36 @@ pub fn tool_call_stream<S>(
 where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    tool_call_stream_with_beam_context(
+        parser,
+        tool_choice,
+        tools,
+        uses_tool_call_structural_tag,
+        false,
+        "",
+        None,
+        stream,
+    )
+}
+
+/// Like [`tool_call_stream`], carrying Beam's constrained/prefix state and
+/// per-choice `answer_opened` flags from the reasoning splitter.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_call_stream_with_beam_context<S>(
+    parser: &str,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    tools: Option<Vec<ToolDefinition>>,
+    uses_tool_call_structural_tag: bool,
+    constrained: bool,
+    prefix: &str,
+    answer_opened: Option<Arc<Vec<AtomicBool>>>,
+    stream: S,
+) -> ChunkStream
+where
+    S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
+{
     let tool_values = tool_values(tools.as_deref());
-    let Some(_) = tool_detector(parser, &tool_values) else {
+    let Some(_) = tool_detector_with_prefix(parser, &tool_values, constrained, prefix) else {
         let parser = dynamo_tool_parser_name(parser).to_owned();
         return Box::pin(apply_tool_calling_jail(
             Some(parser),
@@ -228,15 +266,26 @@ where
         ));
     };
     let parser = parser.to_owned();
+    let prefix = prefix.to_owned();
     Box::pin(async_stream::stream! {
         let mut detectors: HashMap<u32, Box<dyn ToolDetector>> = HashMap::new();
         let mut called = HashSet::new();
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
+                if answer_opened
+                    .as_deref()
+                    .and_then(|flags| flags.get(choice.index as usize))
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    continue;
+                }
                 let detector = detectors
                     .entry(choice.index)
-                    .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+                    .or_insert_with(|| {
+                        tool_detector_with_prefix(&parser, &tool_values, constrained, &prefix)
+                            .expect("checked")
+                    });
                 let text = match choice.delta.content.take() {
                     Some(ChatCompletionMessageContent::Text(text)) => text,
                     _ => String::new(),
@@ -262,7 +311,10 @@ where
                     });
                     choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                if choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                    && !detector.has_incomplete_calls()
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }
@@ -278,7 +330,20 @@ pub async fn parse_tool_calls(
     text: &str,
     tools: Option<&[ToolDefinition]>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+    parse_tool_calls_with_beam_context(parser, text, tools, false, "").await
+}
+
+/// Like [`parse_tool_calls`], carrying Beam's constrained/prefix state.
+pub async fn parse_tool_calls_with_beam_context(
+    parser: &str,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    constrained: bool,
+    prefix: &str,
+) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+    let Some(detector) =
+        tool_detector_with_prefix(parser, &tool_values(tools), constrained, prefix)
+    else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await

@@ -22,7 +22,7 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls, tool_constraint};
+use sglang_processor::{ToolConstraint, parse_tool_calls_with_beam_context, tool_constraint};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -72,16 +72,29 @@ pub(super) fn chat_delta(
 /// the content passes through untouched. With a parser, a successful parse
 /// returns the leftover non-tool text and the calls; `parallel_tool_calls`
 /// false truncates the batch to the first call, mirroring Python.
+#[cfg(test)]
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+    parse_chat_tool_calls_with_beam_context(content, parser, tools, parallel_tool_calls, false, "")
+        .await
+}
+
+pub(crate) async fn parse_chat_tool_calls_with_beam_context(
+    content: String,
+    parser: Option<&str>,
+    tools: Option<&[ToolDefinition]>,
+    parallel_tool_calls: bool,
+    constrained: bool,
+    prefix: &str,
+) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls(parser, &content, tools).await {
+    match parse_tool_calls_with_beam_context(parser, &content, tools, constrained, prefix).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);

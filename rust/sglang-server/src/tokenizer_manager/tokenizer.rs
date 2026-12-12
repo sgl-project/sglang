@@ -436,6 +436,7 @@ mod tests {
             prompt: RenderedPrompt::text("hi".into()),
             continuation: "abc".into(),
             ids: None,
+            add_special_tokens: false,
         };
         assert_eq!(
             run(Some(Box::new(chat))),

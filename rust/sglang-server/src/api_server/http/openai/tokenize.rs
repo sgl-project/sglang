@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::auth::DeclaredRoute;
 use super::chat::{ChatBody, ChatRequest};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat_with_generation_prompt};
 use super::{AppState, contains_media, lowered};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
@@ -107,6 +107,7 @@ async fn tokenize(
         Ok(Json(body)) => body,
         Err(rejection) => return invalid_body(rejection.body_text()),
     };
+    let explicit_add_special_tokens = body.get("add_special_tokens").is_some();
     let body: TokenizeBody = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => return invalid_body(error.to_string()),
@@ -121,7 +122,7 @@ async fn tokenize(
     };
     let (texts, add_special_tokens) = match (body.prompt, body.messages) {
         (Some(prompt), None) => (prompt, body.add_special_tokens),
-        // Encoded as on the chat path (Python's `add_special_tokens=False`).
+        // Encoded as on the chat path (Python's `add_special_tokens=False` unless explicitly set).
         (None, Some(messages)) => {
             let mut rest = body.rest;
             let add_generation_prompt = match rest.remove("add_generation_prompt") {
@@ -129,6 +130,9 @@ async fn tokenize(
                 Some(Value::Bool(value)) => Some(value),
                 Some(_) => return invalid_body("add_generation_prompt must be a boolean."),
             };
+            let format_add_special_tokens = add_generation_prompt.is_some()
+                && explicit_add_special_tokens
+                && body.add_special_tokens;
             let chat = chat_body(messages, rest);
             // The ids chat would send, from the lowered path where chat takes it.
             if add_generation_prompt.is_none() {
@@ -137,12 +141,16 @@ async fn tokenize(
                     return Json(one(ids)).into_response();
                 }
             }
-            let rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
+            let mut rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
                 Ok(rendered) => rendered,
                 Err((error_type, message)) => {
                     return error_body(StatusCode::BAD_REQUEST, error_type, message);
                 }
             };
+            if format_add_special_tokens {
+                rendered.ids = None;
+                rendered.add_special_tokens = true;
+            }
             return match state.core.tokenize_chat(rendered).await {
                 Ok(tokens) => Json(one(tokens)).into_response(),
                 Err(error) => core_error(error, "tokenization"),
@@ -209,6 +217,9 @@ fn render_raw_chat_prompt(
     {
         return Err((INVALID_BODY, "invalid chat message".into()));
     }
+    if let Err(message) = sglang_processor::openai::validate_beam_tokenize_request(&body) {
+        return Err((BAD_REQUEST, message));
+    }
     let (prompt, mut continuation) = formatter
         .render_request_with_generation_prompt(
             body,
@@ -225,6 +236,7 @@ fn render_raw_chat_prompt(
         prompt,
         continuation,
         ids: None,
+        add_special_tokens: false,
     })
 }
 
@@ -238,6 +250,12 @@ fn render_chat_prompt(
     let Some(formatter) = &state.chat_formatter else {
         return Err((BAD_REQUEST, "this model has no usable chat template".into()));
     };
+    if add_generation_prompt.is_some() && !formatter.supports_add_generation_prompt() {
+        return Err((
+            BAD_REQUEST,
+            "add_generation_prompt is supported only with a Jinja chat template.".into(),
+        ));
+    }
     if formatter.renders_raw_request() {
         return render_raw_chat_prompt(state, formatter, body, add_generation_prompt);
     }
@@ -254,11 +272,33 @@ fn render_chat_prompt(
             "image, audio, video, and file message content is not supported".into(),
         ));
     }
-    render_chat(
+    let tool_choice = sglang_processor::dynamo_tool_choice(&request.tool_choice);
+    let tools =
+        sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages)
+            .map_err(|error| (BAD_REQUEST, error.to_string()))?;
+    match &tool_choice {
+        sglang_processor::dynamo_parsers::ToolChoice::Required if tools.is_empty() => {
+            return Err((
+                BAD_REQUEST,
+                "Tools cannot be empty if tool choice is set to required.".into(),
+            ));
+        }
+        sglang_processor::dynamo_parsers::ToolChoice::Named(name)
+            if !tools.iter().any(|tool| &tool.name == name) =>
+        {
+            return Err((
+                BAD_REQUEST,
+                format!("tool named \"{name}\" in tool_choice is not present in tools"),
+            ));
+        }
+        _ => {}
+    }
+    render_chat_with_generation_prompt(
         formatter,
         body,
         &request,
         &state.server_args.default_chat_template_kwargs,
+        add_generation_prompt,
     )
     .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
 }
@@ -336,10 +376,10 @@ mod tests {
                         ResponseItem::TokenIds(bos.into_iter().chain(words).collect())
                     }
                     RequestKind::Tokenize(TokenizeInput::Chat(chat)) => {
+                        let bos = chat.add_special_tokens.then_some(0);
                         let text = chat.as_ref().clone().into_text();
-                        ResponseItem::TokenIds(
-                            text.split_whitespace().map(|w| w.len() as i64).collect(),
-                        )
+                        let words = text.split_whitespace().map(|w| w.len() as i64);
+                        ResponseItem::TokenIds(bos.into_iter().chain(words).collect())
                     }
                     RequestKind::Detokenize {
                         token_ids,
