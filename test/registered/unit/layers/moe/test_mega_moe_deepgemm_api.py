@@ -156,6 +156,112 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             mega_moe._mega_moe_max_num_sms.cache_clear()
             self._max_num_sms_patcher.start()
 
+    def test_configure_num_sms_reserves_sms_for_concurrent_io(self):
+        deep_gemm = self.deep_gemm
+        deep_gemm.set_num_sms(148)
+        self._max_num_sms_patcher.stop()
+        mega_moe._mega_moe_max_num_sms.cache_clear()
+        env_field = mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+        try:
+            with (
+                patch.object(mega_moe, "_device_sm", 100),
+                patch.object(env_field, "is_set", return_value=False),
+                patch.object(env_field, "get", return_value=2),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=148),
+                ),
+            ):
+                cases = [
+                    # Plain serving keeps the legacy 2-SM margin.
+                    ({}, 146),
+                    # HiCache direct backend uses DMA copy engines, not SMs.
+                    (
+                        {
+                            "enable_hierarchical_cache": True,
+                            "hicache_io_backend": "direct",
+                        },
+                        146,
+                    ),
+                    # HiCache kernel backend (4-CTA TMA load + backup) reserves 8 SMs.
+                    (
+                        {
+                            "enable_hierarchical_cache": True,
+                            "hicache_io_backend": "kernel",
+                        },
+                        140,
+                    ),
+                    # HiSparse prefetch + kernel backup reserves 8 SMs regardless of hicache_io_backend.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "hicache_io_backend": "direct",
+                        },
+                        140,
+                    ),
+                ]
+                for overrides, expected_sms in cases:
+                    with (
+                        self.subTest(overrides=overrides),
+                        get_context().override_server_args(
+                            model_path="dummy", **overrides
+                        ),
+                    ):
+                        with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                            self.assertEqual(deep_gemm.get_num_sms(), expected_sms)
+                        self.assertEqual(deep_gemm.get_num_sms(), 148)
+
+                # Explicit caller min_reserved_num_sms still raises the reservation above 8.
+                with get_context().override_server_args(
+                    model_path="dummy",
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend="kernel",
+                ):
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                        deep_gemm, min_reserved_num_sms=16
+                    ):
+                        self.assertEqual(deep_gemm.get_num_sms(), 132)
+
+            # Explicit SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS overrides auto-IO reservation.
+            with (
+                patch.object(mega_moe, "_device_sm", 100),
+                patch.object(env_field, "is_set", return_value=True),
+                patch.object(env_field, "get", return_value=0),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=148),
+                ),
+                get_context().override_server_args(
+                    model_path="dummy",
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend="kernel",
+                    enable_hisparse=True,
+                ),
+            ):
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                    self.assertEqual(deep_gemm.get_num_sms(), 148)
+                # Explicit per-caller min_reserved_num_sms still applies.
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                    deep_gemm, min_reserved_num_sms=16
+                ):
+                    self.assertEqual(deep_gemm.get_num_sms(), 132)
+
+            # SM90 stays unaffected (returns None).
+            with (
+                patch.object(mega_moe, "_device_sm", 90),
+                get_context().override_server_args(
+                    model_path="dummy",
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend="kernel",
+                ),
+            ):
+                self.assertIsNone(mega_moe._mega_moe_max_num_sms())
+        finally:
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            self._max_num_sms_patcher.start()
+
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
         """Image rows must retain their router bias after attention-TP sharding.
 

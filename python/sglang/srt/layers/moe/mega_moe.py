@@ -36,6 +36,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -73,20 +74,52 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-@functools.lru_cache(maxsize=4)
+# Concurrent KV host/device copy kernels on SM100+ (HiCache TMA launches
+# TMA_BLOCK_QUOTA=4 exclusive-SM CTAs per stream across H2D load and D2H
+# backup; HiSparse pairs a 4-CTA prefetch stream with kernel-backed backup/
+# staging). Reserving 8 SMs lets up to two 4-CTA IO streams overlap persistent
+# MegaMoE without stalling its whole-grid software barrier.
+_CONCURRENT_IO_RESERVED_SMS = 8
+
+
+def _concurrent_io_reserved_num_sms() -> int:
+    try:
+        memory = get_memory()
+    except ValueError:
+        # RuntimeContext may be unpublished in standalone kernel/unit tests.
+        return 0
+    uses_hicache_kernel_io = (
+        memory.enable_hierarchical_cache and memory.hicache_io_backend == "kernel"
+    )
+    if uses_hicache_kernel_io or memory.enable_hisparse:
+        return _CONCURRENT_IO_RESERVED_SMS
+    return 0
+
+
+@functools.lru_cache(maxsize=1)
+def _device_num_sms() -> int:
+    # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
+    # indexer reconfigure that process-wide, so reserving on top would compound.
+    return torch.cuda.get_device_properties(device="cuda").multi_processor_count
+
+
 def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
         return None
 
-    # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
-    # indexer reconfigure that process-wide, so reserving on top would compound.
-    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
-    reserved_num_sms = max(
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), min_reserved_num_sms, 0
-    )
-    return max(2, num_sms - reserved_num_sms)
+    env_field = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+    env_reserved_num_sms = env_field.get()
+    if env_field.is_set():
+        base_reserved = env_reserved_num_sms
+    else:
+        base_reserved = max(env_reserved_num_sms, _concurrent_io_reserved_num_sms())
+    reserved_num_sms = max(base_reserved, min_reserved_num_sms, 0)
+    return max(2, _device_num_sms() - reserved_num_sms)
+
+
+_mega_moe_max_num_sms.cache_clear = _device_num_sms.cache_clear
 
 
 @contextmanager
