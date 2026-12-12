@@ -66,7 +66,7 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
 )
-from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.speculative.adaptive_spec_params import create_adaptive_spec_policy
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -1643,9 +1643,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if get_spec().speculative_adaptive and self._hosts_draft:
             self.adaptive_controller = AdaptiveController(
                 self,
-                AdaptiveSpeculativeParams(
+                create_adaptive_spec_policy(
                     initial_steps=self.speculative_num_steps,
                     cfg_path=get_spec().speculative_adaptive_config,
+                    policy=get_spec().speculative_adaptive_policy,
                 ),
             )
 
