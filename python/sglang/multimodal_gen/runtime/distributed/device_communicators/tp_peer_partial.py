@@ -154,6 +154,8 @@ class TpPeerPartials:
         self.buffers = {}
         # smallest two-slot push allocation in bytes that OOM'd on either rank
         self.push_oom_bytes = float("inf")
+        # True when the active/previous call signals peer_flag on copy_stream
+        self.pushed = False
         self.calls = 0
         self.failed = False
         self.inited = False
@@ -299,14 +301,21 @@ class TpPeerPartials:
         self.calls += 1
         slot = self.calls & 1
         if mine is not None and mine.shape[1] >= numel:
+            self.pushed = True
             return mine[slot, :numel], shared[slot, :numel], peer[slot, :numel]
+        if self.pushed:
+            # Drain the previous push's peer_flag write before main publishes.
+            torch.cuda.current_stream().wait_event(self.copy_stream.record_event())
+            self.pushed = False
         return shared[slot, :numel], peer[slot, :numel], None
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
         the peer's is. Neither takes an SM."""
         stream = torch.cuda.current_stream()
-        self.memops.write(self.copy_stream or stream, self.peer_flag, self.calls)
+        self.memops.write(
+            self.copy_stream if self.pushed else stream, self.peer_flag, self.calls
+        )
         self.memops.wait(stream, self.flag, self.calls)
 
 
@@ -336,9 +345,6 @@ def staged_partials(
     mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
     if peer_recv is None:
         layer.partial_into(hidden, mine)
-        if (copy_stream := TP_PEER_PARTIALS.copy_stream) is not None:
-            # publish_and_wait signals on copy_stream; order it after this GEMM.
-            copy_stream.wait_event(torch.cuda.current_stream().record_event())
     else:
         # Posted copy-engine writes outrun non-posted SM peer reads over PCIe
         # and overlap with the next GEMM chunk, leaving epilogue reads local.
