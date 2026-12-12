@@ -408,5 +408,37 @@ def cpu_host_allocation(monkeypatch):
     )
 
 
+def test_page_row_host_table_uses_device_aliases(monkeypatch):
+    """ROCm maps registered host memory at a distinct device address, so the
+    page-row kernel's host table must hold each layer's device alias."""
+    from sglang.kernels.ops.kvcache import nvfp4_hicache
+    from sglang.srt.mem_cache.pool_host import common
+    from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4 as module
+
+    alias_offset = 1 << 40
+    monkeypatch.setattr(module, "_is_hip", True)
+    monkeypatch.setattr(nvfp4_hicache, "warmup_page_row_transfer", lambda: None)
+    monkeypatch.setattr(
+        common,
+        "_resolve_device_accessible_ptr_fn",
+        lambda: lambda tensor, device_index: tensor.data_ptr() + alias_offset,
+    )
+    tensor = torch.tensor
+    monkeypatch.setattr(
+        torch, "tensor", lambda data, *, dtype, device: tensor(data, dtype=dtype)
+    )
+    pool = object.__new__(MiniMaxM3Nvfp4IndexKPoolHost)
+    pool.layout, pool.pin_memory, pool.layer_num = "page_first", True, 2
+    pool.kv_buffer = torch.empty((3, 2, 1, 128), dtype=torch.uint8)
+    device_rows = SimpleNamespace(device=torch.device("cuda", 0), data_ptr=lambda: 0)
+    pool.device_rows = [device_rows] * 2
+
+    pool._init_page_row_transfer()
+
+    assert pool._page_row_tables[0].tolist() == [
+        pool._host_layer_pages(i).data_ptr() + alias_offset for i in range(2)
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
