@@ -99,8 +99,20 @@ def bound_linear_attn_backends() -> LinearAttnBackends:
 
 
 def select_verify_intermediate_state_indices(
-    default_indices, req_pool_indices, valid, pool_size: int
+    default_indices,
+    req_pool_indices,
+    valid,
+    pool_size: int,
+    request_scratch_rows=None,
 ):
+    """The verify scratch row each request's writer addresses.
+
+    ``request_scratch_rows`` is the forward's ``verify_scratch_rows``: set only
+    on a unified pool, which keeps verify scratch per request unit, and then the
+    rows every writer and commit use. A static pool's scratch: stable request
+    rows under PP spec, else ``default_indices`` (batch positions)."""
+    if request_scratch_rows is not None:
+        return request_scratch_rows
     if not pp_spec_stable_rows_enabled():
         return default_indices
 
@@ -126,7 +138,8 @@ def verify_scratch_source_rows(
 
     Request-unit scratch: the units ``state_slots`` carries, padding on the sink
     unit 0, since the conv-window scatter does not skip a negative source row.
-    Fixed scratch: stable request rows under PP spec, else batch positions."""
+    A static pool's scratch: stable request rows under PP spec, else batch
+    positions."""
     if by_request_unit:
         assert state_slots is not None and state_slots.request_units is not None, (
             "request-unit verify scratch needs the request units its verify resolved"

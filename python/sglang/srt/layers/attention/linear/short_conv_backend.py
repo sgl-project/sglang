@@ -86,6 +86,8 @@ class ShortConvMetadata(NamedTuple):
 class ShortConvAttnBackend(MambaAttnBackendBase):
     """Owns the short-conv per-request state plumbing (see module docstring)."""
 
+    supports_request_scratch: bool = True
+
     # State IO is index-driven; no host seq-lens plumbing required from the
     # runner. (The extend path reads ``extend_*_cpu`` off the batch, which is
     # always populated for extend regardless of this flag.)
@@ -216,6 +218,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
                 forward_batch.req_pool_indices,
                 lambda: cache_indices >= 0,
                 self.req_to_token_pool.size,
+                md.verify_scratch_rows,
             )
 
         # Slot indices are cached ONCE per step in init_forward_metadata /

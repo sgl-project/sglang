@@ -652,6 +652,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
 
     # For DP attention
     is_extend_in_batch: bool = False
@@ -1333,13 +1334,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
-            # Track the branching point instead, if it lies within this extend.
-            branch = branch_checkpoint(
-                req.prefix_len,
-                req.mamba_branching_seqlen,
-                mamba_track_seqlen,
-                cache_chunk_size,
-            )
+            # Admission splits at the branch when alignment permits. Otherwise
+            # keep the tail snapshot if no later chunk can take another one.
+            branch = None
+            if (
+                req.mamba_branching_seqlen is not None
+                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+            ):
+                branch = branch_checkpoint(
+                    req.prefix_len,
+                    req.mamba_branching_seqlen,
+                    mamba_track_seqlen,
+                    cache_chunk_size,
+                )
             if branch is not None:
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
@@ -2015,6 +2022,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+            dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,

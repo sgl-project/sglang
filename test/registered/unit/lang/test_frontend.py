@@ -88,7 +88,7 @@ class TestRuntimeEndpointJoin(_StubServerTestCase):
 class TestRuntimeStartProfile(_StubServerTestCase):
     def test_profile_options_reach_the_server(self):
         """Runtime.start_profile must take the options Engine.start_profile takes
-        (offline_throughput passes them to either backend) and send them on."""
+        and send them on."""
         runtime = Runtime.__new__(Runtime)
         runtime.pid = None
         runtime.endpoint = RuntimeEndpoint(self.base_url)
