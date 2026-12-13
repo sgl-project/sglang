@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 from sglang.kernels.ops.kvcache.paged_rows import kernel_page_size
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=80, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -439,5 +440,253 @@ def test_inkling2_relative_bias_reads_every_placement_bit_identically(kernel: st
             page_size=_PAGE,
         )
         return torch.cat([o.flatten(), lse.flatten()])
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+def test_windowed_extend_with_sinks_reads_every_placement_bit_identically():
+    """The two-stage extend kernel as gpt-oss-20b's sliding-window layers run it:
+    keys past the window masked out of each query's row, each head's sink in
+    its softmax."""
+    k_rows, v_rows, gen = _kv_rows(seed=29)
+    # A window shorter than two of the prefixes: their keys start mid-prefix.
+    prefix_lens, extend_lens, window = [40, 0, 70], [9, 14, 3], 24
+    h_q = 4 * _H_KV
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+    num_extend = sum(extend_lens)
+    q = torch.randn(num_extend, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+    k_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+    v_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+    sinks = torch.randn(h_q, generator=gen, device=_DEVICE)
+
+    def run(k, v):
+        o = torch.zeros(num_extend, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        extend_attention_fwd(
+            q,
+            k_extend.to(_DTYPE),
+            v_extend.to(_DTYPE),
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            True,
+            None,
+            max(extend_lens),
+            1.0,
+            1.0,
+            sliding_window_size=window,
+            sinks=sinks,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+@pytest.mark.parametrize("case", ["sinks", "one_request"])
+def test_decode_with_sinks_or_alone_reads_every_placement_bit_identically(case: str):
+    """Decode with each head's sink, as gpt-oss-20b runs it, and decode of one
+    request alone, as greedy requests sent one at a time run it: on sm90, sm100
+    and sm103 that reads V tokens-last."""
+    k_rows, v_rows, gen = _kv_rows(seed=31)
+    seq_lens = [37, 5, 70] if case == "sinks" else [70]
+    batch, max_kv_splits, h_q = len(seq_lens), 8, 4 * _H_KV
+    kv_indptr, kv_indices = _indices(seq_lens, gen)
+    q = torch.randn(batch, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+    sinks = torch.randn(h_q, generator=gen, device=_DEVICE)
+
+    def run(k, v):
+        o = torch.zeros(batch, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        decode_attention_fwd(
+            q,
+            k,
+            v,
+            o,
+            kv_indptr,
+            kv_indices,
+            torch.empty(batch, h_q, max_kv_splits, _D, device=_DEVICE),
+            torch.empty(batch, h_q, max_kv_splits, device=_DEVICE),
+            torch.full((batch,), 4, dtype=torch.int32, device=_DEVICE),
+            max_kv_splits,
+            _D**-0.5,
+            1.0,
+            1.0,
+            sinks=sinks if case == "sinks" else None,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+# MLA's latent row: 512 values, then the 64-wide RoPE part; V is the first 512.
+_LATENT, _LATENT_V = 576, 512
+
+
+def _run_each_latent_placement(rows: torch.Tensor, run) -> dict:
+    """`_run_each_placement` for ``[tokens, 1, 576]`` latent rows, whose V is
+    the first 512 values of each row at the row's own stride, as `MLAView`
+    hands them out."""
+    width = rows.shape[-1]
+    entries = torch.zeros(_TOKENS, width + 16, dtype=rows.dtype, device=_DEVICE)
+    entries[:, :width] = rows.view(_TOKENS, width)
+    region = _PAGE * width
+    pages = torch.zeros(_PAGES, region + 64, dtype=rows.dtype, device=_DEVICE)
+    pages[:, :region] = rows.view(_PAGES, region)
+    placed = {
+        "flat": rows,
+        "token_major": entries[:, :width].view(_TOKENS, 1, width),
+        "layer_major": pages[:, :region].view(_PAGES, _PAGE, 1, width),
+    }
+    outputs = {}
+    for name, k in placed.items():
+        v = k[..., :_LATENT_V]
+        assert kernel_page_size(k, v) == _VIEW_PAGE_SIZE[name], name
+        outputs[name] = run(k, v)
+    return outputs
+
+
+def test_latent_extend_and_decode_read_every_placement_bit_identically():
+    """MLA's latent rows through the two-stage extend kernel, whose RoPE part
+    takes its ``BLOCK_DPE`` path, and through MLA decode, which reads V out of
+    the K tile it loaded."""
+    gen = torch.Generator(device=_DEVICE).manual_seed(37)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=gen, device=_DEVICE).to(_DTYPE)
+
+    rows, h_q = randn(_TOKENS, 1, _LATENT), 8
+    prefix_lens, extend_lens = [20, 0, 33], [9, 14, 1]
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+    num_extend = sum(extend_lens)
+    q = randn(num_extend, h_q, _LATENT)
+    k_extend = randn(num_extend, 1, _LATENT)
+    v_extend = k_extend[..., :_LATENT_V].contiguous()
+
+    def extend(k, v):
+        o = torch.zeros(num_extend, h_q, _LATENT_V, dtype=_DTYPE, device=_DEVICE)
+        extend_attention_fwd(
+            q,
+            k_extend,
+            v_extend,
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            True,
+            None,
+            max(extend_lens),
+            1.0,
+            1.0,
+            sm_scale=_LATENT**-0.5,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_latent_placement(rows, extend))
+
+    seq_lens = [37, 5, 70]
+    batch, max_kv_splits = len(seq_lens), 8
+    kv_indptr, kv_indices = _indices(seq_lens, gen)
+    q = randn(batch, h_q, _LATENT)
+
+    def decode(k, v):
+        o = torch.zeros(batch, h_q, _LATENT_V, dtype=_DTYPE, device=_DEVICE)
+        decode_attention_fwd(
+            q,
+            k,
+            v,
+            o,
+            kv_indptr,
+            kv_indices,
+            torch.empty(batch, h_q, max_kv_splits, _LATENT_V, device=_DEVICE),
+            torch.empty(batch, h_q, max_kv_splits, device=_DEVICE),
+            torch.full((batch,), 4, dtype=torch.int32, device=_DEVICE),
+            max_kv_splits,
+            _LATENT**-0.5,
+            1.0,
+            1.0,
+            has_mla=True,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_latent_placement(rows, decode))
+
+
+@pytest.mark.parametrize("kernel", ["decode", "extend"])
+def test_fp8_rows_read_every_placement_bit_identically(kernel: str):
+    """FP8 K/V rows, as ``--kv-cache-dtype fp8_e4m3`` stores them, dequantized
+    by the K and V scales each kernel takes."""
+    k_rows, v_rows, gen = _kv_rows(seed=41)
+    k_rows, v_rows = k_rows.to(fp8_dtype), v_rows.to(fp8_dtype)
+    h_q, k_scale, v_scale = 4 * _H_KV, 0.5, 0.25
+    if kernel == "decode":
+        seq_lens = [37, 5, 70]
+        batch, max_kv_splits = len(seq_lens), 8
+        kv_indptr, kv_indices = _indices(seq_lens, gen)
+        q = torch.randn(batch, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+
+        def run(k, v):
+            o = torch.zeros(batch, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+            decode_attention_fwd(
+                q,
+                k,
+                v,
+                o,
+                kv_indptr,
+                kv_indices,
+                torch.empty(batch, h_q, max_kv_splits, _D, device=_DEVICE),
+                torch.empty(batch, h_q, max_kv_splits, device=_DEVICE),
+                torch.full((batch,), 4, dtype=torch.int32, device=_DEVICE),
+                max_kv_splits,
+                _D**-0.5,
+                k_scale,
+                v_scale,
+                page_size=_PAGE,
+            )
+            return o
+
+    else:
+        prefix_lens, extend_lens = [20, 0, 33], [9, 14, 1]
+        kv_indptr, kv_indices = _indices(prefix_lens, gen)
+        qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+        qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+        num_extend = sum(extend_lens)
+        q = torch.randn(num_extend, h_q, _D, generator=gen, device=_DEVICE)
+        k_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+        v_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+
+        def run(k, v):
+            o = torch.zeros(num_extend, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+            extend_attention_fwd(
+                q.to(_DTYPE),
+                k_extend.to(_DTYPE),
+                v_extend.to(_DTYPE),
+                o,
+                k,
+                v,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                None,
+                True,
+                None,
+                max(extend_lens),
+                k_scale,
+                v_scale,
+                page_size=_PAGE,
+            )
+            return o
 
     _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
