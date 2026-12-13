@@ -168,13 +168,14 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     const list = document.getElementById("sgc-dir-options");
     const opt = document.getElementById(activeOptionId);
     if (!list || !opt) return;
+    if (active === 0 && list.scrollTop > 0) list.scrollTop = 0;
     const listRect = list.getBoundingClientRect();
     const optRect = opt.getBoundingClientRect();
     const top = listRect.top + list.clientTop;
     const bottom = top + list.clientHeight;
-    if (optRect.top < top) list.scrollTop = active === 0 ? 0 : Math.max(0, list.scrollTop - (top - optRect.top));
+    if (optRect.top < top) list.scrollTop = Math.max(0, list.scrollTop - (top - optRect.top));
     else if (optRect.bottom > bottom) list.scrollTop += optRect.bottom - bottom;
-  }, [activeOptionId, activeItemKey]);
+  }, [activeOptionId, activeItemKey, query]);
   const choose = (item) => {
     if (item.href) {
       window.location.assign(item.href);
