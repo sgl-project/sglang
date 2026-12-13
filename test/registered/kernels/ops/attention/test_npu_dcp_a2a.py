@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import unittest
+from typing import Literal
+from unittest.mock import patch
 
 import torch
 
@@ -27,6 +29,7 @@ from sglang.kernels.ops.attention.npu_dcp import (
     merge_sfa_dcp_exchange,
     pack_npu_dcp_output_lse,
     pack_sfa_dcp_exchange,
+    sfa_exchange,
 )
 from sglang.srt.utils.device import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -85,7 +88,7 @@ class TestNpuDcpA2AKernels(CustomTestCase):
         head_dim: int,
         dcp_size: int,
         *,
-        from_stats: bool,
+        stats_layout: Literal["1TH", "HT1"] | None,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         torch.manual_seed(0)
@@ -95,19 +98,37 @@ class TestNpuDcpA2AKernels(CustomTestCase):
             torch.randn(tokens, total_heads, head_dim, dtype=torch.bfloat16, device=device)
             for _ in range(dcp_size)
         ]
-        if from_stats:
-            # Mirror sparse_flash_attention [H, T, 1] -> zero-copy [T, H, 1] view.
+        if stats_layout is not None:
+            from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
+                _normalize_sparse_stats_view,
+            )
+
+            shape = (
+                (1, tokens, total_heads)
+                if stats_layout == "1TH"
+                else (total_heads, tokens, 1)
+            )
             raw_max = [
-                torch.randn(total_heads, tokens, 1, dtype=torch.float32, device=device)
+                torch.randn(shape, dtype=torch.float32, device=device)
                 for _ in range(dcp_size)
             ]
             raw_sum = [
-                torch.rand(total_heads, tokens, 1, dtype=torch.float32, device=device) + 0.1
+                torch.rand(shape, dtype=torch.float32, device=device) + 0.1
                 for _ in range(dcp_size)
             ]
-            rank_max = [m.permute(1, 0, 2) for m in raw_max]
-            rank_sum = [s.permute(1, 0, 2) for s in raw_sum]
-            rank_lses = [m + torch.log(s) for m, s in zip(rank_max, rank_sum)]
+            if stats_layout == "1TH":
+                # One empty shard must not contaminate the other ranks' output.
+                raw_sum[0][0, 0, 0] = 0
+                rank_outputs[0][0, 0].fill_(float("nan"))
+
+            # Compute the oracle in the producer layout, independently of the view.
+            raw_lses = [m + torch.log(s) for m, s in zip(raw_max, raw_sum)]
+            rank_lses = [
+                lse[0].unsqueeze(-1) if stats_layout == "1TH" else lse.transpose(0, 1)
+                for lse in raw_lses
+            ]
+            rank_max = [_normalize_sparse_stats_view(m) for m in raw_max]
+            rank_sum = [_normalize_sparse_stats_view(s) for s in raw_sum]
         else:
             rank_max = [
                 torch.randn(tokens, total_heads, 1, dtype=torch.float32, device=device)
@@ -138,25 +159,45 @@ class TestNpuDcpA2AKernels(CustomTestCase):
             ref = expected[rank].to(out_dtype)
             torch.testing.assert_close(actual, ref, atol=1e-2, rtol=1e-2)
 
-    def test_fast_path_glm52_shapes_and_tiling_thresholds(self):
-        # Covers _pack_t1_peer (T=1), _pack_token_peer (T=16), and
-        # _pack_token_peer_tiled (T=256 with local_heads=16 / large payload).
+    def test_fast_path_glm52_shapes(self):
         for dcp_size, local_heads in ((2, 8), (4, 8), (8, 8), (4, 16)):
             for tokens in (1, 2, 16, 256):
-                for from_stats in (False, True):
+                for stats_layout in (None, "HT1"):
                     with self.subTest(
                         dcp_size=dcp_size,
                         local_heads=local_heads,
                         tokens=tokens,
-                        from_stats=from_stats,
+                        stats_layout=stats_layout,
                     ):
                         self._run_fast_path(
                             tokens=tokens,
                             local_heads=local_heads,
                             head_dim=512,
                             dcp_size=dcp_size,
-                            from_stats=from_stats,
+                            stats_layout=stats_layout,
                         )
+
+    def test_fast_path_sfa_stats_and_tiled_pack(self):
+        # SFA emits [1, T, H]. With 128 local heads each peer packs 32,768
+        # output words per token, exceeding the 16,384-word full-vector limit.
+        for tokens, local_heads, dcp_size, kernel in (
+            (1, 8, 4, sfa_exchange._pack_t1_peer),
+            (4, 16, 4, sfa_exchange._pack_token_peer),
+            (1, 128, 2, sfa_exchange._pack_token_peer_tiled),
+            (2, 128, 2, sfa_exchange._pack_token_peer_tiled),
+        ):
+            with (
+                self.subTest(tokens=tokens, local_heads=local_heads, dcp_size=dcp_size),
+                patch.object(kernel, "run", wraps=kernel.run) as launches,
+            ):
+                self._run_fast_path(
+                    tokens=tokens,
+                    local_heads=local_heads,
+                    head_dim=512,
+                    dcp_size=dcp_size,
+                    stats_layout="1TH",
+                )
+                self.assertEqual(launches.call_count, dcp_size)
 
     def test_fast_path_fp32_out_dtype_option(self):
         self._run_fast_path(
@@ -164,7 +205,7 @@ class TestNpuDcpA2AKernels(CustomTestCase):
             local_heads=8,
             head_dim=512,
             dcp_size=4,
-            from_stats=True,
+            stats_layout="HT1",
             out_dtype=torch.float32,
         )
 
