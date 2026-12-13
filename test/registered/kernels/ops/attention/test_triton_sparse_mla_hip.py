@@ -413,18 +413,9 @@ def _keys_reference(q, keys, idx, sm_scale):
     return out, lse
 
 
-@pytest.mark.parametrize("hardware", [False, True], ids=["software", "gfx950"])
-@pytest.mark.parametrize(
-    "reader,natural", [("split_dim", True), ("fused", False), ("split_k", True)]
-)
-def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware):
-    if hardware and not tsm._mxfp4_hw_unpack_supported(torch.cuda.current_device()):
-        pytest.skip("native pair conversion requires gfx950")
-    monkeypatch.setattr(tsm, "_mxfp4_hw_unpack_supported", lambda _: hardware)
-    torch.manual_seed(31)
-    device = "cuda"
-    # Deliberate row padding would be read as the next slot with a 400-byte stride.
-    pages = torch.full((96, 1, 416), 0xFF, dtype=torch.uint8, device=device)
+def _mxfp4_rows_case(seed, device, row_stride=400):
+    torch.manual_seed(seed)
+    pages = torch.full((96, 1, row_stride), 0xFF, dtype=torch.uint8, device=device)
     rows = pages[..., :400]
     codes = torch.randint(16, (96, 512), device=device)
     exponents = torch.randint(-3, 1, (96, 16), device=device)
@@ -435,7 +426,20 @@ def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware)
     e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
     latent = e2m1[codes & 7] * torch.where(codes < 8, 1, -1)
     latent = latent * exponents.float().exp2().repeat_interleave(32, 1)
-    keys = torch.cat((latent, rope), 1)
+    return rows, torch.cat((latent, rope), 1)
+
+
+@pytest.mark.parametrize("hardware", [False, True], ids=["software", "gfx950"])
+@pytest.mark.parametrize(
+    "reader,natural", [("split_dim", True), ("fused", False), ("split_k", True)]
+)
+def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware):
+    if hardware and not tsm._mxfp4_hw_unpack_supported(torch.cuda.current_device()):
+        pytest.skip("native pair conversion requires gfx950")
+    monkeypatch.setattr(tsm, "_mxfp4_hw_unpack_supported", lambda _: hardware)
+    device = "cuda"
+    # Deliberate row padding would be read as the next slot with a 400-byte stride.
+    rows, keys = _mxfp4_rows_case(31, device, row_stride=416)
     lengths = torch.tensor([65, 0, 1], dtype=torch.int32, device=device)
     idx = torch.full((3, 128), -1, dtype=torch.int32, device=device)
     idx[0, :65] = torch.randperm(96, device=device)[:65]
@@ -468,6 +472,39 @@ def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware)
         assert torch.isfinite(lse[~keep]).all() and (lse[~keep] < -1e8).all()
 
 
+@pytest.mark.parametrize(
+    "seq,heads,use_lengths",
+    # Split-K, counted slots, then single-pass and masked heads past the CUs.
+    [(3, 12, False), (3, 12, True), (1024, 12, False), (1024, 24, False)],
+)
+def test_mxfp4_prefill_matches_reference(seq, heads, use_lengths):
+    device = "cuda"
+    rows, keys = _mxfp4_rows_case(seq, device)
+    q = torch.randn(seq, heads, 576, device=device, dtype=torch.bfloat16)
+    idx = torch.randint(len(keys), (seq, 128), dtype=torch.int32, device=device)
+    lengths = torch.full((seq,), 65, dtype=torch.int32, device=device)
+    lengths[1] = 0
+    idx[2, :64] = -1  # The only live key is in the second split.
+    masked = idx.masked_fill(torch.arange(128, device=device) >= lengths[:, None], -1)
+    scale = 576**-0.5
+
+    out, lse = triton_sparse_mla_fwd(
+        q[..., :512],
+        q[..., 512:],
+        rows,
+        (idx if use_lengths else masked).unsqueeze(1),
+        scale,
+        topk_length=lengths if use_lengths else None,
+        return_lse=True,
+        kv_format="mxfp4",
+    )
+
+    ref, ref_lse = _keys_reference(q.float(), keys, masked, scale)
+    torch.testing.assert_close(out[0].float(), ref, rtol=0, atol=3e-2)
+    torch.testing.assert_close(lse, ref_lse, rtol=0, atol=1e-3)
+    assert torch.all(out[0, 1] == 0)
+
+
 def test_mxfp4_writer_roundtrip():
     from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
     from sglang.kernels.selector import get_kernel
@@ -490,6 +527,10 @@ def test_mxfp4_writer_roundtrip():
     k_nope[3, 0, :3] = torch.tensor(
         [2.5, 3.5, 6.0], device=device, dtype=torch.bfloat16
     )
+    # Scale 2^-31 flushes the block; at both limits 6 still encodes as 0x7.
+    k_nope[3, 0, 32:64] = 6 * 2**-31
+    k_nope[3, 0, 64:96] = 6 * 2**-30
+    k_nope[3, 0, 96:128] = 6 * 2**30
     set_mla_kv_buffer_mxfp4(
         cache,
         torch.tensor([0, 3, 5, 6], dtype=torch.int32, device=device),
@@ -498,6 +539,9 @@ def test_mxfp4_writer_roundtrip():
     )
     assert torch.all(cache[0] == 0xA5) and torch.all(cache[4] == 0xA5)
     assert int(cache[6, 0, 256]) == 127 and int(cache[6, 0, 0]) == 0x64
+    assert cache[6, 0, 257:260].tolist() == [127, 127 - 30, 127 + 30]
+    assert torch.all(cache[6, 0, 16:32] == 0)
+    assert torch.all(cache[6, 0, 32:64] == 0x77)
     q = torch.randn(1, 16, 576, device=device, dtype=torch.bfloat16)
     idx = torch.tensor([[[3, 5]]], dtype=torch.int32, device=device)
     scale = 576**-0.5
@@ -515,25 +559,26 @@ def test_mxfp4_writer_overwrites_nonfinite_slot():
     import triton
 
     if triton.knobs.runtime.debug:
-        pytest.skip("device assertions trap nonfinite rows when TRITON_DEBUG=1")
+        pytest.skip("device assertions trap invalid rows when TRITON_DEBUG=1")
     from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
 
     device = "cuda"
     cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
-    k_nope = torch.ones((1, 1, 512), dtype=torch.bfloat16, device=device)
+    k_nope = torch.ones((3, 1, 512), dtype=torch.bfloat16, device=device)
+    k_rope = torch.ones((3, 1, 64), dtype=torch.bfloat16, device=device)
     k_nope[0, 0, 0] = float("nan")
-    k_rope = torch.ones((1, 1, 64), dtype=torch.bfloat16, device=device)
+    k_nope[1, 0, 0] = 6 * 2**31  # Scale overflow invalidates the entire row.
+    k_rope[2, 0, 0] = float("inf")
     set_mla_kv_buffer_mxfp4(
         cache,
-        torch.tensor([7], dtype=torch.int32, device=device),
+        torch.tensor([5, 6, 7], dtype=torch.int32, device=device),
         k_nope,
         k_rope,
     )
-    assert (
-        torch.all(cache[7, 0, :256] == 0)
-        and torch.all(cache[7, 0, 256:272] == 127)
-        and torch.all(cache[7, 0, 272:] == 0)
-    )
+    assert torch.all(cache[4] == 0xA5)
+    assert torch.all(cache[5:, 0, :256] == 0)
+    assert torch.all(cache[5:, 0, 256:272] == 127)
+    assert torch.all(cache[5:, 0, 272:] == 0)
 
 
 def _decode_reference(qn, qr, idx, kd, sm, mxfp8_q=True):
