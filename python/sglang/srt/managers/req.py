@@ -77,6 +77,7 @@ from sglang.srt.observability.req_time_stats import (
     SchedulerReqTimeStats,
 )
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
+from sglang.srt.sampling.custom_logit_processor import UNCOMMITTED_OUTPUT_IDS_KEY
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -450,9 +451,12 @@ class Req(ReqDllmMixin):
         if custom_logit_processor is not None and isinstance(
             sampling_params.custom_params, dict
         ):
-            sampling_params.custom_params = sampling_params.custom_params | {
+            custom_params = sampling_params.custom_params | {
                 "__req__": weakref.proxy(self)
             }
+            # Only the sampler writes this key, on its own copy of a row's params.
+            custom_params.pop(UNCOMMITTED_OUTPUT_IDS_KEY, None)
+            sampling_params.custom_params = custom_params
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
