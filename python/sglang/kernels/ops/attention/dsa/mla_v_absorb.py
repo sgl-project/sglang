@@ -318,6 +318,12 @@ def mla_v_absorb(
     if has_gate:
         if not gate_covered(gate, T, H, N) or gate.device != dev:
             raise ValueError(f"gate must be bf16 ({T}, {H * N}) on {dev}")
+    if (
+        _shares_storage(out, attn_output)
+        or _shares_storage(out, w_vc)
+        or (has_gate and _shares_storage(out, gate))
+    ):
+        raise ValueError("out must not share storage with its inputs")
     block_t = max(16, triton.next_power_of_2(T))
     block_k = 512 if K % 512 == 0 else 64
     gate_arg = gate if has_gate else out
@@ -343,6 +349,10 @@ def mla_v_absorb(
         num_warps=2,
     )
     return out
+
+
+def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
 
 
 def reduce_covered(
@@ -382,7 +392,9 @@ def reduce_covered(
         and heads <= h_padded
         and weight_covered(w_vc, heads, K)
         and out.shape == (T, heads, w_vc.shape[2])
-        and out.stride(-1) == 1
+        and out.is_contiguous()
+        and not _shares_storage(out, acc_partial)
+        and (lse_partial is None or not _shares_storage(out, lse_partial))
     )
 
 

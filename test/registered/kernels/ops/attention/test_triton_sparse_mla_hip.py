@@ -938,6 +938,37 @@ def test_reduce_v_absorb_rejects_overlapping_output_views():
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+def test_absorb_outputs_are_contiguous_and_own_their_storage():
+    """Coverage refuses an expanded out and any out on the inputs' storage, for both entry points."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_reduce_v_absorb,
+        mla_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N, T = 12, 512, 128, 4
+    w_vc = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((T, 8, 16), dtype=torch.float32, device="cuda")
+    acc = torch.zeros((T, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    expanded = torch.empty((1, H, N), dtype=torch.bfloat16, device="cuda").expand(
+        T, H, N
+    )
+    shares_acc = acc.reshape(-1)[: T * H * N].view(T, H, N)
+    assert not reduce_covered(acc, H, w_vc, expanded, lse_partial=lse, active_splits=8)
+    assert not reduce_covered(
+        acc, H, w_vc, shares_acc, lse_partial=lse, active_splits=8
+    )
+    with pytest.raises(ValueError, match="not covered"):
+        mla_reduce_v_absorb(lse, acc, 8, w_vc, shares_acc)
+
+    buf = torch.zeros(2 * T * H * K, dtype=torch.bfloat16, device="cuda")
+    attn = buf[: T * H * K].view(T, H, K)
+    out_same_storage = buf[T * H * K : T * H * K + T * H * N].view(T, H, N)
+    with pytest.raises(ValueError, match="share storage"):
+        mla_v_absorb(attn, w_vc, out_same_storage)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("heads,tokens", [(12, 8), (12, 16), (96, 48)])
 def test_mla_v_absorb_fused_gate_keeps_both_bf16_roundings(heads, tokens):
     """The fused output gate rounds to BF16 twice, as absorb then x * sigmoid(gate),
