@@ -156,13 +156,58 @@ pub(crate) const MAX_INT_DIGITS: usize = 4300;
 /// which Python keeps, have no Rust `char` and also give `None`. Neither the
 /// scan nor the dump recurses, so nesting costs heap, not stack.
 pub(crate) fn python_json_reencode(text: &str) -> Option<String> {
-    PyJsonScanner::re_encode(text, false)
+    let (scanner, root) = PyJsonScanner::parse(text, false)?;
+    Some(scanner.dump(root))
 }
 
-/// Parse JSON for schema validation, preserving exact integers and rejecting non-finite floats.
-pub(crate) fn python_json_for_validation(text: &str) -> Option<Value> {
-    let json: String = PyJsonScanner::re_encode(text, true)?;
-    serde_json::from_str(&json).ok()
+/// Parse JSON for schema validation, using the scanner's nesting and number rules.
+pub(crate) fn python_json_for_validation(text: &str) -> Option<ValidationDocument> {
+    let (scanner, root) = PyJsonScanner::parse(text, true)?;
+    let mut doc = ValidationDocument {
+        values: vec![Value::Null; scanner.nodes.len()],
+        root,
+    };
+    for (i, node) in scanner.nodes.into_iter().enumerate().rev() {
+        doc.values[i] = match node {
+            Node::Leaf(text) => serde_json::from_str(&text).ok()?,
+            Node::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|child| doc.values[child].take())
+                    .collect(),
+            ),
+            Node::Object(entries, _) => Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, child)| (key, doc.values[child].take()))
+                    .collect(),
+            ),
+        };
+    }
+    Some(doc)
+}
+
+pub(crate) struct ValidationDocument {
+    values: Vec<Value>,
+    root: usize,
+}
+
+impl ValidationDocument {
+    pub(crate) fn root(&self) -> &Value {
+        &self.values[self.root]
+    }
+}
+
+impl Drop for ValidationDocument {
+    fn drop(&mut self) {
+        while let Some(value) = self.values.pop() {
+            match value {
+                Value::Array(children) => self.values.extend(children),
+                Value::Object(fields) => self.values.extend(fields.into_values()),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// `json.dumps(dict(pairs), ensure_ascii=False)` over values already dumped: a
@@ -211,7 +256,7 @@ struct PyJsonScanner<'a> {
 
 impl<'a> PyJsonScanner<'a> {
     /// With `for_validation`, reject non-finite floats and encode integral floats as integers.
-    fn re_encode(text: &'a str, for_validation: bool) -> Option<String> {
+    fn parse(text: &'a str, for_validation: bool) -> Option<(Self, usize)> {
         let mut scanner = Self {
             text,
             pos: 0,
@@ -219,7 +264,7 @@ impl<'a> PyJsonScanner<'a> {
             for_validation,
         };
         let root = scanner.document()?;
-        Some(scanner.dump(root))
+        Some((scanner, root))
     }
 
     fn rest(&self) -> &str {
@@ -531,6 +576,13 @@ mod tests {
                 );
                 assert_eq!(python_json_reencode(&nested(MAX_DEPTH + 1)), None);
                 assert_eq!(python_json_reencode(&nested(1 << 20)), None);
+
+                let arrays = nested(MAX_DEPTH - 1);
+                let object = format!(r#"{{"a":{arrays},"a":0,"b":{arrays}}}"#);
+                let document = python_json_for_validation(&object).unwrap();
+                assert_eq!(document.root()["a"], 0);
+                assert!(document.root()["b"].is_array());
+                assert!(python_json_for_validation(&nested(MAX_DEPTH + 1)).is_none());
             })
             .unwrap()
             .join()

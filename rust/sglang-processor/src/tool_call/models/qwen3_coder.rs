@@ -451,7 +451,7 @@ fn structured_union_value(value: &str, root: &Value, path: &Location) -> Option<
         .with_registry(&registry)
         .build(&entry)
         .ok()?;
-    if validator.is_valid(&decoded) {
+    if validator.is_valid(decoded.root()) {
         python_json_reencode(value)
     } else {
         None
