@@ -4,6 +4,7 @@ under CUDA graph persistence; no capture then records (or is broken by) its crea
 from __future__ import annotations
 
 import logging
+import sys
 
 import torch
 from torch import nn
@@ -21,8 +22,9 @@ def prepare_capture_state(
     is_draft_worker: bool,
     is_ep_scale_joiner: bool,
 ) -> None:
-    """Build the MoE dispatchers' buffers / expert maps and the logits all-gather state;
-    without persistence the first warmup forward builds the same objects."""
+    """Build the MoE dispatchers' buffers / expert maps, the logits all-gather state and
+    the model's weight-derived caches; without persistence the first warmup forward
+    builds the same objects."""
     from sglang.srt.layers.logits_processor import prebuild_lm_head_vp_gathers
 
     # Their workspaces are finalized next, with or without persistence.
@@ -42,12 +44,25 @@ def prepare_capture_state(
         0 if is_draft_worker else prebuild_logits_gatherers(model, dtype=dtype)
     )
     _probe_flashinfer_norm_cluster_size()
-    if num_dispatchers or num_gatherers:
+    num_weight_caches = _prebuild_weight_caches(model)
+    if num_dispatchers or num_gatherers or num_weight_caches:
         log_info_on_rank0(
             logger,
             f"Prebuilt capture state: {num_dispatchers} MoE dispatchers, "
-            f"{num_gatherers} logits gatherers.",
+            f"{num_gatherers} logits gatherers, {num_weight_caches} weight caches.",
         )
+
+
+def _prebuild_weight_caches(model: nn.Module) -> int:
+    # Only a Muse Spark model has imported its module; otherwise nothing to build.
+    muse_spark = sys.modules.get("sglang.srt.models.muse_spark")
+    if muse_spark is None:
+        return 0
+    return sum(
+        module.prebuild_split_router()
+        for module in model.modules()
+        if isinstance(module, muse_spark.MuseSpark1xMoE)
+    )
 
 
 def _probe_flashinfer_norm_cluster_size() -> None:
