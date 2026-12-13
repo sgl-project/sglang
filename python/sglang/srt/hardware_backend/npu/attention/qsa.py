@@ -63,7 +63,10 @@ def norm_rope(tensor, positions, norm, rotary):
         and (positions.ndim == 1 or getattr(rotary, "mrope_interleaved", False))
         and not getattr(rotary, "mrope_interleaved_glm", False)
         and can_use_qsa_rmsnorm_mrope(
-            tensor.dtype, norm.weight.dtype, rotary.rotary_dim
+            tensor.dtype,
+            norm.weight.dtype,
+            rotary.rotary_dim,
+            head_dim=tensor.shape[-1],
         )
     ):
         return None
