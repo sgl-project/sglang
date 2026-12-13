@@ -18,7 +18,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 WORKER_MODULE = "sglang.srt.speculative.eagle_worker_v2"
 
@@ -228,7 +228,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 batch.decoding_reqs = None
                 batch.req_to_token_pool = batch.token_to_kv_pool_allocator = None
                 batch.tree_cache = batch.model_config = None
-                batch.enable_overlap = True
                 batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
                 batch.spec_info = (
                     None if is_prefill or not plan.counts[rank] else object()
@@ -270,7 +269,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("target", current)
                     if not is_prefill:
                         self.assertIs(current.spec_info, verify_input)
-                        self.assertEqual(kwargs["grammar_barrier"], "grammar")
                     return result
 
                 def extend(current, *args, **kwargs):
@@ -325,8 +323,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         )
                     )
                     for name in (
-                        "speculative_moe_backend_context",
-                        "speculative_moe_a2a_backend_context",
+                        "draft_model_scope",
                         "spec_stage_span",
                     ):
                         stack.enter_context(
@@ -339,7 +336,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         batch,
                         plan,
                         lambda value: events.append("publish"),
-                        "grammar",
                         None,
                     )
                 self.assertIs(actual, result)

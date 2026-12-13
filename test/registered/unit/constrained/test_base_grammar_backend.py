@@ -31,6 +31,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2.0, "base-a-test-cpu")
 
@@ -428,7 +429,7 @@ class TestGrammarObjectRepr(unittest.TestCase):
 
 
 @patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": "0"})
-class TestGrammarCompileMaxWorkers(unittest.TestCase):
+class TestGrammarCompileMaxWorkers(CustomTestCase):
     """Test grammar-compile thread pool sizing (container/cgroup safety cap).
 
     os.cpu_count() is not cgroup-aware, so the pool must not scale with the

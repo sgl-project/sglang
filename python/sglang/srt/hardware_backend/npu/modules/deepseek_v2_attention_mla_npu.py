@@ -2,9 +2,10 @@ from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
-import torch_npu
 from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
+from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
 from sgl_kernel_npu.operators.norm import fused_split_qk_norm
+from sgl_kernel_npu.operators.rope import interleave_rope
 
 import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
@@ -131,7 +132,7 @@ def forward_mha_prepare_npu(
         cos, sin = m.rotary_emb.get_cos_sin_cache(
             positions, hidden_states.dtype, offsets=None
         )
-        q_pe = torch_npu.npu_interleave_rope(
+        q_pe = interleave_rope(
             q_pe.reshape(B, -1, S, m.qk_rope_head_dim),
             cos,
             sin,
@@ -139,7 +140,7 @@ def forward_mha_prepare_npu(
         q_pe = q_pe.reshape(B, -1, m.qk_rope_head_dim)
 
         ckv_cache, k_rope_cache = get_token_to_kv_pool().get_kv_buffer(m.layer_id)
-        _, _, k_pe, kv_a = torch_npu.npu_kv_rmsnorm_rope_cache(
+        _, _, k_pe, kv_a = kv_rmsnorm_rope_cache(
             latent_cache.view(-1, 1, 1, m.kv_lora_rank + m.qk_rope_head_dim),  # bnsd
             m.kv_a_layernorm.weight,
             cos,
@@ -402,8 +403,8 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     sin = rotary_emb.position_sin.to(device=q_pe.device, dtype=q_pe.dtype).view(
         -1, 1, 1, q_pe.shape[-1]
     )
-    q_pe = torch_npu.npu_interleave_rope(q_pe.unsqueeze(2), cos, sin).squeeze(2)
-    k_pe = torch_npu.npu_interleave_rope(k_pe.unsqueeze(2), cos, sin).squeeze(2)
+    q_pe = interleave_rope(q_pe.unsqueeze(2), cos, sin).squeeze(2)
+    k_pe = interleave_rope(k_pe.unsqueeze(2), cos, sin).squeeze(2)
     return q_pe, k_pe
 
 
@@ -898,7 +899,15 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            torch.npu.current_stream().wait_stream(m.alt_stream)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_stream(m.alt_stream)
+            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+            if getattr(backend, "use_fused_sparse_kv", False) and (
+                not forward_batch.forward_mode.is_extend_without_speculative()
+            ):
+                # Keep the original query storage alive through forward-stream reads.
+                q_nope_out.record_stream(forward_stream)
+                q_pe.record_stream(forward_stream)
         else:
             (
                 q_pe,

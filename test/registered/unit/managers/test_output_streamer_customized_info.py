@@ -1,6 +1,5 @@
 import dataclasses
 import pickle
-import time
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -44,6 +43,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -55,7 +55,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 _REQUEST_STATS = RequestOutputStats(
     prompt_tokens=0,
@@ -345,7 +345,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -378,7 +377,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -416,7 +414,6 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
@@ -465,17 +462,22 @@ class TestOutputStreamerDecodeLatency(unittest.TestCase):
         _enter_streamer_scope(self)
 
     def test_rust_mode_times_finished_non_streaming_requests(self):
-        """In Rust mode a finished non-streaming request's decode latency runs
-        from the prefill stamp, which Python's TokenizerManager reads only with
-        metrics on, and the scheduler hands it to the Rust frontend by payload
-        row with the batch; other requests, and Python mode, record none."""
-        stamp = time.perf_counter() - 0.5
+        """Only finished non-streaming requests with metrics on and a valid
+        first-token stamp are timed. A PD decode request is timed from its first
+        prebuilt stamp, not from a later resume."""
+        stamp = 1000.5
 
-        def req(rid, *, stream=False, finished=True, metrics=True, stamp=stamp):
+        def req(
+            rid, *, stream=False, finished=True, metrics=True, stamp=stamp, prebuilt=0.0
+        ):
             req = _FakeReq(rid, [1], finished=finished)
             req.stream = stream
-            req.time_stats = SimpleNamespace(
-                enable_metrics=metrics, prefill_finished_time=stamp
+            req.time_stats = SchedulerReqTimeStats(
+                enable_metrics=metrics,
+                prefill_finished_time=stamp,
+                decode_prebuilt_finish_time=prebuilt,
+                # A resumed PD request's latest stamp must not shorten its latency.
+                last_decode_prebuilt_finish_time=prebuilt + 0.4 if prebuilt else 0.0,
             )
             return req
 
@@ -490,25 +492,27 @@ class TestOutputStreamerDecodeLatency(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
             rust_server=rust_server,
         )
-        streamer._stream_output_generation(
-            [
-                req("streaming", stream=True),
-                req("timed"),
-                req("running", finished=False),
-                req("no_metrics", metrics=False),
-                req("no_stamp", stamp=0.0),
-            ],
-            False,
-        )
+        with patch("time.perf_counter", return_value=1001.0):
+            streamer._stream_output_generation(
+                [
+                    req("streaming", stream=True),
+                    req("timed"),
+                    req("running", finished=False),
+                    req("no_metrics", metrics=False),
+                    req("no_stamp", stamp=0.0),
+                    req("pd_decode", stamp=0.0, prebuilt=stamp),
+                ],
+                False,
+            )
         payload, decode_latencies = rust_server.push_generation.call_args.args[:2]
-        self.assertEqual(payload.rids[1], "timed")
-        self.assertEqual(list(decode_latencies), [1])
-        self.assertGreaterEqual(decode_latencies[1], 0.5)
+        timed = {
+            payload.rids[row]: latency for row, latency in decode_latencies.items()
+        }
+        self.assertEqual(timed, {"timed": 0.5, "pd_decode": 0.5})
 
         python_mode = _accumulator()
         python_mode.accept(req=req("timed"))
@@ -530,7 +534,6 @@ def _streamer(outputs, enable_hicache_storage=lambda: False, is_generation=True)
         server_args=SimpleNamespace(enable_lmcache=False),
         is_generation=is_generation,
         spec_algorithm=SpeculativeAlgorithm.NONE,
-        disaggregation_mode=DisaggregationMode.NULL,
         skip_tokenizer_init=False,
         enable_hicache_storage=enable_hicache_storage,
     )
@@ -695,7 +698,6 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
             ),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=disaggregation_mode,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: storage_backend is not None,
             rust_server=rust_server,
@@ -706,7 +708,8 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
         req.cached_tokens_device = 1
         req.cached_tokens_host = 2
         req.cached_tokens_storage = 3
-        streamer._stream_output_generation([req], False)
+        with get_disagg().override(disaggregation_mode=disaggregation_mode.value):
+            streamer._stream_output_generation([req], False)
         return rust_server.push_generation.call_args.args[2:4]
 
     def test_rust_frames_split_cached_tokens_by_tier(self):
@@ -737,6 +740,9 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
 
 
 class TestOutputStreamerRustRequestStats(unittest.TestCase):
+    def setUp(self):
+        enter_scope(self, published_topology(ranks={"dp_rank": 0}))
+
     def _stats_sent(self, *, metrics, speculative):
         """The `request_stats` one Rust egress frame carries for a running
         request and a finished one, which was retracted twice, waited on a
@@ -772,7 +778,6 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             spec_algorithm=(
                 SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE
             ),
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
             rust_server=rust_server,
@@ -1104,7 +1109,6 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
             server_args=SimpleNamespace(enable_lmcache=False),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
-            disaggregation_mode=DisaggregationMode.NULL,
             skip_tokenizer_init=True,
             enable_hicache_storage=lambda: False,
         )
