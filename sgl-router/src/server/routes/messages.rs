@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `POST /v1/messages` and `/v1/messages/count_tokens`: converted to chat and
-//! routed by [`chat_completions`]; the reply is converted on the outer body.
+//! routed by the chat route; the reply is converted on the outer body.
 //! Every non-2xx body gets the Anthropic error envelope.
 
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 
-use crate::discovery::ModelId;
 use crate::off_worker;
 use crate::protocol::anthropic::{
     self, response::chat_to_message, stream::MessagesStream, EchoContext,
@@ -23,20 +22,16 @@ use crate::protocol::sse::transduce_body;
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::routes::chat::{
-    chat_completions, enforce_minimax_m31_thinking, MAX_CHAT_BODY_BYTES,
+    enforce_minimax_m31_thinking, serve_http, Endpoint, MESSAGES_STREAM_HEADER,
+};
+use crate::server::routes::reply::{
+    is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
 };
 use crate::server::routes::tokenize::served_tokenizer;
 
-/// Cap on a buffered non-streaming upstream reply. Pinned to the compiled-in
-/// request default, not the configured request cap: a reply grows with the
-/// generated output, not with the prompt, so raising the request cap for large
-/// prompts should not raise per-reply memory, and lowering it should not start
-/// failing large replies.
-const MAX_REPLY_BYTES: usize = MAX_CHAT_BODY_BYTES;
-
 pub(crate) async fn messages(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
     let inline_system = model_supports_inline_system(&ctx);
@@ -49,7 +44,12 @@ pub(crate) async fn messages(
         Ok(c) => c,
         Err(e) => return adapt(e.into_response(), None).await,
     };
-    let resp = match chat_completions(State(ctx), headers, chat_body).await {
+    if converted.stream {
+        headers.insert(MESSAGES_STREAM_HEADER, HeaderValue::from_static("1"));
+    } else {
+        headers.remove(MESSAGES_STREAM_HEADER);
+    }
+    let resp = match serve_http(ctx, Endpoint::Chat, headers, chat_body).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     };
@@ -71,13 +71,17 @@ pub(crate) async fn count_tokens(
     if let Err(e) = served_tokenizer(&ctx) {
         return adapt(e.into_response(), None).await;
     }
-    if ctx.tokenizers.is_minimax_m31(model) {
+    if ctx.preprocessor.tokenizers().is_minimax_m31(model) {
         if let Err(e) = enforce_minimax_m31_thinking(&mut converted.chat) {
             return adapt(e.into_response(), None).await;
         }
     }
     // No raw-text fallback: a count without template and tool overhead is wrong.
-    match ctx.tokenizers.encode_chat(model, &converted.chat) {
+    match ctx
+        .preprocessor
+        .tokenizers()
+        .encode_chat(model, &converted.chat)
+    {
         Some(ids) => axum::Json(serde_json::json!({"input_tokens": ids.len()})).into_response(),
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -101,26 +105,11 @@ fn parse(
     anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)
 }
 
-/// Whether every worker of the served model renders a system message after
-/// the first; a worker that does not report it counts as no.
-fn model_supports_inline_system(ctx: &AppContext) -> bool {
-    let workers = ctx
-        .registry
-        .workers_for(&ModelId(ctx.config.model.id.clone()));
-    !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system())
-}
-
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
 async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Response<Body> {
     let (mut parts, body) = resp.into_parts();
-    let is_sse = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/event-stream"));
-
     if let Some((echo, true)) = &echo {
-        if parts.status.is_success() && is_sse {
+        if parts.status.is_success() && is_sse(&parts) {
             parts.headers.remove(header::CONTENT_LENGTH);
             return Response::from_parts(
                 parts,
@@ -182,13 +171,4 @@ pub(crate) async fn envelope_413(req: Request, next: Next) -> Response<Body> {
         parts,
         anthropic::error_body(413, "request body is too large"),
     )
-}
-
-fn rebuild(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response<Body> {
-    parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Response::from_parts(parts, Body::from(body))
 }

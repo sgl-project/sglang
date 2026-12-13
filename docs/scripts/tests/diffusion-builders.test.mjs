@@ -60,7 +60,7 @@ test("server builder has a footer link to the CLI reference", () => {
 });
 
 test("migrated recipes retain unverified status, valid scopes and editable ports", () => {
-  assert.equal(migrated.length, 22);
+  assert.equal(migrated.length, 23);
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   const builtInIds = new Set([...shared.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]));
   for (const config of migrated) {
@@ -71,9 +71,14 @@ test("migrated recipes retain unverified status, valid scopes and editable ports
     for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
       const result = resolve(config, { ...recipe, topology_mode: "manual" });
       assert.deepEqual(result.builder.errors, [], config.modelName + " " + recipe.hw);
-      assert.equal(recipe.unverified, true);
-      assert.equal(result.verified, false);
-      assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      if (recipe.id.endsWith("-documented")) {
+        assert.equal(recipe.unverified, true);
+        assert.equal(result.verified, false);
+        assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      } else {
+        assert.equal(result.verified, true);
+        assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+      }
       assert.equal(result.flags.filter((flag) => flag.startsWith("--port ")).length, 1);
       assert.ok(result.flags.includes("--port {{PORT}}"));
       assert.equal(config.placeholders.PORT.default, config.placeholders.CURL_PORT.default);
@@ -581,6 +586,29 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
   assert.equal(fal.preset, undefined);
   assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+    const editCurl = curl(ideogram, { hw: "rtx5090", checkpoint, mode: "edit" });
+    assert.match(editCurl, /\/v1\/images\/edits/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH\}\}/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH_2\}\}/);
+    for (const mode of ["t2i", "edit"]) {
+      const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint, mode });
+      assert.equal(rtx.verified, true);
+      assert.deepEqual(rtx.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else if (checkpoint === "dev46fp8") {
+        assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      } else {
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      }
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])
@@ -589,4 +617,53 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.match(curl(sana, { checkpoint: "streaming", mode: "realtime" }), /\/v1\/models$/);
   assert.equal(body(sana).diffusers_kwargs.action, "w-80,wl-80,l-80,wj-80");
   assert.ok(resolve(sana, { checkpoint: "dense", mode: "realtime" }).builder.errors.length);
+});
+
+test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
+  const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
+  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
+  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
+  const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
+  for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
+    if (bounds.disabledWhen?.(selection(mb, { weights: "base" }))) {
+      assert.equal(bounds.disabledValue, 1, `missing disabledValue on ${key}`)
+    }
+  }
+  const bf16 = resolve(mb, { weights: "base", precision: "native", source: "hub" })
+  assert.deepEqual(bf16.builder.errors, [])
+  assert.equal(bf16.verified, false)
+  assert.ok(!bf16.flags.includes("--mxfp8"))
+  assert.ok(bf16.flags.includes("--pipeline-config-path '{{PIPELINE_CONFIG}}'"))
+  const localMxfp8 = resolve(mb, { weights: "piper", precision: "mxfp8", source: "local" })
+  assert.deepEqual(localMxfp8.builder.errors, [])
+  assert.ok(localMxfp8.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localMxfp8.flags.includes("--mxfp8"))
+  assert.ok(resolve(mb, { precision: "mxfp8", source: "hub" }).builder.errors.length > 0)
+  const precisionOpt = mb.overlayDims.find((d) => d.id === "precision").options.find((o) => o.id === "mxfp8")
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
+})
+
+test("Vidu S3 verification follows the measured GPU and variant", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  for (const hw of ["b300", "b200", "rtxpro6000", "rtx5090"]) {
+    for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
+      for (const gpus of [1, 4]) {
+        const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
+        const mini = weights.endsWith("-mini");
+        const oneGpuOnly = hw === "rtx5090" || hw === "rtxpro6000";
+        const valid = mini ? gpus === 1 || !oneGpuOnly : gpus === 4;
+        const measured = hw === "b300" || (hw === "b200" && gpus === 1) ||
+          (hw === "rtxpro6000" && mini) || (hw === "rtx5090" && weights === "editing-mini");
+        const expected = !valid ? "error" : measured ? "verified" : "unverified";
+        assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
+        assert.ok(!cell.flags.some((flag) => flag.startsWith("--revision")));
+        assert.deepEqual(cell.flags.filter((flag) => flag.startsWith("--attention-backend")),
+          hw === "b300" ? [] : ["--attention-backend torch_sdpa"]);
+        assert.equal(cell.flags.includes("--text-encoder-cpu-offload true"), hw === "rtx5090");
+      }
+    }
+  }
 });

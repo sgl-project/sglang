@@ -2,6 +2,7 @@
 title: GLM Glyph
 metatags:
     description: "Deploy GLM-Glyph with SGLang - community contribution guide for Zhipu AI's GLM Glyph model deployment."
+modalities: [text]
 ---
 
 import { GLMGlyphDeployment } from '/src/snippets/autoregressive/glm-glyph-deployment.jsx';

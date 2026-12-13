@@ -2,6 +2,7 @@
 title: K2 Horizon
 description: "Deploy the IFM K2 Horizon family with SGLang — BF16 recipes for six dense and Mixture-of-Experts checkpoints on NVIDIA H200 GPUs."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

@@ -2,6 +2,7 @@
 title: Qwen3-VL
 metatags:
     description: "Deploy Qwen3-VL vision-language models with SGLang - open model for text, 262K context, enhanced visual reasoning and agent capabilities."
+modalities: [text]
 ---
 
 
@@ -34,7 +35,7 @@ This section provides deployment configurations optimized for different hardware
 
 ### 3.1 Basic Configuration
 
-The Qwen3-VL series offers models in various sizes and architectures, optimized for different hardware platforms including NVIDIA and AMD GPUs, as well as Intel Xeon CPUs. The recommended launch configurations vary by hardware and model size.
+The Qwen3-VL series offers models in various sizes and architectures, optimized for different hardware platforms including NVIDIA and AMD GPUs, as well as Intel Xeon CPUs and Arc Pro B-Series GPUs(codename: BMG (Battlemage)). The recommended launch configurations vary by hardware and model size. Ascend NPU deployment is covered separately in section 3.3.
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
@@ -80,6 +81,29 @@ python -m sglang.launch_server \
 ```
 
 * **Xeon CPU service configuration:** Please refer to the `Notes` part in the serving engine launching section in [the SGLang CPU server document](../../../docs/hardware-platforms/cpu_server#launch-of-the-serving-engine) to better understand how to configure the arguments, especially for TP (tensor parallel) and NUMA binding settings.
+
+### 3.3 Ascend NPU deployment
+
+Qwen3-VL runs on the Ascend **A3 Series**, which is the only Ascend series these checkpoints have been run on. All six checkpoints offered by the command generator above are supported, with **BF16 weights only** — the FP8 checkpoints are not available on the A3 Series, so the generator disables FP8 when A3 Series is selected. Both the Instruct and the Thinking editions work without additional adaptation.
+
+An A3 Series physical card contains two 64 GB dies, and tensor parallelism counts logical devices: TP4 uses two cards and TP16 uses eight. See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
+
+| Checkpoint | TP | Status | NPU CI case (example) |
+| --- | --- | --- | --- |
+| Qwen3-VL-2B | 2 | Not verified | — |
+| Qwen3-VL-4B | 4 | Verified | `test_npu_qwen3_vl_4b_instruct.py` |
+| Qwen3-VL-8B | 4 | Verified | `test_npu_qwen3_vl_8b_instruct.py` |
+| Qwen3-VL-32B | 4 | Not verified | — |
+| Qwen3-VL-30B-A3B | 4 | Verified | `test_npu_qwen3_vl_30b_a3b_instruct.py` |
+| Qwen3-VL-235B-A22B | 16 | Verified | `test_npu_qwen3_vl_235b_a22b_instruct.py` |
+
+**Verified** means the checkpoint is covered by at least one Ascend NPU CI case; those cases run with their own argument sets, which are not identical to the generated command. **Not verified** means no NPU CI case covers the checkpoint and its TP is derived from the Qwen3 (text-only) A3 recipes.
+
+Complete [SGLang installation with NPU support](/docs/hardware-platforms/ascend-npus/getting-started/installation) and check `npu-smi info` before launching. The official NPU image already provides the CANN and NNAL environment; the command generator prepends the two `set_env.sh` lines so the generated block also works on a source install. Every recipe above runs on a single node, so `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` can be left unset; see the [Ascend FAQ](/docs/hardware-platforms/ascend-npus/faq) for when they are needed.
+
+Select **A3 Series** in the command generator above to get the launch command for a checkpoint. The generator adds the NPU runtime and backend flags (`--device npu`, `--attention-backend ascend`, `--mm-attention-backend ascend_attn`, `--enable-multimodal`, `--dtype bfloat16`) plus the tensor-parallel size from the table above; it adds `--reasoning-parser qwen3-thinking` for the Thinking editions and `--tool-call-parser qwen` when the Tool Call Parser selector is enabled.
+
+The image, multi-image and video request examples in section 4.2.1 apply unchanged on A3. No Ascend performance or accuracy numbers are recorded for Qwen3-VL yet; use the benchmark procedure in section 5.1 on your own hardware.
 
 ## 4. Model Invocation
 

@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import torch
 
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
@@ -102,9 +103,10 @@ class DeferredDraftKVStore:
             self._proj_done = torch.cuda.Event()
         self._proj_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._proj_stream), torch.inference_mode():
-            kvs = self._kv_injector.draft_model.project_commit_kv(
-                main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
-            )
+            with draft_model_scope():
+                kvs = self._kv_injector.draft_model.project_commit_kv(
+                    main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
+                )
             if self.kvs is None:
                 assert not _capturing(), "the commit KV buffers are made at a warmup"
                 self.kvs = [kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs]
@@ -189,12 +191,13 @@ class DeferredDraftKVStore:
             state_slot=self.state_slot[:n] if self._with_state_slot else None,
         )
         with torch.inference_mode():
-            self._kv_injector.draft_model.store_commit_kv(
-                kvs=[kv[:n] for kv in self.kvs],
-                swa_loc=swa_loc,
-                positions=positions,
-                pool=pool,
-            )
+            with draft_model_scope():
+                self._kv_injector.draft_model.store_commit_kv(
+                    kvs=[kv[:n] for kv in self.kvs],
+                    swa_loc=swa_loc,
+                    positions=positions,
+                    pool=pool,
+                )
         self.commit_lens.zero_()
 
     def _flush(self, reason: str) -> None:

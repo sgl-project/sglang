@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -49,9 +49,11 @@ def _ratio_after_kv_full_retract(survivors, current: float) -> float:
     batch.batch_size.return_value = len(survivors)
     batch.check_decode_mem.return_value = False
     estimate = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(survivors)
-    batch.retract_decode.return_value = ([MagicMock()], estimate, [])
-
-    scheduler.update_running_batch(batch)
+    with patch(
+        "sglang.srt.managers.scheduler.retract_decode",
+        return_value=([MagicMock()], estimate, []),
+    ):
+        scheduler.update_running_batch(batch)
     return scheduler.new_token_ratio_tracker.current
 
 
