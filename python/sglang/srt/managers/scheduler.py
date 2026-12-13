@@ -1857,6 +1857,11 @@ class Scheduler(
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
             corrector_context = getattr(self.draft_worker, "corrector_context", None)
             corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
+            # A PD decode's retraction backup copies these with the target's.
+            self.request_retirer.bind_draft_pools(
+                kv_pools=self.draft_worker.draft_kv_pools_on_target_slots,
+                state_pools=self.draft_worker.draft_state_pools_on_target_slots,
+            )
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the

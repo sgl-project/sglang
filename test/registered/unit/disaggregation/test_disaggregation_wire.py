@@ -67,11 +67,13 @@ from sglang.srt.disaggregation.nixl.wire.v1 import (
     encode_register,
 )
 from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
     pp_sync_polls,
+    setup_state_kv_args,
     should_send_replicated_state,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -82,6 +84,8 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     request_scoped_state_transfer_indices,
@@ -92,6 +96,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import (
     QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
@@ -1157,7 +1162,9 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
 
     def test_unequal_tp_sizes_are_rejected(self):
         # The GDN head shard pairs prefill rank r with decode rank r.
-        with self.assertRaisesRegex(AssertionError, "equal prefill/decode attn TP"):
+        with self.assertRaisesRegex(
+            IncompatiblePrefillError, "equal prefill/decode attn TP"
+        ):
             self._resolve(prefill_tp=4, decode_tp=2, dst_rank=0)
 
     @staticmethod
@@ -3960,6 +3967,644 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class _AddressNixlAgent(_MemcpyNixlAgent):
+    """NIXL agent stand-in whose WRITE copies between real host addresses."""
+
+    def __init__(self):
+        super().__init__(np.zeros(0, dtype=np.uint8))
+
+    def transfer(self, handle):
+        for (src, length, _), (dst, dst_length, _) in zip(*handle):
+            assert length == dst_length
+            ctypes.memmove(int(dst), int(src), int(length))
+        return "DONE"
+
+
+class TestStaticWindowPairing(CustomTestCase):
+    """A static window pool registers its window entry without a sub-pool name,
+    and each server lists the pages of its own window range: from the later of
+    the decode's prefix and the request's end less the window it retains, to
+    the request's last page. Servers that retain different windows list
+    different lengths that end at the same page. Through the real static entry
+    builder and each transport, a longer source sends its newest pages, so each
+    decode page receives its own logical page, and a shorter source is refused
+    before anything is copied. Mooncake used to keep the source's oldest pages
+    and Mori the common prefix."""
+
+    PAGE = 4
+    TOKENS = 12
+    TRANSPORTS = ("_mooncake", "_nixl", "_mori")
+
+    def _server(self, *, retention, window_base):
+        """A static window pool on the CPU whose request row 1 holds TOKENS
+        tokens at window tokens from ``window_base``."""
+        pool = SWAKVPool(
+            size=64,
+            size_swa=32,
+            page_size=self.PAGE,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            device="cpu",
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=64,
+            size_swa=32,
+            page_size=self.PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=pool,
+            need_sort=False,
+        )
+        requests = SimpleNamespace(
+            req_to_token=torch.zeros(2, 32, dtype=torch.int32), device="cpu"
+        )
+        storage = StaticKVStorage(requests, allocator)
+        storage.bind_window_retention(retention, None)
+        kv_args = SimpleNamespace(
+            engine_rank=0,
+            gpu_id=0,
+            prefill_start_layer=0,
+            prefill_swa_start_layer=0,
+            page_size=self.PAGE,
+        )
+        setup_state_kv_args(kv_args, storage)
+        self.assertEqual(kv_args.state_types, [StateType.SWA])
+        self.assertEqual(kv_args.state_sub_pools, [None])
+        full = torch.arange(8, 8 + self.TOKENS, dtype=torch.int32)
+        requests.req_to_token[1, : self.TOKENS] = full
+        mapping = allocator.full_to_swa_index_mapping
+        mapping[full.long()] = torch.arange(
+            window_base, window_base + self.TOKENS, dtype=mapping.dtype
+        )
+        units = storage.resume_units(
+            window_sub_pool_of(allocator),
+            SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1)),
+            token_start=0,
+            token_boundary=self.TOKENS,
+        )
+        window = pool.swa_kv_pool
+        buffers = [window.k_buffer[0], window.v_buffer[0]]
+        self.assertEqual(
+            kv_args.state_data_ptrs, [[buffer.data_ptr() for buffer in buffers]]
+        )
+        return SimpleNamespace(
+            kv_args=kv_args,
+            pages=units.unit_ids.tolist(),
+            first=units.token_start // self.PAGE,
+            buffers=buffers,
+        )
+
+    def _seed(self, server):
+        # Each window page the server lists holds its logical page, plus one.
+        for i, page in enumerate(server.pages):
+            for buffer in server.buffers:
+                buffer[page * self.PAGE : (page + 1) * self.PAGE] = server.first + i + 1
+
+    def _logical(self, server):
+        # The logical page each listed page holds; -1 where nothing landed.
+        pages = []
+        for page in server.pages:
+            rows = [
+                b[page * self.PAGE : (page + 1) * self.PAGE] for b in server.buffers
+            ]
+            values = {float(v) for rows_ in rows for v in rows_.flatten().tolist()}
+            self.assertEqual(len(values), 1, (page, values))
+            pages.append(int(values.pop()) - 1)
+        return pages
+
+    def _mooncake(self, prefill, decode):
+        def copy(session, blocks):
+            for src, dst, length in blocks:
+                ctypes.memmove(int(dst), int(src), int(length))
+            return 0
+
+        manager = object.__new__(MooncakeKVManager)
+        manager.request_status = {42: KVPoll.Transferring}
+        manager.attn_tp_size = manager.pp_size = 1
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.enable_deferred_decode_kv_release = False
+        manager.state_strides_validated = set()
+        manager.enable_custom_mem_pool = False
+        manager.custom_mem_pool_type = None
+        manager.max_transfer_batch_indices = 1 << 16
+        manager.kv_args = prefill.kv_args
+        attach_mooncake_transport(
+            manager,
+            engine_writes(copy),
+            state=prefill.kv_args.state_data_ptrs,
+            peer_state=decode.kv_args.state_data_ptrs,
+        )
+        info = SimpleNamespace(
+            dst_attn_tp_size=1,
+            dst_tp_rank=0,
+            dst_state_data_ptrs=decode.kv_args.state_data_ptrs,
+            dst_state_item_lens=decode.kv_args.state_item_lens,
+            dst_state_dim_per_tensor=decode.kv_args.state_dim_per_tensor,
+            dst_state_layer_ids=decode.kv_args.state_layer_ids,
+        )
+        req = SimpleNamespace(
+            room=42, mooncake_session_id="session", dst_state_indices=[decode.pages]
+        )
+        with (
+            get_context().override_server_args(enable_unified_memory=False),
+            concurrent.futures.ThreadPoolExecutor(1) as executor,
+        ):
+            rc = MooncakeKVManager.maybe_send_extra(
+                manager,
+                req,
+                [np.array(prefill.pages, dtype=np.int32)],
+                executor,
+                target_rank_registration_info=info,
+            )
+        self.assertEqual(rc, 0)
+
+    def _nixl(self, prefill, decode):
+        manager = object.__new__(NixlKVManager)
+        manager.attn_tp_size = manager.pp_size = 1
+        manager.is_mla_backend = False
+        manager.enable_kv_packing = False
+        manager._prepared_state_plans = {}
+        manager._state_layout_rejections = {}
+        manager.kv_args = prefill.kv_args
+        attach_nixl_transport(
+            manager,
+            _AddressNixlAgent(),
+            state=prefill.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=decode.kv_args.state_data_ptrs,
+        )
+        list(
+            manager.maybe_send_extra(
+                "decode",
+                [np.array(prefill.pages, dtype=np.int32)],
+                decode.kv_args.state_data_ptrs,
+                [decode.pages],
+                1,
+                decode_tp_rank=0,
+                dst_state_item_lens=decode.kv_args.state_item_lens,
+            )
+        )
+
+    def _mori(self, prefill, decode):
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        manager = object.__new__(MoriKVManager)
+        manager.pp_size = manager.state_tp_size = manager.attn_tp_size = 1
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.kv_args = prefill.kv_args
+        src_keys = [("prefill", i) for i in range(len(prefill.buffers))]
+        dst_keys = [("decode", i) for i in range(len(decode.buffers))]
+        manager._local_keys = SimpleNamespace(state=[src_keys])
+        manager._peers = {
+            "decode": SimpleNamespace(
+                remote=None, keys=SimpleNamespace(state=[dst_keys])
+            )
+        }
+        regions = dict(
+            zip(src_keys + dst_keys, prefill.buffers + decode.buffers, strict=True)
+        )
+
+        def write(*, remote, src, dst, plan):
+            # Rows of (source offset, destination offset, bytes).
+            source = regions[src].view(-1).view(torch.uint8)
+            target = regions[dst].view(-1).view(torch.uint8)
+            for begin, end, count in plan.tolist():
+                target[end : end + count] = source[begin : begin + count]
+            return []
+
+        manager._submit_batch_transfer_plan = write
+        peer = SimpleNamespace(
+            engine_key="decode",
+            decode_tp_size=1,
+            dst_state_mem_descs=[None],
+            dst_state_item_lens=decode.kv_args.state_item_lens,
+            dst_state_dim_per_tensor=decode.kv_args.state_dim_per_tensor,
+            dst_state_layer_ids=decode.kv_args.state_layer_ids,
+        )
+        manager.send_state(
+            peer,
+            [np.array(prefill.pages, dtype=np.int32)],
+            [np.array(decode.pages, dtype=np.int32)],
+        )
+
+    def _mooncake_worker(self, prefill, decode):
+        """A Mooncake prefill manager whose worker loop runs for real: its main KV
+        send is recorded, its window entry copied byte for byte."""
+
+        def copy(session, blocks):
+            for src, dst, length in blocks:
+                ctypes.memmove(int(dst), int(src), int(length))
+            return 0
+
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = prefill.kv_args
+        manager.kv_args.kv_data_ptrs = [0x1000]
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1
+        manager.attn_tp_rank = manager.attn_cp_rank = manager.pp_rank = 0
+        manager.enable_trace = manager.enable_staging = False
+        manager.enable_deferred_decode_kv_release = False
+        manager.kv_shard_state_peer_only = False
+        manager.exchange_aux_item_lens = False
+        manager.enable_custom_mem_pool = False
+        manager.custom_mem_pool_type = None
+        manager.max_transfer_batch_indices = 1 << 16
+        manager.state_strides_validated = set()
+        manager.bootstrap_port = 1234
+        manager.session_lock = threading.Lock()
+        manager.failure_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.failed_sessions = set()
+        manager.session_failures = defaultdict(int)
+        manager.failed_session_probes = {}
+        manager.failure_records = {}
+        manager.state_layout_rejections = {}
+        manager._staging_outstanding = defaultdict(int)
+        manager._send_records = {}
+        manager.deferred_bootstrap = None
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager.req_to_decode_prefix_len = {}
+        manager.decode_kv_args_table = {
+            "session": SimpleNamespace(
+                dst_kv_ptrs=[0x2000],
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
+                dst_state_data_ptrs=decode.kv_args.state_data_ptrs,
+                dst_state_item_lens=decode.kv_args.state_item_lens,
+                dst_state_dim_per_tensor=decode.kv_args.state_dim_per_tensor,
+                dst_state_layer_ids=decode.kv_args.state_layer_ids,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                dst_kv_item_len=64,
+                dst_kv_layer_ids=[],
+                num_draft_entries=0,
+                requires_dcp_relayout=False,
+            )
+        }
+        manager.send_kvcache = Mock(return_value=0)
+        manager.send_kv_status_message = Mock()
+        attach_mooncake_transport(
+            manager,
+            engine_writes(copy),
+            state=prefill.kv_args.state_data_ptrs,
+            peer_state=decode.kv_args.state_data_ptrs,
+        )
+        return manager
+
+    def test_a_short_window_fails_its_room_and_the_mooncake_worker_goes_on(self):
+        """Two rooms through one real Mooncake worker. The first needs three window
+        pages from a prefill that retains two: it fails before its last chunk
+        sends anything (no KV, no window page), and the decode is told so. The
+        second needs the decode's newest two and transfers whole. The worker
+        then stops on its sentinel instead of dying on the first room."""
+        prefill = self._server(retention=8, window_base=20)
+        decode = self._server(retention=12, window_base=4)
+        self._seed(prefill)
+        manager = self._mooncake_worker(prefill, decode)
+        queue = FastQueue()
+        for room, dst_pages in ((41, decode.pages), (42, decode.pages[1:])):
+            manager.request_status[room] = KVPoll.Transferring
+            manager.transfer_infos[room] = {
+                "session": TransferInfo(
+                    room=room,
+                    endpoint="127.0.0.1",
+                    dst_port=1234,
+                    mooncake_session_id="session",
+                    dst_kv_indices=np.array([room], dtype=np.int32),
+                    dst_aux_index=-1,
+                    dst_state_indices=[dst_pages],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                )
+            }
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.array([room], dtype=np.int32),
+                    index_slice=slice(0, 1),
+                    is_last_chunk=True,
+                    prefill_aux_index=None,
+                    state_indices=[np.array(prefill.pages, dtype=np.int32)],
+                )
+            )
+        queue.put(None)
+        with (
+            get_context().override_server_args(enable_unified_memory=False),
+            concurrent.futures.ThreadPoolExecutor(1) as executor,
+        ):
+            manager.transfer_worker(queue, executor)
+
+        self.assertEqual(manager.request_status[41], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", manager.failure_records[41])
+        self.assertEqual(manager.request_status[42], KVPoll.Success)
+        self.assertNotIn(42, manager.failure_records)
+        sent = [c.args[1].tolist() for c in manager.send_kvcache.call_args_list]
+        self.assertEqual(sent, [[42]])
+        self.assertEqual(self._logical(decode), [-1, 1, 2])
+        told = {
+            c.kwargs["bootstrap_room"]: c.kwargs["status"]
+            for c in manager.send_kv_status_message.call_args_list
+        }
+        self.assertEqual(told, {41: KVPoll.Failed, 42: KVPoll.Success})
+
+    def test_a_short_window_at_a_second_destination_keeps_the_chunk_from_both(self):
+        """A room with two destinations, the second retaining more window than
+        the prefill lists: neither destination gets any of the last chunk, not
+        its KV, its window pages or its aux data; the room fails and both are
+        told; the worker releases the room. A compatible room then reaches both
+        whole. Each destination was once checked just before its own send, so
+        the first received the whole chunk before the second refused."""
+        prefill = self._server(retention=8, window_base=20)
+        decode = self._server(retention=8, window_base=4)
+        short = self._server(retention=12, window_base=4)
+        self._seed(prefill)
+        manager = self._mooncake_worker(prefill, decode)
+        manager.decode_kv_args_table["short"] = SimpleNamespace(
+            **{
+                **vars(manager.decode_kv_args_table["session"]),
+                "dst_state_data_ptrs": short.kv_args.state_data_ptrs,
+                "dst_state_item_lens": short.kv_args.state_item_lens,
+                "dst_state_dim_per_tensor": short.kv_args.state_dim_per_tensor,
+                "dst_state_layer_ids": short.kv_args.state_layer_ids,
+            }
+        )
+        state = [list(s) for s in short.kv_args.state_data_ptrs]
+        keys = BufferKeys.for_buffers([], [], state)
+        manager._peers["short"] = PeerBuffers(
+            remote=manager.transport.import_registration(
+                session_id="short", bases=dict(keys.pair([], [], state))
+            ),
+            keys=keys,
+        )
+        manager.send_aux = Mock(return_value=0)
+        manager.aux_writer_tp = (1, 0)
+
+        def run(room, pages):
+            manager.request_status[room] = KVPoll.Transferring
+            manager.transfer_infos[room] = {
+                session: TransferInfo(
+                    room=room,
+                    endpoint="127.0.0.1",
+                    dst_port=port,
+                    mooncake_session_id=session,
+                    dst_kv_indices=np.array([room], dtype=np.int32),
+                    dst_aux_index=0,
+                    dst_state_indices=[dst_pages],
+                    required_dst_info_num=2,
+                    is_dummy=False,
+                )
+                for session, port, dst_pages in (
+                    ("session", 1234, pages[0]),
+                    ("short", 1235, pages[1]),
+                )
+            }
+            queue = FastQueue()
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.array([room], dtype=np.int32),
+                    index_slice=slice(0, 1),
+                    is_last_chunk=True,
+                    prefill_aux_index=0,
+                    state_indices=[np.array(prefill.pages, dtype=np.int32)],
+                )
+            )
+            queue.put(None)
+            with (
+                get_context().override_server_args(enable_unified_memory=False),
+                concurrent.futures.ThreadPoolExecutor(1) as executor,
+            ):
+                manager.transfer_worker(queue, executor)
+
+        def told(room):
+            return [
+                (c.kwargs["status"], sorted(c.kwargs["targets"]))
+                for c in manager.send_kv_status_message.call_args_list
+                if c.kwargs["bootstrap_room"] == room
+            ]
+
+        run(41, (decode.pages, short.pages))
+        # Bytes: no destination received any of the last chunk.
+        manager.send_kvcache.assert_not_called()
+        manager.send_aux.assert_not_called()
+        self.assertEqual(self._logical(decode), [-1, -1])
+        self.assertEqual(self._logical(short), [-1, -1, -1])
+        # Status: the room failed, and both destinations heard only that.
+        self.assertEqual(manager.request_status[41], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", manager.failure_records[41])
+        self.assertEqual(
+            told(41), [(KVPoll.Failed, [("127.0.0.1", 1234), ("127.0.0.1", 1235)])]
+        )
+        # Release: nothing of the room is outstanding or kept.
+        self.assertEqual(manager._staging_outstanding.get(41, 0), 0)
+        self.assertNotIn(41, manager.transfer_infos)
+
+        run(42, (decode.pages, short.pages[1:]))
+        self.assertEqual(manager.request_status[42], KVPoll.Success)
+        self.assertEqual(
+            sorted(c.args[0] for c in manager.send_kvcache.call_args_list),
+            ["session", "short"],
+        )
+        self.assertEqual(manager.send_aux.call_count, 2)
+        self.assertEqual(self._logical(decode), [1, 2])
+        self.assertEqual(self._logical(short), [-1, 1, 2])
+        self.assertEqual(
+            told(42), [(KVPoll.Success, [("127.0.0.1", 1234), ("127.0.0.1", 1235)])]
+        )
+
+    def test_a_short_window_fails_its_room_and_the_mori_worker_goes_on(self):
+        """The same two rooms through Mori's worker: the first fails before its
+        last chunk submits anything, and the second submits its KV and window."""
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        manager = object.__new__(MoriKVManager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.enable_deferred_decode_kv_release = False
+        manager.kv_args = SimpleNamespace(state_types=[StateType.SWA])
+        manager._local_keys = SimpleNamespace(state=[[("prefill", 0)]])
+        manager.transfer_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.failure_lock = threading.Lock()
+        manager.failure_records = {}
+        manager.deferred_bootstrap = None
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager.decode_kv_args_table = {
+            "decode": SimpleNamespace(requires_dcp_relayout=False)
+        }
+        manager.send_kvcache = Mock(return_value=[])
+        manager.send_state = Mock(return_value=[])
+        manager.send_kv_status_message = Mock()
+        queue = FastQueue()
+        for room, dst_pages in ((41, [7, 8, 9]), (42, [8, 9])):
+            manager.request_status[room] = KVPoll.WaitingForInput
+            manager.transfer_infos[room] = {
+                "decode": SimpleNamespace(
+                    engine_key="decode",
+                    endpoint="127.0.0.1",
+                    dst_port=1234,
+                    is_dummy=False,
+                    dst_kv_indices=np.array([room], dtype=np.int32),
+                    dst_state_indices=[np.array(dst_pages, dtype=np.int32)],
+                    dst_aux_index=-1,
+                    decode_prefix_len=0,
+                )
+            }
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.array([room], dtype=np.int32),
+                    index_slice=slice(0, 1),
+                    is_last_chunk=True,
+                    prefill_aux_index=None,
+                    state_indices=[np.array([3, 4], dtype=np.int32)],
+                )
+            )
+        queue.put(None)
+        manager._transfer_worker(queue)
+
+        self.assertEqual(manager.request_status[41], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", manager.failure_records[41])
+        self.assertEqual(manager.request_status[42], KVPoll.Success)
+        self.assertEqual(
+            [c.args[1].tolist() for c in manager.send_kvcache.call_args_list], [[42]]
+        )
+        manager.send_state.assert_called_once()
+        told = {
+            c.kwargs["bootstrap_room"]: c.kwargs["status"]
+            for c in manager.send_kv_status_message.call_args_list
+        }
+        self.assertEqual(told, {41: KVPoll.Failed, 42: KVPoll.Success})
+
+    def test_a_short_window_at_a_second_mori_target_keeps_the_chunk_from_both(self):
+        """Mori asks every target before the last chunk submits anything: with
+        the second of two targets short, neither gets the chunk's KV or window,
+        the room fails and both are told; a compatible room then reaches both."""
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        manager = object.__new__(MoriKVManager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.enable_deferred_decode_kv_release = False
+        manager.kv_args = SimpleNamespace(state_types=[StateType.SWA])
+        manager._local_keys = SimpleNamespace(state=[[("prefill", 0)]])
+        manager.transfer_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.failure_lock = threading.Lock()
+        manager.failure_records = {}
+        manager.deferred_bootstrap = None
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager.decode_kv_args_table = {
+            key: SimpleNamespace(requires_dcp_relayout=False)
+            for key in ("decode", "short")
+        }
+        manager.send_kvcache = Mock(return_value=[])
+        manager.send_state = Mock(return_value=[])
+        manager.send_kv_status_message = Mock()
+
+        def run(room, short_pages):
+            manager.request_status[room] = KVPoll.WaitingForInput
+            manager.transfer_infos[room] = {
+                key: SimpleNamespace(
+                    engine_key=key,
+                    endpoint="127.0.0.1",
+                    dst_port=port,
+                    is_dummy=False,
+                    dst_kv_indices=np.array([room], dtype=np.int32),
+                    dst_state_indices=[np.array(pages, dtype=np.int32)],
+                    dst_aux_index=-1,
+                    decode_prefix_len=0,
+                )
+                for key, port, pages in (
+                    ("decode", 1234, [8, 9]),
+                    ("short", 1235, short_pages),
+                )
+            }
+            queue = FastQueue()
+            queue.put(
+                TransferKVChunk(
+                    room=room,
+                    prefill_kv_indices=np.array([room], dtype=np.int32),
+                    index_slice=slice(0, 1),
+                    is_last_chunk=True,
+                    prefill_aux_index=None,
+                    state_indices=[np.array([3, 4], dtype=np.int32)],
+                )
+            )
+            queue.put(None)
+            manager._transfer_worker(queue)
+
+        run(41, [7, 8, 9])
+        manager.send_kvcache.assert_not_called()
+        manager.send_state.assert_not_called()
+        self.assertEqual(manager.request_status[41], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", manager.failure_records[41])
+        failures = [
+            sorted(c.kwargs["targets"])
+            for c in manager.send_kv_status_message.call_args_list
+            if c.kwargs["bootstrap_room"] == 41
+        ]
+        self.assertEqual(failures, [[("127.0.0.1", 1234), ("127.0.0.1", 1235)]])
+
+        run(42, [8, 9])
+        self.assertEqual(manager.request_status[42], KVPoll.Success)
+        self.assertEqual(manager.send_kvcache.call_count, 2)
+        self.assertEqual(manager.send_state.call_count, 2)
+
+    def test_a_longer_source_sends_its_newest_pages(self):
+        """Prefill retains 12 tokens (three pages), the decode 8 (two): the
+        decode's pages receive logical pages 1 and 2."""
+        for name in self.TRANSPORTS:
+            with self.subTest(transport=name):
+                prefill = self._server(retention=12, window_base=20)
+                decode = self._server(retention=8, window_base=4)
+                self.assertEqual((len(prefill.pages), len(decode.pages)), (3, 2))
+                self._seed(prefill)
+                getattr(self, name)(prefill, decode)
+                self.assertEqual(self._logical(decode), [1, 2])
+
+    def test_a_shorter_source_is_refused_before_anything_is_copied(self):
+        for name in self.TRANSPORTS:
+            with self.subTest(transport=name):
+                prefill = self._server(retention=8, window_base=20)
+                decode = self._server(retention=12, window_base=4)
+                self._seed(prefill)
+                with self.assertRaisesRegex(RuntimeError, "PD window entry mismatch"):
+                    getattr(self, name)(prefill, decode)
+                self.assertEqual(self._logical(decode), [-1, -1, -1])
+
+    def test_equal_windows_copy_page_for_page(self):
+        for name in self.TRANSPORTS:
+            with self.subTest(transport=name):
+                prefill = self._server(retention=12, window_base=20)
+                decode = self._server(retention=12, window_base=4)
+                self._seed(prefill)
+                getattr(self, name)(prefill, decode)
+                self.assertEqual(self._logical(decode), [0, 1, 2])
 
 
 if __name__ == "__main__":

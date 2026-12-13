@@ -49,6 +49,11 @@ class StateType(str, enum.Enum):
     BLOCK_SCALE_SWA = "block_scale_swa"
 
 
+# Entries indexed by a window's pages. Each side sends the pages of its own
+# window range, which ends at the request's last page (`align_window_tails`).
+WINDOW_PAGED_STATE_TYPES = frozenset((StateType.SWA, StateType.BLOCK_SCALE_SWA))
+
+
 @dataclasses.dataclass
 class KVTransferMetric:
     # Backends that cannot isolate transfer latency can leave this as None.

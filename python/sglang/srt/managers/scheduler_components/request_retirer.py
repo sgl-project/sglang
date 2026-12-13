@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
@@ -51,6 +52,8 @@ class RequestRetirer:
         stream_output: Callable[..., None],
     ):
         self.tree_cache = tree_cache
+        self.draft_kv_pools: tuple = ()
+        self.draft_state_pools: tuple = ()
         self.beam_coordinator = beam_coordinator
         self.hisparse_coordinator = hisparse_coordinator
         self.uocr_runtime = uocr_runtime
@@ -59,6 +62,15 @@ class RequestRetirer:
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
+
+    def bind_draft_pools(
+        self, *, kv_pools: Sequence[KVCache], state_pools: Sequence[Any]
+    ) -> None:
+        """The draft pools the target's slots index, and the drafts' own
+        recurrent-state pools, which follow the target's state slot: a PD
+        decode's retraction backup copies them with the target's."""
+        self.draft_kv_pools = tuple(kv_pools)
+        self.draft_state_pools = tuple(state_pools)
 
     def abort(
         self,
@@ -145,6 +157,8 @@ class RequestRetirer:
                 self.tree_cache.req_to_token_pool,
                 self.tree_cache.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
+                self.draft_kv_pools,
+                self.draft_state_pools,
             )
         else:
             resumable = req.resumable_by_rebootstrap

@@ -1580,7 +1580,17 @@ class Req(ReqDllmMixin):
             return None
         return allocator.state.pool
 
-    def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
+    def offload_kv_cache(
+        self,
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        draft_kv_pools=(),
+        draft_state_pools=(),
+    ):
+        """Copy the request's KV to the CPU: the allocator's pool, each of
+        ``draft_kv_pools``, a draft's pool indexed by the same slots, and each
+        of ``draft_state_pools``, a draft's own recurrent state at the target's
+        state slot."""
         token_indices = req_to_token_pool.req_to_token[
             self.kv.req_pool_idx, : self.seqlen - 1
         ]
@@ -1598,6 +1608,23 @@ class Req(ReqDllmMixin):
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
                 if mamba_pool is not None and self.kv.holds_mamba
                 else None
+            ),
+            draft_copies=tuple(
+                (
+                    pool,
+                    pool.get_cpu_copy(
+                        token_indices, req_pool_index=self.kv.req_pool_idx
+                    ),
+                )
+                for pool in draft_kv_pools
+            ),
+            draft_state_copies=(
+                tuple(
+                    (pool, pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0)))
+                    for pool in draft_state_pools
+                )
+                if self.kv.holds_mamba
+                else ()
             ),
         )
 
@@ -1618,6 +1645,14 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        # A draft's pool shares the target's slots: its rows land in the new ones.
+        for pool, draft_cpu in self.kv.retraction_backup.draft_copies:
+            pool.load_cpu_copy(
+                draft_cpu, token_indices, req_pool_index=self.kv.req_pool_idx
+            )
+        # A draft's own state follows the target's: into the new state slot.
+        for pool, state_cpu in self.kv.retraction_backup.draft_state_copies:
+            pool.load_cpu_copy(state_cpu, self.kv.mamba_pool_idx.unsqueeze(0))
         self.kv.retraction_backup = None
 
     def build_rebootstrap_payload(self) -> dict:

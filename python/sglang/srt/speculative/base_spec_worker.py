@@ -263,6 +263,46 @@ class BaseSpecWorker(ABC):
             return (draft_worker.model_runner,)
         return tuple(draft_worker.draft_runners)
 
+    def _draft_runners_on_target_slots(self) -> tuple[ModelRunner, ...]:
+        """The EAGLE family's draft runners (EAGLE, EAGLE3, standalone, and each
+        step of multi-layer EAGLE) with pools of their own that the target's
+        allocator indexes. A fused draft keeps its KV in the target's pool;
+        other drafts are not covered."""
+        spec_algorithm = self.target_worker.model_runner.spec_algorithm
+        if not (spec_algorithm.is_eagle() or spec_algorithm.is_standalone()):
+            return ()
+        allocator = self.target_worker.model_runner.token_to_kv_pool_allocator
+        return tuple(
+            runner
+            for runner in self._draft_model_runners()
+            if not runner.runner_ids.is_fused_draft
+            and runner.token_to_kv_pool_allocator is allocator
+        )
+
+    @property
+    def draft_kv_pools_on_target_slots(self) -> tuple:
+        """Those runners' KV pools, each once: a request's draft KV sits at its
+        target slots."""
+        pools = {}
+        for runner in self._draft_runners_on_target_slots():
+            pools.setdefault(id(runner.token_to_kv_pool), runner.token_to_kv_pool)
+        return tuple(pools.values())
+
+    @property
+    def draft_state_pools_on_target_slots(self) -> tuple:
+        """Those runners' recurrent-state pools that are not the target's, each
+        once: a multi-layer EAGLE head that owns its depth keeps its own state,
+        at the target's state slot. A draft sharing the target's state needs no
+        copy of its own."""
+        target_pool = self.target_worker.model_runner.token_to_kv_pool
+        target_state = target_pool.layer_router.part_view(STATE_PART)
+        pools = {}
+        for runner in self._draft_runners_on_target_slots():
+            state = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
+            if state is not None and state is not target_state:
+                pools.setdefault(id(state), state)
+        return tuple(pools.values())
+
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
         draft_runners = self._draft_model_runners()
