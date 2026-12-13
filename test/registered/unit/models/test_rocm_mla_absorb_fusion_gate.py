@@ -135,11 +135,17 @@ class TestIndexerFrontMlaRows(CustomTestCase):
         latent = torch.randn(4, 576).bfloat16()
         k_nope = torch.randn(4, 512).bfloat16()
 
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        fp4_indexer = object.__new__(Indexer)
+        fp4_indexer.fp4_index_k = True
+
         def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
             attn = _attn(
                 attn_mqa=SimpleNamespace(is_cross_attention=False),
                 is_dcp_mla_decode_phase=lambda batch: False,
                 **{
+                    "indexer": fp4_indexer,
                     "rotary_emb": None,
                     "kv_lora_rank": 512,
                     "save_kv_cache": True,
