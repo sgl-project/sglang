@@ -167,9 +167,16 @@ def _builtin_pipeline_module(pipeline_class_name: str) -> Optional[str]:
         + r"""["']"""
     )
     for module_name in _builtin_pipeline_modules():
-        with open(importlib.util.find_spec(module_name).origin, encoding="utf-8") as f:
-            if declaration.search(f.read()):
-                return module_name
+        # A module whose loader has no source (bytecode only, or an archive
+        # without the .py files) still imports; the discovery fallback finds it.
+        try:
+            source = importlib.util.find_spec(module_name).loader.get_source(
+                module_name
+            )
+        except ImportError:
+            continue
+        if source is not None and declaration.search(source):
+            return module_name
     return None
 
 

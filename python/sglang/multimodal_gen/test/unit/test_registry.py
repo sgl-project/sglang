@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model routing in the registry, without Hub access."""
 
+import importlib
 import json
+import py_compile
 import sys
+import zipfile
 
 import pytest
 
@@ -21,9 +24,11 @@ from sglang.multimodal_gen.runtime.models import registry as model_registry
 def clear_registry_cache():
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._builtin_pipeline_module.cache_clear()
     yield
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._builtin_pipeline_module.cache_clear()
 
 
 def _checkpoint_dir(
@@ -123,6 +128,48 @@ def test_every_builtin_pipeline_is_found_from_its_source():
     assert builtins
     for name, cls in builtins.items():
         assert registry._builtin_pipeline_module(name) == cls.__module__, name
+
+
+_PACKAGED_PIPELINE = (
+    "from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (\n"
+    "    ComposedPipelineBase,\n"
+    ")\n"
+    "class PackagedPipeline(ComposedPipelineBase):\n"
+    "    pipeline_name = 'PackagedPipeline'\n"
+    "EntryClass = PackagedPipeline\n"
+)
+
+
+@pytest.mark.parametrize("packaging", ["bytecode", "zip"])
+def test_pipeline_packaged_without_a_source_file_is_found(
+    tmp_path, monkeypatch, request, undiscovered_pipelines, packaging
+):
+    """A pipeline module shipped as bytecode only, or inside a zip, imports
+    without a source file to open: the zip's source is read through its
+    loader, and a module with no source at all is left to discovery."""
+    module_name = registry._BUILTIN_PIPELINES_PACKAGE + "._packaged_pipeline"
+    if packaging == "bytecode":
+        entry = tmp_path / "bytecode"
+        entry.mkdir()
+        source = entry / "_packaged_pipeline.py"
+        source.write_text(_PACKAGED_PIPELINE)
+        py_compile.compile(
+            str(source), cfile=str(entry / "_packaged_pipeline.pyc"), doraise=True
+        )
+        source.unlink()
+    else:
+        entry = tmp_path / "pipelines.zip"
+        with zipfile.ZipFile(entry, "w") as archive:
+            archive.writestr("_packaged_pipeline.py", _PACKAGED_PIPELINE)
+    package = importlib.import_module(registry._BUILTIN_PIPELINES_PACKAGE)
+    monkeypatch.setattr(package, "__path__", [*package.__path__, str(entry)])
+    request.addfinalizer(lambda: sys.modules.pop(module_name, None))
+    importlib.invalidate_caches()
+
+    expected = None if packaging == "bytecode" else module_name
+    assert registry._builtin_pipeline_module("PackagedPipeline") == expected
+    registry._ensure_pipeline_registered("PackagedPipeline")
+    assert registry._PIPELINE_REGISTRY["PackagedPipeline"].__module__ == module_name
 
 
 @pytest.mark.parametrize("modular_class", [None, "SomeModularPipeline"])
