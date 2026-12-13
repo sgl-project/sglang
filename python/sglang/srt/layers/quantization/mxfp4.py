@@ -898,6 +898,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 from deep_gemm import transform_weights_for_mega_moe
 
                 from sglang.srt.layers.moe.mega_moe import (
+                    _is_mega_moe_localization_enabled,
                     _mega_moe_mma_type,
                     check_mega_moe_shapes,
                 )
@@ -919,11 +920,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     mma_type=mma_type,
                     **kw,
                 )
+                w13, w2 = l1_pair[0], l2_pair[0]
+                if relu2 and _is_mega_moe_localization_enabled():
+                    import deep_gemm
+
+                    # As build_mega_moe_experts_weights: (domains, experts,
+                    # N / domains, K) for the kernel, the expert-major view of
+                    # the same memory for the parameters.
+                    l1_pair = (deep_gemm.localize(w13), l1_pair[1])
+                    l2_pair = (deep_gemm.localize(w2), l2_pair[1])
+                    w13, w2 = l1_pair[0].transpose(0, 1), l2_pair[0].transpose(0, 1)
+                    layer._mega_moe_weights_localized = True
                 layer.mega_l1_weights = l1_pair
                 layer.mega_l2_weights = l2_pair
-                layer.w13_weight.data = l1_pair[0]
+                layer.w13_weight.data = w13
                 layer.w13_weight_scale.data = l1_pair[1]
-                layer.w2_weight.data = l2_pair[0]
+                layer.w2_weight.data = w2
                 layer.w2_weight_scale.data = l2_pair[1]
                 layer._mega_moe_weights_built = True
             layer._mxfp4_backend = "deep_gemm"
