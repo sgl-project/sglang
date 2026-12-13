@@ -233,6 +233,18 @@ def num_splits_heuristic(
     return max(1, min(num_sms // total_mblocks, max_splits, num_n_blocks))
 
 
+def num_splits_heuristic_sm90_decode(total_mblocks, num_SMs, num_n_blocks, max_splits):
+    """Conservative short-span decode policy; host-side bounds only.
+
+    A short span (at most 32 KV tiles) with at least a quarter-SM wave of independent
+    query/head blocks amortizes poorly across split/reduce launches: keep it unsplit. Sparse
+    grids and longer spans keep the occupancy heuristic. A policy, not an autotuned optimum.
+    """
+    if num_n_blocks <= 32 and total_mblocks * 4 >= num_SMs:
+        return 1
+    return max(1, num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, max_splits))
+
+
 def fixed_seqlen_k_num_splits(inputs: FwdHeuristicInputs) -> int:
     """Return the minimum split count required by a fixed KV extent."""
     seqlen_k_per_split = inputs.seqlen_k_per_split
@@ -293,9 +305,11 @@ def select_sm90_tile(
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
         return 128, tile_n, True, True
-    else:  # hdim 256
+    elif head_dim <= 256:
         tile_n = 64 if is_local else 80
         return 128, tile_n, True, True
+    else:  # hdim 512: 64x64, P through smem, two MMA warpgroups on N
+        return 64, 64, False, True
 
 
 def fit_tile_to_block_sparsity(
@@ -706,8 +720,14 @@ SM90_TMA_REGISTERS = {
 }
 
 
+def sm90_num_mma_warp_groups(tile_m: int, head_dim: int, head_dim_v: int) -> int:
+    """MMA warpgroups of the SM90 forward: one per 64 Q rows, two along N at hdim 512."""
+    # See FlashAttentionForwardSm90._get_tiled_mma.
+    return tile_m // 64 * (2 if max(head_dim, head_dim_v) > 256 else 1)
+
+
 def select_sm90_registers(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> Sm90Registers:
-    num_mma_warp_groups = tile_m // 64
+    num_mma_warp_groups = sm90_num_mma_warp_groups(tile_m, inputs.head_dim, inputs.head_dim_v)
     tma_q = not (inputs.pack_gqa and tile_m % inputs.qhead_per_kvhead != 0)
     tma_kv = inputs.page_size in (None, tile_n)
     # A cp.async Q or KV producer needs more registers.
@@ -757,7 +777,7 @@ def check_register_record(registers: object, expected: type, kernel: str) -> Non
         raise ValueError(f"Register counts must be multiples of 8 in [24, 256], got {registers}")
 
 
-def validate_registers(config: "FwdConfig") -> None:
+def validate_registers(config: "FwdConfig", inputs: "FwdHeuristicInputs | None" = None) -> None:
     """Reject register splits the kernels cannot apply with setmaxnreg."""
     registers = config.registers
     expected = {9: Sm90Registers, 10: Sm100Registers, 11: Sm100Registers}.get(
@@ -767,7 +787,11 @@ def validate_registers(config: "FwdConfig") -> None:
     if registers is None:
         return
     if isinstance(registers, Sm90Registers):
-        num_mma_warp_groups = config.tile_m // 64
+        num_mma_warp_groups = (
+            config.tile_m // 64
+            if inputs is None
+            else sm90_num_mma_warp_groups(config.tile_m, inputs.head_dim, inputs.head_dim_v)
+        )
         launch = 65536 // (128 * (num_mma_warp_groups + 1))
         budget = num_mma_warp_groups * registers.mma + registers.producer
         if not registers.producer <= launch <= registers.mma:
@@ -1881,8 +1905,24 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 picks the count automatically (conservative policy at max_seqlen_q == 1); block
+        # sparsity, seqlen_k_per_split and caller-built scheduler metadata stay unsplit.
+        if (
+            inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
+        ):
+            num_splits = 1
+        else:
+            split_selector = (
+                num_splits_heuristic_sm90_decode
+                if inputs.max_seqlen_q == 1
+                else num_splits_heuristic
+            )
+            num_splits = split_selector(total_mblocks, inputs.num_sms, num_n_blocks, 128)
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 split automatically, and MXFP8 forward is unsplit.
+        # Only SM90 and SM100/SM110 split automatically, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
@@ -2251,7 +2291,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 f"SM{capacity} forward does not support SM100-only options: "
                 + ", ".join(f"{n}={getattr(config, n)} (needs {neutral[n]})" for n in mismatched)
             )
-        validate_registers(config)
+        validate_registers(config, inputs)
         return
 
     if config.ex2_emu_freq < 0 or config.ex2_emu_start_frg < 0:
@@ -2342,7 +2382,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     ):
         raise ValueError("2CTA instructions are not supported for this forward problem")
     validate_sm100_smem_layout(config, inputs)
-    validate_registers(config)
+    validate_registers(config, inputs)
 
 
 def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:

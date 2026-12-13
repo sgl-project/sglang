@@ -1547,7 +1547,7 @@ class TestFlashAttention4SM90(CustomTestCase):
             q_len,
             splits,
             pack,
-        ) in itertools.product(((256, 16, (1023, 0)),), cases):
+        ) in itertools.product(((256, 16, (1023, 0)), (512, 4, (-1, -1))), cases):
             with self.subTest(
                 dim=dim, page=page_size, q_len=q_len, splits=splits, pack=pack
             ):
@@ -1687,7 +1687,7 @@ class TestFlashAttention4SM90(CustomTestCase):
         crosses the left-window boundary, and uneven query lengths exercise
         padded tiles and packed GQA. Dropping mask_mod must fail this test.
         """
-        for dim, kv_heads, window in ((256, 16, 31),):
+        for dim, kv_heads, window in ((256, 16, 31), (512, 4, -1)):
             for splits, pack in ((1, True), (3, False)):
                 with self.subTest(dim=dim, splits=splits, pack=pack):
                     torch.manual_seed(123)
