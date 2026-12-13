@@ -6,7 +6,7 @@ token views and one `ChainAllocator` over all of them.
 """
 
 import logging
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -92,6 +92,28 @@ def _log_banner(*lines) -> None:
     for line in lines:
         logger.info("[unified-memory-pool] %s", line)
     logger.info(rule)
+
+
+def _unit_layout_lines(plan: KVStoragePlan) -> Tuple[str, ...]:
+    """Per sub-pool, its unit and where each row type sits in it; then the
+    identity a PD peer's layout must match."""
+    lines = []
+    for sub_pool in plan.owner_first():
+        layout = plan.unit_layout(sub_pool.name)
+        rows = "; ".join(
+            f"{'' if t.owner == 'target' else t.owner + ' '}{t.part}.{t.family} "
+            f"x{len(t.layer_offsets)} at byte {t.layer_offsets[0]}: "
+            f"{t.rows_per_page} per unit, stride {t.row_stride} B, "
+            f"{tuple(t.row_shape)} {t.dtype}"
+            for t in layout.types
+        )
+        unit = (
+            f"{layout.page_bytes} B units of {layout.page_size} tokens"
+            if layout.whole_pages
+            else f"{layout.page_size} x {layout.entry_bytes} B units"
+        )
+        lines.append(f"  {sub_pool.name} ({layout.strategy}): {unit}; {rows}")
+    return (*lines, f"  layout identity {plan.layout_identity()}")
 
 
 def _build_request_table(
@@ -395,6 +417,7 @@ def build_kv_storage(
             ctx.max_num_reqs,
             allocator.available_size(),
         ),
+        *_unit_layout_lines(plan),
         *(
             ()
             if ctx.mamba_full_memory_ratio is None or state is None

@@ -20,7 +20,9 @@ from sglang.srt.mem_cache.kv.layout.base import (
     _check_row_alignment,
     check_physical_id_bound,
     dense_rows,
+    dense_unit_layout,
 )
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.fused_draft import DenseDraftRegion, MLADraftRegion
@@ -126,6 +128,25 @@ class MLASubPoolSpec(SubPoolSpec):
                 return replicated_token_layout(parts, self.draft_region)[0]
             parts += self.draft_region.parts(self.draft_offset_in_entry())
         return DenseEntryLayout(entry_bytes=self.entry_bytes(), parts=parts)
+
+    def unit_layout(
+        self, *, page_size: int, kv_cache_dtype: Optional[torch.dtype] = None
+    ) -> UnitLayout:
+        """``kv_cache_dtype``: what the latent rows hold, which this spec keeps
+        only as their storage dtype (bytes for FP8); that one by default."""
+        return dense_unit_layout(
+            page_size=page_size,
+            entry_bytes=self.entry_bytes(),
+            target=self._target_parts(),
+            dtypes={
+                "kv": self.store_dtype if kv_cache_dtype is None else kv_cache_dtype
+            },
+            value_width=self.kv_lora_rank,
+            region=self.draft_region,
+            draft_offset=(
+                0 if self.draft_region is None else self.draft_offset_in_entry()
+            ),
+        )
 
     def views(self, arena) -> List[torch.Tensor]:
         """Per-layer latent views over this sub-pool's band of ``arena``,

@@ -508,6 +508,12 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     ]
 
 
+class IncompatiblePrefillError(RuntimeError):
+    """A prefill this decode cannot pair with, as its bootstrap answer shows: a
+    deployment whose servers are configured apart, not a fault of either. The
+    decode turns that prefill away, so only the requests routed to it fail."""
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -520,7 +526,7 @@ def check_state_wire(
         prefill_kinds = {entry[1] is None for entry in prefill_wire}
         decode_kinds = {entry[1] is None for entry in decode_wire}
         if prefill_wire and prefill_kinds != decode_kinds:
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: prefill server registers {prefill_wire}, "
                 f"but decode server registers {decode_wire}. A server with unified "
                 "memory cannot pair with one without it: mixed pool kinds are not "
@@ -537,7 +543,7 @@ def check_state_wire(
         ):
             if not shorter:
                 return
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 "PD state entry mismatch: the prefill server keeps a shorter "
                 "window tail than the decode server needs, as (sub-pool, prefill "
                 f"tail, decode tail): {shorter}. Both servers need the same "
@@ -551,13 +557,13 @@ def check_state_wire(
         ("decode", decode_wire, prefill_wire),
     ):
         if wire[:-2] == other and [entry[0] for entry in wire[-2:]] == ring_entries:
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
                 f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
                 f"{role} server, or align the flags that turn the ring on."
             )
-    raise RuntimeError(
+    raise IncompatiblePrefillError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
         f"decode server registers {decode_wire} (state type, sub-pool, window "
         "tail). Both servers must hold the same attention and state sub-pools "
@@ -584,7 +590,7 @@ def check_stage_state_wires(
     if stage_wires and all(wire is not None for wire in stage_wires):
         covered = max(len(wire) for wire in stage_wires)
         if covered < len(decode_wire):
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: the prefill's pipeline stages register "
                 f"{stage_wires}, but no stage registers the decode server's "
                 f"entries past the first {covered}: {decode_wire[covered:]}."
