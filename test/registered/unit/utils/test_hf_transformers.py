@@ -1142,8 +1142,10 @@ class TestGemma4AttentionOverrides(CustomTestCase):
             parsed = get_config(directory, trust_remote_code=False)
 
         self.assertEqual(parsed.head_dim, 256)
+        self.assertEqual(parsed.v_head_dim, 256)
         self.assertEqual(parsed.num_key_value_heads, 4)
         self.assertEqual(parsed.swa_head_dim, 128)
+        self.assertEqual(parsed.swa_v_head_dim, 128)
         self.assertEqual(parsed.swa_num_key_value_heads, 2)
         self.assertFalse(parsed.is_heterogeneous)
 
@@ -1195,31 +1197,6 @@ class TestGemma4AttentionOverrides(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "single shape per layer type"):
             _apply_gemma4_attention_overrides(config)
-
-    def test_load_standalone_text_config_with_distinct_attention_shapes(self):
-        """Text-only exports need the same full and SWA shapes as wrapped models."""
-        from sglang.srt.hf_transformers.config import get_config
-
-        text_config = self._make_config().text_config
-        text_config.architectures = ["Gemma4ForCausalLM"]
-        with tempfile.TemporaryDirectory() as model_dir:
-            text_config.save_pretrained(model_dir)
-            config = get_config(model_dir, trust_remote_code=False)
-
-        self.assertEqual(config.model_type, "gemma4_text")
-        self.assertFalse(config.is_heterogeneous)
-        self.assertEqual(
-            (config.head_dim, config.v_head_dim, config.num_key_value_heads),
-            (256, 256, 4),
-        )
-        self.assertEqual(
-            (
-                config.swa_head_dim,
-                config.swa_v_head_dim,
-                config.swa_num_key_value_heads,
-            ),
-            (128, 128, 2),
-        )
 
 
 class TestLayerTypesValidationPatch(CustomTestCase):
