@@ -10,13 +10,17 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MLAGeometry, StateGeometry, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    MLAGeometry,
+    StateGeometry,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
     MLADraftRegion,
 )
@@ -25,7 +29,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _ClientConfig:
@@ -73,9 +77,7 @@ def _storage_and_host(band, *, mla_draft=False):
                     )
                 )
             },
-            new_bands={}
-            if band == "full"
-            else {band: DraftBand(kind="window", window=8)},
+            lifetimes={} if band == "full" else {band: WindowLifetime(window=8)},
         )
     )
     plan = plan_kv_storage(
@@ -104,6 +106,7 @@ def _storage_and_host(band, *, mla_draft=False):
             state_slots=4,
             max_running_requests=1,
             context_len=64,
+            req_to_token_row_width=64,
             alignment=1,
         ),
     )
@@ -117,7 +120,6 @@ def _storage_and_host(band, *, mla_draft=False):
             enable_memory_saver=False,
             need_sort=False,
             max_num_reqs=1,
-            model_context_len=64,
             state_cache_params=SimpleNamespace(layers=(1,)),
         ),
     )

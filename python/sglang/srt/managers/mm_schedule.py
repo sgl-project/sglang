@@ -25,9 +25,14 @@ embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
 
 
-def init_mm_embedding_cache(max_size: int = 0):
+def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
     global embedding_cache
-    embedding_cache = MultiModalStaticCache(max_size)
+    embedding_cache = MultiModalStaticCache(max_size, host_size)
+
+
+def clear_mm_embedding_cache() -> None:
+    if embedding_cache is not None:
+        embedding_cache.clear()
 
 
 def get_embedding_chunk(
@@ -318,7 +323,9 @@ def _get_chunked_embedding_full(
     """
     item_hashes = [item.cache_key for item in embedding_items_per_req]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
-    embedding_per_req = embedding_cache.get(item_hashes)
+    embedding_per_req = embedding_cache.get(
+        item_hashes, combined_hash=embedding_items_hash
+    )
 
     # A compact feature hash can collide for inputs with different token
     # counts.  Never feed a stale cache entry into the scheduler: the length

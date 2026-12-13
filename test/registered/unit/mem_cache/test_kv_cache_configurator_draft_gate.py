@@ -38,7 +38,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import unified_draft_pool
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -46,13 +47,15 @@ from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
+    MLADraftRegion,
 )
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pure_swa_radix_cache import PureSWARadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -81,6 +84,9 @@ from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     MultiLayerEagleWorkerV2,
 )
 from sglang.test.tree_slots import tree_slots_of
+
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
 
 class _CapturedSizes(Exception):
@@ -129,6 +135,7 @@ def _swa_cache_params(*, sliding_window_size, draft_swa_window):
     allocator = SimpleNamespace(
         storage=None,
         window_pool_names=lambda: ("swa",),
+        target_window_pool=lambda: "swa",
         get_kvcache=lambda: SimpleNamespace(request_window=None),
     )
     kv_storage_of(None, allocator).bind_window_retention(
@@ -160,7 +167,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
-        store_dtype = _store_dtype_for(kv_dtype)
+        store_dtype = store_dtype_for(kv_dtype)
         region = (
             DenseDraftRegion(
                 lane_num=1,
@@ -194,7 +201,12 @@ class TestDraftBindingDispatch(CustomTestCase):
         )
         total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
         placement = (
-            FusedDraftPlacement.from_counts(counts={host: [1]}, regions={host: region})
+            FusedDraftPlacement.from_counts(
+                counts={host: [1]},
+                regions={host: region},
+                # These pools name their window sub-pool `swa`.
+                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
+            )
             if region is not None
             else None
         )
@@ -221,7 +233,7 @@ class TestDraftBindingDispatch(CustomTestCase):
             forward_stream=None,
         )
         # The target's KV storage, as far as draft binding reads it.
-        alloc.storage = SimpleNamespace(plan=plan_stand_in(pool, placement))
+        alloc.plan = plan_stand_in(pool, placement)
         return alloc
 
     def _run(
@@ -238,7 +250,7 @@ class TestDraftBindingDispatch(CustomTestCase):
             req_to_token_pool = RequestTable(
                 size=8,
                 pre_alloc_size=0,
-                max_context_len=64,
+                row_width=64,
                 state_sub_pool=None,
                 tracking=None,
                 device="cpu",
@@ -369,6 +381,28 @@ class TestDraftBindingDispatch(CustomTestCase):
                 kv_dtype=torch.float8_e5m2,
             )
 
+    def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
+        """A latent part is checked like a dense one: binding compares the
+        draft's resolved KV dtype with the dtype the part declares."""
+        region = MLADraftRegion(
+            lane_num=1,
+            kv_lora_rank=16,
+            qk_rope_head_dim=8,
+            store_dtype=torch.uint8,
+            kv_dtype=torch.float8_e4m3fn,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+        alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
+        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.spec_algorithm = SpeculativeAlgorithm.EAGLE3
+        cfg.kv_cache_dtype = torch.float8_e4m3fn
+        self.assertIs(cfg._fused_draft_from_target_buffer(alloc), placement)
+        cfg.kv_cache_dtype = torch.bfloat16
+        with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
+            cfg._fused_draft_from_target_buffer(alloc)
+
     def test_compact_dflash_draft_fuses_with_a_private_req_table(self):
         """Compact-window DFLASH passes req_to_token_pool=None (it keeps a
         private table narrowing WHICH pages the draft reads) while the KV
@@ -490,7 +524,7 @@ class TestSWARetainWindow(CustomTestCase):
 
     def _fixture(self, cache_cls, *, draft_swa_window, num_tokens=40, disable=False):
         req_to_token_pool = ReqToTokenPool(
-            size=4, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
         )
         kv_pool = SWAKVPool(
             size=64,
