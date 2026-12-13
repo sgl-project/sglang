@@ -23,6 +23,7 @@ use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
     STREAM_INVALID_REQUEST_ERROR,
 };
+use crate::api_server::disaggregation::bootstrap as pd_bootstrap;
 use crate::api_server::handlers::{CoreCall, PendingGeneration, recv_indexed};
 #[cfg(test)]
 use crate::message::ids::Rid;
@@ -585,12 +586,23 @@ fn health_routes() -> Router<Arc<AppState>> {
         .declared_route("/health_generate", probe)
 }
 
+/// Names the bootstrap session, so a decode's heartbeat tells a replacement
+/// prefill at the same address from the one it checked.
 async fn health_without_generation(State(state): State<Arc<AppState>>) -> Response {
-    if state.core.is_serving() && !state.core.is_draining() && !state.core.thread_panicked() {
-        StatusCode::OK.into_response()
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
-    }
+    let status =
+        if state.core.is_serving() && !state.core.is_draining() && !state.core.thread_panicked() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+    (
+        status,
+        [(
+            pd_bootstrap::BOOTSTRAP_SESSION_HEADER,
+            pd_bootstrap::session(),
+        )],
+    )
+        .into_response()
 }
 
 /// `GET /health_generate` — deep health: confirm the scheduler → detok path is

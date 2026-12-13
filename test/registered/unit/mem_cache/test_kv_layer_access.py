@@ -2,7 +2,7 @@
 write at the ids, that the pool's own per-layer methods do: a plain pool's, the static
 window composite's (full and window sides) and the hybrid-linear composite's. The
 router's window predicates keep apart the cases backends used to tell apart by pool
-class."""
+class, and a backend learns a stage's row layout from its routed views."""
 
 import unittest
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.layers.attention.wave_backend import _require_flat_kv_rows
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -21,7 +22,13 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.frozen_kv_mtp_utils import target_kv_pool_view
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest.pool_layouts import PlacedMHATokenToKVPool
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import (
+    UnifiedGeometry,
+    build_unified_bundle,
+    setup_allocator_context,
+)
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
@@ -106,6 +113,161 @@ class TestKVLayerAccess(CustomTestCase):
                         [t.data_ptr() for t in kv.kv()],
                         [t.data_ptr() for t in pool.get_kv_buffer(layer_id)],
                     )
+                    # Flat rows stay flat: the Triton kernels take their flat path.
+                    for rows, flat in zip(kv.kv_rows(), kv.kv()):
+                        self.assertEqual(rows.dim(), 3)
+                        self.assertEqual(rows.data_ptr(), flat.data_ptr())
+            self.assertFalse(pool.layer_router.paged_kv_only, name)
+
+    def test_a_layout_without_flat_rows_is_read_by_page(self):
+        pool = PlacedMHATokenToKVPool(
+            pool_layout="layer_major",
+            size=32,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=2,
+            device=_DEV,
+            enable_memory_saver=False,
+        )
+        self.assertTrue(pool.layer_router.paged_kv_only)
+        for layer_id in (0, 1):
+            k_rows, v_rows = pool.layer_router.read(layer_id).kv_rows()
+            self.assertEqual(k_rows.shape, (9, 4, 2, 8))
+            self.assertEqual(
+                (k_rows.data_ptr(), v_rows.data_ptr()),
+                (
+                    pool.get_paged_key_buffer(layer_id).data_ptr(),
+                    pool.get_paged_value_buffer(layer_id).data_ptr(),
+                ),
+            )
+        with self.assertRaises(RuntimeError):
+            pool.layer_router.read(0).key()
+
+    def test_a_unified_layer_major_pool_is_read_and_written_by_page(self):
+        """Unified pages laid out layer by layer: every layer, full and
+        window, MHA and MLA, reaches readers by page through `kv_rows` and a
+        flat getter raises; a write through its router (the owner's ids for a
+        full layer, the window's own for a window layer) lands on the rows
+        `kv_rows` reads; and the router reports rows a slot-addressed writer
+        cannot take, so the fused RoPE store declines."""
+        setup_allocator_context()
+        page = 4
+        loc = torch.tensor([5, 9, 14], device=_DEV)
+        window_loc = torch.tensor([6, 7, 13], device=_DEV)
+        swa = build_unified_bundle(
+            UnifiedGeometry(
+                chain="swa",
+                full_layer_ids=(0, 1),
+                swa_layer_ids=(2, 3),
+                head_num=2,
+                swa_head_num=2,
+                page_size=page,
+                layer_major=True,
+                device=_DEV,
+            )
+        )
+        router = swa.token_to_kv_pool.layer_router
+        self.assertTrue(router.paged_kv_only)
+        self.assertFalse(router.flat_token_rows)
+        window = router.sub_pool(_SWA).name
+        for layer_id in (0, 1, 2, 3):
+            with self.subTest(layer_id=layer_id):
+                kv = router.layer(layer_id)
+                with self.assertRaises(NotImplementedError):
+                    kv.key()
+                k = torch.randn(3, 2, 8, device=_DEV, dtype=torch.float16)
+                v = torch.randn(3, 2, 8, device=_DEV, dtype=torch.float16)
+                kv.store(
+                    SimpleNamespace(layer_id=layer_id),
+                    KVWriteLoc(loc, physical=True, window_locs={window: window_loc}),
+                    k,
+                    v,
+                )
+                ids = loc if kv.owner else window_loc
+                k_rows, v_rows = router.read(layer_id).kv_rows()
+                self.assertEqual(k_rows.shape[1:], (page, 2, 8))
+                self.assertTrue(torch.equal(k_rows[ids // page, ids % page], k))
+                self.assertTrue(torch.equal(v_rows[ids // page, ids % page], v))
+        mla = build_unified_bundle(
+            UnifiedGeometry(
+                chain="mamba",
+                full_layer_ids=(0, 1),
+                state_layer_ids=(2, 3),
+                mla=True,
+                page_size=page,
+                layer_major=True,
+                device=_DEV,
+            )
+        )
+        router = mla.token_to_kv_pool.layer_router
+        self.assertTrue(router.paged_kv_only)
+        for layer_id in (0, 1):
+            with self.subTest(mla_layer_id=layer_id):
+                kv = router.layer(layer_id)
+                with self.assertRaises(NotImplementedError):
+                    kv.value()
+                nope = torch.randn(3, 1, 16, device=_DEV, dtype=torch.float16)
+                rope = torch.randn(3, 1, 8, device=_DEV, dtype=torch.float16)
+                layer = SimpleNamespace(layer_id=layer_id)
+                kv.store_mla(layer, KVWriteLoc(loc, physical=True), nope, rope)
+                latents, values = router.read(layer_id).kv_rows()
+                self.assertEqual(values.data_ptr(), latents.data_ptr())
+                self.assertEqual(values.stride()[:2], latents.stride()[:2])
+                self.assertTrue(torch.equal(values[loc // page, loc % page], nope))
+                got_nope, got_rope = kv.read_mla(layer, loc)
+                self.assertTrue(torch.equal(got_nope, nope))
+                self.assertTrue(torch.equal(got_rope, rope))
+
+    def test_a_head_major_pool_is_read_by_token_rows(self):
+        pool = MHATokenToKVPool(
+            size=32,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=1,
+            device=_DEV,
+            enable_memory_saver=False,
+            kv_cache_layout="hnd",
+        )
+        kv = pool.layer_router.read(0)
+        hnd = kv.key()
+        self.assertEqual(hnd.shape, (9, 2, 4, 8))
+        k_rows, _ = kv.kv_rows()
+        self.assertEqual(k_rows.shape, (9, 4, 2, 8))
+        # Token 6, head 1 sits where the head-major page keeps it.
+        self.assertEqual(k_rows[1, 2, 1].data_ptr(), hnd[1, 1, 2].data_ptr())
+
+    def test_wave_asks_a_stage_views_for_their_layout(self):
+        """Regression: wave probed get_key_buffer(0), a global layer id. On a
+        pipeline stage whose layers start at 8 that indexed the stage's buffers at
+        -8, and a view that gives its rows only by page has no flat getter."""
+        stage = dict(
+            size=28,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=4,
+            start_layer=8,
+            device=_DEV,
+            enable_memory_saver=False,
+        )
+        _require_flat_kv_rows(MHATokenToKVPool(**stage).layer_router)
+        refused = {
+            "hnd": MHATokenToKVPool(kv_cache_layout="hnd", **stage),
+            # Its flat getter raises RuntimeError.
+            "paged_kv_only": PlacedMHATokenToKVPool(pool_layout="layer_major", **stage),
+        }
+        for layout, pool in refused.items():
+            message = rf"\({type(pool).__name__}\) .* in layout '{layout}'"
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(NotImplementedError, message),
+            ):
+                _require_flat_kv_rows(pool.layer_router)
 
     def test_writes_land_where_the_pool_writes(self):
         torch.manual_seed(0)

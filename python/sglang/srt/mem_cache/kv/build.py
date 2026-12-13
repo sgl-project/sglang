@@ -6,7 +6,7 @@ token views and one `ChainAllocator` over all of them.
 """
 
 import logging
-from typing import Any, Optional, Sequence
+from typing import AbstractSet, Any, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -14,30 +14,24 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import (
-    KV_PART,
     IndexKeyGeometry,
     KVLayerDecl,
+    MHAGeometry,
     MLAGeometry,
+    PartDecl,
     RequestLifetime,
+    RowGeometry,
     StateLifetime,
     WindowLifetime,
-)
-from sglang.srt.mem_cache.kv.layout.composite import (
-    CompositeSubPoolSpec,
-    UnitPartGeometry,
+    latent_rows_writer_refusal,
 )
 from sglang.srt.mem_cache.kv.layout.index_key import IndexKeyView
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.kv.layout.mla import (
-    LayerMajorMLAView,
-    MLASubPoolSpec,
-    MLAView,
-)
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView, MLAView
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
-    PlannedPart,
     PlannedSubPool,
     plan_kv_storage,
 )
@@ -84,6 +78,10 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     decode_pre_alloc_size: int = 0
     # Logged only: the state share governs the total budget, not the split.
     mamba_full_memory_ratio: Optional[float] = None
+    # A test fixture laying out bytes it writes itself, never through a
+    # runtime's writers: its small arithmetic shapes (the golden's 160 B DSA
+    # rows, RoPE 8) need not be ones a writer fills (`check_writers`).
+    layout_only: bool = False
 
 
 def _log_banner(*lines) -> None:
@@ -92,6 +90,28 @@ def _log_banner(*lines) -> None:
     for line in lines:
         logger.info("[unified-memory-pool] %s", line)
     logger.info(rule)
+
+
+def _unit_layout_lines(plan: KVStoragePlan) -> Tuple[str, ...]:
+    """Per sub-pool, its unit and where each row type sits in it; then the
+    identity a PD peer's layout must match."""
+    lines = []
+    for sub_pool in plan.owner_first():
+        layout = plan.unit_layout(sub_pool.name)
+        rows = "; ".join(
+            f"{'' if t.owner == 'target' else t.owner + ' '}{t.part}.{t.family} "
+            f"x{len(t.layer_offsets)} at byte {t.layer_offsets[0]}: "
+            f"{t.rows_per_page} per unit, stride {t.row_stride} B, "
+            f"{tuple(t.row_shape)} {t.dtype}"
+            for t in layout.types
+        )
+        unit = (
+            f"{layout.page_bytes} B units of {layout.page_size} tokens"
+            if layout.whole_pages
+            else f"{layout.page_size} x {layout.entry_bytes} B units"
+        )
+        lines.append(f"  {sub_pool.name} ({layout.strategy}): {unit}; {rows}")
+    return (*lines, f"  layout identity {plan.layout_identity()}")
 
 
 def _build_request_table(
@@ -171,79 +191,63 @@ def _build_state_storage(
     )
 
 
-def _build_token_view(
-    sub_pool: PlannedSubPool,
-    arena: KVArena,
-    plan: KVStoragePlan,
-    ctx: UnifiedBuildContext,
-):
-    """A token sub-pool's view in its layout; a composite's other parts are
-    bound by `_bind_unit_parts`."""
-    if isinstance(sub_pool.spec, CompositeSubPoolSpec):
-        kv = sub_pool.part(KV_PART)
-        return _unit_view(kv, sub_pool, arena, plan)
-    if isinstance(sub_pool.spec, MLASubPoolSpec):
-        # Addressed by the 0..N-1 index of its layers, so start_layer stays 0.
-        return MLAView(
-            arena=arena,
-            spec=sub_pool.spec,
-            kv_cache_dtype=sub_pool.geometry.kv_cache_dtype,
-            page_size=plan.page_size,
-            model_layer_ids=tuple(sub_pool.layer_ids),
-        )
-    return MHAView(
-        arena=arena,
-        spec=sub_pool.spec,
-        page_size=plan.page_size,
-        model_layer_ids=tuple(sub_pool.layer_ids),
-        start_layer=0,
-        end_layer=len(sub_pool.layer_ids) - 1,
-    )
-
-
-def _unit_view(
-    part: PlannedPart, sub_pool: PlannedSubPool, arena: KVArena, plan: KVStoragePlan
-):
-    """The view a composite sub-pool's part is read through."""
+def part_view(part: PartDecl, *, sub_pool: PlannedSubPool, arena: KVArena):
+    """The view a token sub-pool's part is read through, by its geometry: K
+    and V rows (`MHAView`), latent rows (`MLAView`, or `LayerMajorMLAView`
+    for rows stored in a row format), index keys (`IndexKeyView`). Its layers
+    are the part's; a fused draft's part, which its runners read through
+    views of their own, gives a view of no layers."""
     geometry = part.geometry
-    if isinstance(geometry, UnitPartGeometry):
-        return geometry.unit_view(
-            arena=arena, spec=sub_pool.spec, part=part, page_size=plan.page_size
+    if isinstance(geometry, MHAGeometry):
+        view = MHAView
+    elif isinstance(geometry, MLAGeometry):
+        view = MLAView if geometry.row_format is None else LayerMajorMLAView
+    elif isinstance(geometry, IndexKeyGeometry):
+        view = IndexKeyView
+    else:
+        raise NotImplementedError(
+            f"sub-pool {sub_pool.name!r}: no view reads {type(geometry).__name__} rows"
         )
-    if isinstance(geometry, MLAGeometry) and geometry.layer_major:
-        return LayerMajorMLAView(
-            arena=arena,
-            spec=sub_pool.spec,
-            geometry=geometry,
-            page_size=plan.page_size,
-            model_layer_ids=part.layer_ids,
-        )
-    if isinstance(geometry, IndexKeyGeometry):
-        return IndexKeyView(
-            arena=arena,
-            spec=sub_pool.spec,
-            geometry=geometry,
-            page_size=plan.page_size,
-            model_layer_ids=part.layer_ids,
-        )
-    raise NotImplementedError(
-        f"sub-pool {sub_pool.name!r}: no view reads {type(geometry).__name__} "
-        "from a composite unit"
+    return view(
+        arena=arena,
+        sub_pool=sub_pool.name,
+        layout=sub_pool.layout,
+        geometry=geometry,
+        model_layer_ids=part.layer_ids if part.owner == "target" else (),
     )
 
 
-def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
-    """Routes each composite sub-pool's non-KV parts by part name."""
+def _bind_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
+    """Routes by part name the parts the target keeps beside its KV in a
+    token sub-pool, but for a part of one row family (`RowGeometry`), which
+    no view reads."""
     for sub_pool in plan.sub_pools:
-        for part in sub_pool.parts:
-            if part.name == KV_PART:
+        for part in sub_pool.parts[1:]:
+            if part.owner != "target" or isinstance(part.geometry, RowGeometry):
                 continue
             router.bind_part(
                 sub_pool=sub_pool.name,
                 part=part.name,
-                view=_unit_view(part, sub_pool, arena, plan),
+                view=part_view(part, sub_pool=sub_pool, arena=arena),
                 indices={layer_id: i for i, layer_id in enumerate(part.layer_ids)},
             )
+
+
+def check_writers(plan: KVStoragePlan) -> None:
+    """Refuse a plan whose stored rows its writers cannot fill: an executable
+    plan's check, made before its arena is allocated. Planning checks what
+    the views read (`latent_rows_refusal`); this checks what the writers
+    write (`latent_rows_writer_refusal`)."""
+    for sub_pool in plan.sub_pools:
+        for part in sub_pool.parts:
+            if not isinstance(part.geometry, MLAGeometry):
+                continue
+            reason = latent_rows_writer_refusal(part.geometry)
+            if reason is not None:
+                raise ValueError(
+                    f"sub-pool {sub_pool.name!r}: {part.owner} part {part.name!r} "
+                    f"on layers {list(part.layer_ids)}: {reason}"
+                )
 
 
 def build_kv_storage(
@@ -251,20 +255,17 @@ def build_kv_storage(
     sized: SizedKVStorage,
     ctx: UnifiedBuildContext,
 ) -> KVStorage:
-    """Construct the arena, views, allocator and request storage for ``plan``."""
+    """Construct the arena, views, allocator and request storage for ``plan``,
+    once its writers can fill every row it stores (`check_writers`)."""
     assert not ctx.is_draft_worker, (
         "a draft worker binds views over the target's buffer instead of "
         "building one of its own"
     )
+    if not ctx.layout_only:
+        check_writers(plan)
     owner = plan.owner()
     window = plan.primary_window()
     state = plan.of_lifetime(StateLifetime)
-    for s in plan.sub_pools:
-        expected = None if plan.fused_draft is None else plan.fused_draft.region(s.name)
-        assert s.spec.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.spec.draft_region} does not "
-            f"match the fused draft placement's {expected}"
-        )
     arena = KVArena(
         bands=plan_bands(plan),
         total_bytes=sized.total_bytes,
@@ -278,12 +279,14 @@ def build_kv_storage(
         for s in plan.owner_first()
         if s is not state and not isinstance(s.lifetime, RequestLifetime)
     ]
-    views = {s.name: _build_token_view(s, arena, plan, ctx) for s in token_sub_pools}
+    views = {
+        s.name: part_view(s.parts[0], sub_pool=s, arena=arena) for s in token_sub_pools
+    }
     # Without a window, capacity uses the configured cap;
     # window chains use the owner's current arena slots.
     kv_size = sized.full_tokens if window is None else arena.num_entries(owner.name) - 1
-    owner_spec = owner.spec
-    owner_is_mha = isinstance(owner_spec, MHASubPoolSpec)
+    owner_kv = owner.parts[0].geometry
+    owner_is_mha = isinstance(owner_kv, MHAGeometry)
     token_to_kv_pool = RoutedKVCache(
         arena=arena,
         owner=owner.name,
@@ -300,8 +303,8 @@ def build_kv_storage(
         end_layer=ctx.end_layer,
         size=kv_size,
         # An MHA owner's heads; an MLA latent records the model's.
-        head_num=owner_spec.head_num if owner_is_mha else ctx.head_num,
-        head_dim=owner_spec.head_dim if owner_is_mha else ctx.head_dim,
+        head_num=owner_kv.head_num if owner_is_mha else ctx.head_num,
+        head_dim=owner_kv.head_dim if owner_is_mha else ctx.head_dim,
         bs1_floor_terms=sized.bs1_floor_terms,
         # Backends ask for the sliding-window layers by their role: the
         # target's window.
@@ -313,7 +316,7 @@ def build_kv_storage(
             if isinstance(s.lifetime, WindowLifetime)
         },
     )
-    _bind_unit_parts(token_to_kv_pool.layer_router, plan, arena)
+    _bind_parts(token_to_kv_pool.layer_router, plan, arena)
     req_to_token_pool = _build_request_table(plan, ctx, sized)
     state_storage = None
     if state is not None:
@@ -383,7 +386,7 @@ def build_kv_storage(
     _log_banner(
         "UNIFIED MEMORY POOL ENABLED -- sub-pools %s"
         % ", ".join(
-            f"{s.name}({len(s.layer_ids)} layers, entry_bytes={s.spec.entry_bytes()})"
+            f"{s.name}({len(s.layer_ids)} layers, entry_bytes={s.layout.entry_bytes})"
             for s in plan.owner_first()
         ),
         "  page_size=%d, total_bytes=%d (=%.2f GB), max_num_reqs=%d, "
@@ -395,6 +398,7 @@ def build_kv_storage(
             ctx.max_num_reqs,
             allocator.available_size(),
         ),
+        *_unit_layout_lines(plan),
         *(
             ()
             if ctx.mamba_full_memory_ratio is None or state is None
@@ -414,6 +418,8 @@ def build_unified_pools(
     sizing: KVSizingInputs,
     ctx: UnifiedBuildContext,
     fused_draft: Optional[FusedDraftPlacement] = None,
+    layer_major: AbstractSet[str] = frozenset(),
+    parts: Sequence[PartDecl] = (),
 ) -> KVStorage:
     """Declarations -> plan -> sizing -> the unified KV storage."""
     plan = plan_kv_storage(
@@ -421,6 +427,8 @@ def build_unified_pools(
         page_size=page_size,
         fused_draft=fused_draft,
         speculative_num_draft_tokens=ctx.speculative_num_draft_tokens,
+        layer_major=layer_major,
+        parts=parts,
     )
     sizing = msgspec.structs.replace(
         sizing,

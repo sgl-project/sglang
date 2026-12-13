@@ -94,6 +94,21 @@ class Memory(msgspec.Struct):
         "backends; the allowed backends and the supported PD-disaggregation and "
         "speculative-decoding configurations are validated at startup.",
     ] = False
+    unified_memory_page_layout: A[
+        str,
+        Arg(
+            help=(
+                "How --enable-unified-memory lays out each page of its full and "
+                "sliding-window KV sub-pools: 'token-major' keeps one entry per "
+                "token holding every layer's rows; 'layer-major' keeps, per "
+                "layer, a region of the page's rows; 'auto' keeps token-major "
+                "pages unless no attention backend reads a sub-pool's rows from "
+                "them (DSA sparse attention's latent rows). The attention "
+                "backends each layout supports are validated at startup."
+            ),
+            choices=["auto", "token-major", "layer-major"],
+        ),
+    ] = "auto"
     enable_session_radix_cache: A[
         bool,
         "Track per-session references on UnifiedRadixCache KV: eviction consumes unreferenced entries before referenced ones, and closing a session only dereferences its KV.",

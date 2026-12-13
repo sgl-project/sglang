@@ -20,8 +20,8 @@ class TestUncachedStateShare(CustomTestCase):
         only twice the running requests: a decode node booted 539 requests on
         1815 FULL tokens and refused every longer prompt."""
         _, plan, _ = _build(state=True)
-        state_bytes = plan.sub_pool("mamba").spec.entry_bytes()
-        owner_bytes = plan.owner().spec.entry_bytes()
+        state_bytes = plan.sub_pool("mamba").layout.entry_bytes
+        owner_bytes = plan.owner().layout.entry_bytes
         inp = KVSizingInputs(
             budget_bytes=4096 * state_bytes,
             context_len=16,

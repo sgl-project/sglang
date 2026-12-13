@@ -15,34 +15,39 @@ register_cuda_ci(est_time=420, stage="base-b-kernel-unit", runner_config="4-gpu-
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_device_sm() < 100, reason="Requires Blackwell"
 )
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
+from sglang.test.unified_allocator_fixtures import token_sub_pool
+
 PS, HD = 128, 128
 
 
 def _make_unified_pool(heads, page_size=PS):
-    from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
+    from sglang.srt.mem_cache.kv.layout.mha import MHAView
     from sglang.test.unified_allocator_fixtures import arena_of
 
-    specs = [
-        MHASubPoolSpec(
-            name=name,
-            layer_num=2,
-            head_num=heads,
-            head_dim=HD,
-            store_dtype=torch.uint8,
-            kv_cache_dtype=torch.float8_e4m3fn,
-            is_mxfp8=True,
-            grow_direction=grow,
-        )
+    geometry = MHAGeometry(
+        head_num=heads,
+        head_dim=HD,
+        v_head_dim=HD,
+        kv_cache_dtype=torch.float8_e4m3fn,
+        is_mxfp8=True,
+    )
+    full, swa = (
+        token_sub_pool(name, grow, geometry=geometry, layer_num=2)
         for name, grow in (("full", "down"), ("swa", "up"))
-    ]
+    )
     arena = arena_of(
-        specs,
-        total_bytes=8 * PS * specs[0].entry_bytes(),
+        [full, swa],
+        total_bytes=8 * PS * full.layout.entry_bytes,
         device="cuda",
         page_size=page_size,
     )
     return MHAView(
-        arena=arena, spec=specs[0], page_size=page_size, model_layer_ids=(0, 1)
+        arena=arena,
+        sub_pool="full",
+        layout=arena.unit_layout("full"),
+        geometry=geometry,
+        model_layer_ids=(0, 1),
     )
 
 

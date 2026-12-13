@@ -36,6 +36,14 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    heads_fit_int32,
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+    rows_fit_int32,
+)
 from sglang.srt.utils import is_hip
 
 _MIN_BLOCK_KV = 32
@@ -110,8 +118,8 @@ def choose_n_splits(avg_seqlen):
 @triton.jit
 def _verify_prefix_stage1(
     Q,  # [extend_tokens, H_Q, D]
-    K_Buffer,  # [pool_tokens, H_KV, D]
-    V_Buffer,  # [pool_tokens, H_KV, Dv]
+    K_Buffer,  # [pool_tokens, H_KV, D], or [pages, PAGE_SIZE, H_KV, D]
+    V_Buffer,  # [pool_tokens, H_KV, Dv], or [pages, PAGE_SIZE, H_KV, Dv]
     sm_scale,
     k_scale,  # fp8 dequant multiplier for prefix K (1.0 if bf16)
     v_scale,  # fp8 dequant multiplier for prefix V (1.0 if bf16)
@@ -126,6 +134,8 @@ def _verify_prefix_stage1(
     stride_buf_kh,
     stride_buf_vbs,
     stride_buf_vh,
+    stride_buf_kpage,
+    stride_buf_vpage,
     stride_ob,
     stride_oh,
     stride_os,
@@ -142,6 +152,11 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    # `rows_fit_int32` for both caches: an int32 kv_indices stream stays 32-bit.
+    ROWS_I32: tl.constexpr,
+    # ROWS_I32, or `heads_fit_int32` for both caches: the head offset stays 32-bit.
+    HEADS_I32: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -186,8 +201,12 @@ def _verify_prefix_stage1(
         )
         q_k = q.to(K_Buffer.dtype.element_ty)
 
-        base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+        base_offs_k = (
+            head_offset(cur_kv_head, stride_buf_kh, HEADS_I32) + offs_d[:, None]
+        )
+        base_offs_v = (
+            head_offset(cur_kv_head, stride_buf_vh, HEADS_I32) + offs_dv[None, :]
+        )
 
         for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
@@ -198,7 +217,10 @@ def _verify_prefix_stage1(
                 other=0,
             )
             # K block: [D, BLOCK_N]
-            offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
+            k_rows = paged_row_offset(
+                kv_loc, stride_buf_kpage, stride_buf_kbs, PAGE_SIZE, ROWS_I32
+            )
+            offs_buf_k = k_rows[None, :] + base_offs_k
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(offs_d[:, None] < HEAD_DIM) & n_mask[None, :],
@@ -210,7 +232,10 @@ def _verify_prefix_stage1(
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
 
             # V block: [BLOCK_N, Dv]
-            offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
+            v_rows = paged_row_offset(
+                kv_loc, stride_buf_vpage, stride_buf_vbs, PAGE_SIZE, ROWS_I32
+            )
+            offs_buf_v = v_rows[:, None] + base_offs_v
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
@@ -487,6 +512,10 @@ class VerifySplitKV:
         k_scale,
         v_scale,
     ):
+        page_size = kernel_page_size(k_buffer, v_buffer)
+        k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
+        v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
+        rows_i32 = rows_fit_int32(k_buffer, v_buffer)
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
             q_extend,
@@ -502,10 +531,12 @@ class VerifySplitKV:
             self.att_lse,
             q_extend.stride(0),
             q_extend.stride(1),
-            k_buffer.stride(0),
-            k_buffer.stride(1),
-            v_buffer.stride(0),
-            v_buffer.stride(1),
+            k_row_stride,
+            k_buffer.stride(-2),
+            v_row_stride,
+            v_buffer.stride(-2),
+            k_page_stride,
+            v_page_stride,
             self.att_out.stride(0),
             self.att_out.stride(1),
             self.att_out.stride(2),
@@ -522,6 +553,9 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            PAGE_SIZE=page_size,
+            ROWS_I32=rows_i32,
+            HEADS_I32=rows_i32 or heads_fit_int32(k_buffer, v_buffer),
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,
@@ -704,14 +738,16 @@ def can_handle(
     # One sink logit per local query head.
     if sinks is not None and (sinks.dim() != 1 or sinks.shape[0] != h_q):
         return False
-    # head dims must match buffers.
-    if k_buffer.shape[1] != h_kv or v_buffer.shape[1] != h_kv:
+    # head dims must match buffers: [slots, H_KV, D] or [pages, page_size, H_KV, D].
+    if k_buffer.dim() not in (3, 4) or v_buffer.dim() not in (3, 4):
+        return False
+    if k_buffer.shape[-2] != h_kv or v_buffer.shape[-2] != h_kv:
         return False
     if q_extend.shape[2] != k_extend.shape[2]:
         return False
-    if q_extend.shape[2] != k_buffer.shape[2]:
+    if q_extend.shape[2] != k_buffer.shape[-1]:
         return False
-    if v_extend.shape[2] != v_buffer.shape[2]:
+    if v_extend.shape[2] != v_buffer.shape[-1]:
         return False
     # MLA (head_dim != v_head_dim, e.g. DeepSeek 576 vs 512) uses a shared
     # latent KV cache and an absorbed-attention layout the split-KV verify

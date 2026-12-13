@@ -11,7 +11,7 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -21,7 +21,8 @@ from sglang.test.unified_allocator_fixtures import (
     open_float_side,
     setup_allocator_context,
     stand_in_views,
-    tri_sub_pool_specs,
+    token_sub_pool,
+    tri_sub_pools,
 )
 
 register_cuda_ci(est_time=17, stage="extra-a", runner_config="1-gpu-small")
@@ -33,12 +34,12 @@ _ROLES = ChainRoles(owner="full", window="swa", state="mamba")
 class TestMovesAgainstRunningCopies(CustomTestCase):
     def _chain(self):
         setup_allocator_context()
-        full, swa, mamba = tri_sub_pool_specs(head_num=1, head_dim=8)
+        full, swa, mamba = tri_sub_pools(head_num=1, head_dim=8)
         pool = arena_of(
-            total_bytes=48 * full.entry_bytes()
-            + 32 * swa.entry_bytes()
+            [full, swa, mamba],
+            total_bytes=48 * full.layout.entry_bytes
+            + 32 * swa.layout.entry_bytes
             + 8 * mamba.entry_bytes(),
-            sub_pool_specs=[full, swa, mamba],
             device="cuda",
         )
         kvcache = FakeUnifiedSWAKVPool(pool)
@@ -358,19 +359,19 @@ class TestChainFlushReadsBeforeAnyWait(CustomTestCase):
         setup_allocator_context()
         roles = ChainRoles(owner="full", window="swa")
         full, swa = (
-            MHASubPoolSpec(
-                name=name,
+            token_sub_pool(
+                name,
+                direction,
+                geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
+                ),
                 layer_num=1,
-                head_num=1,
-                head_dim=8,
-                store_dtype=torch.float16,
-                grow_direction=direction,
             )
             for name, direction in (("full", "up"), ("swa", "down"))
         )
         pool = arena_of(
-            total_bytes=24 * full.entry_bytes() + 24 * swa.entry_bytes(),
-            sub_pool_specs=[full, swa],
+            [full, swa],
+            total_bytes=24 * full.layout.entry_bytes + 24 * swa.layout.entry_bytes,
             device="cuda",
         )
         kvcache = FakeUnifiedSWAKVPool(pool)

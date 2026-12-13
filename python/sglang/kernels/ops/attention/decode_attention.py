@@ -32,6 +32,11 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
+from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    kernel_page_size,
+    page_and_row_stride,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -239,20 +244,29 @@ def _mla_launch_plan(
     return True, splits
 
 
-def _extract_kv_strides(buf, page_size: int):
-    """Extract (slot_stride, head_stride, page_stride, tok_stride) for a 3-D
-    ``[max_slots, head_num, head_dim]`` KV buffer.
+def _kv_page_size(k_buffer, v_buffer, page_size: int) -> int:
+    """The kernels' ``PAGE_SIZE``: the backend's page size, which a paged
+    ``[pages, page_size, heads, dim]`` view whose pages are not packed must
+    match. Packed rows are addressed alike at any page size; they keep the
+    page split, which decodes large batches faster than the flat path."""
+    view_page_size = kernel_page_size(k_buffer, v_buffer)
+    assert view_page_size in (1, page_size), (
+        f"a KV view of page size {view_page_size} read with page_size={page_size}"
+    )
+    return page_size
 
-    Returns a 4-tuple of ints suitable for passing as ``stride_buf_*bs``,
-    ``stride_buf_*h``, ``stride_buf_*page``, ``stride_buf_*tok``.
+
+def _extract_kv_strides(buf, page_size: int):
+    """Extract (slot_stride, head_stride, page_stride, tok_stride) of a flat
+    ``[max_slots, head_num, head_dim]`` KV buffer or a paged
+    ``[pages, page_size, head_num, head_dim]`` view, for ``stride_buf_*bs``,
+    ``stride_buf_*h``, ``stride_buf_*page`` and ``stride_buf_*tok``.
+    ``page_size`` is the kernel's (`_kv_page_size`).
     """
-    if buf.ndim != 3:
+    if buf.ndim not in (3, 4):
         raise ValueError(f"unexpected KV buffer ndim={buf.ndim}, shape={buf.shape}")
-    slot_stride = buf.stride(0)
-    head_stride = buf.stride(1)
-    page_stride = slot_stride * page_size
-    tok_stride = slot_stride
-    return slot_stride, head_stride, page_stride, tok_stride
+    page_stride, row_stride = page_and_row_stride(buf, page_size)
+    return row_stride, buf.stride(-2), page_stride, row_stride
 
 
 @triton.jit
@@ -349,18 +363,19 @@ def _fwd_kernel_stage1(
         q = tl.load(Q + off_q, mask=mask_d, other=0.0)
         for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
             # Page-aware KV address math. At PAGE_SIZE==1 (legacy
             # / non-shared / shared-at-ps=1), Triton specializes the
             # else-branch away and the SASS is byte-identical to today.
             if PAGE_SIZE == 1:
                 offs_buf_k = (
                     kv_loc[:, None] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[None, :]
                 )
             else:
@@ -369,7 +384,7 @@ def _fwd_kernel_stage1(
                 offs_buf_k = (
                     page_id[:, None] * stride_buf_kpage
                     + tok_in_p[:, None] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[None, :]
                 )
             k = tl.load(
@@ -407,14 +422,14 @@ def _fwd_kernel_stage1(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(
@@ -500,6 +515,7 @@ def _decode_att_m_fwd(
     BLOCK_DMODEL = triton.next_power_of_2(Lk)
     BLOCK_DV = triton.next_power_of_2(Lv)
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
@@ -674,16 +690,16 @@ def _fwd_grouped_kernel_stage1(
     )
 
     # Hoist loop-invariant base offsets
-    base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
+    base_offs_k = head_offset(cur_kv_head, stride_buf_kh) + offs_d[:, None]
     if BLOCK_DPE > 0:
-        base_offs_kpe = cur_kv_head * stride_buf_kh + offs_dpe[:, None]
+        base_offs_kpe = head_offset(cur_kv_head, stride_buf_kh) + offs_dpe[:, None]
     if not HAS_MLA:
         # V_TOKENS_LAST addresses V as [BLOCK_DV, BLOCK_N] like K: kv_indices is then
         # loaded once per tile and Q.K waits for K only, at the cost of more registers.
         if V_TOKENS_LAST:
-            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[:, None]
+            base_offs_v = head_offset(cur_kv_head, stride_buf_vh) + offs_dv[:, None]
         else:
-            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+            base_offs_v = head_offset(cur_kv_head, stride_buf_vh) + offs_dv[None, :]
 
     # With SPLIT_STRIDE > 0 the grid has SPLIT_STRIDE programs per (request, head
     # tile) instead of one per split, and each takes the splits split_kv_id,
@@ -732,11 +748,12 @@ def _fwd_grouped_kernel_stage1(
                 )
             for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
                 offs_n = start_n + tl.arange(0, BLOCK_N)
+                # int64: an int32 slot times a 32-bit stride can pass 2**31.
                 kv_loc = tl.load(
                     kv_indices + cur_batch_kv_start_idx + offs_n,
                     mask=offs_n < split_kv_end,
                     other=0,
-                )
+                ).to(tl.int64)
                 # Page-aware KV address math (see _fwd_kernel_stage1).
                 if PAGE_SIZE == 1:
                     offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
@@ -963,6 +980,7 @@ def _decode_grouped_att_m_fwd(
         )
     grid = (batch, head_tiles, forced_kv_splits or split_stride or MAX_KV_SPLITS)
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
@@ -1814,11 +1832,12 @@ def _lean_attention_decode_kernel(
         for start_n in range(local_iter_ptr, local_iter_end_ptr, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
 
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < tok_end,
                 other=0,
-            )
+            ).to(tl.int64)
 
             # Load K transposed: [BLOCK_DMODEL, BLOCK_N] so qk = q @ k directly.
             # Page-aware KV address math (mirrors the standard grouped kernel): at
@@ -1827,7 +1846,7 @@ def _lean_attention_decode_kernel(
             if PAGE_SIZE == 1:
                 offs_buf_k = (
                     kv_loc[None, :] * stride_buf_kbs
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             else:
@@ -1836,7 +1855,7 @@ def _lean_attention_decode_kernel(
                 offs_buf_k = (
                     page_id[None, :] * stride_buf_kpage
                     + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
+                    + head_offset(cur_kv_head, stride_buf_kh)
                     + offs_d[:, None]
                 )
             k = tl.load(
@@ -1850,14 +1869,14 @@ def _lean_attention_decode_kernel(
                 if PAGE_SIZE == 1:
                     offs_buf_kpe = (
                         kv_loc[None, :] * stride_buf_kbs
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 else:
                     offs_buf_kpe = (
                         page_id[None, :] * stride_buf_kpage
                         + tok_in_p[None, :] * stride_buf_ktok
-                        + cur_kv_head * stride_buf_kh
+                        + head_offset(cur_kv_head, stride_buf_kh)
                         + offs_dpe[:, None]
                     )
                 kpe = tl.load(
@@ -1881,14 +1900,14 @@ def _lean_attention_decode_kernel(
             if PAGE_SIZE == 1:
                 offs_buf_v = (
                     kv_loc[:, None] * stride_buf_vbs
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             else:
                 offs_buf_v = (
                     page_id[:, None] * stride_buf_vpage
                     + tok_in_p[:, None] * stride_buf_vtok
-                    + cur_kv_head * stride_buf_vh
+                    + head_offset(cur_kv_head, stride_buf_vh)
                     + offs_dv[None, :]
                 )
             v = tl.load(
@@ -2248,6 +2267,7 @@ def _decode_lean_attention_fwd(
     # Page-aware KV strides. For a 3-D buffer these synthesize page/tok strides so the
     # PAGE_SIZE>1 math collapses to the contiguous slot address; for a 4-D paged buffer they
     # come from the real page/token strides. (See _extract_kv_strides.)
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_bs, k_h, k_page, k_tok = _extract_kv_strides(k_buffer, page_size)
     v_bs, v_h, v_page, v_tok = _extract_kv_strides(v_buffer, page_size)
 
