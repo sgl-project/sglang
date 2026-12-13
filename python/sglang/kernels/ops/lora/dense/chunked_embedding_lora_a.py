@@ -33,6 +33,11 @@ def _chunked_embedding_lora_a_kernel(
     """
     Embedding lookup for LoRA A weights without support for extra tokens.
 
+    Token ids at or past ``vocab_size`` (added tokens) are clamped to the last
+    vocab row, as in the non-chunked ``embedding_lora_a`` kernel, so they never
+    read past an adapter's ``(rank, vocab_size)`` slice. Pointer offsets are
+    computed in int64 so pools larger than 2**31 elements stay addressable.
+
     Each program handles one chunk of tokens across rank dimension
     """
     chunk_idx = tl.program_id(axis=0)
@@ -44,16 +49,19 @@ def _chunked_embedding_lora_a_kernel(
     if chunk_start == chunk_end:
         return
     # Load LoRA adapter index for this segment, then look up the rank
-    lora_index = tl.load(weight_indices + chunk_idx)
-    rank_val = tl.load(lora_ranks + lora_index)
+    lora_index = tl.load(weight_indices + chunk_idx).to(tl.int64)
+    # An adapter's rank can never exceed the pool's rank dimension; clamping
+    # keeps the load and the store inside one rank row each.
+    rank_val = tl.minimum(tl.load(lora_ranks + lora_index), rank)
     # If rank is 0, skip
     if rank_val == 0:
         return
     # for each token in chunk, load embedding across rank dimension
     for c in range(chunk_start, chunk_end):
-        s_index = tl.load(permutation + c)
-        # Load the token ID
-        token_id = tl.load(input_ids + s_index)
+        s_index = tl.load(permutation + c).to(tl.int64)
+        # Load the token ID; added tokens (>= vocab_size) use the last row
+        token_id = tl.minimum(tl.load(input_ids + s_index), vocab_size - 1)
+        token_id = token_id.to(tl.int64)
         # Process in chunks of BLOCK_RANK dimensions
         num_blocks = tl.cdiv(rank_val, BLOCK_RANK)
 
