@@ -172,18 +172,20 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (528, "enable_megamoe_for_layernorm_sp"),
             (590, "prefill_delayer_mode"),
             (601, "training_free_loop"),
+            (602, "shared_experts_dwdp_size"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
         default_values = msgspec.structs.asdict(defaults)
-        positional = [default_values[field.name] for field in fields[:602]]
+        positional = [default_values[field.name] for field in fields[:603]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
         positional[524] = 123.0
         positional[590] = "coalesce"
         positional[601] = True
+        positional[602] = 2
 
         args = ServerArgs(*positional)
 
@@ -194,6 +196,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
         self.assertEqual(args.prefill_delayer_mode, "coalesce")
         self.assertTrue(args.training_free_loop)
+        self.assertEqual(args.shared_experts_dwdp_size, 2)
         self.assertEqual(
             args.speculative_clover_accept_rule,
             defaults.speculative_clover_accept_rule,

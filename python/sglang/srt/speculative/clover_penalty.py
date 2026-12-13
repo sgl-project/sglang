@@ -3,6 +3,8 @@ import math
 
 import torch
 
+_MAX_CLOVER_BIAS = 1e4
+
 
 class CloverPenaltyState:
     """CPU history metadata for think-end tracking alongside PenaltyStatePool."""
@@ -63,8 +65,16 @@ def validate_clover_penalties(req, *, generation_config=None):
     }
     for key in ("dllm_length_penalty", "dllm_think_end_bias"):
         value = custom.get(key, 0.0)
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            return f"CLOVER custom_params.{key} must be finite and non-negative"
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value < 0
+            or value > _MAX_CLOVER_BIAS
+        ):
+            return (
+                f"CLOVER custom_params.{key} must be finite and in "
+                f"[0, {_MAX_CLOVER_BIAS:g}]"
+            )
     for key, default, minimum in (
         ("dllm_length_penalty_start", 8192, 0),
         ("dllm_length_penalty_window", 8192, 1),

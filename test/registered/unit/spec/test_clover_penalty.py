@@ -270,7 +270,9 @@ class TestCloverPenalties(CustomTestCase):
     def test_invalid_custom_controls_rejected(self):
         for key, value in (
             ("dllm_length_penalty", float("nan")),
+            ("dllm_length_penalty", 1e39),
             ("dllm_think_end_bias", -1),
+            ("dllm_think_end_bias", 1e39),
             ("dllm_length_penalty_start", 1.5),
             ("dllm_length_penalty_window", 0),
             ("dllm_think_end_token_id", -1),
@@ -282,6 +284,35 @@ class TestCloverPenalties(CustomTestCase):
                         request(custom_params={"dllm_think_end_bias": 0, key: value})
                     )
                 )
+        self.assertIsNotNone(
+            validate_clover_request(
+                request(
+                    custom_params={
+                        "dllm_length_penalty": 2e38,
+                        "dllm_think_end_bias": 2e38,
+                        "dllm_think_end_token_id": 7,
+                    }
+                )
+            )
+        )
+        shared_stop = request(
+            [1],
+            custom_params={
+                "dllm_length_penalty": 1e4,
+                "dllm_think_end_bias": 1e4,
+                "dllm_length_penalty_start": 0,
+                "dllm_length_penalty_window": 1,
+                "dllm_think_end_start": 0,
+                "dllm_think_end_window": 1,
+                "dllm_think_end_token_id": 7,
+            },
+        )
+        self.assertIsNone(validate_clover_request(shared_stop))
+        logits = torch.zeros(1, 2, 8, dtype=torch.float32)
+        apply_clover_penalties(logits, [shared_stop], torch.tensor([[1, 2]]))
+        probs = torch.softmax(logits[0, 0], dim=-1)
+        self.assertTrue(torch.isfinite(probs).all())
+        self.assertEqual(int(probs.argmax().item()), 7)
 
     def test_worker_decode_reads_sampling_batch_info_penalties(self):
         req = request(
