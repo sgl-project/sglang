@@ -351,6 +351,24 @@ def _validate_shortest_prefill_tiers(cfg: Any) -> None:
         )
 
 
+def _validate_prefill_long_chunk_pacing(cfg: Any) -> None:
+    for flag, value in (
+        ("--prefill-long-chunk-tokens", cfg.prefill_long_chunk_tokens),
+        ("--prefill-pace-min-forward-tokens", cfg.prefill_pace_min_forward_tokens),
+    ):
+        if value is not None and value <= 0:
+            raise ValueError(f"{flag} must be > 0, got {value}")
+    # Pacing hooks the deduplicated graph launch, the only one it can see.
+    if (
+        cfg.prefill_pace_min_forward_tokens is not None
+        and not envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get()
+    ):
+        raise ValueError(
+            "--prefill-pace-min-forward-tokens paces deduplicated CUDA graph "
+            "launches and needs SGLANG_ENABLE_CUDA_GRAPH_DEDUP=1"
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -593,6 +611,7 @@ def check_server_args(server_args: Any):
                 "--dllm-algorithm"
             )
     _validate_shortest_prefill_tiers(cfg)
+    _validate_prefill_long_chunk_pacing(cfg)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

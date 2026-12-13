@@ -6189,6 +6189,36 @@ class TestPrefillChunkShareArgs(CustomTestCase):
                 )
 
 
+class TestPrefillLongChunkPacingArgs(CustomTestCase):
+    def check(self, **kwargs):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            page_size=1,
+            chunked_prefill_size=4096,
+            **kwargs,
+        ).check_server_args()
+
+    def test_rejected_before_the_scheduler_starts(self):
+        """Non-positive budgets, and pacing without the deduplicated graph
+        launch it hooks, fail at startup instead of doing nothing."""
+        with envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(True):
+            for kwargs in (
+                dict(prefill_long_chunk_tokens=0),
+                dict(prefill_pace_min_forward_tokens=-1),
+            ):
+                with self.subTest(**kwargs), self.assertRaises(ValueError):
+                    self.check(**kwargs)
+            self.check(
+                prefill_long_chunk_tokens=64000,
+                prefill_pace_min_forward_tokens=60000,
+            )
+        with envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.override(False):
+            with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_CUDA_GRAPH_DEDUP"):
+                self.check(prefill_pace_min_forward_tokens=60000)
+            self.check(prefill_long_chunk_tokens=64000)
+
+
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias

@@ -333,6 +333,7 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
+from sglang.srt.managers.scheduler_components.prefill_cost import PrefillCost
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -1683,6 +1684,7 @@ class Scheduler(
 
     def init_schedule_policy(self):
         # Init schedule policy and new token estimation
+        long_chunk_tokens = get_schedule().prefill_long_chunk_tokens
         self.policy = SchedulePolicy(
             self.schedule_policy,
             self.tree_cache,
@@ -1709,6 +1711,12 @@ class Scheduler(
                 small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
                 soft_age_s=get_schedule().shortest_prefill_age_cap_s,
                 hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
+            long_chunk_tokens=long_chunk_tokens,
+            prefill_cost=(
+                PrefillCost()
+                if long_chunk_tokens is None
+                else PrefillCost.from_model_config(self.model_config)
             ),
         )
         self.policy._on_bounded_state_change = lambda active: (

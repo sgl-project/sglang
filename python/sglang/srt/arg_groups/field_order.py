@@ -613,5 +613,7 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
     "hicache_load_block_quota",
+    "prefill_long_chunk_tokens",
+    "prefill_pace_min_forward_tokens",
 )
 # fmt: on

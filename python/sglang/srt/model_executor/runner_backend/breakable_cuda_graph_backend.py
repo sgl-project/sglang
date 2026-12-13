@@ -35,6 +35,7 @@ from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend impor
 )
 from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
     DedupedCudaGraphMixin,
+    PrefillLaunchPacing,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     BreakableCUDAGraph,
@@ -52,7 +53,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_cuda, is_npu, is_xpu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -102,6 +103,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._precarve = GraphPoolPrecarve()
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        )
+        pace_min_tokens = get_schedule().prefill_pace_min_forward_tokens
+        self._launch_pacing = (
+            None
+            if pace_min_tokens is None
+            else PrefillLaunchPacing.build(
+                min_forward_tokens=pace_min_tokens,
+                model_config=self._model_runner.model_config,
+            )
         )
         self._segment_capture: Optional[Callable[..., Any]] = None
         if (
@@ -312,8 +322,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     ) -> Any:
         if self._enable_hicache_event_capture and self._hicache_graph_events is None:
             wait_for_layer_loads(self._model_runner.token_to_kv_pool)
+        pacer = (
+            None
+            if self._launch_pacing is None
+            else self._launch_pacing.pacer_for(static_forward_batch)
+        )
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            self._graphs[shape_key].replay(pacer=pacer)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
