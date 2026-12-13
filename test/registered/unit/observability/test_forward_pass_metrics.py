@@ -874,6 +874,24 @@ class TestDPBalanceMetrics(CustomTestCase):
         reporter.current_scheduler_metrics_enabled = True
         return reporter, registry, {k: str(v) for k, v in labels.items()}
 
+    def test_realtime_spec_verify_counts_request_rows_between_logs(self):
+        reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
+        reporter.decode_log_interval = 10
+        name = "sglang:realtime_spec_verify_calls_total"
+
+        for step, (algorithm, rows, expected) in enumerate(
+            (
+                (SpeculativeAlgorithm.NONE, 4, None),
+                (SpeculativeAlgorithm.EAGLE, 3, 3),
+                (SpeculativeAlgorithm.EAGLE, 2, 5),
+            ),
+            start=1,
+        ):
+            reporter.forward_ct_decode = step
+            batch = ScheduleBatch(reqs=[object()] * rows, spec_algorithm=algorithm)
+            reporter.report_decode_stats(can_run_cuda_graph=False, running_batch=batch)
+            self.assertEqual(registry.get_sample_value(name, labels), expected)
+
     def test_step_stats_exported_once_per_step(self):
         reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
         get = registry.get_sample_value
