@@ -3100,6 +3100,19 @@ class Envs:
     # each head's rows over DSMEM and runs the q/k RMSNorm, RoPE and K/V cache store
     # of `_fused_qk_rmsnorm_rope_kv_kernel` op for op (same Q and cache bytes); the
     # separate launch goes away. Elsewhere a no-op.
+    # The Ergo MoE shared expert's relu2(up(x)) as one GEMM with the squared ReLU in
+    # its epilogue (bf16 round, max(x, 0)^2 in fp32, bf16 round: the separate
+    # activation kernel's bits) instead of a separate activation launch. Tuned
+    # tactics for sm_107 (VR) with SGLANG_OPT_ERGO_VR_GEMM_TABLE, where the epilogue
+    # runs in that table's cluster split-K kernel (same split_k, same bits) for the
+    # TP8 shared-expert up at <= 16 rows (models/ergo.py); elsewhere a no-op.
+    SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE, the shared expert's up+relu2 kernel
+    # would trigger its PDL dependent (the shared down GEMM) at its start: warp
+    # split-K (sm_103) tactics only, so a no-op on VR (sm_107), whose rows are
+    # cluster split-K (which keeps its trigger at exit). Kept so the configs that
+    # set it resolve; no VR code path reads it.
+    SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER = EnvBool(False)
     SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE = EnvBool(False)
     # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE, the QKV GEMM triggers its PDL dependents
     # (the attention) when its main loop ends instead of at its exit. Every such

@@ -550,8 +550,7 @@ class ErgoMoEFeedForward(nn.Module):
     def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
         if self.allreduce_ep:
             return self._allreduce_ep_forward(x, fb)
-        sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+        sh, _ = self.shared_down_proj(_up_relu2(self.shared_up_proj, x))
         if self.attn_tp_size == 1:
             routed = self._run_routed_experts(x)
         else:
@@ -589,8 +588,7 @@ class ErgoMoEFeedForward(nn.Module):
         if pack and n and _ROUTER_SIDE_STREAM_EP and x.is_cuda:
             tk = self.topk_router if _ROUTER_SIDE_STREAM_EP_TOPK else None
             side = _SideRouterLogits(x, self.gate_kernel, topk=tk)
-        sh, _ = self.shared_up_proj(x)
-        sh = relu2(sh, fast_math=False)
+        sh = _up_relu2(self.shared_up_proj, x)
         grp = get_parallel().attn_tp_group
         qm = self.shared_down_proj.quant_method
         if pack and n and _FUSED_MOE_FINALIZE and hasattr(qm, "apply_into"):
@@ -629,8 +627,8 @@ class ErgoMoEFeedForward(nn.Module):
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
             side = _SideRouterLogits(x, self.gate_kernel)
-        sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False), skip_all_reduce=pack)
+        sh = _up_relu2(self.shared_up_proj, x)
+        sh, _ = self.shared_down_proj(sh, skip_all_reduce=pack)
         routed, sh_sum = forward_ergo_persistent_experts(
             weights=self.persistent_experts,
             hidden_states=x,
@@ -1169,9 +1167,110 @@ def _register_vr_qkv_wide_table() -> dict:
     return table
 
 
+# SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: relu2(shared_up_proj(x)) as one GEMM with the
+# squared ReLU in its epilogue, for decode / verify rows. VR (sm_107), with
+# SGLANG_OPT_ERGO_VR_GEMM_TABLE: at these m the plain shared-expert up GEMM is
+# FlashInfer's cluster split-K (that table's or the built-in rows), and the epilogue
+# kernel is the same cluster split-K (dense_bf16_gemm_sm100_splitk_epilogue, relu2
+# mode) with the row's split_k; the bits depend on split_k only, so they equal the
+# GEMM + activation path. Per (n, k) of this rank's up weight (TP8 shared expert),
+# (first m, last m, (mma_m, mma_n, split_k, stages)). The kernel lets the down GEMM
+# launch at its exit. L0, 63 layers of shared up(+relu2) -> down: -0.60 to -0.89 us a
+# layer at m = 8, -0.5 to -2.8 us at the other m.
+_UP_RELU2_EPILOGUE = envs.SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE.get()
+_UP_RELU2_TACTICS_SM107 = {
+    (1024, 8192): (
+        (4, 4, (64, 8, 4, 12)),
+        (5, 5, (64, 8, 8, 10)),
+        (8, 8, (64, 8, 4, 12)),
+        (10, 10, (64, 16, 4, 10)),
+        (12, 12, (64, 8, 4, 10)),
+        (15, 15, (64, 16, 4, 10)),
+        (16, 16, (64, 8, 4, 10)),
+    ),
+}
+
+
+def _up_relu2_table() -> dict:
+    return _UP_RELU2_TACTICS_SM107 if _UP_RELU2_EPILOGUE and _vr_gemm_table_on() else {}
+
+
+def _up_relu2_tactic(m: int, n: int, k: int):
+    for first, last, tactic in _up_relu2_table().get((n, k), ()):
+        if first <= m <= last:
+            return tactic
+    return None
+
+
+def _up_relu2(up_proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``relu2(up_proj(x))``, with the activation in the GEMM's epilogue where
+    SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE covers the shape (same bits)."""
+    w = up_proj.weight
+    tactic = (
+        _up_relu2_tactic(x.shape[0], *w.shape)
+        if _UP_RELU2_EPILOGUE
+        and x.dim() == 2
+        and x.is_cuda
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and w.data_ptr() % 32 == 0
+        and getattr(up_proj, "bias", None) is None
+        and not getattr(up_proj, "gather_output", False)
+        and isinstance(up_proj.quant_method, UnquantizedLinearMethod)
+        else None
+    )
+    if tactic is None:
+        return relu2(up_proj(x)[0], fast_math=False)
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+        run_splitk_dense_relu2,
+    )
+
+    out = x.new_empty((x.shape[0], w.shape[0]))
+    return run_splitk_dense_relu2(x, w.T, out, True, SplitKTactic(*tactic))
+
+
+def _precompile_up_relu2(model: nn.Module) -> int:
+    """Compile the relu2-epilogue tactics of the shared-expert up weights before
+    CUDA graph capture (one compile per tactic serves every m, by running it once
+    on zeros in the server's layouts); returns how many."""
+    table = _up_relu2_table()
+    if not table:
+        return 0
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+        run_splitk_dense_relu2,
+    )
+
+    shapes = {
+        tuple(mod.shared_up_proj.weight.shape)
+        for mod in model.modules()
+        if isinstance(mod, ErgoMoEFeedForward)
+    }
+    count, dev = 0, torch.cuda.current_device()
+    for n, k in shapes:
+        for m, _, tactic in table.get((n, k), ()):
+            x = torch.zeros(m, k, dtype=torch.bfloat16, device=dev)
+            w = torch.zeros(n, k, dtype=torch.bfloat16, device=dev)
+            out = torch.empty(m, n, dtype=torch.bfloat16, device=dev)
+            run_splitk_dense_relu2(x, w.T, out, True, SplitKTactic(*tactic))
+            count += 1
+    torch.cuda.synchronize(dev)
+    return count
+
+
 def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
     """JIT-compile the dense BF16 GEMM / epilogue kernels the decode and verify
     graphs use, before CUDA graph capture."""
+    num_up_relu2 = _precompile_up_relu2(model)
+    if num_up_relu2:
+        logger.info(
+            "Ergo up-projection relu2 epilogue on "
+            "(SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE): %d tactics precompiled",
+            num_up_relu2,
+        )
     num_qkv_epilogue = _precompile_qkv_epilogue(model)
     if num_qkv_epilogue:
         logger.info(
