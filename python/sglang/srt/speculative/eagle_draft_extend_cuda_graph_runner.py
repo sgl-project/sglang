@@ -566,7 +566,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 # torch.argmax NaN rule, as the eager draft extend.
                 buffers.vocab_shard_topk_index[:bs].copy_(
                     distributed_argmax(
-                        ret.next_token_logits, ret.next_token_logits_layout
+                        ret.next_token_logits,
+                        ret.next_token_logits_layout,
+                        distinct_batches=True,
                     )
                 )
                 ret = LogitsProcessorOutput(

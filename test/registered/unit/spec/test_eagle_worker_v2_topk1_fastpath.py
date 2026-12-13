@@ -13,7 +13,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.logits_layout import DraftVocabExchange, LogitsLayout, VocabSlice
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -220,7 +220,6 @@ class TestVocabShardDraftEligibility(CustomTestCase):
     LAYOUT = LogitsLayout(
         kind="vocab",
         group="tp",
-        distinct_batches=True,
         vocab=VocabSlice(start=8, valid=8, vocab_size=32),
     )
 
@@ -241,7 +240,7 @@ class TestVocabShardDraftEligibility(CustomTestCase):
         )
         cfg.update(overrides)
         lp = object.__new__(lp_cls)
-        lp._verify_exchange = None
+        lp._draft_vocab_layout = None
         worker = object.__new__(EagleDraftWorker)
         worker.topk = cfg["topk"]
         worker.hot_token_id = cfg["hot_token_id"]
@@ -272,12 +271,12 @@ class TestVocabShardDraftEligibility(CustomTestCase):
                 mock.patch.object(lp_cls, "draft_vocab_layout", return_value=layout)
             )
             enabled = worker._enable_vocab_shard_draft()
-        return enabled, lp._verify_exchange
+        return enabled, lp._draft_vocab_layout
 
-    def test_greedy_pure_dp_draft_installs_the_vocab_exchange(self):
-        enabled, exchange = self._enable()
+    def test_greedy_pure_dp_draft_installs_the_vocab_layout(self):
+        enabled, layout = self._enable()
         self.assertTrue(enabled)
-        self.assertEqual(exchange, DraftVocabExchange(layout=self.LAYOUT))
+        self.assertIs(layout, self.LAYOUT)
 
     def test_any_other_draft_keeps_the_stock_path(self):
         cases = (
@@ -297,9 +296,9 @@ class TestVocabShardDraftEligibility(CustomTestCase):
         )
         for reason, overrides in cases:
             with self.subTest(reason=reason):
-                enabled, exchange = self._enable(**overrides)
+                enabled, layout = self._enable(**overrides)
                 self.assertFalse(enabled)
-                self.assertIsNone(exchange)
+                self.assertIsNone(layout)
 
 
 if __name__ == "__main__":

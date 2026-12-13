@@ -574,7 +574,7 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_retiree_lifecycle",
     "elastic_ep_reuse_cuda_graph",
     "enable_dsa_fp4_indexer",
-    "kda_dwdp_size",
+    "dense_dwdp_size",
     "weight_cache_transport",
     "uniboost_gamma",
     "enable_uniboost_gamma_ada",
@@ -607,5 +607,6 @@ POSITIONAL_FIELD_ORDER = (
     "checkpoint_prepare_on_startup",
     "lm_head_vp_size",
     "enable_flashindexer",
+    "training_free_loop",
 )
 # fmt: on

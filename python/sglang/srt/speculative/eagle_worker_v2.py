@@ -35,7 +35,6 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
 from sglang.srt.layers.dp_attention import require_mlp_tp_gather
-from sglang.srt.layers.logits_layout import DraftVocabExchange
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -492,7 +491,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         layout = model.logits_processor.draft_vocab_layout(model.lm_head)
         if layout is None:
             return False
-        model.logits_processor.set_verify_exchange(DraftVocabExchange(layout=layout))
+        model.logits_processor._draft_vocab_layout = layout
         log_info_on_rank0(logger, f"Draft logits stay on vocab shards: {layout.vocab}")
         return True
 
@@ -1023,7 +1022,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if layout is not None:
                     # vocab_shard_draft: the pair exchange runs inside this graph.
                     topk_index = distributed_argmax(
-                        logits_output.next_token_logits, layout, draft_nan_sentinel=True
+                        logits_output.next_token_logits,
+                        layout,
+                        distinct_batches=True,
+                        draft_nan_sentinel=True,
                     )
                     topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                     forward_batch.positions.add_(1)

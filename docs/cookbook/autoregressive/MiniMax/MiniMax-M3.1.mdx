@@ -32,7 +32,7 @@ uv pip install --prerelease=allow -e python
 cd ..
 ```
 
-On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the commit SGLang pins (`ARG MSA_COMMIT` in `docker/Dockerfile.cu134`). SGLang imports them at startup, and the server fails without them; an older MSA commit fails too. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites). The `submodule update` step fetches the CUTLASS headers that the MSA kernels compile against.
+On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the commit SGLang pins (`ARG MSA_COMMIT` in `docker/Dockerfile`). SGLang imports them at startup, and the server fails without them; an older MSA commit fails too. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites). The `submodule update` step fetches the CUTLASS headers that the MSA kernels compile against.
 
 ```bash Command
 git clone https://github.com/MiniMax-AI/MSA.git

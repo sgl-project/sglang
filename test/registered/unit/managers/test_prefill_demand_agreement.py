@@ -352,8 +352,8 @@ class TestAdmission(_AdderCase):
         self.assertTrue(self._finish(allocator, req, prefix[-8:], chunk=32))
 
     def test_ignore_eos_admission_selects_the_chunk_as_every_admission(self):
-        """BUG REGRESSION. An ignore-EOS request selects, runs and commits its
-        chunk as any admission does, instead of waiting forever when idle."""
+        """An ignore-EOS request on a window pool selects, runs and commits
+        its chunk as any admission does."""
         commitments = {}
         for ignore_eos in (False, True):
             with self.subTest(ignore_eos=ignore_eos):

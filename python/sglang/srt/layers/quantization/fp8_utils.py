@@ -3114,6 +3114,58 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
     return aligned_x.squeeze(0) if remove_dim else aligned_x
 
 
+def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
+    flat = packed.reshape(-1).contiguous()
+    if packed.dtype == torch.int32:
+        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
+        return raw[..., :k_groups].clone()
+    if packed.dtype == torch.float32:
+        raw = flat.view(torch.int32).view(packed.shape)
+        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
+    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
+
+
+def stage_deepgemm_ue8m0_scale(layer, scale_name, orig_shape):
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
+        if (packed := getattr(layer, attr, None)) is None:
+            packed = scale.data
+            setattr(layer, attr, packed)
+        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
+
+
+def revert_deepgemm_ue8m0_scales(layer) -> None:
+    for p in ("w13", "w2"):
+        for suf in ("scale", "scale_inv"):
+            sn = f"{p}_weight_{suf}"
+            if (packed := getattr(layer, f"_packed_{sn}_buf", None)) is not None:
+                getattr(layer, sn).data = packed
+                setattr(layer, f"_packed_{sn}_buf", None)
+                w = getattr(layer, f"{p}_weight", None) if suf == "scale" else None
+                if w is not None and w.data.dtype == torch.uint8:
+                    w.data = w.data.view(torch.int8)
+
+
+def repack_deepgemm_ue8m0_scale(layer, scale_name: str, transform_fn) -> torch.Tensor:
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    packed = getattr(layer, attr, None)
+    if scale.data.dtype != torch.uint8:
+        res = scale.data
+    elif packed is not None and torch.equal(
+        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
+    ):
+        res = packed
+    else:
+        t = transform_fn(scale.data)
+        p, meta = packed, (t.shape, t.dtype, t.device)
+        same = p is not None and (p.shape, p.dtype, p.device) == meta
+        res = p.copy_(t) if same else t
+    scale.data = res
+    if packed is not None:
+        setattr(layer, attr, None)
+    return res
+
+
 def inverse_transform_scale_ue8m0(sf_packed, mn):
     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
     # Can call consistency check every time since this is only called on startup

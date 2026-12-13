@@ -309,16 +309,19 @@ def _describe_peer(peer) -> str:
     peer names a sender."""
     sender = peer[0] if isinstance(peer, tuple) and peer else peer
     room = getattr(sender, "bootstrap_room", None)
+    if room is None:  # a DecodeRequest
+        room = getattr(getattr(sender, "req", None), "bootstrap_room", None)
     return repr(peer) if room is None else f"room {room}"
 
 
 class NetworkTransferWaiter:
     """Waits on the host until the engine is done with every network transfer
-    a page move cannot avoid. Each round every rank contributes one done flag
-    and one in-deadline flag, MIN-reduced over ``groups``, so all ranks return
-    or raise in the same round whatever order they list the transfers in.
-    Between rounds it sleeps, releasing the GIL the engine's threads report
-    through. The default ``deadline`` lies past the protocol's own deadlines."""
+    a page move cannot avoid. Each round every rank contributes one done flag,
+    MIN-reduced over ``groups``, so all ranks return in the same round whatever
+    order they list the transfers in. ``done`` polls the transfer, so one that
+    fails at its protocol's timeout ends the wait like one that succeeds; the
+    wait itself only warns. Between rounds it sleeps, releasing the GIL the
+    engine's threads report through."""
 
     def __init__(
         self,
@@ -328,56 +331,35 @@ class NetworkTransferWaiter:
         heartbeat: Optional[Callable[[], None]] = None,
         interval: float = 0.0005,
         report_after: float = 10.0,
-        deadline: Optional[float] = None,
     ):
         self._done = done
         self._groups = [g for g in groups if g is not None]
         self._heartbeat = heartbeat
         self._interval = interval
         self._report_after = report_after
-        if deadline is None:
-            deadline = envs.SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT.get()
-        if deadline is None:
-            deadline = (
-                envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
-                + 60.0
-            )
-        self._deadline = deadline
 
     def __call__(self, transfers) -> None:
         start = time.monotonic()
         reported = start
         while True:
             local = [bool(self._done(t.peer)) for t in transfers]
-            # Whether this rank's wait is within its deadline: reduced with
-            # the done flag, so every rank decides to give up in one round.
-            in_time = time.monotonic() - start < self._deadline
-            flags = [int(all(local)), int(in_time)]
+            flags = [int(all(local))]
             for group in self._groups:
                 flags = all_reduce_flags(flags=flags, group=group, op=dist.ReduceOp.MIN)
             if flags[0]:
                 return
-            if not flags[1]:
-                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
-                raise RuntimeError(
-                    f"A KV page move waited {time.monotonic() - start:.1f} s, past "
-                    f"its {self._deadline:.0f} s deadline "
-                    "(SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT), for network "
-                    f"transfers that never ended; on this rank {len(stuck)} of "
-                    f"{len(local)} still run: {[_describe_peer(p) for p in stuck]}"
-                )
             if self._heartbeat is not None:
                 self._heartbeat()
             now = time.monotonic()
             if now - reported >= self._report_after:
+                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
                 logger.warning(
                     "A KV page move has waited %.1f s for network transfers to "
-                    "finish; %d of %d are still running on this rank.",
+                    "finish; %d of %d are still running on this rank: %s",
                     now - start,
-                    len(local) - sum(local),
+                    len(stuck),
                     len(local),
+                    [_describe_peer(p) for p in stuck[:8]],
                 )
                 reported = now
             time.sleep(self._interval)

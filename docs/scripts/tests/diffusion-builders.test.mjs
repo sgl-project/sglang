@@ -609,6 +609,30 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     }
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
+  const gpuLimit = ideogram.commandBuilder.resource.limits.gpus_per_node;
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
+  for (const checkpoint of ["dev46", "dev46fp8"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
+      assert.equal(tp2.verified, true);
+      assert.deepEqual(tp2.builder.errors, []);
+      assert.ok(tp2.flags.includes("--num-gpus 2"));
+      assert.ok(tp2.flags.includes("--tp-size 2"));
+      assert.ok(tp2.flags.includes("--component-residency all=resident"));
+      if (checkpoint === "dev46fp8") assert.ok(tp2.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  assert.ok(
+    resolve(ideogram, {
+      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
+    }).builder.errors.length,
+  );
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])

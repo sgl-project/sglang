@@ -36,11 +36,23 @@ class TestChunkByByteBudget(CustomTestCase):
         self.assertEqual(groups, [([0], False), ([1], True), ([2], False)])
 
 
+class _GpuFeature(torch.Tensor):
+    """Stands in for a CUDA tensor on a CPU runner: cpu() gives a plain tensor."""
+
+    def cpu(self):
+        return self.as_subclass(torch.Tensor)
+
+
 class TestChunkedRun(CustomTestCase):
-    def _make(self, fail_on_gpu=False, gpu_error=None):
+    def _make(self, fail_on_gpu=False, gpu_error=None, gpu_pool_bytes=None):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         proc._spatial_merge_size = 2
-        proc.mm_preprocess_cache = SimpleNamespace(enabled=True)
+        # A GPU feature transport (and no preprocess cache) when gpu_pool_bytes is set.
+        proc.mm_preprocess_cache = SimpleNamespace(enabled=gpu_pool_bytes is None)
+        proc._feature_transport = SimpleNamespace(
+            keep_mm_features_on_device=gpu_pool_bytes is not None,
+            device_feature_budget_bytes=lambda: gpu_pool_bytes,
+        )
         proc.mm_feature_transport = "default"
         proc.precompute_hash_before_cpu_transfer = False
         proc._temporary_fast_processor_cuda_pool = lambda d: __import__(
@@ -55,9 +67,10 @@ class TestChunkedRun(CustomTestCase):
             if gpu_error is not None and device != "cpu":
                 raise gpu_error()
             n = len(entries)
-            return torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(
-                -1, 1
-            ), torch.tensor([[1, 2, 2]] * n)
+            features = torch.arange(n, dtype=torch.float32).repeat_interleave(4)
+            if device != "cpu":
+                features = features.as_subclass(_GpuFeature)
+            return features.view(-1, 1), torch.tensor([[1, 2, 2]] * n)
 
         proc._run_image_processor = fake_run
         return proc, calls
@@ -96,6 +109,34 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual(g.shape, (5, 3))
         self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
         self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
+
+    def _run_five_images_in_three_chunks(self, gpu_pool_bytes):
+        proc, calls = self._make(gpu_pool_bytes=gpu_pool_bytes)
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        with patch.object(qwen_vl, "_PREPROCESS_GPU_BUDGET_BYTES", per * 2):
+            f, _ = proc._run_image_processor_chunked(
+                self._processor(), self._entries(5), {}, "cuda:0"
+            )
+        self.assertEqual(calls, [(2, "cuda:0"), (2, "cuda:0"), (1, "cuda:0")])
+        return [isinstance(feature, _GpuFeature) for feature in f]
+
+    def test_multi_chunk_outputs_stay_on_gpu_for_a_gpu_feature_transport(self):
+        """A request that needs several chunks keeps its features on GPU as a
+        one-chunk request does; on CPU they leave the GPU transport for good."""
+        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=1 << 20)
+        self.assertEqual(on_gpu, [True] * 5)
+
+    def test_multi_chunk_outputs_stay_or_move_by_whole_chunk(self):
+        """A chunk past the transport pool moves to CPU whole:
+        one image kept on GPU is a view that holds the whole chunk's output."""
+        # Each fake feature is 4 float32 rows, 16 bytes: chunks of 32, 32 and 16.
+        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=48)
+        self.assertEqual(on_gpu, [True, True, False, False, True])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)

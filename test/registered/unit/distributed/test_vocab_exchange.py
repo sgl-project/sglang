@@ -93,13 +93,13 @@ class TestDistributedArgmax(CustomTestCase):
                     layout = LogitsLayout(
                         kind="vocab",
                         group="tp",
-                        distinct_batches=distinct,
                         vocab=vocab_slice,
                     )
                     with self.subTest(distinct=distinct, rank=rank):
                         got = distributed_argmax(
                             gathered[:, rank * width : (rank + 1) * width],
                             layout,
+                            distinct_batches=distinct,
                             group=_GatherGroup(rank, pairs),
                         )
                         expected = (
@@ -111,7 +111,6 @@ class TestDistributedArgmax(CustomTestCase):
         layout = LogitsLayout(
             kind="vocab",
             group="tp",
-            distinct_batches=True,
             vocab=VocabSlice(start=8, valid=5, vocab_size=30),
         )
         local = torch.randn(2, 8)
@@ -128,7 +127,9 @@ class TestDistributedArgmax(CustomTestCase):
             mock.patch.object(LogitsLayout, "process_group", return_value=group),
         ):
             for sentinel in (False, True):
-                got = distributed_argmax(local, layout, draft_nan_sentinel=sentinel)
+                got = distributed_argmax(
+                    local, layout, distinct_batches=True, draft_nan_sentinel=sentinel
+                )
                 self.assertEqual(
                     got.tolist(), (local[:, :5].argmax(-1, True) + 8).tolist()
                 )

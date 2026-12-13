@@ -33,8 +33,9 @@ pub mod test_support {
 }
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
-    DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
-    MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
+    AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
+    MmResample, MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs,
+    ServerArgs,
 };
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
@@ -303,6 +304,7 @@ impl Server {
             None,
             None,
             Vec::new(),
+            std::collections::HashMap::new(),
         )
     }
 
@@ -513,10 +515,14 @@ impl Server {
     /// [`AbortHook`]), and `server_info_state_keys` names the package
     /// scheduler's own `internal_state` fields, which `/server_info` reports
     /// as the scheduler set them; a name it already reports, or one given
-    /// twice, fails the start.
+    /// twice, fails the start. `auth_levels` are the package's own
+    /// declarations of a route's auth level, by the route's path: a declared
+    /// level wins over the route's entry in `auth_levels.json`, as a level
+    /// that the package writes to Python's `AUTH_LEVELS` at install does on
+    /// the Python server.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
-        server_args: ServerArgs,
+        mut server_args: ServerArgs,
         port_offset: Option<u16>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
@@ -527,7 +533,9 @@ impl Server {
         generate_validator: Option<Arc<dyn GenerateValidator>>,
         abort_hook: Option<Arc<dyn AbortHook>>,
         server_info_state_keys: Vec<String>,
+        auth_levels: std::collections::HashMap<String, AuthLevel>,
     ) -> PyResult<Self> {
+        server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args

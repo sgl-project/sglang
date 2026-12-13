@@ -2327,6 +2327,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.forward_mode = self._original_forward_mode
         if self._original_batch_size is not None:
             self.batch_size = self._original_batch_size
+        # The TBO split is derived from the padded batch; drop it with the padding
+        # so a re-prepare (the rank-fault retry) rebuilds it instead of asserting.
+        self.tbo_children = None
         bs = self.batch_size
 
         # MLP-sync padding appended dummy rows after the real ones; slice the
@@ -2360,9 +2363,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             elif self.forward_mode.is_target_verify():  # verify
                 num_tokens = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
-                    logits_output.next_token_logits = (
-                        logits_output.trim_next_token_logits(num_tokens)
-                    )
+                    logits_output.next_token_logits = logits_output.next_token_logits[
+                        :num_tokens
+                    ]
                 if logits_output.hidden_states is not None:
                     logits_output.hidden_states = logits_output.hidden_states[
                         :num_tokens
