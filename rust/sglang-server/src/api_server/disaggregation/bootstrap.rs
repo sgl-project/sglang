@@ -4,7 +4,7 @@
 //! Mounted on the prefill api listener (bootstrap port = api port) before `init_disaggregation`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -23,6 +23,15 @@ use crate::utils::serialize::{parse_int, parse_int_opt, parse_int_vec};
 const ENTRY_CLEANUP_INTERVAL_ENV: &str = "SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL";
 const ENTRY_CLEANUP_INTERVAL_DEFAULT_SECS: u64 = 120;
 const ROOM_SHARD_COUNT: usize = 64;
+/// Python's `BOOTSTRAP_SESSION_HEADER`: the heartbeat reply naming [`session`].
+pub(crate) const BOOTSTRAP_SESSION_HEADER: &str = "x-sglang-bootstrap-session";
+
+/// Names this process's registrations, as Python's `CommonKVBootstrapServer.session`:
+/// a prefill replaced at the same address answers with another.
+pub(crate) fn session() -> &'static str {
+    static SESSION: OnceLock<String> = OnceLock::new();
+    SESSION.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
 
 /// Python's (`PrefillRankInfo`).
 #[derive(Clone, Serialize)]
@@ -61,6 +70,13 @@ struct PrefillServerInfo {
     /// Each stage's state entries, by stage, when the stages differ.
     #[serde(skip_serializing_if = "Option::is_none")]
     state_wires: Option<Vec<Option<serde_json::Value>>>,
+    /// The prefill's layout identity; omitted when it states none, as a
+    /// server that predates it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_identity: Option<String>,
+    /// [`session`]: a decode's verdict on the prefill holds while its
+    /// heartbeats answer from it.
+    session: &'static str,
     follow_bootstrap_room: bool,
     enable_dsa_cache_layer_split: bool,
     stores_to_linker: bool,
@@ -139,6 +155,8 @@ struct Topology {
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
     /// registered them; every rank of a stage registers the same ones.
     state_wire_by_stage: BTreeMap<i64, Option<serde_json::Value>>,
+    /// The layout identity every prefill rank states.
+    layout_identity: Option<String>,
     follow_bootstrap_room: Option<bool>,
     enable_dsa_cache_layer_split: Option<bool>,
     stores_to_linker: Option<bool>,
@@ -254,6 +272,10 @@ struct Route {
     /// a rank that registers none.
     #[serde(default)]
     state_wire: Option<serde_json::Value>,
+    /// The rank's layout identity (Python `KVStorage.layout_identity`); absent
+    /// from a rank without a unified pool.
+    #[serde(default)]
+    layout_identity: Option<String>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -273,6 +295,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     // contention, so it only reads `body` and clones what it stores.
     let mut wire_mismatch = false;
     let mut layout_mismatch = false;
+    let mut identity_mismatch = false;
     let mut spec_mismatch = false;
     let mut state_wire_mismatch = false;
     state.topology.rcu(|current| {
@@ -283,6 +306,8 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 || topo.transport_vers != body.transport_vers);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
+        identity_mismatch =
+            topo.registered_count > 0 && topo.layout_identity != body.layout_identity;
         spec_mismatch = topo.spec_kv_layout.is_some()
             && body.spec_kv_layout.is_some()
             && topo.spec_kv_layout != body.spec_kv_layout;
@@ -290,13 +315,19 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
-        if wire_mismatch || layout_mismatch || spec_mismatch || state_wire_mismatch {
+        if wire_mismatch
+            || layout_mismatch
+            || identity_mismatch
+            || spec_mismatch
+            || state_wire_mismatch
+        {
             return topo;
         }
         topo.transfer_backend = body.transfer_backend.clone();
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
+        topo.layout_identity = body.layout_identity.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
         }
@@ -347,6 +378,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
+        );
+    }
+    if identity_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Unified page layouts differ across prefill ranks",
         );
     }
     if spec_mismatch {
@@ -426,6 +463,8 @@ async fn route_get(
             // them answers, so an older decode reads a dense prefill's answer.
             state_wire: topo.state_wire().filter(truthy),
             state_wires: topo.state_wires().filter(|wires| !wires.is_empty()),
+            layout_identity: topo.layout_identity.clone(),
+            session: session(),
             follow_bootstrap_room: topo.follow_bootstrap_room.unwrap_or(true),
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
             stores_to_linker: topo.stores_to_linker.unwrap_or(false),
@@ -677,8 +716,11 @@ mod tests {
                 "enable_dsa_cache_layer_split": false,
                 "stores_to_linker": false,
                 "prefill_http_port": 30000,
+                "session": session(),
             })
         );
+        // A static prefill names its session too, as its heartbeat reply does.
+        assert_eq!(heartbeat_session(addr).as_deref(), Some(session()));
 
         // Per-rank lookup: `PrefillRankInfo` shape, rank_port back as an int.
         let (status, body) = request(
@@ -842,6 +884,55 @@ mod tests {
         }));
         assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
         assert_eq!(sentinel_info(addr)["state_wire"], wire("window_4096", 4096));
+    }
+
+    /// The prefill's layout identity reaches the decode through the sentinel,
+    /// which omits it when no rank states one (pinned above), beside the
+    /// registry's session, which the heartbeat reply names too. Every rank must
+    /// state the same identity: a rank stating another, or none, is refused and
+    /// not counted, as in Python.
+    #[test]
+    fn layout_identity_round_trips_and_ranks_agree() {
+        let identity = "0123456789abcdef01234567";
+        let rank = |tp_rank: i64, layout_identity: serde_json::Value| {
+            put_route(serde_json::json!({
+                "attn_tp_size": 2, "attn_tp_rank": tp_rank,
+                "layout_identity": layout_identity,
+            }))
+        };
+        let (_rt, addr) = start_on_free_port();
+        let rank0 = rank(0, identity.into());
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank0)).0, 200);
+        for other in [serde_json::json!("f".repeat(24)), serde_json::Value::Null] {
+            let (status, body) = request(addr, "PUT", "/route", Some(&rank(1, other)));
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("Unified page layouts differ"), "{body}");
+        }
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+        let rank1 = rank(1, identity.into());
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
+        let info = sentinel_info(addr);
+        assert_eq!(info["layout_identity"], identity);
+        // The answer names the registry's session, as its heartbeat reply does.
+        assert_eq!(info["session"], session());
+        assert_eq!(heartbeat_session(addr).as_deref(), Some(session()));
+    }
+
+    /// The session a decode's heartbeat reads off `/health`.
+    fn heartbeat_session(addr: SocketAddr) -> Option<String> {
+        let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+        conn.write_all(
+            b"GET /health HTTP/1.1\r\nHost: t\r\nX-SGLang-Bootstrap-Heartbeat: 1\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut response = String::new();
+        conn.read_to_string(&mut response).unwrap();
+        response.split("\r\n").find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(BOOTSTRAP_SESSION_HEADER)
+                .then(|| value.trim().to_owned())
+        })
     }
 
     /// System-dp topology derivation: with `system_dp_size > 1` the dp axis

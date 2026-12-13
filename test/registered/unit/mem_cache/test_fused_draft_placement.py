@@ -481,7 +481,7 @@ def _fused_plan(cfg, placement, host):
         "_fused_draft_decision",
         return_value=FusedDraftDecision(placement=placement),
     ):
-        entry_bytes = cfg.fused_entry_bytes(host)
+        entry_bytes = cfg.planned_entry_bytes(host)
     plan = plan_kv_storage(
         cfg._kv_layer_decls(), page_size=cfg.page_size, fused_draft=placement
     )
@@ -537,7 +537,8 @@ class TestMambaHostPricing(CustomTestCase):
         self.assertEqual(spec.layer_num, 2)
         self.assertEqual(placement.region("mamba"), state)
         self.assertIs(spec.draft_region, placement.region("mamba"))
-        self.assertEqual(entry_bytes, spec.entry_bytes())
+        # Two layers' state and the draft's block; all four layers would be more.
+        self.assertEqual(entry_bytes, 160)
 
 
 class TestUnifiedSWAHeadGeometry(CustomTestCase):
@@ -556,7 +557,9 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         cfg.use_mla_backend = False
         cfg.kv_cache_dtype = _DTYPE
         cfg.kv_cache_dtype_str = None
-        cfg.page_size = 1
+        # Pages of 16 tokens, so a price of a whole page rather than of one
+        # token's entry shows.
+        cfg.page_size = 16
         cfg.layer_info = SimpleNamespace(
             start_layer=0,
             end_layer=4,
@@ -598,7 +601,9 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             (spec.layer_num, spec.head_dim, spec.v_head_dim), (2, 192, 128)
         )
         self.assertIs(spec.draft_region, placement.region("full"))
-        self.assertEqual(entry_bytes, spec.entry_bytes())
+        # Two layers of 4 x 192 K and 4 x 128 V values, then the draft's
+        # 4 x 64 K and V, all BF16.
+        self.assertEqual(entry_bytes, 2 * (1536 + 1024) + 1024)
 
     def test_the_swa_fused_price_reads_this_runners_window_layers(self):
         region = DenseDraftRegion(
@@ -617,7 +622,32 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             (2, 8, 192, 128),
         )
         self.assertIs(spec.draft_region, placement.region("window_128"))
-        self.assertEqual(entry_bytes, spec.entry_bytes())
+        # Two layers of 8 x 192 K and 8 x 128 V values, then the draft's.
+        self.assertEqual(entry_bytes, 2 * (3072 + 2048) + 1024)
+
+    def test_mxfp8_scale_rows_are_the_targets_own(self):
+        """A planned entry is priced only where rows the target does not write
+        ride. With a draft in the window, the MXFP8 full sub-pool, whose scale
+        rows the target writes, keeps None; the window prices two layers of
+        8 x 128 K and V values with their 8 x 4 exponent bytes each, then the
+        draft's rows."""
+        cfg = self._configurator()
+        cfg.kv_cache_dtype = torch.float8_e4m3fn
+        cfg.kv_cache_dtype_str = "mxfp8"
+        # MXFP8 rows take 128 values a head.
+        cfg.model_config.head_dim = cfg.model_config.v_head_dim = 128
+        cfg.model_config.swa_head_dim = cfg.model_config.swa_v_head_dim = 128
+        region = DenseDraftRegion(
+            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"window_128": [1]}, regions={"window_128": region}
+        )
+        with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
+            entries = [
+                _fused_plan(cfg, placement, name)[1] for name in ("full", "window_128")
+            ]
+        self.assertEqual(entries, [None, 2 * (2 * 1024 + 2 * 32) + 1024])
 
 
 class _RawWindowDraft:
@@ -685,6 +715,8 @@ class TestFusedDraftDecision(CustomTestCase):
         # The window the runner resolved for its layers.
         cfg.sliding_window_size = resolved_window
         cfg.draft_parallel_layout = draft_parallel_layout
+        # The version of the weights the draft's loader selected.
+        cfg.draft_weights_version = "a" * 40
         cfg.is_hybrid_swa = True
         cfg.is_hybrid_swa_compress = False
         cfg.mambaish_config = None
@@ -805,6 +837,25 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
         ):
             return cfg._fused_draft_decision()
+
+    def test_a_fused_draft_is_named_by_the_weights_its_loader_selected(self):
+        """A fused draft's L3 producer is the version of the weights the
+        draft's loader selected. When the loader names none, each load names
+        its own, the same for every placement it asks for."""
+        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+
+        placement = self._decide().placement
+        self.assertIsNotNone(placement)
+        self.assertEqual(placement.source, "a" * 40)
+        loads = []
+        for _ in range(2):
+            load = kvc.KVCacheConfigurator.__new__(kvc.KVCacheConfigurator)
+            load.draft_weights_version = load._draft_load_producer = None
+            loads.append(load)
+        with self.assertLogs(kvc.logger, "WARNING"):
+            names = [load._draft_producer() for load in loads]
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual(loads[0]._draft_producer(), names[0])
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
         # The target states 128 and attends over 127. A draft window shares the

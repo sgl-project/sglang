@@ -1196,8 +1196,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
+            if st == StateType.MAMBA:
+                mismatch = self._unified_state_slot_mismatch(i, registration_info)
+                if mismatch is not None:
+                    return False, mismatch
+                continue
             if not self._is_generic_kvcache_state_type(st):
-                # Mamba, DSA tail and MiniMax send paths check their own layout.
+                # DSA tail and MiniMax send paths check their own layout.
                 continue
             dst_data_ptrs = (
                 registration_info.dst_state_data_ptrs[i]
@@ -1249,6 +1254,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if mismatch is not None:
                 return False, mismatch
         return fully_checked, None
+
+    def _unified_state_slot_mismatch(
+        self, i: int, registration_info: KVArgsRegisterInfo
+    ) -> Optional[str]:
+        """Why a decode's unified-memory state slots for state entry ``i``
+        differ from this prefill's, or None.
+
+        On unified memory, peers of one attention TP size move whole state
+        slots, one slot pitch apart. A decode whose slots another layout
+        spaces, as a server before the speculative address granule packs a
+        speculative state's slots, is refused at registration, before any
+        transfer; other Mamba layouts are resliced, or checked by their send
+        path."""
+        if (
+            not get_memory().enable_unified_memory
+            or registration_info.dst_attn_tp_size != self.state_tp_size
+        ):
+            return None
+        src = list(self.kv_args.state_item_lens[i])
+        dst = list(
+            registration_info.dst_state_item_lens[i]
+            if i < len(registration_info.dst_state_item_lens)
+            else []
+        )
+        if not dst or dst == src:
+            return None
+        return (
+            f"{StateType.MAMBA} state slot mismatch: prefill slots are {src} B "
+            f"apart, decode slots {dst} B. Both servers need the same model, "
+            "speculative decoding and unified memory settings, and a version "
+            "that lays a speculative state's slots out alike."
+        )
 
     def _send_kvcache_generic(
         self,

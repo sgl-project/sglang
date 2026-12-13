@@ -110,7 +110,7 @@ def _unified_mha_pool(ps=1):
     return MHAView(
         arena=kv,
         spec=kv.spec("full"),
-        page_size=ps,
+        layout=kv.unit_layout("full"),
         model_layer_ids=tuple(range(full.layer_num)),
         enable_alt_stream=False,
     )

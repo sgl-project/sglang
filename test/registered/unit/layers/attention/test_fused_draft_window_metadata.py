@@ -897,7 +897,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             name: MHAView(
                 arena=buffer,
                 spec=buffer.spec(name),
-                page_size=1,
+                layout=buffer.unit_layout(name, (layer_id,)),
                 model_layer_ids=(layer_id,),
             )
             for name, layer_id in (("full", 0), ("swa", 1))

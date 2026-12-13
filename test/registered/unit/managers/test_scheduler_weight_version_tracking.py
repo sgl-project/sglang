@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -7,12 +8,15 @@ import torch
 from torch import nn
 
 from sglang.srt.managers.io_struct import (
+    AbortReq,
+    AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
+    UpdateWeightFromDiskReqInput,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -30,21 +34,32 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     _WeightUpdateSession,
 )
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
+)
+from sglang.srt.mem_cache.layout.fused_draft import (
+    DenseDraftRegion,
+    FusedDraftPlacement,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
+from sglang.test.unified_allocator_fixtures import (
+    UnifiedGeometry,
+    build_unified_bundle,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -341,6 +356,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                     new_version
                 ),
                 wait_for_launched_forward=lambda: None,
+                # static pools, and no HiCache storage attached
+                token_to_kv_pool_allocator=SimpleNamespace(storage=None),
+                enable_hicache_storage=False,
             ),
         )
 
@@ -383,6 +401,201 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
+
+
+def _unified_storage(*, fused: bool):
+    """A small unified plan's own storage: a window model whose full sub-pool
+    hosts one fused draft runner's rows, or no draft at all."""
+    placement = None
+    if fused:
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]},
+            regions={
+                "full": DenseDraftRegion(
+                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+                )
+            },
+        )
+    bundle = build_unified_bundle(
+        UnifiedGeometry(
+            chain="swa",
+            full_layer_ids=(0, 1),
+            swa_layer_ids=(2, 3),
+            fused_draft=placement,
+        )
+    )
+    return bundle.token_to_kv_pool_allocator.storage
+
+
+class TestFusedDraftWeightUpdate(_WeightUpdaterManagerTestBase):
+    """A draft fused into the target's pool has its KV pages, written from the
+    target's hidden states, filed in HiCache storage (L3) under the weights
+    the server loaded."""
+
+    storage_attached = False
+    fused = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Built once, under the allocator tests' context, which is reset after
+        # so that every other test finds the context it expects.
+        setup_allocator_context()
+        try:
+            cls._storages = {
+                fused: _unified_storage(fused=fused) for fused in (True, False)
+            }
+        finally:
+            reset_context()
+
+    def _build_manager(self, target, draft):
+        manager = super()._build_manager(target, draft)
+        manager.scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=self._storages[self.fused]
+        )
+        manager.scheduler.enable_hicache_storage = self.storage_attached
+        manager.flush_cache = Mock(return_value=True)
+        return manager
+
+    def _attach(self, manager):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_hierarchical_cache = True
+        scheduler.is_fully_idle = lambda: True
+        scheduler.tree_cache = SimpleNamespace(
+            attach_storage_backend=Mock(return_value=(True, "attached"))
+        )
+        scheduler.weight_updater = manager
+        out = scheduler.attach_hicache_storage_wrapped(
+            AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+        )
+        return out, scheduler.tree_cache.attach_storage_backend
+
+    def test_the_guard_reads_real_storages(self):
+        """The fused plan's draft has hosts, its full sub-pool; the other
+        plan holds no fused draft."""
+        self.assertEqual(self._storages[True].plan.fused_draft.hosts(), ("full",))
+        self.assertIsNone(self._storages[False].plan.fused_draft)
+
+    def test_attached_storage_refuses_updates_of_either_model_before_any_write(self):
+        """With storage attached, an update of the draft or of the target, whose
+        hidden states the draft's pages are written from, is refused before
+        any runner is touched or the cache flushed: through a disk update, a
+        weight-update session or a platform transport. The persisted pages
+        stay as they were."""
+        self.storage_attached = True
+        for selector in ("target", "draft", "all"):
+            with self.subTest(selector=selector):
+                target, draft = _runner(), _runner()
+                manager = self._manager(target, draft, session=False)
+                if selector == "all":
+                    output = manager.update_weights_from_disk(_request())
+                    self.assertFalse(output.success)
+                    self.assertIn("Refusing to update", output.message)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertFalse(result.success)
+                self.assertIsNone(manager._session)
+                # A platform transport may write parameters itself: refused
+                # before it runs.
+                handler = Mock(return_value=[])
+                platform = patch(
+                    "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+                    SimpleNamespace(
+                        get_weight_update_handlers=lambda: {"ici": handler}
+                    ),
+                )
+                with platform:
+                    manager._session = _WeightUpdateSession(selector=selector)
+                    plugin = manager.plugin_weight_update(
+                        PluginWeightUpdateReqInput(handler="ici", selector=selector)
+                    )
+                    manager._session = None
+                self.assertFalse(plugin.success)
+                handler.assert_not_called()
+                for runner in (target, draft):
+                    runner.weight_updater.update_weights_from_disk.assert_not_called()
+                    runner.weight_updater.begin_weight_update.assert_not_called()
+                manager.flush_cache.assert_not_called()
+                self.assertIsNone(manager.storage_attach_error())
+        self.assertEqual(self.recorded, [])
+
+    def test_abort_all_requests_cancels_running_requests_though_refused(self):
+        """An update sent with abort_all_requests aborts the running requests
+        before the scheduler evaluates it: the tokenizer sends the abort
+        first. So an update the attached storage refuses has still cancelled
+        them, and traffic that must keep running needs the flag unset."""
+        self.storage_attached = True
+        manager = self._manager(_runner(), _runner(), session=False)
+        tokenizer = TokenizerManager.__new__(TokenizerManager)
+        tokenizer.event_loop = object()  # its handle loop is running
+        tokenizer.enable_metrics = False
+        tokenizer.elastic_worker_count = 1
+        tokenizer.mm_processor = None
+        tokenizer.rid_to_state = {
+            "running": SimpleNamespace(
+                dispatched=True, waiting_at_pause_gate=False, abort_sent=False
+            )
+        }
+        sent = []
+
+        def to_scheduler(obj):
+            sent.append(obj)
+            if isinstance(obj, UpdateWeightFromDiskReqInput):
+                tokenizer.model_update_result.set_result(
+                    manager.update_weights_from_disk(obj)
+                )
+
+        tokenizer._dispatch_to_scheduler = to_scheduler
+
+        async def update():
+            tokenizer.is_pause, tokenizer.is_pause_cond = False, asyncio.Condition()
+            tokenizer.model_update_lock = RWLock()
+            return await tokenizer.update_weights_from_disk(
+                UpdateWeightFromDiskReqInput(
+                    model_path="m", load_format="auto", abort_all_requests=True
+                )
+            )
+
+        success, message, _ = asyncio.run(update())
+        self.assertFalse(success)
+        self.assertIn("Refusing to update", message)
+        abort, refused = sent
+        self.assertIsInstance(abort, AbortReq)
+        self.assertTrue(abort.matches("running"))
+        self.assertIsInstance(refused, UpdateWeightFromDiskReqInput)
+        self.assertEqual(self.recorded, [])
+
+    def test_an_update_without_storage_refuses_a_later_attach(self):
+        """An update of either model admitted with no storage attached leaves
+        the pool's L3 name naming weights the pages may no longer come from,
+        so attaching storage is then refused, before the backend is touched."""
+        for selector in ("target", "draft"):
+            with self.subTest(selector=selector):
+                manager = self._manager(_runner(), _runner(), session=False)
+                self.assertIsNone(manager.storage_attach_error())
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertTrue(result.success)
+                out, attach = self._attach(manager)
+                self.assertFalse(out.success)
+                self.assertIn("Restart the server", out.message)
+                attach.assert_not_called()
+
+    def test_a_plan_without_a_fused_draft_updates_freely(self):
+        """A plan whose target pool holds no draft pages, as with a draft
+        keeping its KV in a pool of its own, keeps its updates and attaches
+        as they were."""
+        self.storage_attached, self.fused = True, False
+        for selector in ("target", "draft", "all"):
+            with self.subTest(selector=selector):
+                manager = self._manager(_runner(), _runner(), session=False)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertTrue(result.success)
+                self.assertIsNone(manager.storage_attach_error())
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
@@ -828,6 +1041,9 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         scheduler.schedule_stream = _RecordingStream("schedule", self.log)
         scheduler.forward_stream = _RecordingStream("forward", self.log)
         scheduler.record_weight_version_change = lambda new_version: None
+        # static pools, and no HiCache storage attached
+        scheduler.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
+        scheduler.enable_hicache_storage = False
         manager.scheduler = scheduler
         return manager
 

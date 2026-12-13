@@ -2,38 +2,59 @@
 
 PD prefill and decode peers address each other's page envelopes by physical
 page id, and HiCache copies whole envelopes and state entries, so the values
-pinned here include the wire format (chain order, entry bytes, part offsets,
-view strides and the slot-0 sink) and capacity results (slot bounds and empty
+pinned here include the wire format (chain order, bands, entry bytes, view
+offsets and strides, the slot-0 sink, the regions PD registers, each host
+layout and the L3 format tags) and capacity results (slot bounds and empty
 pool capacity). Total-budget sizing charges the sink once and fixed request
 storage outside the arena; capacity literals include that accounting. Nothing is recomputed from the implementation at test time:
 the literals were produced once and are compared as data.
 """
 
+import dataclasses
 import json
 import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
+from unittest.mock import patch
 
 import msgspec
+import numpy
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
+    KV_PART,
     FullLayerParts,
     IndexKeyGeometry,
     MHAGeometry,
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
+    StateReplay,
     WindowLayers,
     WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     with_state_ple,
+    with_state_replay,
 )
 from sglang.srt.mem_cache.kv.layout.base import check_physical_id_bound
+from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    SLOTS,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
+    flat_rows,
+    identity,
+    rows_view,
+)
+from sglang.srt.mem_cache.kv.memory.arena import plan_bands
+from sglang.srt.mem_cache.kv.plan import KVStoragePlan, plan_kv_storage
+from sglang.srt.mem_cache.kv.storage import host_projects
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -50,6 +71,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     describe_draft_parts,
     place_fused_draft,
 )
+from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -330,6 +352,8 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
     # its own beside the one above.
     more_windows: Tuple[WindowLayers, ...] = ()
     page_size: int = 16
+    # A speculative target's draft tokens per verify: its state's verify scratch.
+    speculative_num_draft_tokens: Optional[int] = None
 
     def windows(self) -> Tuple[int, ...]:
         """Every window length the target's layers attend through."""
@@ -373,15 +397,13 @@ _MLA_KDA = _Target(
 # One 48 B latent row per token: the host block ends off the 32 B grid.
 _MLA_ONE = _Target(full=(1,), full_geometry=_mla(), state=(0,), state_geometry=_state())
 # A GDN trunk whose state also keeps a short-conv part.
+_GDN_STATE = _state(conv=((3, 24),), temporal=(2, 8, 8))
+_GDN_SHORT_CONV = dict(short_conv_layer_ids=(0, 2), short_conv_state_shape=(2, 16))
 _GDN = _Target(
     full=(3,),
     full_geometry=_mha(2, 16),
     state=(0, 1, 2),
-    state_geometry=with_state_ple(
-        _state(conv=((3, 24),), temporal=(2, 8, 8)),
-        short_conv_layer_ids=(0, 2),
-        short_conv_state_shape=(2, 16),
-    ),
+    state_geometry=with_state_ple(_GDN_STATE, **_GDN_SHORT_CONV),
 )
 _TRI = _Target(
     full=(0,),
@@ -431,6 +453,61 @@ _SCONV = _Target(
         conv=((3, 32), (3, 32), (3, 16), (3, 16), (3, 4), (3, 4)),
         temporal=(0, 0, 0),
     ),
+)
+
+
+def _mxfp8(heads):
+    return MHAGeometry(
+        head_num=heads,
+        head_dim=128,
+        v_head_dim=128,
+        kv_cache_dtype=_FP8,
+        is_mxfp8=True,
+    )
+
+
+# MXFP8 K/V rows with their block scales, in the owner and the window sub-pool.
+_MXFP8 = _Target(
+    full=(0, 1),
+    full_geometry=_mxfp8(1),
+    window=(2, 3),
+    window_geometry=_mxfp8(2),
+    window_len=32,
+)
+
+
+def _gdn_rings(*, draft_tokens: Optional[int] = None, **replay) -> _Target:
+    """The GDN trunk with ReplaySSM rings, declared as the configurator does:
+    the rings (a decode ring in the slot, a speculative one in the request
+    sub-pool), then the short-conv part. Unified memory keeps verify scratch
+    per request and refuses per-layer-embedding side states that keep theirs
+    per batch position, so a speculative trunk declares no short-conv part."""
+    state = with_state_replay(
+        _GDN_STATE,
+        StateReplay(is_kda=False, cache_len=16, key_heads=1, **replay),
+        layer_ids=_GDN.state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+    if draft_tokens is None:
+        state = with_state_ple(state, **_GDN_SHORT_CONV)
+    return msgspec.structs.replace(
+        _GDN,
+        state_geometry=state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+
+
+_KDA_SPEC_RING = msgspec.structs.replace(
+    _MLA_KDA,
+    state_geometry=with_state_replay(
+        _MLA_KDA.state_geometry,
+        StateReplay(
+            decode=False, speculative=True, is_kda=True, cache_len=16, key_heads=2
+        ),
+        layer_ids=_MLA_KDA.state,
+        speculative_num_draft_tokens=4,
+    ),
+    speculative_num_draft_tokens=4,
 )
 
 
@@ -500,6 +577,18 @@ _FUSED = {
     "plain_mla_kda": (_MLA_KDA, None),
     "plain_gdn": (_GDN, None),
     "plain_dsa": (_DSA, None),
+    "plain_mxfp8": (_MXFP8, None),
+    # FP8 latent rows, which the MLA view stores as bytes.
+    "plain_mla_fp8": (
+        msgspec.structs.replace(_MLA_KDA, full_geometry=_mla(_FP8, rank=24)),
+        None,
+    ),
+    "gdn_decode_ring": (_gdn_rings(decode=True, speculative=False), None),
+    "gdn_spec_ring": (
+        _gdn_rings(decode=False, speculative=True, draft_tokens=4),
+        None,
+    ),
+    "kda_spec_ring": (_KDA_SPEC_RING, None),
     # MHA drafts: an asymmetric V, then rows whose 3 x 8 x 2 = 48 B K row and
     # 3 x 4 x 2 = 24 B V row pad to the 16 B row grid.
     "mha_asym_v_in_mha": (
@@ -719,10 +808,13 @@ def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
     return decision.placement
 
 
-def build_fused_case(name: str):
-    """The built target pool of a case, its placement and its runners' bindings."""
+def build_fused_case(name: str, *, source=None):
+    """The built target pool of a case, its placement (whose draft checkpoint
+    has version ``source``) and its runners' bindings."""
     target, draft = _FUSED[name]
-    placement = None if draft is None else _place(target, draft)
+    placement = None
+    if draft is not None:
+        placement = msgspec.structs.replace(_place(target, draft), source=source)
     bundle = build_declared_bundle(
         target.decls(),
         page_size=target.page_size,
@@ -731,6 +823,7 @@ def build_fused_case(name: str):
         state_slots=4 if target.state else 0,
         state_cache_params=_state_params(target.state) if target.state else None,
         fused_draft=placement,
+        speculative_num_draft_tokens=target.speculative_num_draft_tokens,
     )
     bindings = []
     if draft is not None:
@@ -752,6 +845,64 @@ def build_fused_case(name: str):
 def fused_case_summary(name: str) -> dict:
     bundle, placement, bindings = build_fused_case(name)
     return fused_draft_layout_summary(bundle, placement, bindings)
+
+
+# The storages whose L3 namespace tag is pinned, with their draft checkpoint's
+# version: a target without a draft, one with layer-major pages (DSA), a dense,
+# an MLA and a state draft, and one draft at two commits.
+_TAGGED = (
+    ("plain_swa", None),
+    ("plain_dsa", None),
+    ("mha_asym_v_in_mha", "a" * 40),
+    ("mha_asym_v_in_mha", "b" * 40),
+    ("mla_in_mla", "a" * 40),
+    ("state_per_depth", "a" * 40),
+)
+
+
+def storage_format_tags() -> list:
+    """[case, draft version, the storage's format tag] per `_TAGGED` entry."""
+    tags = []
+    for name, source in _TAGGED:
+        bundle, _, _ = build_fused_case(name, source=source)
+        tags.append([name, source, bundle.storage.storage_format_tag()])
+    return tags
+
+
+def _slot_views(spec, arena, rows: TypeRows) -> List[torch.Tensor]:
+    """Per layer, in ``rows``' order, the tensor a slot's own entry layout
+    (`TensorEntryLayout`) gives ``rows``; a draft runner's rows are its lanes
+    of the draft's state block."""
+    draft = rows.owner != "target"
+    views = spec.part_views(arena)
+    if draft:
+        conv, temporal = spec.draft_views(arena)
+        views = {f"conv.{i}": v for i, v in enumerate(conv)}
+        views["temporal"] = temporal
+    view = views[rows.family]
+    live = list(view) if view.dim() == len(rows.row_shape) + 2 else [view]
+    return [live[lane] for lane in rows.layer_ids] if draft else live
+
+
+def _routed_layer_ids(router, sub_pool: str, rows: TypeRows):
+    """The model layers the target's router sends to ``rows``' view, in that
+    view's order; None for rows it routes none to (state, request, draft)."""
+    if rows.owner != "target":
+        return None
+    if rows.part == KV_PART:
+        indices = {
+            layer_id: router.route(layer_id).index
+            for layer_id in router.layer_ids()
+            if router.route(layer_id).sub_pool == sub_pool
+        }
+    else:
+        indices = router.part_indices(rows.part)
+    return tuple(sorted(indices, key=indices.get)) or None
+
+
+def _tensor_facts(tensor) -> tuple:
+    first = tensor.data_ptr() if tensor.numel() else None
+    return first, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
 
 
 _GOLDEN_PATH = Path(__file__).with_name("unified_layout_golden.json")
@@ -809,6 +960,556 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             with self.subTest(case=name):
                 summary = fused_case_summary(name)
                 self.assertEqual(json.loads(json.dumps(summary)), layouts[name])
+
+    def test_storage_format_tags_match(self):
+        """The L3 namespace each storage files its pages under: the unit
+        layouts and, with a fused draft, the draft checkpoint's version, so
+        another commit files elsewhere; a target with neither a draft nor pages
+        that require a layout identity keeps its host pools' own tags."""
+        self.assertEqual(
+            json.loads(json.dumps(storage_format_tags())),
+            self.golden["storage_format_tags"],
+        )
+
+    def test_unit_layouts_bind_routed_layers_and_address_the_slots(self):
+        """Every case's unit layouts against what reads their bytes. The
+        target's rows serve the layers its router sends to their view, in that
+        view's order, and a latent's value prefix is the width those layers'
+        values read; token views read their rows through these layouts, so
+        the pinned view facts above say where those rows lie. A slot's row
+        types, read through `rows_view` by the layer (or draft lane) each
+        serves, are the tensors the slot's own entry layout gives: first byte,
+        shape, strides and dtype."""
+        cases = [(n, lambda g=g: build_unified_bundle(g)) for n, g in _CONFIGS.items()]
+        cases += [(n, lambda n=n: build_fused_case(n)[0]) for n in _FUSED]
+        for name, build in cases:
+            with self.subTest(case=name):
+                bundle = build()
+                arena, raw = bundle.arena, bundle.arena.raw
+                plan = bundle.storage.plan
+                router = bundle.token_to_kv_pool.layer_router
+                for sub_pool in plan.sub_pools:
+                    layout = plan.unit_layout(sub_pool.name)
+                    for rows in layout.types:
+                        where = (
+                            f"{sub_pool.name} {rows.owner} {rows.part}.{rows.family}"
+                        )
+                        routed = _routed_layer_ids(router, sub_pool.name, rows)
+                        if routed is not None:
+                            self.assertEqual(rows.layer_ids, routed, where)
+                        if routed is not None and rows.value_width is not None:
+                            for layer in rows.layer_ids:
+                                value = router.layer(layer).value()
+                                self.assertEqual(
+                                    value.shape[-1], rows.value_width, where
+                                )
+                        if layout.strategy != SLOTS:
+                            continue
+                        live = _slot_views(sub_pool.spec, arena, rows)
+                        self.assertEqual(len(live), len(rows.layer_offsets), where)
+                        for layer, view in zip(rows.layer_ids or (None,), live):
+                            expected = paged_view(view, 1)
+                            got = rows_view(
+                                raw=raw,
+                                layout=layout,
+                                rows=rows,
+                                layer=layer,
+                                pages=expected.shape[0],
+                            )
+                            self.assertEqual(
+                                _tensor_facts(got),
+                                _tensor_facts(expected),
+                                f"{where} layer {layer}",
+                            )
+
+    def test_rows_view_follows_the_unit_formula_and_refuses_misfits(self):
+        """Contract A's layer-major page (P = 4): K rows of 16 B from byte 0, V
+        rows of 32 B from 64, label rows of 32 B from 192, 320 B a page, all of
+        layer 7. Row ``r`` of unit ``u`` starts at ``u * 320 + offset + r *
+        row_stride``. Rows of a layer they do not serve, read as a wider
+        dtype, from a misaligned offset, past their unit or past the arena are
+        refused."""
+
+        def rows(family, offset, row_bytes, dtype=torch.uint8):
+            return TypeRows(
+                part="kv",
+                family=family,
+                layer_ids=(7,),
+                layer_offsets=(offset,),
+                row_stride=row_bytes,
+                rows_per_page=4,
+                row_shape=(row_bytes // dtype.itemsize,),
+                dtype=dtype,
+            )
+
+        k, v = rows("k", 0, 16, torch.bfloat16), rows("v", 64, 32, torch.bfloat16)
+        label = rows("label", 192, 32)
+        layout = UnitLayout(
+            strategy=LAYER_MAJOR, page_size=4, page_bytes=320, types=(k, v, label)
+        )
+        raw = torch.zeros(3 * 320, dtype=torch.uint8)
+        for t in layout.types:
+            view = rows_view(raw=raw, layout=layout, rows=t, layer=7, pages=3)
+            self.assertEqual(view.shape, (3, 4, *t.row_shape), t.family)
+            starts = [
+                [view[u, r].data_ptr() - raw.data_ptr() for r in range(4)]
+                for u in range(3)
+            ]
+            expected = [
+                [u * 320 + t.layer_offsets[0] + r * t.row_stride for r in range(4)]
+                for u in range(3)
+            ]
+            self.assertEqual(starts, expected, t.family)
+        refused = {
+            "another layer": (v, 6, None, 3),
+            "wider dtype": (v, 7, torch.float32, 3),
+            "misaligned": (rows("v", 65, 32, torch.bfloat16), 7, None, 3),
+            "past the unit": (rows("label", 300, 32), 7, None, 3),
+            "past the arena": (label, 7, None, 4),
+        }
+        for why, (t, layer, dtype, pages) in refused.items():
+            with self.subTest(why), self.assertRaises(ValueError):
+                rows_view(
+                    raw=raw,
+                    layout=layout,
+                    rows=t,
+                    layer=layer,
+                    pages=pages,
+                    dtype=dtype,
+                )
+
+    def test_a_unit_layout_refuses_rows_a_reader_could_not_take(self):
+        """`UnitLayout.validate`, which every plan runs on each of its layouts:
+        contract A's layer-major page passes, with label rows of 32 elements,
+        of no dimensions (one element) or of a zero dimension (none); a page
+        too short for its label rows, label rows of a negative dimension, V
+        rows stepping back or off their element size, V rows starting inside
+        an element and V rows starting inside the K region are refused, and
+        so are K rows whose bytes are disjoint but whose layers a view could
+        not tell apart by id, two records of one key, and a value prefix wider
+        than its row."""
+
+        def rows(family, offset, row_bytes, dtype=torch.uint8):
+            return TypeRows(
+                part="kv",
+                family=family,
+                layer_ids=(7,),
+                layer_offsets=(offset,),
+                row_stride=row_bytes,
+                rows_per_page=4,
+                row_shape=(row_bytes // dtype.itemsize,),
+                dtype=dtype,
+            )
+
+        def page(*, v_offset=64, v_stride=32, page_bytes=320, label_shape=(32,)):
+            v = rows("v", v_offset, 32, torch.bfloat16)
+            label = rows("label", 192, 32)
+            return UnitLayout(
+                strategy=LAYER_MAJOR,
+                page_size=4,
+                page_bytes=page_bytes,
+                types=(
+                    rows("k", 0, 16, torch.bfloat16),
+                    msgspec.structs.replace(v, row_stride=v_stride),
+                    msgspec.structs.replace(label, row_shape=label_shape),
+                ),
+            )
+
+        for label_shape in ((32,), (), (4, 0)):
+            page(label_shape=label_shape).validate()
+        refused = {
+            "past the unit": (page(page_bytes=300), "does not fit"),
+            # The eight bytes of a row of (8,), which a view would take as its
+            # tensor's shape.
+            "a negative dimension": (
+                page(label_shape=(-1, -8)),
+                r"target kv\.label rows have shape \(-1, -8\)",
+            ),
+            # V rows at bytes 160, 128, 96 and 64: inside the page and apart
+            # from the others, but a view cannot step back.
+            "stepping back": (
+                page(v_offset=160, v_stride=-32),
+                "step -32 B from row to row",
+            ),
+            "stepping off an element": (page(v_stride=33), "step 33 B from row to row"),
+            "starting inside an element": (page(v_offset=65), "kv.v.*at byte 65"),
+            "overlapping": (page(v_offset=48), "overlap"),
+        }
+        # Two layers' K regions whose bytes are disjoint, bound ambiguously.
+        k = rows("k", 0, 16, torch.bfloat16)
+        for why, layer_ids, layer_offsets in (
+            ("one layer twice", (7, 7), (0, 256)),
+            ("an offset without an id", (7,), (0, 256)),
+            ("an id without an offset", (7, 9), (0,)),
+        ):
+            bound = msgspec.structs.replace(
+                k, layer_ids=layer_ids, layer_offsets=layer_offsets
+            )
+            refused[why] = (
+                msgspec.structs.replace(page(), types=(bound,)),
+                "each offset needs an id of its own",
+            )
+        # Two disjoint records of one key in a page of one token: a view finds
+        # only the first.
+        latent = rows("kv", 0, 16, torch.bfloat16)
+        refused["one key twice"] = (
+            msgspec.structs.replace(
+                page(),
+                page_size=1,
+                page_bytes=32,
+                types=(
+                    msgspec.structs.replace(latent, layer_ids=(0,), rows_per_page=1),
+                    msgspec.structs.replace(
+                        latent, layer_ids=(1,), layer_offsets=(16,), rows_per_page=1
+                    ),
+                ),
+            ),
+            "two target kv.kv row types",
+        )
+        # A value prefix wider than the eight elements of its row.
+        refused["a value prefix past its row"] = (
+            msgspec.structs.replace(
+                page(), types=(msgspec.structs.replace(latent, value_width=12),)
+            ),
+            "value prefix of 12 elements in rows of 8",
+        )
+        for why, (layout, reason) in refused.items():
+            with self.subTest(why), self.assertRaisesRegex(ValueError, reason):
+                layout.validate()
+
+    def test_an_invalid_layout_stops_the_pool_build(self):
+        """The pool's build (`build_unified_pools`) plans before it builds any
+        view, and planning validates each sub-pool's unit layout however the
+        plan came to describe it (`KVStoragePlan.unit_layout`). A layout a view
+        could not read stops the build there: V rows landing on K rows; a
+        layer's K rows split into a second record of one (owner, part,
+        family), which a view's lookup would never reach; a latent's value
+        prefix one element wider than its row; in pages of one token, where
+        no second row shows the stride, K rows a byte off their two-byte
+        elements apart; and window K rows of shape (-1, -8), the bytes of
+        (1, 8), which a view would take as its tensor's shape. A state of no
+        elements builds: the short-conv trunk's temporal state, of shape
+        (0, 0, 0)."""
+        describe = KVStoragePlan.unit_layout
+
+        def changed(layout, change):
+            return msgspec.structs.replace(
+                layout, types=tuple(t for rows in layout.types for t in change(rows))
+            )
+
+        def v_on_k(layout):
+            k = [rows for rows in layout.types if rows.family == "k"]
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(rows, layer_offsets=k[0].layer_offsets)
+                    if rows.family == "v"
+                    else rows,
+                ),
+            )
+
+        def k_split(layout):
+            return changed(
+                layout,
+                lambda rows: (
+                    tuple(
+                        msgspec.structs.replace(
+                            rows, layer_ids=(layer,), layer_offsets=(offset,)
+                        )
+                        for layer, offset in zip(rows.layer_ids, rows.layer_offsets)
+                    )
+                    if rows.family == "k" and len(rows.layer_ids) > 1
+                    else (rows,)
+                ),
+            )
+
+        def wide_value(layout):
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(rows, value_width=rows.row_shape[-1] + 1)
+                    if rows.value_width is not None
+                    else rows,
+                ),
+            )
+
+        def odd_stride(layout):
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(rows, row_stride=rows.row_stride + 1)
+                    if rows.family == "k"
+                    else rows,
+                ),
+            )
+
+        def negative_dims(layout):
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(
+                        rows, row_shape=tuple(-n for n in rows.row_shape)
+                    )
+                    if rows.family == "k"
+                    else rows,
+                ),
+            )
+
+        def fused(case):
+            return lambda: build_fused_case(case)
+
+        def chain(config):
+            return lambda: build_unified_bundle(_CONFIGS[config])
+
+        for build, change, reason in (
+            (fused("plain_swa"), v_on_k, "overlap"),
+            (fused("plain_swa"), k_split, "two target kv.k row types"),
+            (
+                fused("plain_mla_kda"),
+                wide_value,
+                "value prefix of 25 elements in rows of 24",
+            ),
+            # 64 B token entries.
+            (chain("swa_p1"), odd_stride, "step 65 B from row to row"),
+            (
+                fused("plain_swa"),
+                negative_dims,
+                r"target kv\.k rows have shape \(-1, -8\)",
+            ),
+        ):
+            setup_allocator_context()
+            with (
+                self.subTest(change.__name__),
+                patch.object(
+                    KVStoragePlan,
+                    "unit_layout",
+                    lambda plan, name, change=change: change(describe(plan, name)),
+                ),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                build()
+        setup_allocator_context()
+        plan = build_fused_case("full_and_window_over_sconv")[0].storage.plan
+        self.assertIn(
+            ((0, 0, 0), torch.float32),
+            [(rows.row_shape, rows.dtype) for rows in plan.unit_layout("mamba").types],
+        )
+
+    def test_packed_rows_read_as_one_run(self):
+        """Contract A's token-major entry (P = 4, 96 B, K rows of 16 B at
+        byte 0): a view reads the K rows of three units as one run of 12, row
+        ``t`` at byte ``t * 96``. The layer-major page's K rows (16 B apart
+        in a 320 B page) do not continue across units, so they are refused."""
+        k = TypeRows(
+            part="kv",
+            family="k",
+            layer_ids=(7,),
+            layer_offsets=(0,),
+            row_stride=96,
+            rows_per_page=4,
+            row_shape=(8,),
+            dtype=torch.bfloat16,
+        )
+        token_major = UnitLayout(
+            strategy=TOKEN_MAJOR, page_size=4, page_bytes=384, types=(k,)
+        )
+        raw = torch.zeros(3 * 384, dtype=torch.uint8)
+        run = flat_rows(raw=raw, layout=token_major, rows=k, layer=7, pages=3)
+        self.assertEqual(run.shape, (12, 8))
+        self.assertEqual(
+            [run[t].data_ptr() - raw.data_ptr() for t in range(12)],
+            [t * 96 for t in range(12)],
+        )
+        layer_major = msgspec.structs.replace(
+            token_major,
+            strategy=LAYER_MAJOR,
+            page_bytes=320,
+            types=(msgspec.structs.replace(k, row_stride=16),),
+        )
+        with self.assertRaises(ValueError):
+            flat_rows(
+                raw=raw,
+                layout=layer_major,
+                rows=layer_major.types[0],
+                layer=7,
+                pages=3,
+            )
+
+    def test_copies_follow_the_strategy_not_the_packing(self):
+        """Packing says only whether a family's rows flatten across units. A
+        page holding one layer of layer-major rows (64 x 656 B) packs like
+        token entries, yet its pages are copied whole, host copies take whole
+        envelopes and a peer must state its identity; MXFP8 entries pack and
+        are copied by token, yet their host copies carry whole envelopes,
+        scale rows included."""
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MLAGeometry(
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    kv_cache_dtype=_FP8,
+                    row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656),
+                    layer_major=True,
+                ),
+            ),
+            page_size=64,
+        )
+        layout = plan.unit_layout("full")
+        (rows,) = layout.types
+        self.assertEqual((layout.strategy, layout.page_bytes), (LAYER_MAJOR, 41984))
+        self.assertTrue(layout.packed(rows))
+        self.assertTrue(layout.whole_pages)
+        self.assertTrue(plan_bands(plan)[0].copies_whole_units)
+        self.assertFalse(host_projects(layout))
+        self.assertTrue(plan.requires_layout_identity())
+
+        bundle, _, _ = build_fused_case("plain_mxfp8")
+        plan = bundle.storage.plan
+        for sub_pool in plan.sub_pools:
+            layout = plan.unit_layout(sub_pool.name)
+            self.assertEqual(layout.strategy, TOKEN_MAJOR)
+            self.assertIn("k_scale", [rows.family for rows in layout.types])
+            self.assertTrue(all(layout.packed(rows) for rows in layout.types))
+            self.assertFalse(layout.whole_pages)
+            self.assertIsInstance(
+                bundle.storage.host_layout(sub_pool.name), PageEnvelopeHostLayout
+            )
+
+    def test_identity_binds_rows_to_what_reads_them(self):
+        """Two plans that lay out the same bytes for other readers get other
+        identities: equal-width layers swapped between the full and window
+        bands, one draft's lanes read by one runner rather than two, or MLA
+        latents of one width whose value prefix ends elsewhere ((512, 64)
+        against (448, 128)). Two copies of one model, the arena's capacity and
+        a band's grow direction leave it as it was."""
+        kv = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+
+        def decls(full, window):
+            return kv_layer_decls(
+                full_layer_ids=full,
+                full_geometry=kv,
+                windows=[WindowLayers(layer_ids=window, geometry=kv, window=32)],
+            )
+
+        def unbound(plan):
+            """Each sub-pool's bytes, with nothing said of who reads them."""
+            return [
+                (s.name, s.spec.unit_layout(page_size=s.unit)) for s in plan.sub_pools
+            ]
+
+        def mla(rank, rope):
+            geometry = MLAGeometry(
+                kv_lora_rank=rank, qk_rope_head_dim=rope, kv_cache_dtype=torch.bfloat16
+            )
+            return plan_kv_storage(
+                kv_layer_decls(full_layer_ids=(0,), full_geometry=geometry),
+                page_size=16,
+            )
+
+        def row_bytes(plan):
+            """The bytes alone, without a value prefix either."""
+            return [
+                (
+                    name,
+                    [
+                        msgspec.structs.replace(t, value_width=None)
+                        for t in layout.types
+                    ],
+                )
+                for name, layout in unbound(plan)
+            ]
+
+        plan = plan_kv_storage(decls((0,), (1,)), page_size=16)
+        swapped = plan_kv_storage(decls((1,), (0,)), page_size=16)
+        self.assertEqual(unbound(swapped), unbound(plan))
+        self.assertNotEqual(swapped.layout_identity(), plan.layout_identity())
+
+        region = DenseDraftRegion(
+            lane_num=2, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        )
+        one, two = (
+            plan_kv_storage(
+                decls((0,), (1,)),
+                page_size=16,
+                fused_draft=FusedDraftPlacement.from_counts(
+                    counts={"full": counts}, regions={"full": region}
+                ),
+            )
+            for counts in ([2], [1, 1])
+        )
+        self.assertEqual(unbound(two), unbound(one))
+        self.assertNotEqual(two.layout_identity(), one.layout_identity())
+
+        latent, other_split = mla(512, 64), mla(448, 128)
+        self.assertEqual(row_bytes(other_split), row_bytes(latent))
+        self.assertNotEqual(other_split.layout_identity(), latent.layout_identity())
+        self.assertEqual(mla(512, 64).layout_identity(), latent.layout_identity())
+
+        floated = msgspec.structs.replace(
+            plan,
+            sub_pools=tuple(
+                msgspec.structs.replace(
+                    s, spec=dataclasses.replace(s.spec, grow_direction="float")
+                )
+                for s in plan.sub_pools
+            ),
+        )
+        self.assertEqual(floated.layout_identity(), plan.layout_identity())
+        for tokens in (64, 256):
+            bundle = build_declared_bundle(
+                decls((0,), (1,)),
+                page_size=16,
+                full_tokens=tokens,
+                window_tokens=tokens,
+            )
+            self.assertEqual(
+                bundle.storage.plan.layout_identity(), plan.layout_identity()
+            )
+
+    def test_identity_encodes_field_values_without_defaults(self):
+        """A plan's identity hashes its unit layouts' field names and values,
+        defaults omitted: a field added with a default leaves it as it was,
+        and a value set in that field moves it. A value JSON lacks that is no
+        dtype is refused rather than encoded by its repr."""
+
+        class LaterRows(TypeRows, frozen=True, kw_only=True, omit_defaults=True):
+            later: Optional[int] = None
+
+        class LaterLayout(UnitLayout, frozen=True, kw_only=True, omit_defaults=True):
+            later: Optional[int] = None
+
+        plan = build_unified_bundle(_CONFIGS["swa_p16_draft_full"]).storage.plan
+        layouts = [
+            (s.name, plan.unit_layout(s.name))
+            for s in reversed(plan.cached_sub_pools())
+        ]
+
+        def later(**value):
+            return [
+                (
+                    name,
+                    LaterLayout(
+                        **{
+                            **msgspec.structs.asdict(layout),
+                            "types": tuple(
+                                LaterRows(**msgspec.structs.asdict(rows))
+                                for rows in layout.types
+                            ),
+                        },
+                        **value,
+                    ),
+                )
+                for name, layout in layouts
+            ]
+
+        self.assertEqual(identity(layouts), plan.layout_identity())
+        self.assertEqual(identity(later()), plan.layout_identity())
+        self.assertNotEqual(identity(later(later=1)), plan.layout_identity())
+        with self.assertRaises(TypeError):
+            identity(later(later=numpy.int64(1)))
 
     def test_draft_bands_are_windows_only(self):
         """Full layers always ride in the target's full sub-pool and state in

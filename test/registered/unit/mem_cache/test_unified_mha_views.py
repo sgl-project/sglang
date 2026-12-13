@@ -34,12 +34,14 @@ import torch
 from sglang.srt.mem_cache import memory_pool as mem_pool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner, flat_rows
+from sglang.srt.mem_cache.kv.plan import bind_rows
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.layout.paged_view import paged_view
-from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES, build_dense_views
+from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.test.test_utils import CustomTestCase
 
@@ -88,11 +90,25 @@ def _make_raw(ps, num_pages, entry=_ENTRY, short=0):
 
 
 def _build_views(raw, ps, num_pages, head_dim=_D, v_head_dim=None, layer_num=_L):
-    layout = _mha_spec(head_dim, v_head_dim, layer_num).layout()
-    kw = dict(layout=layout, num_slots=num_pages * ps)
-    return (
-        build_dense_views(raw, part_name="k", **kw),
-        build_dense_views(raw, part_name="v", **kw),
+    """Per layer, the K and V rows a view reads off the spec's unit layout."""
+    layout = bind_rows(
+        _mha_spec(head_dim, v_head_dim, layer_num).unit_layout(page_size=ps),
+        sub_pool="full",
+        target_layer_ids=lambda rows: tuple(range(layer_num)),
+        fused_draft=None,
+    )
+    return tuple(
+        [
+            flat_rows(
+                raw=raw,
+                layout=layout,
+                rows=layout.rows(part="kv", family=family),
+                layer=layer,
+                pages=num_pages,
+            )
+            for layer in range(layer_num)
+        ]
+        for family in ("k", "v")
     )
 
 
@@ -208,7 +224,7 @@ class TestMHAViews(unittest.TestCase):
 
     def test_short_buffer_fails_loud(self):
         ps, num_pages = 2, 4
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             _build_views(_make_raw(ps, num_pages, short=1), ps, num_pages)
 
     def test_paged_view_regroups_by_page(self):
@@ -276,7 +292,14 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
         for ps in (1, 4):
             pool = _make_pool(ps=ps)
             for name, spec in (("full", _mha_spec()), ("swa", _swa_spec())):
-                k, v = pool.spec(name).views(pool)
+                view = MHAView(
+                    arena=pool,
+                    spec=pool.spec(name),
+                    layout=pool.unit_layout(name),
+                    model_layer_ids=tuple(range(_L)),
+                    enable_alt_stream=False,
+                )
+                k, v = view.k_buffer, view.v_buffer
                 for t in (k[0], v[0], k[-1], v[-1]):
                     self.assertEqual(t.dim(), 3, f"{name} at ps={ps}")
                     self.assertEqual(t.stride(0) * _ITEM, spec.entry_bytes())
@@ -291,7 +314,7 @@ def _make_pool_and_kv(ps, device=_DEV):
     return kv, MHAView(
         arena=kv,
         spec=kv.spec("full"),
-        page_size=ps,
+        layout=kv.unit_layout("full"),
         model_layer_ids=tuple(range(kv.spec("full").layer_num)),
         enable_alt_stream=False,
     )
@@ -379,11 +402,12 @@ class TestMHAView(CustomTestCase):
         )
         for ps in (1, 4):
             arena = _make_pool(ps, full_spec=spec)
+            layout = arena.unit_layout("full", (6, 7))
             views = (
                 MHAView(
                     arena=arena,
                     spec=spec,
-                    page_size=ps,
+                    layout=layout,
                     model_layer_ids=(6, 7),
                     start_layer=6,
                     end_layer=7,
@@ -392,7 +416,8 @@ class TestMHAView(CustomTestCase):
                 DraftMHAView(
                     arena=arena,
                     host_spec=spec,
-                    page_size=ps,
+                    layout=layout,
+                    owner=draft_owner(0),
                     layer_lanes={10: 1, 11: 0},
                 ),
             )

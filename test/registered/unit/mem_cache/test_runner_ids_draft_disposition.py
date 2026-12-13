@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
@@ -116,8 +117,9 @@ def _build(n_full=32, n_swa=16, *, swa_region=None):
     draft_pool = DraftMHAView(
         arena=pool,
         host_spec=pool.spec("full"),
+        layout=pool.unit_layout("full"),
+        owner=draft_owner(0),
         layer_lanes={0: 0},
-        page_size=_PS,
     )
     return pool, allocator, kvcache, draft_pool
 
@@ -175,6 +177,7 @@ class TestRunnerIdsDraftDisposition(unittest.TestCase):
             arena=pool,
             plan=plan_stand_in(pool),
             owner="full",
+            runner=0,
             page_size=_PS,
             lanes_by_host={"full": {0: 0}, "swa": {1: 0}},
         )
@@ -229,6 +232,7 @@ class TestRunnerIdsDraftDisposition(unittest.TestCase):
             arena=pool,
             plan=plan_stand_in(pool),
             owner="full",
+            runner=0,
             page_size=_PS,
             lanes_by_host={"swa": {1: 0}},
         )

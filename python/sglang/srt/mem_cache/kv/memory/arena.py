@@ -26,6 +26,7 @@ from sglang.kernels.ops.kvcache.copy_pages import copy_pages
 from sglang.kernels.ops.kvcache.zero_pages import bind_zero_pages, zero_pages
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv.decl import StateLifetime
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.memory_pool import KvBufferDesc
@@ -61,15 +62,20 @@ def _whole_units(band: ArenaBand, total_bytes: int) -> int:
 
 
 def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
-    """The bands of a plan's sub-pools, in chain order."""
+    """The bands of a plan's sub-pools, in chain order. Token units are
+    handed out zeroed: readers that load whole pages give rows past a
+    sequence a zero weight, so a NaN another band left there would still
+    reach the output. Request units are too, their parts starting from zero.
+    State slots are handed out as they are, their view resetting a slot's
+    parts to their declared values (`StateView.clear_slots`)."""
     return tuple(
         ArenaBand(
             name=s.name,
             entry_bytes=s.spec.entry_bytes(),
             unit_entries=s.unit,
             grow_direction=s.spec.grow_direction,
-            zero_on_handout=s.spec.zero_units_on_handout,
-            copies_whole_units=s.spec.copies_whole_units,
+            zero_on_handout=not isinstance(s.lifetime, StateLifetime),
+            copies_whole_units=plan.unit_layout(s.name).whole_pages,
         )
         for s in plan.sub_pools
     )

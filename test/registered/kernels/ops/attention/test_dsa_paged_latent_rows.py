@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLARowFormat,
     kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.unit import rows_view
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, KVWriteLoc
@@ -79,7 +80,23 @@ def _spec(layers=LAYERS):
 
 
 def _rows_views(spec, arena):
-    return spec.part_views(arena, KV_PART)
+    """Per layer, the paged latent rows a layer-major view reads off the
+    sub-pool's unit layout, over ``arena``."""
+    layout = plan_kv_storage(
+        _sub_pool_decls(spec.layer_num), page_size=PAGE
+    ).unit_layout(spec.name)
+    rows = layout.rows(part=KV_PART, family="kv")
+    return [
+        rows_view(
+            raw=arena.raw,
+            layout=layout,
+            rows=rows,
+            layer=layer,
+            pages=arena.extent_entries(spec.name) // PAGE,
+            dtype=torch.uint8,
+        )
+        for layer in rows.layer_ids
+    ]
 
 
 def _arena(spec, pages=PAGES):
