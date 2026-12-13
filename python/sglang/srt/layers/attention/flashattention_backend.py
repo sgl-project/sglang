@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -157,6 +158,8 @@ class FlashAttentionMetadata:
     max_seq_len_k: int = 0
     # Cumulative sequence lengths for query
     cu_seqlens_q: torch.Tensor = None
+    # Packed query count before adding dummy requests.
+    ragged_verify_num_tokens: Optional[torch.Tensor] = None
     # Cumulative sequence lengths for key
     cu_seqlens_k: torch.Tensor = None
     # Dummy-tail varlen metadata for the fa_skip_kv_cache path under a piecewise
@@ -1543,6 +1546,7 @@ class FlashAttentionBackend(AttentionBackend):
                         metadata.cache_seqlens_int32.max().item()
                     )
                     metadata.cu_seqlens_q = geometry.cu_seqlens_q
+                    metadata.ragged_verify_num_tokens = geometry.cu_seqlens_q[-1:]
                     metadata.cu_seqlens_k = geometry.cu_seqlens_k
                 else:
                     metadata.cache_seqlens_int32 = (
@@ -2746,6 +2750,9 @@ class FlashAttentionBackend(AttentionBackend):
                         o = result
 
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if metadata.ragged_verify_num_tokens is not None:
+            # Unwritten rows can change a downstream per-tensor FP8 scale.
+            _fill_padded_rows(o, metadata.ragged_verify_num_tokens, 0.0)
         if return_lse:
             if extend_lse is None:
                 raise RuntimeError("This extend path does not return an LSE.")
@@ -3299,6 +3306,9 @@ class FlashAttentionBackend(AttentionBackend):
             )
 
             self.target_verify_metadata = {
+                "ragged_verify_num_tokens": torch.empty(
+                    1, dtype=torch.int32, device=self.device
+                ),
                 "cache_seqlens": torch.zeros(
                     max_bs, dtype=torch.int32, device=self.device
                 ),
@@ -3936,7 +3946,22 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata = self.target_verify_metadata[bs]
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:
-                    padded = ragged_verify_layout.padded_to_bucket(padded_bs=bs)
+                    # Graph tiers with the same bs share a stable count buffer.
+                    # Save the live count before cu_seqlens_q includes dummy
+                    # requests, whose outputs must also be zeroed.
+                    metadata.ragged_verify_num_tokens = self.target_verify_metadata[
+                        "ragged_verify_num_tokens"
+                    ]
+                    metadata.ragged_verify_num_tokens.copy_(
+                        ragged_verify_layout.qo_indptr_device[-1:]
+                    )
+                    # Extending a live row also exposes unwritten KV slots.
+                    # Pad only dummy rows, within the captured query width.
+                    padded = ragged_verify_layout
+                    if padded.bs != bs:
+                        padded = padded.padded_to_bucket(
+                            padded_bs=bs, cap=metadata.max_seq_len_q
+                        )
                     geometry = build_ragged_target_verify_geometry(
                         seq_lens=seq_lens, layout=padded
                     )
