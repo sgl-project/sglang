@@ -21,6 +21,7 @@ import functools
 import logging
 import math
 import socket
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -59,6 +60,10 @@ _AUTO_PLAIN_MIN_BYTES = {3: 48 << 20, 4: 128 << 20}
 # re-shares the buffers over IPC (0.38 s of cudaIpcOpenMemHandle on 8 x B300),
 # and requests differ by a few percent.
 _POOL_HEADROOM = 1.25
+# How long a rank waits for its peers' probe writes before giving up on the
+# transport; a delivered write lands in microseconds, the value is arbitrary.
+_PEER_WRITE_TIMEOUT_S = 5.0
+_PEER_WRITE_PROBE = 0x5EED
 
 # What an expired in-kernel peer wait leaves in the transport's timeout word:
 # the code of its site, plus the peer it waited for where the wait knows it,
@@ -539,6 +544,13 @@ class IpcA2AMultiState:
         # access enabled at worker start (worker_bootstrap) leaves
         # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
         cudart.cudaGetLastError()
+        # peer access is a capability, not delivery: across CPU sockets (topo SYS)
+        # a peer write can never land, and the front-end waits on it never return
+        if not self._peer_writes_delivered(memops):
+            raise _Unsupported(
+                "a stream write into a peer's memory never arrived (peer access "
+                "is reported but not delivered, e.g. PCIe across CPU sockets)"
+            )
         self.ops = load_ipc_a2a_sync()
         self.memops = memops
         # flags[p] is written by peer p; seq[p] counts the calls sent to p
@@ -555,6 +567,40 @@ class IpcA2AMultiState:
                 f"sharing the signal flags over CUDA IPC failed: {e}"
             ) from e
         self.inited = True
+
+    def _peer_writes_delivered(self, memops) -> bool:
+        """Whether a stream write into every peer's memory lands there, agreed
+        by the whole group so that every member takes the same path."""
+        probe = ipc_shareable_zeros(self.world, dtype=torch.int32)
+        mapped = self._share(probe, self.group)
+        expected = [
+            0 if member == self.rank else _PEER_WRITE_PROBE
+            for member in range(self.world)
+        ]
+        delivered, error = False, None
+        # a rank that fails locally still votes below: leaving early would
+        # strand its peers in the collectives
+        try:
+            torch.cuda.synchronize()
+            stream = torch.cuda.Stream()
+            for member, buffer in enumerate(mapped):
+                if member != self.rank:
+                    memops.write(stream, buffer[self.rank], _PEER_WRITE_PROBE)
+            deadline = time.monotonic() + _PEER_WRITE_TIMEOUT_S
+            while not delivered and time.monotonic() < deadline:
+                delivered = probe.tolist() == expected
+                if not delivered:
+                    time.sleep(0.001)
+        except Exception as e:
+            error = e
+        agreed = torch.tensor([int(delivered)], dtype=torch.int32, device="cuda")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.group)
+        # keep the probe mappings alive until every member is past its writes
+        torch.cuda.synchronize()
+        dist.barrier(group=self.group)
+        if error is not None:
+            raise error
+        return bool(agreed.item())
 
     def get_staging(self, chunk: int, dtype: torch.dtype) -> list[torch.Tensor] | None:
         """Every member's two-slot `[2, world, chunk]` receive buffer (mine at
