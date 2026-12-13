@@ -585,18 +585,8 @@ def _uses_ep_a2a() -> bool:
     )
 
 
-def _shared_experts_tp_size() -> Optional[int]:
-    parallel = get_parallel()
-    if (
-        parallel.shared_experts_tp_size is None
-        and parallel.enable_shared_experts_attn_tp
-    ):
-        return parallel.attn_tp_size
-    return parallel.shared_experts_tp_size
-
-
 def _replicates_shared_experts() -> bool:
-    return _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
+    return _uses_ep_a2a() and get_parallel().shared_experts_tp_size in (None, 1)
 
 
 class KimiK3MoE(nn.Module):
@@ -758,9 +748,8 @@ class KimiK3MoE(nn.Module):
         # rank a token shard: either replicate the weights, or gather within
         # the shared-expert TP subgroup and reduce-scatter back to those rows.
         parallel = get_parallel()
-        requested_shared_tp = parallel.shared_experts_tp_size
-        shared_tp = _shared_experts_tp_size()
-        if requested_shared_tp is not None and not self._ep_a2a:
+        shared_tp = parallel.shared_experts_tp_size
+        if shared_tp is not None and not self._ep_a2a:
             raise ValueError("Independent shared-expert TP requires an EP a2a backend.")
         self._shared_experts_tp1 = _replicates_shared_experts()
         self._shared_experts_tp_comm = (
@@ -771,16 +760,10 @@ class KimiK3MoE(nn.Module):
         if self._shared_experts_tp1:
             shared_experts_parallel_group = "replicated"
         elif self._shared_experts_tp_comm:
-            group = (
-                parallel.shared_experts_tp_group
-                if requested_shared_tp is not None
-                else parallel.attn_tp_group
-            )
+            group = parallel.shared_experts_tp_group
             assert group.world_size == shared_tp
             self._shared_experts_tp_group = group
-            shared_experts_parallel_group = (
-                "shared_experts_tp" if requested_shared_tp is not None else "attn_tp"
-            )
+            shared_experts_parallel_group = "shared_experts_tp"
         else:
             # The full TP group, which _reduce_shared sums over, whatever the
             # dense MLP's sharding.
@@ -4891,11 +4874,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
-            from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+            from sglang.srt.multimodal.mm_utils import (
+                run_dp_sharded_vision_model_on_items,
+            )
 
-            image_embeds = run_dp_sharded_mrope_vision_model(
+            image_embeds = run_dp_sharded_vision_model_on_items(
+                items,
                 self.vision_tower,
-                None,
                 grid_thw_list,
                 rope_type="rope_2d",
                 # K3's tower pools the temporal dimension away: a t>1 grid
