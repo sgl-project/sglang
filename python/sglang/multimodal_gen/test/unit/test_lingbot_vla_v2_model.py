@@ -203,9 +203,22 @@ def test_rejects_incomplete_and_incompatible_shards(tmp_path, bad_input, error):
         _load_weights(model, tmp_path)
 
 
-@pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
+@pytest.mark.parametrize(
+    ("arch", "action_entries"),
+    [
+        ((7, 5), 8),
+        ((8, 0), 8),
+        ((8, 9), 8),
+        ((9, 0), 0),
+        ((9, 0), 3),
+        ((10, 0), 8),
+        ((12, 0), 8),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch, dtype):
+def test_base_loader_selects_cuda_experts_and_graph(
+    tmp_path, monkeypatch, arch, dtype, action_entries
+):
     # An empty module exercises the CUDA loader settings on CPU-only machines.
     model = nn.Module()
     model.prefix_model = nn.Module()
@@ -238,8 +251,12 @@ def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch,
             inputs_normalized=True,
             dtype=dtype,
             enable_action_cuda_graph=True,
+            action_cuda_graph_max_entries=action_entries,
         )
-        assert (model.action_graph is not None) == (arch >= (8, 0))
+        if arch >= (8, 0) and action_entries:
+            assert model.action_graph.cache_info().max_entries == action_entries
+        else:
+            assert model.action_graph is None
         if dtype == torch.bfloat16:
             assert model.prefix_model.context_graph.cache_info().max_entries == 2
         else:
@@ -267,6 +284,7 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
         dit_precision=option,
         enable_action_cuda_graph=False,
         prefix_cuda_graph_max_entries=3,
+        action_cuda_graph_max_entries=5,
     )
     args = SimpleNamespace(pipeline_config=config, revision="release")
     assert pipeline.load_modules(args) == {"policy": load.return_value}
@@ -278,6 +296,7 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
         dtype=dtype,
         enable_action_cuda_graph=False,
         prefix_cuda_graph_max_entries=3,
+        action_cuda_graph_max_entries=5,
     )
 
 
@@ -540,22 +559,21 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
         2,
         0,
     )
-    model.grouped_action_graph = VLATensorGraphRunner(
-        "LingBot grouped action", enabled=True, max_entries=2
-    )
-    for size, seed in ((2, 11), (4, 17), (2, 23)):
-        args = (
-            [observation, changed] * (size // 2),
-            [None] * size,
-            range(seed, seed + size),
-            10,
-        )
+    # Single and grouped calls share this one-entry LRU. BS9 bypasses it.
+    for seed, size in enumerate((*range(2, 10), 8), start=11):
+        samples = [observation] * (size - 1) + [changed]
+        args = (samples, [None] * size, range(seed, seed + size), 10)
         eager = model.predict_grouped(*args, enable_cuda_graph=False)
+        before = model.action_graph.cache_info()
         torch.testing.assert_close(model.predict_grouped(*args), eager, rtol=0, atol=0)
-    grouped = model.grouped_action_graph.cache_info()
-    assert (grouped.captures, grouped.hits, grouped.evictions) == (2, 1, 0)
+        if size == 9:
+            assert model.action_graph.cache_info() == before
+    grouped = model.action_graph.cache_info()
+    assert grouped.captures == info.captures + 7
+    assert grouped.evictions == info.evictions + 7
+    assert grouped.hits == info.hits + 1
     torch.testing.assert_close(predict(cases[-1]), expected[-1], rtol=0, atol=0)
-    assert model.action_graph.cache_info().captures == info.captures
+    assert model.action_graph.cache_info().captures == grouped.captures + 1
 
 
 @pytest.mark.parametrize("requested", [None, "release", "1" * 40])

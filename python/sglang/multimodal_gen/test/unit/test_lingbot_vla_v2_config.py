@@ -75,6 +75,12 @@ def test_model_and_request_contract(
     args.pipeline_config.dit_precision = "bf16"
     args.pipeline_config.prefix_cuda_graph_max_entries = 0
     assert action_metadata(args)["capabilities"]["cuda_graph"] is graph_available
+    args.pipeline_config.action_cuda_graph_max_entries = 0
+    assert action_metadata(args)["capabilities"]["cuda_graph"] is False
+    args.pipeline_config.prefix_cuda_graph_max_entries = 2
+    assert action_metadata(args)["capabilities"]["cuda_graph"] is True
+    args.pipeline_config.dit_precision = "fp32"
+    assert action_metadata(args)["capabilities"]["cuda_graph"] is False
     width = 55 if normalized else 14
     camera = "camera_top" if normalized else "cam_high"
     assert metadata["input"]["image_keys"][0] == camera
@@ -261,11 +267,21 @@ def test_rejects_multi_gpu(tmp_path):
         args.pipeline_config.validate_server_args(args)
 
 
-def test_rejects_negative_prefix_graph_capacity(tmp_path):
+@pytest.mark.parametrize(
+    ("field", "default"),
+    [("action_cuda_graph_max_entries", 8), ("prefix_cuda_graph_max_entries", 2)],
+)
+def test_graph_cache_capacity(tmp_path, field, default):
     args = make_server(tmp_path)
-    args.pipeline_config.prefix_cuda_graph_max_entries = -1
-    with pytest.raises(ValueError, match="prefix_cuda_graph_max_entries"):
-        args.pipeline_config.validate_server_args(args)
+    config = args.pipeline_config
+    assert getattr(config, field) == default
+    for capacity in (0, 3):
+        config.update_pipeline_config({field: capacity})
+        config.validate_server_args(args)
+        assert getattr(config, field) == capacity
+    config.update_pipeline_config({field: -1})
+    with pytest.raises(ValueError, match=field):
+        config.validate_server_args(args)
 
 
 def test_normalized_chw_float_camera_preserves_pixel_values(tmp_path):

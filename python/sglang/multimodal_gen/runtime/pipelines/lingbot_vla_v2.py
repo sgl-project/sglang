@@ -115,6 +115,7 @@ class LingBotVLA2Pipeline(ComposedPipelineBase):
                 inputs_normalized=config.inputs_normalized,
                 enable_action_cuda_graph=config.enable_action_cuda_graph,
                 prefix_cuda_graph_max_entries=config.prefix_cuda_graph_max_entries,
+                action_cuda_graph_max_entries=config.action_cuda_graph_max_entries,
                 dtype=precision_to_dtype(config.dit_precision, "dit_precision"),
             )
         return {"policy": model}
