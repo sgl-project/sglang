@@ -12,10 +12,42 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.nightly_bench_utils import BenchmarkResult, generate_markdown_report
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+    dump_metric,
     is_in_ci,
     popen_launch_server,
     write_github_step_summary,
 )
+
+# BenchmarkResult fields reported as metrics, with their units.
+BENCHMARK_RESULT_METRICS = {
+    "latency": "s",
+    "input_throughput": "token/s",
+    "output_throughput": "token/s",
+    "overall_throughput": "token/s",
+    "last_ttft": "s",
+    "last_gen_throughput": "token/s",
+    "acc_length": "",
+}
+
+
+def dump_benchmark_result(result: BenchmarkResult) -> None:
+    """Print one [METRIC] line per number in a benchmark result, labelled with
+    the case it measured."""
+    labels = {
+        "model": result.model_path,
+        "run_name": result.run_name,
+        "batch_size": result.batch_size,
+        "input_len": result.input_len,
+        "output_len": result.output_len,
+    }
+    gpu_config = os.getenv("GPU_CONFIG", "")
+    if gpu_config:
+        labels["gpu_config"] = gpu_config
+    for name, unit in BENCHMARK_RESULT_METRICS.items():
+        value = getattr(result, name)
+        if value is not None:
+            unit_label = {"unit": unit} if unit else {}
+            dump_metric(f"bench_{name}", value, labels={**labels, **unit_label})
 
 
 class NightlyBenchmarkRunner:
@@ -105,7 +137,7 @@ class NightlyBenchmarkRunner:
         command = [
             "python3",
             "-m",
-            "sglang.bench_one_batch_server",
+            "sglang.benchmark.one_batch_server",
             "--model",
             model_path,
             "--base-url",
@@ -186,6 +218,8 @@ class NightlyBenchmarkRunner:
             print(
                 f"Loaded {len(benchmark_results)} benchmark results from {json_output_file}"
             )
+            for benchmark_result in benchmark_results:
+                dump_benchmark_result(benchmark_result)
 
             # Note: JSON files are preserved for metrics collection by CI scripts
             # They will be collected by scripts/ci/utils/save_metrics.py
@@ -208,6 +242,7 @@ class NightlyBenchmarkRunner:
         extra_bench_args: Optional[List[str]] = None,
         timeout: Optional[int] = None,
         env: Optional[dict] = None,
+        skip_server_launch: bool = False,
     ) -> Tuple[List[BenchmarkResult], bool, Optional[float]]:
         """Run a complete benchmark for a single model with server management.
 
@@ -238,18 +273,19 @@ class NightlyBenchmarkRunner:
 
         process = None
         try:
-            # Launch server
-            process = popen_launch_server(
-                model=model_path,
-                base_url=self.base_url,
-                other_args=other_args or [],
-                timeout=(
-                    timeout
-                    if timeout is not None
-                    else DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH
-                ),
-                env=env,
-            )
+            # Launch server (skip if caller manages the server externally)
+            if not skip_server_launch:
+                process = popen_launch_server(
+                    model=model_path,
+                    base_url=self.base_url,
+                    other_args=other_args or [],
+                    timeout=(
+                        timeout
+                        if timeout is not None
+                        else DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH
+                    ),
+                    env=env,
+                )
 
             # Generate filenames
             json_output_file = self.generate_result_filename(model_path, variant)
@@ -305,13 +341,18 @@ class NightlyBenchmarkRunner:
                     accept_length = internal_states[0].get("avg_spec_accept_length")
                     if accept_length is not None:
                         print(f"  avg_spec_accept_length={accept_length:.2f}")
+                        dump_metric("avg_spec_accept_length", accept_length)
                         return accept_length
         except Exception as e:
             print(f"  Warning: Could not fetch spec accept length: {e}")
         return None
 
     def add_report(
-        self, results: List[BenchmarkResult], variant: Optional[str] = None
+        self,
+        results: List[BenchmarkResult],
+        variant: Optional[str] = None,
+        acc_latency: Optional[float] = None,
+        include_latency_breakdown: bool = False,
     ) -> None:
         """Add benchmark results to the full report.
 
@@ -319,7 +360,12 @@ class NightlyBenchmarkRunner:
             results: List of BenchmarkResult objects to add to report
         """
         if results:
-            report_part = generate_markdown_report(results, variant)
+            report_part = generate_markdown_report(
+                results,
+                variant,
+                acc_latency=acc_latency,
+                include_latency_breakdown=include_latency_breakdown,
+            )
             self.full_report += report_part + "\n"
 
     def write_final_report(self) -> None:
