@@ -138,6 +138,53 @@ Currently, DeepEP, Mooncake, NIXL-EP, `ascend_fuseep`, `pplx` and MORI only supp
   </tbody>
 </table>
 
+### FlashInfer RDMA on SM120
+
+Use `--moe-a2a-backend flashinfer_rdma` for GLM ModelOpt NVFP4 experts on
+SM120 GPUs with RDMA-capable NICs. Decode dispatch and weighted combine use
+RDMA for all non-self transfers, including within a host, with CUTLASS expert
+computation and full decode CUDA Graphs.
+
+You need a FlashInfer build containing [commit `20ca93798d`](https://github.com/flashinfer-ai/flashinfer/commit/20ca93798d)
+([FlashInfer #9449](https://github.com/flashinfer-ai/flashinfer/pull/9449)),
+matching NCCL 2.30.7 headers/runtime with GDAKI, and working GPUDirect RDMA.
+GLM-5.3 also requires the [SM120 attention fix](https://github.com/sgl-project/sglang/pull/54938).
+Eager hybrid-DP speculative decoding additionally needs the
+[zero-row IDLE fix](https://github.com/sgl-project/sglang/pull/54937).
+
+Set `MODEL_PATH` to your GLM NVFP4 checkpoint with static activation scales:
+
+```bash
+python -m sglang.launch_server \
+  --model-path "$MODEL_PATH" \
+  --dtype bfloat16 \
+  --tp-size 8 --attn-dp-size 8 --ep-size 8 \
+  --moe-a2a-backend flashinfer_rdma \
+  --moe-runner-backend flashinfer_cutlass \
+  --flashinfer-rdma-max-tokens-per-rank 256
+```
+
+Attention DP, EP and TP must match, with at least two ranks and an expert
+count divisible by EP. Four- and eight-GPU deployments have been tested.
+PP, CP, DCP, MoE DP and DWDP must each be 1.
+
+`--flashinfer-rdma-max-tokens-per-rank` counts physical decode/verify rows,
+including CUDA Graph padding. For example, 16 local requests with four
+verification tokens need at least 64 rows. Startup validates this capacity
+against admission and graph sizes; larger capacities reserve more memory.
+
+Dispatch uses NVFP4. `SGLANG_FLASHINFER_RDMA_WIRE_DTYPE=nvfp4|bf16`
+selects combine precision (default: `nvfp4`). For BF16 combine, also set
+`SGLANG_FLASHINFER_RDMA_DISPATCH_DTYPE=nvfp4` to retain NVFP4 dispatch.
+NVFP4 communication is lossy; validate model quality for your workload.
+
+Prefill uses eager BF16 AllGather, expert computation and ReduceScatter.
+The speculative draft uses `--speculative-moe-a2a-backend none` while target
+verification uses RDMA. This backend disables prefill CUDA Graphs, overlap
+scheduling and shared expert fusion. Static non-redundant expert permutations
+are supported; dynamic placement, EPLB, elastic EP, paged experts and
+single/two-batch overlap are unsupported.
+
 ### Examples
 
 Launch with DeepEP and DeepGEMM for DeepSeek-V3:
