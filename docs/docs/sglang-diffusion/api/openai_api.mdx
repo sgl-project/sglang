@@ -565,7 +565,7 @@ On a single-GPU Praxis-1 worker, supply a top-level `realtime` object in the act
 | `action_prefix` | Optional matrix of commands the controller is already committed to executing, starting at `start_step`, in the policy's output coordinates. Supply a nonempty prefix only when the checkpoint advertises that capability. |
 | `request_id` | Optional client correlation token. The response echoes it with the session, start step and deadline. |
 
-HTTP returns 504 for a missed deadline and 409 for a previously committed step. The WebSocket sends an error object and stays open for the next request. The controller owns its old buffer and continues consuming it while inference is in flight. Reject stale results even if the server produced them on time. After exhausting the buffer, use the controller's own empty-buffer behavior.
+The worker checks the deadline before committing a step. If its reply arrives after the deadline, the API still returns the committed result. HTTP returns 504 if the deadline expires before commit or the scheduler request times out, and 409 for a previously committed step. The WebSocket sends an error object and stays open for the next request. The controller owns its old buffer and continues consuming it while inference is in flight. Reject stale results even if the server produced them on time. After exhausting the buffer, use the controller's own empty-buffer behavior.
 
 Use `overlap_steps=0` for Praxis-1, which does not accept a prefix. The following functions run on the control-loop owner. The network task posts the payload asynchronously and returns the parsed response to that owner.
 
