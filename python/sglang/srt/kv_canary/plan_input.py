@@ -31,7 +31,8 @@ class PlanInput:
             slot owner) returns the ``-1`` sentinel and the verify kernel skips the check.
             Set only when ``CanaryConfig.enable_verify_token_assert`` is on.
 
-    Allocated fresh per forward by :class:`SingleForwardManager`. The boundary
+    Allocated once per canary manager, in its forward workspace, and zeroed past
+    the batch on every fill. The boundary
     ForwardBatch token/position/slot tensors must already be int64
     contiguous (upstream phase-1 hook is responsible).
     """

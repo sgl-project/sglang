@@ -68,11 +68,13 @@ from sglang.srt.disaggregation.mori.wire.legacy import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.disaggregation.utils import (
+    WindowTailRefusal,
     align_window_tails,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
+    window_tail_refusal,
 )
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
@@ -1517,6 +1519,8 @@ class MoriKVManager(CommonKVManager):
                 "c128_state",
                 "minimax_index_k",
                 "minimax_dense_kv",
+                "kv_canary",
+                "kv_canary_swa",
             ):
                 statuses.extend(
                     self._send_swa_dsa_state(
@@ -1706,14 +1710,16 @@ class MoriKVManager(CommonKVManager):
             )
         if src_state_indices.size != dst_state_indices.size:
             # These components are position- or request-indexed: truncating
-            # silently misaligns rows and corrupts KV. Paged swa/dsa tolerate
-            # a 1-page drift -> keep truncation.
+            # silently misaligns rows and corrupts KV. Window entries arrive
+            # paired (`align_window_tails`); paged dsa keeps truncation.
             if state_type in (
                 "qsa_pending",
                 "qsa_compressed",
                 "swa_ring",
                 "c128_state",
                 "minimax_dense_kv",
+                # The KV canary's full-band labels ride the KV suffix pages.
+                "kv_canary",
             ):
                 raise RuntimeError(
                     f"{state_type.upper()} state index length mismatch: "
@@ -1856,6 +1862,17 @@ class MoriKVManager(CommonKVManager):
                         f"Peer info missing for engine {info.engine_key}"
                     )
                 targets.append(TransferTarget(info=info, peer_info=peer_info))
+
+        if is_last_chunk and state_indices is not None and self._local_keys.state:
+            # Before the chunk submits anything; the worker fails the room alone.
+            for target in targets:
+                if target.info.is_dummy:
+                    continue
+                window_refusal = window_tail_refusal(
+                    self.kv_args, state_indices, target.info.dst_state_indices
+                )
+                if window_refusal is not None:
+                    raise WindowTailRefusal(window_refusal)
 
         result_statuses: List[MoriHandle] = []
         for target in targets:

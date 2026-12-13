@@ -24,7 +24,7 @@ register_amd_ci(est_time=5, suite="extra-a-test-1-gpu-small-amd")
 
 def _make_row(
     *,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     slot_idx: int = 17,
     position: int = 42,
     stored_token: int = 111,
@@ -62,11 +62,11 @@ class TestViolationReporter(CustomTestCase):
         )
         self.assertEqual(
             out,
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_chain_hash+verify_position+verify_real_kv_hash "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_chain_hash+verify_position+verify_real_kv_hash "
             "slot_idx=17 position=42 stored_token=111 expected_token=0 stored_chain_hash=0x1111111111111111 "
             "expected_aux=0x2222222222222222\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=17, position=42)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=17, position=42)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_chain_hash verify_position verify_real_kv_hash\n"
             "  stored:   token_id=111   position=42 prev_hash=0x1111111111111111\n"
             "  expected: prev_hash=0x2222222222222222\n"
@@ -88,11 +88,11 @@ class TestViolationReporter(CustomTestCase):
         )
         self.assertEqual(
             out,
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=write_token slot_idx=17 position=42 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=write_token slot_idx=17 position=42 "
             "stored_token=999 expected_token=888 stored_chain_hash=0xdeadbeefcafebabe "
             "expected_aux=0x000000000000002b\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=17, position=42)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=17, position=42)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: write_token\n"
             "  actual:   token_id=999   position=42 prev_hash=0xdeadbeefcafebabe\n"
             "  expected: token_id=888   position=43\n"
@@ -115,11 +115,11 @@ class TestViolationReporter(CustomTestCase):
         )
         self.assertEqual(
             out,
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=write_position slot_idx=17 position=42 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=write_position slot_idx=17 position=42 "
             "stored_token=111 expected_token=111 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000063\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=17, position=42)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=17, position=42)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: write_position\n"
             "  actual:   token_id=111   position=42 prev_hash=0x0000000000000000\n"
             "  expected: token_id=111   position=99\n"
@@ -138,11 +138,11 @@ class TestViolationReporter(CustomTestCase):
         )
         self.assertEqual(
             out,
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=write_token+write_position "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=write_token+write_position "
             "slot_idx=17 position=42 stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=17, position=42)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=17, position=42)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: write_token write_position\n"
             "  actual:   token_id=111   position=42 prev_hash=0x0000000000000000\n"
             "  expected: token_id=0   position=0\n"
@@ -229,11 +229,11 @@ class TestLogOrRaiseViolation(CustomTestCase):
         messages: list[str] = [call.args[0] for call in mock_warning.call_args_list]
         self.assertEqual(
             messages[0],
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_chain_hash slot_idx=11 position=101 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_chain_hash slot_idx=11 position=101 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=11, position=101)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=11, position=101)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_chain_hash\n"
             "  stored:   token_id=111   position=101 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
@@ -241,11 +241,11 @@ class TestLogOrRaiseViolation(CustomTestCase):
         )
         self.assertEqual(
             messages[1],
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_position slot_idx=22 position=202 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_position slot_idx=22 position=202 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=22, position=202)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=22, position=202)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_position\n"
             "  stored:   token_id=111   position=202 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
@@ -253,11 +253,11 @@ class TestLogOrRaiseViolation(CustomTestCase):
         )
         self.assertEqual(
             messages[2],
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_real_kv_hash slot_idx=33 position=303 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_real_kv_hash slot_idx=33 position=303 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=33, position=303)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=33, position=303)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_real_kv_hash\n"
             "  stored:   token_id=111   position=303 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
@@ -292,29 +292,29 @@ class TestLogOrRaiseViolation(CustomTestCase):
 
         self.assertEqual(
             str(ctx.exception),
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_chain_hash slot_idx=11 position=101 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_chain_hash slot_idx=11 position=101 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=11, position=101)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=11, position=101)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_chain_hash\n"
             "  stored:   token_id=111   position=101 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
             "  total_violations=3 ring_overflow=False step_when_pumped=5\n"
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_position slot_idx=22 position=202 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_position slot_idx=22 position=202 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=22, position=202)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=22, position=202)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_position\n"
             "  stored:   token_id=111   position=202 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
             "  total_violations=3 ring_overflow=False step_when_pumped=5\n"
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=verify_real_kv_hash slot_idx=33 position=303 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=verify_real_kv_hash slot_idx=33 position=303 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=33, position=303)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=33, position=303)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: verify_real_kv_hash\n"
             "  stored:   token_id=111   position=303 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
@@ -338,11 +338,11 @@ class TestLogOrRaiseViolation(CustomTestCase):
         messages: list[str] = [call.args[0] for call in mock_warning.call_args_list]
         self.assertEqual(
             messages[0],
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=none slot_idx=11 position=101 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=none slot_idx=11 position=101 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=11, position=101)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=11, position=101)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: none\n"
             "  stored:   token_id=111   position=101 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"
@@ -350,11 +350,11 @@ class TestLogOrRaiseViolation(CustomTestCase):
         )
         self.assertEqual(
             messages[1],
-            "kv_canary violation: launch_tag=HEAD_K_FULL fail_reason=none slot_idx=22 position=202 "
+            "kv_canary violation: launch_tag=HEAD_FULL fail_reason=none slot_idx=22 position=202 "
             "stored_token=111 expected_token=0 stored_chain_hash=0x0000000000000000 "
             "expected_aux=0x0000000000000000\n"
-            "KV cache canary violation detected (kernel_kind=HEAD_K_FULL, slot_idx=22, position=202)\n"
-            "canary_kind:       per_forward_head_k_full\n"
+            "KV cache canary violation detected (kernel_kind=HEAD_FULL, slot_idx=22, position=202)\n"
+            "canary_kind:       per_forward_head_full\n"
             "  fail_reasons: none\n"
             "  stored:   token_id=111   position=202 prev_hash=0x0000000000000000\n"
             "  expected: prev_hash=0x0000000000000000\n"

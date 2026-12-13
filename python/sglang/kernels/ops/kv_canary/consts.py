@@ -11,9 +11,12 @@ CANARY_CHAIN_ANCHOR: Final[int] = 0xC0FFEE1234567890
 REQ_POOL_IDX_PADDING: Final[int] = 0
 
 # Mirrors SGLang's TokenToKVPoolAllocator contract: token-to-KV slot 0 is reserved for padded-token dummy
-# writes. Since req_to_token stores token-to-KV slot ids and is zero-initialized, canary slot 0 is skipped
-# instead of treating unfilled entries as real KV slots.
+# writes. No id resolves to it; as a predecessor row it marks a chain link left unchecked.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
+
+# A required row the plan could not resolve to a label row: an id outside its band's table, a table
+# entry <= 0, or a row outside the band. Kernels report it and never dereference it.
+UNBOUND_ROW: Final[int] = -2
 
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
@@ -41,6 +44,8 @@ class FailReason(IntFlag):
     WRITE_TOKEN_MISMATCH = 1 << 3
     WRITE_POSITION_MISMATCH = 1 << 4
     VERIFY_TOKEN_MISMATCH = 1 << 5
+    VERIFY_ROW_UNBOUND = 1 << 6
+    WRITE_ROW_UNBOUND = 1 << 7
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4

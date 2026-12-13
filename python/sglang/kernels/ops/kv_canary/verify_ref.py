@@ -12,6 +12,7 @@ from sglang.kernels.ops.kv_canary.consts import (
     splitmix64,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host
 from sglang.kernels.ops.kv_canary.verify import (
     RealKvSource,
     VerifyOrWriteContext,
@@ -24,6 +25,7 @@ def launch_canary_verify_kernel_torch_reference(
     context: VerifyOrWriteContext,
     plan: VerifyPlan,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -70,28 +72,12 @@ def launch_canary_verify_kernel_torch_reference(
 
     slot_run_counter.add_(active)
 
-    kept_slots: list[int] = []
-    kept_expected_positions: list[int] = []
-    kept_expected_input_ids: list[int] = []
-    kept_prev_slots: list[int] = []
-    for k in range(active):
-        s = int(slot_indices_host[k].item())
-        # Skip SGLang's padded-token dummy KV slot so unfilled req_to_token entries (zero-initialized) do not
-        # produce spurious chain_hash / position violations.
-        if s != consts.TOKEN_TO_KV_SLOT_PADDING:
-            kept_slots.append(s)
-            kept_expected_positions.append(int(expected_positions_host[k].item()))
-            kept_expected_input_ids.append(int(expected_input_ids_host[k].item()))
-            kept_prev_slots.append(int(prev_slot_indices_host[k].item()))
-    active = len(kept_slots)
-    if active <= 0:
-        return
-    slot_indices_list: list[int] = kept_slots
-    expected_positions_list: list[int] = kept_expected_positions
-    expected_input_ids_list: list[int] = kept_expected_input_ids
-    prev_slot_indices_list: list[int] = kept_prev_slots
+    slot_indices_list: list[int] = slot_indices_host.tolist()
+    expected_positions_list: list[int] = expected_positions_host.tolist()
+    expected_input_ids_list: list[int] = expected_input_ids_host.tolist()
+    prev_slot_indices_list: list[int] = prev_slot_indices_host.tolist()
 
-    buf_i64 = canary_buf.detach().to(device=work_device).contiguous().view(torch.int64)
+    buf_i64 = label_rows_on_host(canary_buf)
     slot_stride_i64 = int(buf_i64.shape[1])
     if slot_stride_i64 < 4:
         raise ValueError(
@@ -101,7 +87,7 @@ def launch_canary_verify_kernel_torch_reference(
     host_real_kv_sources = materialize_real_kv_sources(
         real_kv_sources=real_kv_sources,
         real_kv_hash_mode=real_kv_hash_mode,
-        slot_indices=slot_indices_list,
+        slot_indices=[s for s in slot_indices_list if s != consts.UNBOUND_ROW],
         work_device=work_device,
     )
 
@@ -112,6 +98,20 @@ def launch_canary_verify_kernel_torch_reference(
         expected_position = expected_positions_list[k]
         expected_input_id = expected_input_ids_list[k]
         prev_slot = prev_slot_indices_list[k]
+
+        if slot_idx == consts.UNBOUND_ROW:
+            row = [0] * consts.VIOLATION_FIELDS
+            row[consts.VIOLATION_FIELD_KERNEL_KIND] = int(kernel_kind)
+            row[consts.VIOLATION_FIELD_SLOT_IDX] = slot_idx
+            row[consts.VIOLATION_FIELD_POSITION] = expected_position
+            row[consts.VIOLATION_FIELD_STORED_TOKEN] = -1
+            row[consts.VIOLATION_FIELD_EXPECTED_TOKEN] = expected_input_id
+            row[consts.VIOLATION_FIELD_EXPECTED_AUX] = prev_slot
+            row[consts.VIOLATION_FIELD_FAIL_REASON_BITS] = int(
+                consts.FailReason.VERIFY_ROW_UNBOUND
+            )
+            violation_rows.append(row)
+            continue
 
         stored_token = int(buf_i64[slot_idx, consts.CANARY_FIELD_TOKEN].item())
         stored_position = int(buf_i64[slot_idx, consts.CANARY_FIELD_POSITION].item())
@@ -140,7 +140,7 @@ def launch_canary_verify_kernel_torch_reference(
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
-        if stored_real_kv_hash != expected_real_kv_hash:
+        if check_fingerprint and stored_real_kv_hash != expected_real_kv_hash:
             fail_reason |= consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
 
         if fail_reason != consts.FailReason(0):

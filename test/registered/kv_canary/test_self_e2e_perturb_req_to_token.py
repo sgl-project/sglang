@@ -50,5 +50,9 @@ class TestPerturbReqToTokenSwa(_PerturbReqToTokenBase):
     extra_server_args = SWA_POOL_SERVER_ARGS
 
 
+class TestPerturbReqToTokenHybridLinear(_PerturbReqToTokenBase):
+    model_mode = "hybrid_linear"
+
+
 if __name__ == "__main__":
     unittest.main()

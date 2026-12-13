@@ -17,12 +17,13 @@ _SHORT_PROMPT_BODY = ("The quick brown fox jumps over the lazy dog. " * 8).strip
 class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
     capture_per_side_logs = True
 
-    model_mode: ClassVar[Literal["mha", "swa", "dsv4"]]
+    model_mode: ClassVar[Literal["mha", "swa", "dsv4", "hybrid_linear"]]
     kv_canary_mode: ClassVar[CanaryMode] = CanaryMode.LOG
+    # The servers warm up: a decode's warmup request arrives over a fake
+    # transfer, and its rows must check clean.
     extra_server_args: ClassVar[tuple[str, ...]] = (
         "--kv-canary-real-data",
         "partial",
-        "--skip-server-warmup",
     )
 
     _cfg: ClassVar[Optional[_ModeConfig]] = None

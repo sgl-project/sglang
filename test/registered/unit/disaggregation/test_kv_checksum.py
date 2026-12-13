@@ -246,6 +246,68 @@ class TestKvChecksumStateIndices(unittest.TestCase):
                 self.assertEqual(result.tolist(), [slots[1]])
                 allocator.state_ids.assert_called_once_with("mamba")
 
+    def test_canary_labels_are_read_at_the_pages_of_the_kv_they_label(self):
+        """Full-band canary labels ride the KV pages: a plain pool digested no
+        rows for them and failed its assert, and a window pool digested them
+        at its window's pages. Beside a plain pool's block scales, which are
+        read at those pages too, both entries digest them."""
+        kv_pages, window_pages = [1, 2], [27]
+        for state_types, expected in (
+            ([StateType.KV_CANARY], kv_pages),
+            ([StateType.BLOCK_SCALE, StateType.KV_CANARY], kv_pages),
+            (
+                [StateType.SWA, StateType.KV_CANARY, StateType.KV_CANARY_SWA],
+                [window_pages, kv_pages, window_pages],
+            ),
+        ):
+            with self.subTest(state_types=state_types):
+                window = StateType.SWA in state_types
+                block_scaled = StateType.BLOCK_SCALE in state_types
+                storage = SimpleNamespace(
+                    wire_entries=lambda: [
+                        SimpleNamespace(state_type=t) for t in state_types
+                    ],
+                    retained_window_lengths=lambda: {"window": 4},
+                )
+                router = SimpleNamespace(
+                    wrapped_view=lambda: None,
+                    sub_pool=lambda _: (
+                        SimpleNamespace(name="window") if window else None
+                    ),
+                )
+                pool = SimpleNamespace(layer_router=router, page_size=4)
+                scheduler = SimpleNamespace(
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        page_size=4,
+                        get_kvcache=lambda: pool,
+                        # Window ids differ from KV ids, so the rows tell them apart.
+                        id_spaces=lambda: {
+                            "window": SimpleNamespace(ids=lambda x: x + 100)
+                        },
+                    ),
+                    req_to_token_pool=SimpleNamespace(
+                        req_to_token=torch.arange(32).reshape(1, -1)
+                    ),
+                )
+                req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+                with (
+                    patch(
+                        "sglang.srt.mem_cache.static_kv_storage.kv_storage_of",
+                        return_value=storage,
+                    ),
+                    patch(
+                        "sglang.srt.mem_cache.static_kv_storage."
+                        "registers_plain_block_scales",
+                        return_value=block_scaled,
+                    ),
+                ):
+                    result = _state_indices(scheduler, req, seq_len=12, start_idx=4)
+                if isinstance(result, list):
+                    result = [rows.tolist() for rows in result]
+                else:
+                    result = result.tolist()
+                self.assertEqual(result, expected)
+
 
 class TestKvChecksumHealthCheck(unittest.TestCase):
     def test_detects_health_check_request(self):
@@ -887,6 +949,7 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
             page_size=1,
             get_kvcache=_plain_kv_pool,
             storage=None,
+            state=None,
             translate_kv_indices_for_transfer=lambda ids: ids,
         )
         self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)

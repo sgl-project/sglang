@@ -133,3 +133,25 @@ class CanaryDeviceState:
             enable_chain_position_assert=enable_chain_position_assert,
             req_to_verify_expected_tokens=req_to_verify_expected_tokens,
         )
+
+    @staticmethod
+    def allocation_bytes(
+        *,
+        config: CanaryConfig,
+        num_tags: int,
+        req_to_token_alloc_size: int,
+        req_to_token_row_width: int,
+    ) -> int:
+        """What ``allocate`` takes with these arguments."""
+        expected_tokens = (
+            req_to_token_alloc_size * req_to_token_row_width * torch.int32.itemsize
+            if config.enable_verify_token_assert
+            else 0
+        )
+        return (
+            config.ring_capacity * VIOLATION_FIELDS * torch.int64.itemsize
+            + torch.int32.itemsize
+            + 2 * num_tags * torch.int64.itemsize
+            + torch.int32.itemsize
+            + expected_tokens
+        )
