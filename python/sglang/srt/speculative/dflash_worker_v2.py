@@ -19,10 +19,7 @@ from sglang.kernels.ops.speculative.dflash import (
     dflash_chain_accept_indices,
     dflash_commit_block,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_accept import (
-    AcceptGreedy,
-    accept_sampling,
-)
+from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptGreedy
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
@@ -68,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_track_grid,
 )
@@ -91,6 +89,12 @@ from sglang.srt.speculative.dflash_draft_ring import (
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_selector_accept_graph import (
+    SELECTOR_ACCEPT_GRAPH_MAX_BS,
+    SelectorAcceptGraphs,
+    resolve_capture_top_k,
+    selector_sampling_accept,
+)
 from sglang.srt.speculative.dflash_sparse_verify import (
     DFlashSparseVerify,
     SparseSupport,
@@ -597,6 +601,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
+        self._selector_accept_graphs: Optional[SelectorAcceptGraphs] = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -1325,7 +1330,62 @@ class DFlashWorkerV2(BaseSpecWorker):
             peak_bytes,
             result.sampling_headroom_bytes,
         )
+        self._capture_selector_accept_graphs(
+            cap_bs=bs, vocab_size=vocab_size, device=target_logits.device
+        )
         return result
+
+    def _capture_selector_accept_graphs(
+        self, *, cap_bs: int, vocab_size: int, device: torch.device
+    ) -> None:
+        """Capture the selector accept at load, before the post-capture KV sizing,
+        so serving never captures."""
+        if (
+            not self._use_aux_graph
+            or self.selector is None
+            or not self._selector_sampling_enabled
+            or self._block_verification
+        ):
+            return
+        block_size = int(self.block_size)
+        top_k, skip_reason = resolve_capture_top_k(
+            preferred_sampling_params=get_serving().preferred_sampling_params,
+            vocab_size=vocab_size,
+        )
+        if skip_reason is not None:
+            if self._target_tp_rank == 0:
+                logger.info("DFLASH selector accept runs eagerly: %s", skip_reason)
+            return
+        max_bs = min(cap_bs, SELECTOR_ACCEPT_GRAPH_MAX_BS)
+        shape = (block_size - 1, vocab_size)
+        buffer = self._draft_probs_buf
+        if buffer is None or buffer.shape[0] < max_bs or buffer.shape[1:] != shape:
+            buffer = torch.zeros((max_bs, *shape), dtype=torch.float32, device=device)
+            self._draft_probs_buf = buffer
+        # Own buffer: a view of the pre-warm logits would keep all cap_bs rows alive.
+        logits = torch.zeros(
+            (max_bs * block_size, vocab_size), dtype=torch.float32, device=device
+        )
+        graphs = SelectorAcceptGraphs(
+            top_k=top_k,
+            max_bs=max_bs,
+            block_size=block_size,
+            vocab_size=vocab_size,
+            selector_top_k=int(self.selector.top_k),
+            device=device,
+            draft_probs=buffer,
+            logits=logits,
+            batched_small_copy=self._batched_small_copy,
+            log_eager_reasons=self._target_tp_rank == 0,
+        )
+        graphs.capture()
+        self._selector_accept_graphs = graphs
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH selector accept graphs captured for batch sizes 1-%d, top_k=%s",
+                max_bs,
+                top_k,
+            )
 
     @property
     def _unwrapped_draft_sampler(self):
@@ -2071,6 +2131,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        if self._selector_accept_graphs is not None:
+            replayed = self._selector_accept_graphs.replay(
+                candidates=candidates,
+                next_token_logits=next_token_logits,
+                candidate_ids=candidate_ids,
+                q_rows=q_rows,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                cutoff_verify_lens=cutoff_verify_lens,
+            )
+            if replayed is not None:
+                return replayed
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
@@ -2082,29 +2154,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 (cap, gamma, vocab), dtype=torch.float32, device=candidates.device
             )
             self._draft_probs_buf = buffer
-        draft_probs = buffer[:bs]
-        try:
-            draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
-                candidates=candidates,
-                target_logits=next_token_logits,
-                draft_probs=draft_probs,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-                gamma=gamma,
-                verify_num_draft_tokens=block,
-                cutoff_verify_lens=cutoff_verify_lens,
-                block_verification=self._block_verification,
-            )
-        finally:
-            # Here, not before the next write: candidate_ids may be a view of a
-            # buffer the next draft step overwrites. In finally because the next
-            # call scatters different ids and reads q across the whole vocabulary.
-            draft_probs.scatter_(-1, candidate_ids, 0.0)
-        return (
-            num_correct_drafts.to(torch.int32),
-            bonus_tokens.to(torch.int64),
-            cap_trim_lens,
+        return selector_sampling_accept(
+            draft_probs=buffer[:bs],
+            candidates=candidates,
+            next_token_logits=next_token_logits,
+            candidate_ids=candidate_ids,
+            q_rows=q_rows,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=self._block_verification,
         )
 
     def _greedy_sample_from_quantized_head(
