@@ -894,7 +894,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner._fa4_prefill = False
         runner._qwen_bcg_hc_sidechannel = False
         runner._qwen_bcg_mtp_draft = False
-        runner.has_mha_companion_layers = False
         runner._capture_chunked_prefix = False
 
         batch = ForwardBatch(
