@@ -175,6 +175,17 @@ class TestDFlashServerChunkedPrefill(
     other_launch_args = ["--chunked-prefill-size", "4"]
 
 
+class TestDFlashServerVerifyEpilogue(
+    DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin
+):
+    """The greedy accept replayed at the tail of the target verify graph."""
+
+    disable_overlap = False
+    gsm8k_backend = "sgl_eval"
+    gsm8k_temperature = 0.0
+    extra_env_overrides = ((envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE, 1),)
+
+
 class TestDFlashServerOverlap(DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin):
     disable_overlap = False
 
