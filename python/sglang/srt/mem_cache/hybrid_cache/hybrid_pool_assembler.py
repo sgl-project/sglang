@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -224,22 +225,72 @@ def build_kv_host_pool(
     return host_pool
 
 
+def _device_pool_bytes(kv_pool: Any) -> int:
+    size_bytes = kv_pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = kv_pool.get_kv_size_bytes()
+    return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+
+
 def _split_hicache_size(
     hicache_size: int, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-        )
+    device_pool_sizes = [_device_pool_bytes(kv_pool) for kv_pool in kv_pools]
     total_device_pool_size = sum(device_pool_sizes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _split_hicache_size_by_swa_ratio(
+    hicache_size: float, full_kv_pool: Any, swa_kv_pool: Any, swa_host_ratio: float
+) -> tuple[float, float]:
+    """Split a fixed host size between the full and SWA host pools so the SWA
+    pool holds `swa_host_ratio` window tokens per full token, whatever the
+    device pools' ratio. Bytes per token are the device pools'."""
+    if not swa_host_ratio > 0:
+        raise ValueError(
+            f"SGLANG_HICACHE_SWA_HOST_RATIO must be positive, got {swa_host_ratio}"
+        )
+    full_token_bytes = _device_pool_bytes(full_kv_pool) / _device_capacity_tokens(
+        full_kv_pool
+    )
+    swa_token_bytes = _device_pool_bytes(swa_kv_pool) / _device_capacity_tokens(
+        swa_kv_pool
+    )
+    full_tokens = hicache_size / (full_token_bytes + swa_host_ratio * swa_token_bytes)
+    kv_host_size = full_tokens * full_token_bytes
+    return kv_host_size, hicache_size - kv_host_size
+
+
+def _hybrid_swa_host_sizes(
+    full_kv_pool: Any, swa_kv_pool: Any
+) -> tuple[Optional[float], Optional[float]]:
+    memory = get_memory()
+    swa_host_ratio = envs.SGLANG_HICACHE_SWA_HOST_RATIO.get()
+    if memory.hicache_size <= 0:
+        if swa_host_ratio is not None:
+            raise ValueError(
+                "SGLANG_HICACHE_SWA_HOST_RATIO needs a fixed --hicache-size; "
+                "--hicache-ratio sizes each host pool from its own device pool."
+            )
+        return None, None
+    if swa_host_ratio is None:
+        return _split_hicache_size(memory.hicache_size, (full_kv_pool, swa_kv_pool))
+    kv_host_size, swa_host_size = _split_hicache_size_by_swa_ratio(
+        memory.hicache_size, full_kv_pool, swa_kv_pool, swa_host_ratio
+    )
+    logger.info(
+        "SGLANG_HICACHE_SWA_HOST_RATIO=%.4f (device ratio %.4f): "
+        "--hicache-size %.2f GB split as full %.2f GB + swa %.2f GB.",
+        swa_host_ratio,
+        _device_capacity_tokens(swa_kv_pool) / _device_capacity_tokens(full_kv_pool),
+        memory.hicache_size,
+        kv_host_size,
+        swa_host_size,
+    )
+    return kv_host_size, swa_host_size
 
 
 def build_pool_entry(
@@ -503,12 +554,7 @@ def build_hybrid_swa_stack(
         max(full_layer_mapping.keys() | swa_layer_mapping.keys()) + 1
     )
 
-    kv_host_size = swa_host_size = None
-    memory = get_memory()
-    if memory.hicache_size > 0:
-        kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
-        )
+    kv_host_size, swa_host_size = _hybrid_swa_host_sizes(full_kv_pool, swa_kv_pool)
 
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,

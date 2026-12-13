@@ -7,10 +7,15 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _split_hicache_size
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _hybrid_swa_host_sizes,
+    _split_hicache_size,
+    _split_hicache_size_by_swa_ratio,
+)
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -54,6 +59,63 @@ class TestHiCacheIndexDomains(unittest.TestCase):
             for n in (600, 300, 100)
         ]
         self.assertEqual(_split_hicache_size(10, tuple(pools)), (6, 3, 1))
+
+
+def _swa_pools(full_tokens, full_bytes, swa_tokens, swa_bytes):
+    def pool(tokens, token_bytes):
+        return SimpleNamespace(
+            size=tokens,
+            host_capacity_tokens=None,
+            host_capacity_bytes=None,
+            get_kv_size_bytes=lambda: (tokens * token_bytes // 2,) * 2,
+        )
+
+    return pool(full_tokens, full_bytes), pool(swa_tokens, swa_bytes)
+
+
+class TestSwaHostRatio(unittest.TestCase):
+    # FP8 full rows of 4096 B and BF16 window rows of 24576 B per token and rank.
+    def test_ratio_sets_window_tokens_per_full_token(self):
+        full, swa = _swa_pools(2_000_000, 4096, 30_000, 24576)
+        kv_gb, swa_gb = _split_hicache_size_by_swa_ratio(160, full, swa, 0.05)
+        self.assertAlmostEqual(kv_gb + swa_gb, 160)
+        full_host_tokens = kv_gb / 4096
+        swa_host_tokens = swa_gb / 24576
+        self.assertAlmostEqual(swa_host_tokens / full_host_tokens, 0.05)
+
+    def test_ratio_equal_to_device_ratio_matches_byte_split(self):
+        full, swa = _swa_pools(2_000_000, 4096, 100_000, 24576)
+        for got, want in zip(
+            _split_hicache_size_by_swa_ratio(160, full, swa, 0.05),
+            _split_hicache_size(160, (full, swa)),
+        ):
+            self.assertAlmostEqual(got, want)
+
+    def test_ratio_must_be_positive(self):
+        full, swa = _swa_pools(2_000_000, 4096, 30_000, 24576)
+        with self.assertRaises(ValueError):
+            _split_hicache_size_by_swa_ratio(160, full, swa, 0.0)
+
+    def _host_sizes(self, hicache_size, ratio):
+        full, swa = _swa_pools(2_000_000, 4096, 30_000, 24576)
+        memory = SimpleNamespace(hicache_size=hicache_size)
+        module = "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler"
+        with patch(f"{module}.get_memory", return_value=memory):
+            with envs.SGLANG_HICACHE_SWA_HOST_RATIO.override(ratio):
+                return _hybrid_swa_host_sizes(full, swa), (full, swa)
+
+    def test_unset_keeps_the_device_byte_split(self):
+        sizes, pools = self._host_sizes(160, None)
+        self.assertEqual(sizes, _split_hicache_size(160, pools))
+
+    def test_set_uses_the_ratio(self):
+        sizes, pools = self._host_sizes(160, 0.05)
+        self.assertEqual(sizes, _split_hicache_size_by_swa_ratio(160, *pools, 0.05))
+
+    def test_ratio_mode_refuses_the_knob(self):
+        self.assertEqual(self._host_sizes(0, None)[0], (None, None))
+        with self.assertRaises(ValueError):
+            self._host_sizes(0, 0.05)
 
 
 class TestHostGateCapacity(unittest.TestCase):
