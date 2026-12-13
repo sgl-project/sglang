@@ -323,7 +323,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         """A contiguous [1, hist_stride] view with stride(0) > size(1) must run and return to zero."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk
 
-        width = 3000
+        width = 9000
         hs = topk.hist_stride()
         logits = torch.randn((1, width), dtype=torch.float32, device="cuda")
         lengths = torch.tensor([width], dtype=torch.int32, device="cuda")
@@ -354,6 +354,17 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             out = self._run(logits, lengths, tables)
             self._check_set(logits, lengths, tables, out)
             self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
+
+    def test_all_equal_single_block_repeats_without_racing(self):
+        """An all-equal row takes the single block's zero-range path, which skips the
+        radix barriers; repeated launches must still return a valid top-k each time."""
+        rows, width = 2, 8192
+        logits = torch.full((rows, width), 1.25, dtype=torch.float32, device="cuda")
+        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        tables = self._tables(rows, width, seed=7)
+        for _ in range(25):
+            out = self._run(logits, lengths, tables)
+            self._check_set(logits, lengths, tables, out)
 
     def test_crowded_same_half_distinct_fp32_and_alternating_publication(self):
         """Distinct fp32 scores sharing one fp16 bin + alternating candidate publication."""

@@ -13,7 +13,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _workspace():
-    return SimpleNamespace(ready_event=None)
+    return object()
 
 
 def _lanes(workspace, scored=False):
@@ -569,7 +569,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                     tables,
                     qstarts,
                     row_ends,
-                    256,
+                    4096,
                     use_pt1,
                     ghist,
                     use_cursor,
