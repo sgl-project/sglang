@@ -294,16 +294,20 @@ def size_plan(
     # units are boot targets the arena may exceed at runtime, and admission
     # prices each request's state slots by demand, so the state share does
     # not cap running requests; an explicit state slot count still does.
-    # Request units (verify scratch) are priced per running request, so
-    # concurrency may not shrink FULL, the longest prompt served, below the
-    # context length (or what one request gets, if less). Capture freezes
-    # addresses/extents, not the number of active requests.
+    # Request units (verify scratch) are priced per running request, so they
+    # may not shrink FULL, the longest prompt served, below the context length
+    # or below what the same plan without them serves at its estimated
+    # concurrency, whichever is less: that plan's request table already trades
+    # rows for tokens. Capture freezes addresses/extents, not the number of
+    # active requests.
     longest = None
-    if inp.context_len is not None:
-        one = _targets_for_running(
-            plan, inp, budget, 1, strategy, states, windows, explicit_chain, frozen
+    if inp.context_len is not None and plan.requests():
+        without = size_plan(
+            msgspec.structs.replace(plan, sub_pools=plan.cached_sub_pools()),
+            msgspec.structs.replace(inp, max_running_requests=None),
+            frozen=frozen,
         )
-        longest = min(inp.context_len, one[3])
+        longest = min(inp.context_len, without.full_tokens)
     low, high = 0, running
     floor = sum(cost for _, cost in terms)
     while low < high:
@@ -330,7 +334,7 @@ def size_plan(
         if (
             candidate <= capacity
             and chain >= floor
-            and (longest is None or full >= longest)
+            and (longest is None or candidate == 1 or full >= longest)
         ):
             low = candidate
         else:
