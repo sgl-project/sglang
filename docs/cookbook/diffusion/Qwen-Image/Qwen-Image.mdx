@@ -4,6 +4,7 @@ description: "Deploy Qwen-Image with SGLang - community contribution guide for Q
 metatags:
     description: "Deploy Qwen-Image with SGLang - community contribution guide for Qwen's image generation model."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

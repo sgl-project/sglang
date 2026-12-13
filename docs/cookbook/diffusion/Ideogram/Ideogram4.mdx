@@ -4,6 +4,8 @@ description: "Serve Ideogram 4 text-to-image models and Ideogram 4.6 dev for gen
 metatags:
     description: "Serve Ideogram 4 text-to-image models and Ideogram 4.6 dev for generation and multi-image editing with SGLang Diffusion."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
