@@ -1,6 +1,7 @@
 """Kimi-K3.1 ROCm DSA indexer hooks (dsa_indexer_hip) against their plain paths."""
 
 import contextlib
+import itertools
 import sys
 import unittest
 from types import SimpleNamespace
@@ -689,6 +690,36 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             )
         )
 
+    def test_native_fp4_pack_matches_the_rne_reference_on_every_finite_bf16(self):
+        """Every finite BF16 bit pattern, in groups of mixed and of similar
+        magnitude so the UE8M0 scales span the range, at 16..64 heads."""
+        from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+            quantize_fp4_indexer_tensor,
+        )
+
+        bits = torch.arange(-32768, 32768, dtype=torch.int32, device="cuda")
+        values = bits.to(torch.int16).view(torch.bfloat16)
+        values = values[values.isfinite()]
+        g = torch.Generator(device="cuda").manual_seed(0)
+        orders = (
+            values[torch.randperm(values.numel(), device="cuda", generator=g)],
+            values[values.float().abs().argsort(stable=True)],
+        )
+        for v, heads in itertools.product(orders, (16, 32, 48, 64)):
+            tokens = -(-v.numel() // (heads * 128))
+            q = torch.cat([v, v])[: tokens * heads * 128].view(tokens, heads, 128)
+            packed, scales = quantize_fp4_indexer_tensor(q, rne=True)
+            result, _ = indexer_q_fp4_head_gate(q, q[..., 0].contiguous(), 1.0)
+            self.assertTrue(
+                torch.equal(
+                    result.payload, packed.view(torch.uint8).view_as(result.payload)
+                )
+            )
+            ref = scales.view(torch.uint8).view(tokens, heads // 16, 16, 4)
+            got = result.scale[:, 0].permute(0, 3, 2, 1)
+            self.assertTrue(torch.equal(got[:, : heads // 16], ref))
+            self.assertEqual(int(got[:, heads // 16 :].count_nonzero()), 0)
+
     def test_hip_graph_capture_and_replay_parity(self):
         """The fused FP4 front must capture cleanly into a HIP graph and match eager
         outputs after mutating input buffers in place across replays."""
@@ -796,11 +827,10 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             self.assertTrue(torch.equal(got_p, ref_p), case)
             self.assertTrue(torch.equal(got_s, ref_s), case)
 
+    @unittest.skipUnless(dsa_indexer._use_aiter, "needs SGLANG_USE_AITER=1")
     def test_indexer_forward_hands_mla_rows_to_the_fused_front(self):
-        """Indexer.forward_cuda forwards the model's MLA rows through the NoPE
-        prologue to the fused front: both caches hold the unfused writes and the
-        rows report stored. A pool the front cannot serve leaves the KV untouched
-        and the rows unstored, so the backend still writes them."""
+        """Indexer.forward_cuda hands the MLA rows to the fused front; a pool it
+        cannot serve leaves them unstored for the backend."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.kernels.ops.kvcache.mla_buffer import (
             Fp8DsMlaRows,

@@ -8,7 +8,8 @@ line per case:
   front that also stores the KV rows.
 - fp8_ds_mla_kv, decode to prefill rows: the KV store alone, as quantize + scatter
   and, without --baseline, as the one-launch writer the pool takes for the rows
-  no front stored.
+  no front stored. One line per DCP rank: a rank that owns none of a small
+  batch's slots returns early, so compare the slowest rank.
 
     PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
 """
@@ -160,52 +161,52 @@ def main():
                     flush=True,
                 )
 
-    for world in (1, 2, 4, 8):
-        rank = world - 1
-        for rows in (1, 8, 32, 128, 512, 2048, 4096, 8192, 16384):
+    for world, rows, rank in (
+        (w, r, k)
+        for w in (1, 2, 4, 8)
+        for r in (1, 8, 32, 128, 512, 2048, 4096, 8192, 16384)
+        for k in range(w)
+    ):
 
-            def build():
-                latent = (torch.randn(rows, 576, device="cuda") * 4).bfloat16()
-                return {
-                    "loc": torch.arange(1, rows + 1, dtype=torch.int64, device="cuda"),
-                    "k_nope": latent[:, :512].contiguous(),
-                    "k_rope": latent[:, 512:],
-                    "kv": torch.zeros(
-                        rows + 8, 1, 656, dtype=torch.uint8, device="cuda"
+        def build():
+            latent = (torch.randn(rows, 576, device="cuda") * 4).bfloat16()
+            return {
+                "loc": torch.arange(1, rows + 1, dtype=torch.int64, device="cuda"),
+                "k_nope": latent[:, :512].contiguous(),
+                "k_rope": latent[:, 512:],
+                "kv": torch.zeros(rows + 8, 1, 656, dtype=torch.uint8, device="cuda"),
+            }
+
+        def one_launch(s):
+            set_mla_kv_buffer_fp8_ds_mla_triton(
+                s["kv"],
+                s["loc"],
+                s["k_nope"],
+                s["k_rope"],
+                scale_ue8m0=True,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
+
+        with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
+            variants = {"quantize_scatter": lambda s: quantize_and_scatter(s, world)}
+            if fused:
+                variants["one_launch"] = one_launch
+            for name, call in variants.items():
+                print(
+                    json.dumps(
+                        {
+                            "bench": "fp8_ds_mla_kv",
+                            "rows": rows,
+                            "dcp": world,
+                            "rank": rank,
+                            "variant": name,
+                            "hot_us": round(graph_us(build, call, False), 3),
+                            "cold_us": round(graph_us(build, call, True), 3),
+                        }
                     ),
-                }
-
-            def one_launch(s):
-                set_mla_kv_buffer_fp8_ds_mla_triton(
-                    s["kv"],
-                    s["loc"],
-                    s["k_nope"],
-                    s["k_rope"],
-                    scale_ue8m0=True,
-                    dcp_world_size=world,
-                    dcp_rank=rank,
+                    flush=True,
                 )
-
-            with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
-                variants = {
-                    "quantize_scatter": lambda s: quantize_and_scatter(s, world)
-                }
-                if fused:
-                    variants["one_launch"] = one_launch
-                for name, call in variants.items():
-                    print(
-                        json.dumps(
-                            {
-                                "bench": "fp8_ds_mla_kv",
-                                "rows": rows,
-                                "dcp": world,
-                                "variant": name,
-                                "hot_us": round(graph_us(build, call, False), 3),
-                                "cold_us": round(graph_us(build, call, True), 3),
-                            }
-                        ),
-                        flush=True,
-                    )
 
 
 if __name__ == "__main__":
