@@ -64,7 +64,9 @@ from transformers import (
 )
 
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
@@ -80,6 +82,9 @@ from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
 )
+from sglang.srt.multimodal.token_space_mm_process.registry import (
+    register_token_space_models,
+)
 from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
 )
@@ -93,7 +98,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 IMAGE, VIDEO, AUDIO, START, END, EOS = 101, 102, 103, 104, 105, 106
 TOKEN_TEXT = {
@@ -453,6 +458,29 @@ class TestQwenTokenizedMedia(CustomTestCase):
             native.process_mm_data_async(image_data=images, input_text=input_ids)
         )
         self.assert_same_output(served, legacy)
+        # Equal four-word padding alone cannot establish this property. Check
+        # what the second, differently shaped image does to image A's model inputs.
+        first_prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> "
+        first = asyncio.run(
+            native.process_mm_data_async(
+                image_data=images[:1],
+                input_text=hf_processor.tokenizer.encode(
+                    first_prompt, add_special_tokens=False
+                ),
+            )
+        )
+        self.assertTrue(
+            first.has_causal_image_positions and served.has_causal_image_positions
+        )
+        prefix = first.mm_items[0].offsets[-1][1] + 1
+        self.assertEqual(first.input_ids[:prefix], served.input_ids[:prefix])
+        self.assertEqual(first.mm_items[0].offsets, served.mm_items[0].offsets)
+        self.assert_tensor_bytes_equal(
+            first.mm_items[0].feature, served.mm_items[0].feature
+        )
+        self.assert_tensor_bytes_equal(
+            first.mrope_positions[..., :prefix], served.mrope_positions[..., :prefix]
+        )
         # The core's spans are the legacy offsets, half-open.
         core_output = asyncio.run(native._core.process(images, input_ids=input_ids))
         self.assertEqual(
@@ -462,6 +490,150 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 for item in legacy.mm_items
             ],
         )
+
+    def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
+        """Built by the server's factory, the token-space route hands the scheduler
+        pixel values in the model dtype, with the legacy route's bytes."""
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        config = _qwen3_vl_config()
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+            enable_token_space_processor=True,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        # a visible pre-sm80 GPU keeps fp32 pixels, so pin the branch without one
+        no_cuda = patch.object(base_processor, "is_cuda", return_value=False)
+        no_cuda.start()
+        self.addCleanup(no_cuda.stop)
+        register_token_space_models()
+        native = get_mm_processor(
+            config,
+            server_args,
+            hf_processor,
+            None,
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        )
+        self.addCleanup(native.shutdown)
+        self.assertIsInstance(native, TokenSpaceSGLangProcessor)
+        legacy_processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy_processor.shutdown)
+        legacy_processor.bind_model_dtype(torch.bfloat16)
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
+        images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
+        legacy = asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=prompt,
+                request_obj=GenerateReqInput(text=prompt, image_data=images),
+            )
+        )
+        served = asyncio.run(
+            native.process_mm_data_async(
+                image_data=images,
+                input_text=hf_processor.tokenizer.encode(
+                    prompt, add_special_tokens=False
+                ),
+            )
+        )
+        self.assertEqual(
+            [item.feature.dtype for item in served.mm_items], [torch.bfloat16] * 2
+        )
+        self.assert_same_output(served, legacy)
+        native._core.strategy.video_config = {}
+        frames = torch.full((16, 3, 64, 64), 127, dtype=torch.uint8)
+        video = _process_media(native, videos=[frames])
+        self.assertIs(video["pixel_values_videos"].dtype, torch.bfloat16)
+
+    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
+        """An image prompt is encoded in an io thread, so it must not reconfigure
+        the tokenizer on which other threads set padding between their own calls."""
+        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
+        self.addCleanup(processor.shutdown)
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|>"
+        hf.tokenizer(["Describe"], padding=True)
+
+        prompt_ids = processor._tokenize_image_prompt(
+            prompt, image_count=1, add_special_tokens=None
+        )
+
+        self.assertIsNotNone(hf.tokenizer.backend_tokenizer.padding)
+        self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
+
+    def test_epd_image_identity_tracks_its_own_mrope_grid(self):
+        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
+        )
+        publish(server_args, role="test")
+        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
+        self.addCleanup(processor.shutdown)
+
+        prompt = [START, IMAGE, END, 2]
+        rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
+        grid = torch.tensor([[1, 4, 8]])
+        rotated_grid = grid[:, [0, 2, 1]]
+        first = processor.get_validated_mm_data(
+            prompt, {Modality.IMAGE: rows}, img_grid_thw=grid
+        )
+        rotated = processor.get_validated_mm_data(
+            prompt, {Modality.IMAGE: rows}, img_grid_thw=rotated_grid
+        )
+        self.assertEqual(first.input_ids, rotated.input_ids)
+        self.assertFalse(torch.equal(first.mrope_positions, rotated.mrope_positions))
+        self.assertNotEqual(first.mm_items[0].cache_key, rotated.mm_items[0].cache_key)
+
+        appended = processor.get_validated_mm_data(
+            prompt + [START, VIDEO, END, 2] + prompt,
+            {Modality.IMAGE: torch.cat([rows, rows]), Modality.VIDEO: rows},
+            img_grid_thw=torch.cat([grid, rotated_grid]),
+            video_grid_thw=grid,
+        )
+        torch.testing.assert_close(
+            first.mrope_positions, appended.mrope_positions[:, : len(first.input_ids)]
+        )
+        self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
+        self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
+
+    def test_qwen4_processor_receives_input_ids(self):
+        seen, b = [], _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        b.tokenizer.add_tokens(["<|im_", "end|>"])
+        t = b.tokenizer.convert_tokens_to_ids(["<|im_", "end|>"])
+        ids = [*t, START, IMAGE, END]
+
+        def _call(slf, *a, input_ids=None, **kw):
+            seen.append(list(input_ids))
+            out = Qwen3VLProcessor.__call__(slf, *a, **kw)
+            n = int(out["image_grid_thw"].prod()) // 4
+            exp = expand_token_placeholders(list(input_ids), {IMAGE: [[IMAGE] * n]})
+            return {**out, "input_ids": torch.tensor([exp], dtype=torch.long)}
+
+        b.__class__ = type("Qwen4VLProcessor", (Qwen3VLProcessor,), {"__call__": _call})
+        cfg, sa = _qwen3_vl_config(), ServerArgs(model_path="dummy")
+        cfg.model_type, sa.mm_process_config = "qwen4_exp", {}
+        reset_context(), publish(sa, role="test")
+        proc = QwenVLImageProcessor(cfg, sa, b, None)
+        self.addCleanup(lambda: (proc.shutdown(), reset_context()))
+        img = [Image.new("RGB", (64, 64))]
+        r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
+        got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
+        self.assertEqual(got, ([ids], ids[:3], False, 3))
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

@@ -17,7 +17,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    new_chain_rotation_base,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -261,13 +264,14 @@ class StaticKVStorage:
 
     def reset_new_rows(self) -> None:
         """Reset the request-scoped state of the rows handed out since the last
-        call, on the current stream (`RowResets`)."""
+        call, the KV pool's included, on the current stream (`RowResets`)."""
         self._row_resets.apply()
 
     def _reset_request_rows(self, rows: List[int]) -> None:
         state = self._allocator.state
         if state is not None:
             state.reset_request_rows(rows, device=self.requests.device)
+        self._allocator.get_kvcache().reset_request_rows(rows)
 
     def take_tokens(
         self,
@@ -428,6 +432,7 @@ class StaticKVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        reprefill_tail_tokens: int = 0,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -446,6 +451,7 @@ class StaticKVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
+            reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
         )
 
@@ -769,6 +775,47 @@ class StaticKVStorage:
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
+    def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
+        """Raise before PD sends KV in the per token (FP4) scale layout without
+        its scales. MXFP8 and ModelSlim layouts are not checked."""
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+
+        def views_of(pool):
+            # A plain pool is its own only view; another wraps at most one.
+            router = pool.layer_router
+            if isinstance(router, PlainPoolRouter):
+                return [pool]
+            wrapped = router.wrapped_view()
+            return [pool] if wrapped is None else [pool, wrapped]
+
+        if draft_token_to_kv_pool is not None and any(
+            has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
+        ):
+            raise ValueError(
+                "PD disaggregation does not transfer the FP4 KV scales of a "
+                "speculative draft pool. Set --speculative-draft-kv-cache-dtype "
+                "to auto, bf16, fp8_e4m3 or fp8_e5m2."
+            )
+        states = self._states()
+        registered = {
+            ptr
+            for entry in states.wire_entries
+            if entry.state_type in (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA)
+            for ptr in states.regions[entry.sub_pool].ptrs
+        }
+        pool = self._allocator.get_kvcache()
+        for view in views_of(pool):
+            if has_per_token_kv_scales(view) and not registered.issuperset(
+                view.get_kv_scale_buf_infos()[0]
+            ):
+                raise ValueError(
+                    "PD disaggregation does not transfer the FP4 KV scales of "
+                    f"{type(pool).__name__}"
+                    + ("" if view is pool else f" (its {type(view).__name__} layers)")
+                    + "; the decode server would read the KV without them."
+                )
+
     def entry_sub_pool(self, entry: WireEntry) -> Optional[str]:
         """See `KVStorage.entry_sub_pool`: a static pool's entries are slices
         of its pools, not sub-pools."""
@@ -913,6 +960,30 @@ def _is_dsv4_npu(pool) -> bool:
     return isinstance(pool, DSV4NPUTokenToKVPool)
 
 
+def has_per_token_kv_scales(kv_cache) -> bool:
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) layout."""
+    from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    if not isinstance(kv_cache, MHATokenToKVPool):
+        return False
+    # Read the layout the host pool validates; a subclass such as the NPU
+    # ModelSlim pool reports it here, not in _mha_scale_buffers().
+    scales = kv_cache._mha_buffer_info().scales
+    return scales is not None and scales.layout == KVScaleLayout.TOKEN
+
+
+def registers_plain_block_scales(token_to_kv_pool) -> bool:
+    """Whether a plain MHA pool registers its scales as one BLOCK_SCALE entry,
+    sent and checksummed as the pages past the decode prefix."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+
+    return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
+        type(token_to_kv_pool) is MHATokenToKVPool
+        and token_to_kv_pool.k_scale_buffer is not None
+    )
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -974,7 +1045,9 @@ def _static_state_entries(
             )
         )
 
-    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
+    if registers_plain_block_scales(token_to_kv_pool):
+        # Block scales travel with the quantized payload they describe
+        # (MXFP8 and the per-token FP4 recipes).
         add(
             StateType.BLOCK_SCALE,
             *token_to_kv_pool.get_kv_scale_buf_infos(),
@@ -1068,12 +1141,20 @@ def _static_state_entries(
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
+                # Layer ids pair a split prefill's rings with the full decode
+                # peer's; request rings are unsharded, so ptrs stay non-empty
+                # for split ranks too.
                 if c128_ptrs:
                     add(
                         StateType.DSV4_REQUEST_STATE,
                         c128_ptrs,
                         c128_lens,
                         c128_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
+                            else None
+                        ),
                     )
         elif router.wrapped_view() is not None:
             dim = (
@@ -1225,15 +1306,18 @@ def _static_state_entries(
                     add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
+        # Register unconditionally: under layer split a rank may own no
+        # ratio-128 layers, and the bootstrap requires every rank of one
+        # pipeline stage to publish an identical state wire. The empty
+        # component pairs with the peer's span by layer ids.
         c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
-        if c128_ptrs:
-            add(
-                StateType.DSV4_C128,
-                c128_ptrs,
-                c128_lens,
-                c128_item_lens,
-                layer_ids=token_to_kv_pool.get_c128_layer_ids(),
-            )
+        add(
+            StateType.DSV4_C128,
+            c128_ptrs,
+            c128_lens,
+            c128_item_lens,
+            layer_ids=token_to_kv_pool.get_c128_layer_ids(),
+        )
 
     # DSV4 NextN shares the target allocator, so target and draft use the same
     # local SWA indices. Keep draft buffers in a separate positional component
@@ -1371,7 +1455,8 @@ def _kv_shard_rotation_bases(
       another chain's canonical locs between chunks, changing the base. The
       read goes through ``tree_cache.rotation_base_of`` because the node
       handle is tree-specific (a NodeId on the unified tree).
-    - A request without a cached prefix starts a new chain: None here — the
+    - A request without a cached prefix starts a new chain: the registered
+      rule's base (new_chain_rotation_base), else None here — the
       allocator draws from the least-full class at that request's turn (so
       the draw sees earlier requests' pops in the same batch) and resolves
       the entry in place.
@@ -1384,7 +1469,7 @@ def _kv_shard_rotation_bases(
     bases = []
     for i, req in enumerate(batch.reqs):
         if int(prefix_lens_cpu[i]) == 0:
-            bases.append(None)
+            bases.append(new_chain_rotation_base(req.origin_input_ids))
             continue
         node_base = tree_cache.rotation_base_of(req.last_node)
         if node_base is not None:

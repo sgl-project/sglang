@@ -664,7 +664,7 @@ def run_eagle_verify(
     device: str,
     finalize_tree_path: bool,
     pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    grammar_barrier=None,
+    sampling_barrier=None,
     uno_target_max_top_k: Optional[int] = None,
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
@@ -770,7 +770,7 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output, host_tree=host_tree, barrier=grammar_barrier
+        logits_output, host_tree=host_tree, barrier=sampling_barrier
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.
