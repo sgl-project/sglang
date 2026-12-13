@@ -494,5 +494,76 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             self.assertTrue(torch.equal(got, want))
 
 
+class TestDeclinedGateIsCachedNotRecomputed(CustomTestCase):
+    def test_declined_gate_is_cached_once_and_g_proj_runs_once(self):
+        """A gate the absorb cannot take (fp32 here) is kept on the layer, so the
+        fallback o_proj wrapper reuses it instead of running g_proj a second time."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+        from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+            consume_mla_output_gate_hip,
+        )
+
+        tokens, heads, v_dim = 8, 12, 128
+
+        class _Proj:
+            def __init__(self):
+                self.weight = torch.empty(heads * v_dim, 4, dtype=torch.bfloat16)
+                self.calls = 0
+
+            def __call__(self, x):
+                self.calls += 1
+                return (torch.zeros(x.shape[0], heads * v_dim, dtype=torch.float32),)
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self, proj):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_hidden_states = torch.empty(tokens, 4, dtype=torch.bfloat16)
+                self._gate_pending_stream = None
+                self._gate_alt_stream = None
+                self._gate_bs_limit = 64
+                self.o_proj = SimpleNamespace(
+                    weight=torch.empty(1, dtype=torch.bfloat16)
+                )
+                self.g_proj = proj
+
+        proj = _Proj()
+        attn = _Attn(proj)
+        with mock.patch.object(kimi_k3, "_is_gfx95", False):
+            gate = consume_mla_output_gate_hip(
+                attn, tokens=tokens, heads=heads, v_dim=v_dim
+            )
+        self.assertIsNone(gate)
+        self.assertEqual(proj.calls, 1)
+        self.assertIsNotNone(attn._cached_output_gate)
+        self.assertEqual(attn._cached_output_gate.dtype, torch.float32)
+
+
+class TestOutputGateStreamJoin(CustomTestCase):
+    def test_failed_gate_projection_still_joins_and_clears_the_pending_stream(self):
+        """A g_proj that raises on the side stream must still join it and clear the
+        pending fork, so the next forward does not wait on a stale stream."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        alt = mock.MagicMock(name="alt_stream")
+        current = mock.MagicMock(name="current_stream")
+
+        def failing_proj(_hidden):
+            raise RuntimeError("g_proj failed")
+
+        stub = SimpleNamespace(_gate_pending_stream=alt, g_proj=failing_proj)
+        with (
+            mock.patch.object(kimi_k3, "_is_gfx95", False),
+            mock.patch.object(torch.cuda, "current_stream", return_value=current),
+            mock.patch.object(torch.cuda, "stream", return_value=mock.MagicMock()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "g_proj failed"):
+                KimiK3MLAAttention._compute_output_gate(stub, torch.zeros(1))
+        current.wait_stream.assert_called_once_with(alt)
+        self.assertIsNone(stub._gate_pending_stream)
+
+
 if __name__ == "__main__":
     unittest.main()

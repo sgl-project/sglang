@@ -904,6 +904,40 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+@pytest.mark.parametrize("tokens", [1, 16])
+def test_reduce_v_absorb_is_invariant_to_a_large_common_lse_offset(tokens):
+    """Merge weights depend only on LSE differences; adding 2**24 to two equal splits
+    must not change the output (log2(w_sum) added to the max would round away)."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_reduce_v_absorb
+
+    H, K, N = 12, 512, 128
+    w_vc = (torch.randn(H, K, N, device="cuda") * 0.05).bfloat16()
+    lse = torch.zeros((tokens, 2, 16), dtype=torch.float32, device="cuda")
+    acc = (torch.randn((tokens, 2, 16, K), device="cuda") * 0.2).bfloat16()
+    base = torch.empty((tokens, H, N), dtype=torch.bfloat16, device="cuda")
+    shifted = torch.empty_like(base)
+    mla_reduce_v_absorb(lse, acc, 2, w_vc, base)
+    mla_reduce_v_absorb(lse + 2.0**24, acc, 2, w_vc, shifted)
+    assert torch.equal(base, shifted)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+def test_reduce_v_absorb_rejects_overlapping_output_views():
+    """Expanded outputs alias every token onto one slab, so tokens would race."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_reduce_v_absorb
+
+    H, K, N, T = 12, 512, 128, 4
+    w_vc = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((T, 8, 16), dtype=torch.float32, device="cuda")
+    acc = torch.zeros((T, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    overlapping = torch.empty((1, H, N), dtype=torch.bfloat16, device="cuda").expand(
+        T, H, N
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        mla_reduce_v_absorb(lse, acc, 8, w_vc, overlapping)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("heads,tokens", [(12, 8), (12, 16), (96, 48)])
 def test_mla_v_absorb_fused_gate_keeps_both_bf16_roundings(heads, tokens):
     """The fused output gate rounds to BF16 twice, as absorb then x * sigmoid(gate),
