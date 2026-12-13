@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.kv.decl import (
     INDEX_K_PART,
     KV_PART,
     STATE_PART,
+    DerivedPartDecl,
     FullLifetime,
     IndexKeyGeometry,
     KVLayerDecl,
@@ -217,6 +218,7 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     # Chain order: the grow-up end first, the grow-down end last.
     sub_pools: Tuple[PlannedSubPool, ...]
     fused_draft: Optional[FusedDraftPlacement] = None
+    derived_parts: Tuple[DerivedPartDecl, ...] = ()
 
     def storage_format_tag(self) -> Optional[str]:
         """Separate persisted payloads by their layout and producer identity."""
@@ -378,6 +380,21 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             for s in self.sub_pools
             if s.external.wire is not None
         ]
+        if self.derived_parts:
+            groups = {}
+            for declared in self.derived_parts:
+                if declared.wire is not None:
+                    key = (declared.sub_pool, declared.wire)
+                    groups.setdefault(
+                        key,
+                        WireEntry(
+                            sub_pool=declared.sub_pool,
+                            part=declared.wire,
+                            state_type=declared.wire,
+                            key=self.sub_pool(declared.sub_pool).external.wire_key,
+                        ),
+                    )
+            entries.extend(groups.values())
         unknown = [e.state_type for e in entries if e.state_type not in _WIRE_ORDER]
         if unknown:
             raise ValueError(f"PD transfers have no state type for {unknown}")
@@ -716,6 +733,7 @@ def plan_kv_storage(
     page_size: int,
     fused_draft: Optional[FusedDraftPlacement] = None,
     speculative_num_draft_tokens: Optional[int] = None,
+    derived_parts: Sequence[DerivedPartDecl] = (),
 ) -> KVStoragePlan:
     """The unified-buffer plan for these declarations."""
     assert page_size >= 1, f"page_size must be >= 1, got {page_size}"
@@ -803,8 +821,79 @@ def plan_kv_storage(
                     f"{part.name!r} part; a part's name names it in the whole "
                     "plan, so each part needs its own"
                 )
+    if derived_parts:
+        _validate_derived_parts(sub_pools, derived_parts, fused_draft)
     return KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
+        derived_parts=tuple(derived_parts),
     )
+
+
+def _validate_derived_parts(
+    sub_pools: Sequence[PlannedSubPool],
+    derived_parts: Sequence[DerivedPartDecl],
+    fused_draft: Optional[FusedDraftPlacement] = None,
+) -> None:
+    names = {s.name for s in sub_pools}
+    draft_part_names = (
+        {p.name for p in fused_draft.parts.values()}
+        if fused_draft is not None
+        else set()
+    )
+    primary_selectors = {
+        s.name: {KV_PART, STATE_PART}
+        | {p.name for p in s.parts}
+        | draft_part_names
+        | ({s.external.wire} if s.external.wire is not None else set())
+        for s in sub_pools
+    }
+    part_names_by_pool: dict[str, set[str]] = {}
+    wire_members_by_pool: dict[str, dict[str, list[str]]] = {}
+    wire_owners: dict[str, tuple[str, str]] = {
+        s.external.wire: ("primary", s.name)
+        for s in sub_pools
+        if s.external.wire is not None
+    }
+    for derived in derived_parts:
+        if derived.sub_pool not in names:
+            raise ValueError(
+                f"derived part {derived.part.name!r} has no owning sub-pool"
+            )
+        reserved = primary_selectors[derived.sub_pool]
+        if derived.part.name in reserved:
+            raise ValueError(
+                f"derived part {derived.part.name!r} collides with primary "
+                f"storage on sub-pool {derived.sub_pool!r}"
+            )
+        part_names = part_names_by_pool.setdefault(derived.sub_pool, set())
+        if derived.part.name in part_names:
+            raise ValueError(
+                f"duplicate derived part name {derived.part.name!r} on "
+                f"sub-pool {derived.sub_pool!r}"
+            )
+        part_names.add(derived.part.name)
+        if derived.wire is not None:
+            if derived.wire in reserved:
+                raise ValueError(
+                    f"derived wire {derived.wire!r} collides with primary "
+                    f"storage on sub-pool {derived.sub_pool!r}"
+                )
+            if derived.wire not in _WIRE_ORDER:
+                raise ValueError(f"unknown transfer wire name {derived.wire!r}")
+            owner = ("page", derived.sub_pool)
+            if wire_owners.setdefault(derived.wire, owner) != owner:
+                raise ValueError(
+                    f"wire component {derived.wire!r} mixes allocation domains"
+                )
+            wire_members_by_pool.setdefault(derived.sub_pool, {}).setdefault(
+                derived.wire, []
+            ).append(derived.part.name)
+    for pool_name, wire_members in wire_members_by_pool.items():
+        part_names = part_names_by_pool[pool_name]
+        for wire, members in wire_members.items():
+            if wire in part_names and members != [wire]:
+                raise ValueError(
+                    f"ambiguous derived wire {wire!r} on sub-pool {pool_name!r}"
+                )

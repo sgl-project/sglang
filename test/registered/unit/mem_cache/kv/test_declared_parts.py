@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    DerivedPartDecl,
     FullLifetime,
     MHAGeometry,
     StateGeometry,
@@ -93,6 +94,7 @@ class _StateRequestKV(_RequestKV):
 def _build(
     *,
     extra=(),
+    derived=(),
     state=False,
     gamma=None,
     replay=None,
@@ -149,6 +151,7 @@ def _build(
         decls,
         page_size=4,
         speculative_num_draft_tokens=gamma,
+        derived_parts=derived,
         fused_draft=fused_draft,
     )
     inputs = KVSizingInputs(
@@ -1040,6 +1043,37 @@ class TestDeclaredParts(CustomTestCase):
         self.assertLess(smaller.total_bytes, sized.total_bytes)
         self.assertLessEqual(smaller.full_tokens, sized.full_tokens)
         self.assertLessEqual(smaller.max_running_requests, sized.max_running_requests)
+
+    def test_derived_extent_is_in_the_total_budget(self):
+        _, plan, _ = _build(
+            derived=(
+                DerivedPartDecl(
+                    sub_pool="full",
+                    part=TensorPartDecl(
+                        name="compressed", shape=(32, 8), dtype=torch.float32
+                    ),
+                ),
+            )
+        )
+        inp = KVSizingInputs(
+            budget_bytes=1 << 20,
+            context_len=64,
+            req_to_token_row_width=64,
+            max_running_requests=3,
+            alignment=256,
+        )
+        sized = size_plan(plan, inp)
+        self.assertLessEqual(sized.total_bytes + sized.fixed_bytes, inp.budget_bytes)
+        page_bytes = plan.owner().unit * plan.owner().spec.entry_bytes()
+        blob = plan.derived_parts[0].part.row_bytes
+        self.assertEqual(sized.fixed[-1].bytes, sized.total_bytes // page_bytes * blob)
+        next_cost = (
+            sized.total_bytes
+            + 256
+            + sized.fixed[0].bytes
+            + (sized.total_bytes + 256) // page_bytes * blob
+        )
+        self.assertGreater(next_cost, inp.budget_bytes)
 
     def test_state_target_does_not_cap_the_state_band(self):
         storage, _, sized = _build(state=True)
@@ -3675,6 +3709,29 @@ class TestDeclaredParts(CustomTestCase):
         self.assertTrue(torch.all(entries[unit] == 0))
         allocator.load_cpu_copy(saved, destination, req_pool_index=other)
         self.assertTrue(torch.all(entries[unit] == 97))
+
+    def test_derived_page_blobs_move_with_physical_pages(self):
+        part = TensorPartDecl(
+            name="compressed_k", shape=(2, 8), dtype=torch.float32, layer_ids=(0,)
+        )
+        storage, plan, sized = _build(
+            derived=(DerivedPartDecl(sub_pool="full", part=part),)
+        )
+        arena = storage.allocator.arena
+        memory = arena.page_parts["full"]
+        blob = memory.tensors[part.name]
+        self.assertEqual(blob[0, 0].stride(), (8, 1))
+        self.assertEqual(memory.rows, arena.extent_entries("full") // plan.page_size)
+        self.assertEqual(
+            memory.nbytes,
+            sum(t.bytes for t in sized.fixed if t.name != "request_table"),
+        )
+        blob[:, 3].fill_(29)
+        arena.move_units("full", torch.tensor([7]), torch.tensor([3]))
+        self.assertTrue(torch.all(blob[:, 7] == 29))
+        arena.zero_units("full", torch.tensor([7]))
+        self.assertTrue(torch.all(blob[:, 7] == 0))
+        self.assertTrue(torch.all(blob[:, 3] == 29))
 
 
 if __name__ == "__main__":

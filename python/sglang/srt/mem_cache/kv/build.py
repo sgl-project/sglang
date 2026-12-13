@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.kv.layout.mla import (
 )
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
+from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
     PlannedPart,
@@ -265,6 +266,10 @@ def build_kv_storage(
             f"sub-pool {s.name!r}: draft_region {s.spec.draft_region} does not "
             f"match the fused draft placement's {expected}"
         )
+    if plan.derived_parts and ctx.post_capture_active:
+        raise ValueError(
+            "Derived per-page KV parts do not support post-capture KV resizing"
+        )
     arena = KVArena(
         bands=plan_bands(plan),
         total_bytes=sized.total_bytes,
@@ -273,6 +278,16 @@ def build_kv_storage(
         enable_memory_saver=ctx.enable_memory_saver,
         backed_after_capture=ctx.post_capture_active,
     )
+    if plan.derived_parts:
+        for sub_pool in plan.sub_pools:
+            parts = [d.part for d in plan.derived_parts if d.sub_pool == sub_pool.name]
+            if parts:
+                arena.page_parts[sub_pool.name] = FixedMemory(
+                    parts,
+                    rows=arena.extent_entries(sub_pool.name) // sub_pool.unit,
+                    device=ctx.device,
+                    enable_memory_saver=ctx.enable_memory_saver,
+                )
     token_sub_pools = [
         s
         for s in plan.owner_first()

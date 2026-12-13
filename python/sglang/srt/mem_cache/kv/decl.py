@@ -384,6 +384,18 @@ class TensorPartDecl(msgspec.Struct, frozen=True, kw_only=True):
         return (*prefix, rows, *self.shape)
 
 
+class DerivedPartDecl(msgspec.Struct, frozen=True, kw_only=True):
+    """Contiguous payload per physical page of a sub-pool.
+
+    Its shape describes one complete page blob; it is not interleaved with
+    token entries. Relocation and reset follow the owning physical page.
+    """
+
+    sub_pool: str
+    part: TensorPartDecl
+    wire: Optional[str] = None
+
+
 def with_state_replay(
     geometry: StateGeometry,
     replay: StateReplay,

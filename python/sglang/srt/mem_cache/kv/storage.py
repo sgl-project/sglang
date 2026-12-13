@@ -941,6 +941,20 @@ class KVStorage:
         )
 
     def regions(self, sub_pool: str, *, part: Optional[str] = None) -> Region:
+        if part is not None and self._plan.derived_parts:
+            derived = [
+                d.part
+                for d in self._plan.derived_parts
+                if d.sub_pool == sub_pool and (d.part.name == part or d.wire == part)
+            ]
+            if derived:
+                planned = self._plan.sub_pool(sub_pool)
+                backed_pages = (
+                    self._allocator.arena.num_entries(sub_pool) // planned.unit
+                )
+                return self._allocator.arena.page_parts[sub_pool].regions(
+                    derived, rows=backed_pages
+                )
         if part not in (None, "kv", "state"):
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]
