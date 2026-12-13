@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.activation import relu2
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
@@ -324,8 +325,11 @@ class ErgoMoEFeedForward(nn.Module):
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)
 
+    def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        return _router_logits(x, self.gate_kernel)
+
     def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
-        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
+        topk_out = self.topk_router(x, self.compute_router_logits(x))
         disp = self.experts.dispatcher
         d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
         routes = self.experts.run_moe_core(dispatch_output=d_out)
@@ -400,6 +404,13 @@ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
         return res, nn_(res).to(br.dtype)
     bc, rc = blend.branch_coefficient, blend.residual_coefficient
     return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
+
+
+def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
+    # fp32 logits of the bf16 rows and the bf16 gate as a bf16 GEMM with fp32 output:
+    # bf16 x bf16 products are exact in fp32, so this matches the trainer's fp32
+    # routing (and an fp32 GEMM) up to the order of the fp32 sums.
+    return linear_bf16_fp32(x, gate_kernel)
 
 
 def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
