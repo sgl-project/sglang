@@ -2211,6 +2211,11 @@ class KVCache(abc.ABC):
         """Identity of the allocation whose post-capture bytes this pool reports."""
         return self
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        """Back the first ``num_tokens`` slots of a post-capture pool before
+        finalization."""
+        raise NotImplementedError(type(self).__name__)
+
     # Prepared before final KV sizing; reused by the host pool after resizing.
     # page_first MHA uses separate K/V buffers; page_unified uses one page buffer.
     hicache_write_back_staging: (
@@ -3131,6 +3136,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
     @property
     def post_capture_backed_bytes(self) -> int:
         return self._post_capture_owner.backed_bytes if self._post_capture_owner else 0
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self._post_capture_owner.ensure_prefix(min(int(num_tokens), self.size))
 
     def _clear_buffers(self):
         del self.k_buffer
@@ -4751,6 +4759,9 @@ class HybridLinearKVPool(KVCache):
     @property
     def post_capture_backed_bytes(self) -> int:
         return self.full_kv_pool.post_capture_backed_bytes
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
 
     def finalize_backing(self, config) -> None:
         # Only the attention KV is resized; the mamba state cache is fixed pre-capture.
