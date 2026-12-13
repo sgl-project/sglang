@@ -47,7 +47,8 @@ class _Req:
         self.pending_bootstrap = False
         self.inflight_steps = 0
         self.return_logprob = False
-        self.mm_inputs = self.input_embeds = self.session = self.beam_group = None
+        self.resumable_by_rebootstrap = True
+        self.session = self.beam_group = None
         self.time_stats = Mock()
         self.disagg_kv_sender = None
 
