@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
-from sglang.srt.mem_cache.memory_pool_host import HostKVCache
+from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -780,6 +780,86 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         self.assertEqual(staged, [["w_2"], ["w_3"]])
         # Parked hit transfers were walked only once for the whole flush.
         self.assertEqual(len(parked_req_calls), 1)
+
+        # Shared SWA write exceeding remaining 1-page surplus must yield before
+        # _launch_transfers() (avoiding device-index rebuilds on every retry),
+        # and still retire before yielding if already covered.
+        # live_cap = 1100 - 800 = 300; staged = 200 -> 100 surplus; 2-page SWA = 200.
+        swa_snap = BufferBackupSnapshot(
+            node_id=4,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=["swa_a", "swa_b"],
+            key=RadixKey(array("q", [4] * 200)),
+            prefix_keys=None,
+        )
+        swa_intent = _UnifiedBackupIntent(
+            snapshot=swa_snap, pool=PoolName.SWA, keys=["swa_a", "swa_b"]
+        )
+        pipeline.pending_write_queue.append(swa_intent)
+        pipeline._retain_queued_span(swa_intent)
+        swa_launches = []
+        pipeline._launch_transfers = lambda intent: (
+            swa_launches.append(intent.pool)
+            or (
+                torch.empty(0, dtype=torch.int64),
+                {PoolName.SWA: list(intent.keys)},
+                [PoolTransfer(name=PoolName.SWA, keys=list(intent.keys))],
+            )
+        )
+        pipeline.flush_pending_writes()
+        self.assertEqual(swa_launches, [])
+        self.assertEqual(len(pipeline.pending_write_queue), 1)
+
+        cache.storage_existence_cache.pool(PoolName.SWA).add(swa_intent.keys)
+        pipeline.flush_pending_writes()
+        self.assertEqual(swa_launches, [])
+        self.assertEqual(len(pipeline.pending_write_queue), 0)
+
+    def test_fitting_kv_write_checks_coverage_once_per_flush(self):
+        """A KV write that fits below live_cap checks _pool_covered once, not twice."""
+        cache, _, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        snap = BufferBackupSnapshot(
+            node_id=1,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=["k0", "k1"],
+            key=RadixKey(array("q", [1] * 200)),
+            prefix_keys=None,
+        )
+        pipeline.pending_write_queue.append(
+            _UnifiedBackupIntent(snapshot=snap, pool=PoolName.KV, keys=["k0", "k1"])
+        )
+        pipeline._refresh_pending_backup_intents = lambda: {
+            1: BufferBackupState(
+                parent_node_id=0, parent_is_root=True, parent_last_hash=None
+            )
+        }
+        pipeline._backup_parent_covered = lambda state, nid: True
+        pipeline._launch_transfers = lambda intent: (
+            torch.arange(200, dtype=torch.int64),
+            {PoolName.KV: list(intent.keys)},
+            [],
+        )
+        pipeline._backup_oversize = lambda kv_tokens, sizing_xfers: False
+        staged = []
+        pipeline._stage_backup_intent = lambda intent, dv, xfers, kbp: (
+            staged.append(intent.keys) or True
+        )
+
+        orig_pool_covered = pipeline._pool_covered
+        covered_calls = []
+
+        def spy_pool_covered(pool, keys):
+            covered_calls.append((pool, list(keys)))
+            return orig_pool_covered(pool, keys)
+
+        pipeline._pool_covered = spy_pool_covered
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [["k0", "k1"]])
+        self.assertEqual(covered_calls, [(PoolName.KV, ["k0", "k1"])])
 
 
 if __name__ == "__main__":

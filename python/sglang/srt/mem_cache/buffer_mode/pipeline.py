@@ -784,6 +784,25 @@ class BufferModePipeline:
             return len(keys) * self._cache.page_size, []
         return 0, [PoolTransfer(name=pool, keys=list(keys))]
 
+    def _queued_intent_host_units(
+        self, intent: _UnifiedBackupIntent, *, shared_domain=None
+    ) -> int:
+        """Host staging units (in anchor tokens) for a queued intent from its
+        key count and pool sizes, without building transfers."""
+        if intent.pool == PoolName.KV:
+            return len(intent.keys) * self._cache.page_size
+        group = self._cache.cache_controller.mem_pool_host
+        entry = group.entry_map.get(intent.pool)
+        if entry is None:
+            return 0
+        pool = entry.host_pool
+        anchor = group.anchor_entry.host_pool
+        tokens = len(intent.keys) * pool.page_size
+        if shared_domain is None:
+            return tokens if pool is anchor else 0
+        num_bytes = tokens * pool.size_per_token
+        return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
+
     def _finish_inflight(self, node_id: NodeId, pool: PoolName) -> None:
         pools = self.inflight_backup_pools.get(node_id)
         if pools is None:
@@ -1074,25 +1093,28 @@ class BufferModePipeline:
                 # a permanent storage hole.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
-            if self._intent_covered(intent):
-                # Covered since admission (e.g. confirmed by a hit query or
-                # sibling ack before this flush): retire before capacity gates
-                # so it cannot block smaller writes behind it.
-                self._drop_queue_head(intent_tokens, dropped=False)
-                continue
             if self.write_staged_tokens_ >= live_cap:
-                if (
-                    self._host_request_units(*self._sizing(intent.pool, intent.keys))
+                early_blocked = (
+                    self._queued_intent_host_units(intent, shared_domain=shared_domain)
                     > 0
-                ):
-                    # Wait for current copies to free staging before rebuilding the head.
-                    break
-            elif (
-                (shared_domain is not None or self.pending_hit_allocs)
-                and intent.pool == PoolName.KV
-                and intent_tokens > 0
-                and self.write_staged_tokens_ + intent_tokens > live_cap
-            ):
+                )
+            elif shared_domain is not None or self.pending_hit_allocs:
+                incoming_units = self._queued_intent_host_units(
+                    intent, shared_domain=shared_domain
+                )
+                early_blocked = (
+                    incoming_units > 0
+                    and self.write_staged_tokens_ + incoming_units > live_cap
+                )
+            else:
+                early_blocked = False
+            if early_blocked:
+                if self._intent_covered(intent):
+                    # Covered since admission (e.g. confirmed by a hit query or
+                    # sibling ack before this flush): retire before yielding so
+                    # it cannot block smaller writes behind it.
+                    self._drop_queue_head(intent_tokens, dropped=False)
+                    continue
                 # Wait for current copies to free staging before rebuilding the head.
                 break
             launch = self._launch_transfers(intent)
