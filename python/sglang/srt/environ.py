@@ -2189,6 +2189,11 @@ class Envs:
     # (multi-node, e.g. VR TP8 verify steps above 1024 rows); off = vj (FP32
     # copy through NCCL inside graphs).
     SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH = EnvBool(True)
+    # Ergo block boundaries (models/ergo.py), all off by default.
+    # MoE layers: the shared-expert output norm plus the routed sum and the post-FFN
+    # norm-blend-norm in one launch (two today); bit-identical (same per-row
+    # reductions and roundings).
+    SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

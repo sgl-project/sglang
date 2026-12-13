@@ -116,6 +116,8 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
 # The MoE output norm and the post-FFN norm-blend-norm in one launch on each
 # rank's rows of a sequence-parallel extend (bit-identical).
 _PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
+# The same outside sequence-parallel extends (decode, verify, other extends).
+_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
 
 
 def _draft_fc_rows_mode() -> int:
@@ -411,15 +413,24 @@ class ErgoBlock(nn.Module):
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
         if sp is not None and moe and _PREFILL_FUSE_FFN_OUT_NORMS:
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
+        if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
+            sh, routed = self.feed_forward.forward_parts(ffn_in, fb)
+            return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
         return _blend(self.feed_forward(ffn_in, fb, sp), res, fn, fr, next_norm)
 
     def _seq_parallel_moe_blend(self, ffn_in, res, next_norm, sp):
         """SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS: on this rank's rows of a
         sequence-parallel extend, the MoE output norm and the post-FFN
         norm-blend-norm in one launch (bit-identical to the two)."""
+        sh, routed = self.feed_forward.seq_parallel_parts(ffn_in, sp)
+        return self._moe_blend(sh, routed, ffn_in.dtype, res, next_norm)
+
+    def _moe_blend(self, sh, routed, dtype, res, next_norm):
+        """The MoE output from its parts (the shared expert's output before its
+        norm and the routed sum) blended into `res`, as one launch where the
+        parts allow (SGLANG_OPT_ERGO_[PREFILL_]FUSE_FFN_OUT_NORMS)."""
         ff, fn, fr = self.feed_forward, self.post_ffn_norm, self.post_ffn_residual
-        sh, routed = ff.seq_parallel_parts(ffn_in, sp)
-        if sh.dtype == routed.dtype == ffn_in.dtype and sh.shape == res.shape:
+        if sh.dtype == routed.dtype == dtype and sh.shape == res.shape:
             return ergo_moe_out_norm_residual_norm(
                 sh,
                 routed,
@@ -431,7 +442,7 @@ class ErgoBlock(nn.Module):
                 next_norm_weight=next_norm.weight,
                 eps=fn.eps,
             )
-        out = ff.moe_output(sh, routed, ffn_in.dtype)
+        out = ff.moe_output(sh, routed, dtype)
         return _blend(out, res, fn, fr, next_norm)
 
 
@@ -934,6 +945,11 @@ class ErgoMoEFeedForward(nn.Module):
     def forward(self, x: torch.Tensor, fb, sp=None) -> torch.Tensor:
         if sp is not None:
             return self._seq_parallel_forward(x, sp)
+        return self.moe_output(*self.forward_parts(x, fb), x.dtype)
+
+    def forward_parts(self, x: torch.Tensor, fb):
+        """The reduced shared-expert output before its norm and the reduced
+        routed sum, [T, H] each (`forward` is `moe_output` of them)."""
         if self.use_mega_moe:
             return self._mega_moe_forward(x, fb)
         if self.allreduce_ep:
@@ -956,11 +972,9 @@ class ErgoMoEFeedForward(nn.Module):
                 g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
                 head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
                 routed = head if q == 0 else torch.cat((head, tail), 0)
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+        return sh, routed
 
-    def _allreduce_ep_forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+    def _allreduce_ep_forward(self, x: torch.Tensor, fb):
         # Every rank holds all tokens: its local experts run on all of them and
         # one all-reduce sums the ranks' partials. In decode and verify, the
         # TP-sharded shared expert's partial rides the same all-reduce, packed
@@ -999,9 +1013,7 @@ class ErgoMoEFeedForward(nn.Module):
             sh, routed = buf[:n], buf[n:]
         elif n:
             routed = grp.all_reduce(routed)
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+        return sh, routed
 
     def _use_persistent_experts(self, x: torch.Tensor, fb) -> bool:
         if self.persistent_experts is None or not 1 <= x.shape[0] <= 8:
@@ -1009,7 +1021,7 @@ class ErgoMoEFeedForward(nn.Module):
         mode = fb.forward_mode
         return mode.is_decode() or mode.is_target_verify()
 
-    def _persistent_experts_forward(self, x: torch.Tensor, pack: bool) -> torch.Tensor:
+    def _persistent_experts_forward(self, x: torch.Tensor, pack: bool):
         # The kernel routes, runs the window experts, normalizes and sums the
         # routes, and all-reduces them with the shared partial (pack) itself.
         side = None
@@ -1026,12 +1038,9 @@ class ErgoMoEFeedForward(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             eps=self.rms_norm_eps,
         )
-        sh = sh_sum if pack else sh
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+        return sh_sum if pack else sh, routed
 
-    def _mega_moe_forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+    def _mega_moe_forward(self, x: torch.Tensor, fb):
         # MegaMoE returns every rank's routed rows already gathered, so the
         # shared expert reduces on its own.
         mode = fb.forward_mode
@@ -1043,9 +1052,7 @@ class ErgoMoEFeedForward(nn.Module):
             side = ErgoMegaMoeSideRoute.start(self, x)
         sh, _ = self.shared_down_proj(_up_relu2(self.shared_up_proj, x))
         routed = forward_ergo_mega_moe(self, x) if side is None else side.launch(self)
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+        return sh, routed
 
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
@@ -1060,8 +1067,8 @@ class ErgoMoEFeedForward(nn.Module):
         return self.moe_output(*self.seq_parallel_parts(x, sp), x.dtype)
 
     def moe_output(self, sh: torch.Tensor, routed: torch.Tensor, dtype):
-        """The layer's output from `seq_parallel_parts`: the shared expert's
-        norm (in place) plus the routed sum, rounded to `dtype`."""
+        """The layer's output from `forward_parts` / `seq_parallel_parts`: the
+        shared expert's norm (in place) plus the routed sum, rounded to `dtype`."""
         sh_sc = self.shared_expert_output_norm.scale
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(dtype)

@@ -1,0 +1,75 @@
+"""Ergo block-boundary fusions (models/ergo.py): knob defaults and the fused
+Triton boundary against the unfused kernels it replaces. The kernel checks run on
+CUDA, or on CPU under TRITON_INTERPRET=1."""
+
+import os
+import unittest
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+_RUN_TRITON = torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1"
+_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class TestErgoBoundaryKnobs(CustomTestCase):
+    def test_defaults_off(self):
+        self.assertFalse(envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get())
+
+
+@unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")
+class TestErgoMoeOutNormResidualNorm(CustomTestCase):
+    def test_matches_the_unfused_kernels(self):
+        from sglang.kernels.ops.layernorm.ergo_norm_residual import (
+            ergo_moe_out_norm_residual_norm,
+            ergo_norm_residual_norm,
+        )
+        from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+
+        g = torch.Generator().manual_seed(0)
+        rows, h, eps = 3, 512, 1e-5
+
+        def rnd(*shape, dtype=torch.float32, scale=1.0):
+            t = torch.randn(*shape, generator=g) * scale
+            return t.to(dtype).to(_DEVICE)
+
+        shared = rnd(rows, h, dtype=torch.bfloat16)
+        routed = rnd(rows, h, dtype=torch.bfloat16, scale=0.5)
+        residual = rnd(rows, h, scale=4.0)
+        sw, bw, nw = (1.0 + 0.1 * rnd(h) for _ in range(3))
+        bc, rc = torch.sigmoid(rnd(h)), torch.sigmoid(rnd(h))
+
+        # The unfused path: ErgoMoEFeedForward.moe_output, then _blend.
+        sh_n = fused_rmsnorm(shared.clone(), sw, eps, inplace=True)
+        ffn_out = (routed.float() + sh_n.float()).to(torch.bfloat16)
+        ref = ergo_norm_residual_norm(ffn_out, residual, bw, bc, rc, nw, eps=eps)
+        out = ergo_moe_out_norm_residual_norm(
+            shared,
+            routed,
+            residual,
+            shared_norm_weight=sw,
+            branch_norm_weight=bw,
+            branch_coefficient=bc,
+            residual_coefficient=rc,
+            next_norm_weight=nw,
+            eps=eps,
+        )
+        self.assertEqual(out[0].dtype, torch.float32)
+        self.assertEqual(out[1].dtype, torch.bfloat16)
+        if torch.cuda.is_available():
+            self.assertTrue(torch.equal(out[0], ref[0]))
+            self.assertTrue(torch.equal(out[1], ref[1]))
+        else:
+            # The interpreter truncates fp32 -> bf16 where the GPU and torch round to
+            # nearest even, so only the arithmetic is checked here, not the bits.
+            torch.testing.assert_close(out[0], ref[0], rtol=0.02, atol=0.05)
+            torch.testing.assert_close(out[1], ref[1], rtol=0.02, atol=0.05)
+
+
+if __name__ == "__main__":
+    unittest.main()
