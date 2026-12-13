@@ -1195,13 +1195,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
-        fused_finalize_gate = (
-            self._finalize_gate_mode != QwenMoeFinalizeGateMode.OFF
-            and self._can_fuse_finalize_gate(
-                hidden_states,
-                use_fused_gate=use_fused_gate,
-                defer_finalize=defer_finalize,
-            )
+        fused_finalize_gate = self._finalize_gate_mode in (
+            QwenMoeFinalizeGateMode.TRITON,
+            QwenMoeFinalizeGateMode.CUDA,
+        ) and self._can_fuse_finalize_gate(
+            hidden_states,
+            use_fused_gate=use_fused_gate,
+            defer_finalize=defer_finalize,
         )
         finalize_gated_shared = (
             fused_finalize_gate

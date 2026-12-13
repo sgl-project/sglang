@@ -1,6 +1,7 @@
 """CPU unit tests for Qwen2MoeSparseMoeBlock routed-input quant overlap."""
 
 import unittest
+from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,14 +24,6 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEM
 from sglang.srt.models import qwen2_moe
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-
-class _FakeStreamCtx:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *args):
-        return False
 
 
 def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
@@ -153,7 +146,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
             ),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_fp8_group_input",
@@ -207,7 +200,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
             ),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_nvfp4_static_input",
@@ -230,7 +223,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
             ),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_nvfp4_per_token_input",
@@ -250,7 +243,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
             patch.object(qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=True),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_nvfp4_per_token_input",
@@ -377,14 +370,13 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         moe._tiny_router_max_tokens = 16
         moe.gate = SimpleNamespace(weight=fake_w)
         alt_stream.wait_stream = lambda s: trace.append(("alt_wait", s is cur_stream))
-        alt_stream.record_event = lambda: (
-            trace.append(("record_event",)),
-            alt_event,
-        )[1]
-        cur_stream.record_event = lambda: (
-            trace.append(("cur_record_event",)),
-            cur_event,
-        )[1]
+
+        def record_event(label, event):
+            trace.append((label,))
+            return event
+
+        alt_stream.record_event = partial(record_event, "record_event", alt_event)
+        cur_stream.record_event = partial(record_event, "cur_record_event", cur_event)
         cur_stream.wait_stream = lambda s: trace.append(("cur_wait", s is alt_stream))
 
         def _fake_quant(h, block_k):
@@ -408,7 +400,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             ),
             patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm, "quantize_fp8_group_input", side_effect=_fake_quant
             ),
@@ -461,7 +453,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             ),
             patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=_FakeStreamCtx()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(tiny_gemm_mod, "tiny_gemm_bf16", side_effect=_fake_tiny_gemm),
         ):
             qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
@@ -599,6 +591,8 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         for mode, calls in (
             (QwenMoeFinalizeGateMode.OFF, 0),
             (QwenMoeFinalizeGateMode.TRITON, 1),
+            (QwenMoeFinalizeGateMode.CUDA, 1),
+            (3, 0),
         ):
             eligibility.clear()
             moe._finalize_gate_mode = mode
