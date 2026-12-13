@@ -16,11 +16,11 @@ from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -194,7 +194,7 @@ class TestPrefillAdder(CustomTestCase):
         req.needs_host_load_back.return_value = False
         req.beam_group = None
         req.session = None
-        req.resumable_by_reprefill = True
+        req.input_embeds = None
         # Not decoded yet: it holds no window rows its decode retires.
         req.decode_batch_idx = 0
         req.last_node = MagicMock()
@@ -987,11 +987,14 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_preemption_releases_nothing_the_queue_cannot_take_back(self):
         """A victim with no room in the waiting queue would end in a 503, so
-        the queue is asked first; one that cannot resume is never a victim."""
+        the queue is asked first. An input_embeds request with output is never
+        a victim: its re-prefill restarts the output but not its grammar."""
         for resumable, room in ((True, False), (True, True), (False, True)):
             with self.subTest(resumable=resumable, room=room):
-                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
-                low.resumable_by_reprefill = resumable
+                low = self.create_mock_req(
+                    "low", priority=0, max_new_tokens=16, output_len=1
+                )
+                low.input_embeds = None if resumable else [[0.0]]
                 adder, running_batch = self._shared_preemption_adder([low])
                 adder.can_requeue = MagicMock(return_value=room)
                 new_req = self.create_shared_req("new")
@@ -1396,6 +1399,30 @@ class TestPrefillAdder(CustomTestCase):
                 if expected <= len(victims):
                     # The plan kept is the one for the count returned.
                     self.assertEqual(adder._approved_plan, expected)
+
+    def test_victim_search_tries_counts_in_order_under_the_tile_budget(self):
+        """Under the HIP tile budget, releasing more can pick a chunk over the
+        cap, so the one count that fits is found when larger ones do not."""
+        victims = [
+            self.create_mock_req(f"v{i}", priority=0, max_new_tokens=4)
+            for i in range(3)
+        ]
+        adder, _ = self._shared_preemption_adder(victims)
+        adder.can_run_list = [MagicMock()]
+        adder._plans_with_or_without_load = lambda req, **_: (
+            ("plan", None) if len(adder._leaving) == 1 else None
+        )
+        with (
+            patch.object(prefill_admission, "_IS_HIP", True),
+            patch.object(prefill_admission, "PREFILL_TILE_BUDGET", 1),
+        ):
+            found = adder._victims_by_demand(
+                self.create_shared_req("new"),
+                victims,
+                has_chunked_req=False,
+                truncation_align_size=None,
+            )
+        self.assertEqual(found, victims[:1])
 
     def test_preemption_commits_the_chunk_approved_before_the_release(self):
         """Extra room the release leaves must not make add_one_req choose a

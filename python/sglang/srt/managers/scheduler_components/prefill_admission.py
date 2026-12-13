@@ -39,7 +39,6 @@ logger = logging.getLogger(__name__)
 gives, into one prefill batch within the token, KV, request, and state-slot
 budgets. Nothing here depends on the schedule policy."""
 
-import os
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -188,6 +187,26 @@ class _Refused(msgspec.Struct, frozen=True):
     staged_pool: Optional[str] = None
 
 
+def preemptible(running_req: Req) -> bool:
+    """Whether preempting the running ``running_req`` frees its row and lets
+    it resume, which a victim of a request that outranks it needs."""
+    # NOTE: A request finishes in two phases:
+    #   1. In process_batch_result_decode, it is marked finished_reason
+    #      but stays in the running batch for one more step.
+    #   2. In update_running_batch (next step), it is removed from the batch.
+    # A phase-1 request is still listed here, but its KV is already
+    # freed: releasing it again would free it twice, so skip it.
+    return (
+        not running_req.finished()
+        and running_req.beam_group is None
+        # The session keeps a preempted turn's row and KV, so it frees no row.
+        and not (running_req.session is not None and running_req.session.streaming)
+        # A re-prefill restarts input_embeds generation from the prompt but keeps
+        # its grammar state and output logprobs, so not once it has output.
+        and (running_req.input_embeds is None or not running_req.output_ids)
+    )
+
+
 def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
     """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
 
@@ -329,8 +348,10 @@ class PrefillAdder:
         # The request preemption released memory for: admitted in this pass
         # even when its host hit does not load back (`add_one_req`).
         self._preempted_for: Optional[Req] = None
-        # The plans admission approved for it before the release: with the host
-        # hit loaded, and recomputed (None without a host hit).
+        # The request whose plans admission approved before `add_one_req`, after
+        # a release or none: with the host hit loaded, and recomputed (None
+        # without a host hit, or without a release).
+        self._planned_for: Optional[Req] = None
         self._approved_plan = None
         self._approved_recompute_plan = None
         # `_decode_bound`'s share of the running batch, read once a pass.
@@ -402,15 +423,15 @@ class PrefillAdder:
             block_m=self.prefill_tile_block_m,
         )
 
+    def _tile_budget_applies(self) -> bool:
+        # AMD-only: leave non-AMD scheduler admission unchanged even if the env
+        # budget is set.
+        return _IS_HIP and PREFILL_TILE_BUDGET > 0 and bool(self.can_run_list)
+
     def _check_prefill_tile_budget(
         self, candidate_extend_len: int
     ) -> Optional[AddReqResult]:
-        # AMD-only: leave non-AMD scheduler admission unchanged even if the env
-        # budget is set.
-        if not _IS_HIP or PREFILL_TILE_BUDGET <= 0:
-            return None
-
-        if not self.can_run_list:
+        if not self._tile_budget_applies():
             return None
 
         metrics = self._candidate_tile_metrics(candidate_extend_len)
@@ -1258,8 +1279,8 @@ class PrefillAdder:
     ):
         # Selection's pin on the prefix stays until the request is committed.
         with ExitStack() as held_locks:
-            if req is self._preempted_for:
-                # Planning again, with whatever else the release freed, could
+            if req is self._planned_for:
+                # Planning again, with whatever else a release freed, could
                 # pick a larger chunk that the tile budget refuses.
                 held_locks.enter_context(self._lock_node(req.last_node))
                 plan = self._approved_plan
@@ -1728,7 +1749,7 @@ class PrefillAdder:
             return (
                 not self.chunked_req_waits
                 and not self._at_prefill_request_limit()
-                and bool(self._preemption_candidates(req))
+                and any(self._outranks(req, r) for r in self.running_batch.reqs)
             )
         return self.preempt_to_schedule(req, request_retirer)
 
@@ -1753,10 +1774,12 @@ class PrefillAdder:
             has_chunked_req=has_chunked_req,
             truncation_align_size=truncation_align_size,
         )
-        if not needs_row and not isinstance(
-            self._plan_admission(req, **plan_args), _Refused
-        ):
-            return True
+        if not needs_row:
+            plan = self._plan_admission(req, **plan_args)
+            if not isinstance(plan, _Refused):
+                # `add_one_req` commits this plan instead of planning again.
+                self._planned_for, self._approved_plan = req, plan
+                return True
         if self.preempt_to_schedule(
             req, request_retirer, min_victims=min_victims, **plan_args
         ):
@@ -1799,41 +1822,24 @@ class PrefillAdder:
     def _preemption_candidates(self, req: Req) -> List[Req]:
         """The running requests ``req`` outranks, the first to preempt first."""
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
-
-        # NOTE: A request finishes in two phases:
-        #   1. In process_batch_result_decode, it is marked finished_reason
-        #      but stays in the running batch for one more step.
-        #   2. In update_running_batch (next step), it is removed from the batch.
-        # A phase-1 request is still listed here, but its KV is already
-        # freed: releasing it again would free it twice, so skip it.
-        valid_running_reqs = (
-            r
-            for r in self.running_batch.reqs
-            if r not in self.preempt_list
-            and not r.finished()
-            and r.beam_group is None
-            # The session keeps a preempted turn's row and KV, so it frees no row.
-            and not (r.session is not None and r.session.streaming)
-            # Releasing one that cannot resume would abort it.
-            and r.resumable_by_reprefill
-        )
-
-        sorted_valid_running_reqs = sorted(
-            valid_running_reqs,
+        return sorted(
+            (r for r in self.running_batch.reqs if self._outranks(req, r)),
             key=lambda x: (
                 x.priority * (-priority_sign),
                 -x.time_stats.wait_queue_entry_time,
             ),
         )
 
-        candidates = []
-        for running_req in sorted_valid_running_reqs:
-            # Priority difference needs to meet the threshold to be preemptible.
-            priority_diff = (req.priority - running_req.priority) * (-priority_sign)
-            if priority_diff <= self.priority_scheduling_preemption_threshold:
-                break
-            candidates.append(running_req)
-        return candidates
+    def _outranks(self, req: Req, running_req: Req) -> bool:
+        """Whether ``req`` may preempt ``running_req``: by more than the
+        priority threshold, and only a victim not yet released."""
+        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+        priority_diff = (req.priority - running_req.priority) * (-priority_sign)
+        return (
+            priority_diff > self.priority_scheduling_preemption_threshold
+            and running_req not in self.preempt_list
+            and preemptible(running_req)
+        )
 
     def _victims_by_tokens(self, req: Req, candidates: List[Req]) -> List[Req]:
         """The fewest leading ``candidates`` whose decode headroom covers what
@@ -1898,7 +1904,7 @@ class PrefillAdder:
             ):
                 return False
             self._release_victims(victims, request_retirer)
-        self._preempted_for = req
+        self._preempted_for = self._planned_for = req
         return True
 
     def _recomputes_without_load(self, req: Req) -> bool:
@@ -1948,14 +1954,15 @@ class PrefillAdder:
             return plans[count] is not None
 
         counts = range(max(min_victims, 1), len(candidates) + 1)
-        if self._exact_length(req) and self.memory_budget.projects_decodes:
-            # A decode that stays is credited with the KV it frees on finishing,
-            # so releasing more can admit less.
+        if (
+            self._exact_length(req) and self.memory_budget.projects_decodes
+        ) or self._tile_budget_applies():
+            # Releasing more can admit less: a decode that stays is credited
+            # with the KV it frees on finishing, and a larger chunk can exceed
+            # the tile budget.
             count = next(filter(admits_after_releasing, counts), None)
         else:
-            # Releasing more frees more, so search for the first count that
-            # admits. A larger chunk can exceed the tile budget, so this may
-            # pass over a count; the one it returns was itself approved.
+            # Releasing more frees more, so search for the first count that admits.
             index = bisect.bisect_left(counts, True, key=admits_after_releasing)
             count = counts[index] if index < len(counts) else None
         if count is None:

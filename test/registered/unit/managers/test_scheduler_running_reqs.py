@@ -38,6 +38,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -881,23 +882,29 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.running_reqs), [other])
 
     def test_a_full_unified_pass_builds_an_adder_only_to_preempt(self):
-        """With no free row, only a request that outranks a running one by more
-        than the threshold, or a session turn, is worth pricing the pool for."""
-        for priority, session, builds in (
-            (5, None, False),
-            (6, None, True),
-            (5, 1, True),
+        """With no free row, only a request that outranks a running one it may
+        preempt by more than the threshold, or a turn that will borrow its
+        parked row, is worth pricing the pool for."""
+        for priority, lends, streaming_victim, builds in (
+            (5, False, False, False),
+            (6, False, False, True),
+            (5, True, False, True),
+            (6, False, True, False),
         ):
-            with self.subTest(priority=priority, session=session):
+            with self.subTest(
+                priority=priority, lends=lends, streaming_victim=streaming_victim
+            ):
                 s = _scheduler()
                 running, waiting = _req("running"), _waiting_req()
-                running.priority, waiting.priority, waiting.session = (
-                    0,
-                    priority,
-                    session,
-                )
+                running.priority, waiting.priority = 0, priority
+                if streaming_victim:
+                    running.session = SimpleNamespace(streaming=True)
                 batch = ScheduleBatch(reqs=[running])
                 _prepare_preempting_pass(s, Mock(side_effect=_PassSeen), [waiting])
+                s.tree_cache = MagicMock(spec=UnifiedRadixCache, buffer_pipeline=None)
+                s.tree_cache.session = SimpleNamespace(
+                    will_lend_record=lambda req, lends=lends: lends
+                )
                 _seat_by_rows(s, lambda: 0)
                 s.enable_unified_memory = True
                 s.schedule_low_priority_values_first = False

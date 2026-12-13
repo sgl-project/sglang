@@ -344,6 +344,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     mamba_prefill_chunk_grid,
+    preemptible,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
@@ -5367,20 +5368,26 @@ class Scheduler(
 
     def _full_pass_admits_no_one(self, running_batch: ScheduleBatch) -> bool:
         """Whether a unified pass with preemption on and no free row can admit
-        no one: no waiting request outranks a running one by enough to preempt
-        it, nor is a session turn, which may borrow its parked row. It lets the
-        pass skip the prefill adder, which prices every running window."""
+        no one: no waiting request outranks a running one it may preempt by
+        enough, nor will borrow its parked session row. It lets the pass skip
+        the prefill adder, which prices every running window."""
         if not self.enable_unified_memory:
             return False
         direction = 1 if self.schedule_low_priority_values_first else -1
         reach = max(
-            (direction * r.priority for r in running_batch.reqs), default=-math.inf
+            (direction * r.priority for r in running_batch.reqs if preemptible(r)),
+            default=-math.inf,
         )
         reach -= self.priority_scheduling_preemption_threshold
         return all(
-            r.session is None and direction * r.priority >= reach
+            not self._borrows_parked_row(r) and direction * r.priority >= reach
             for r in self.waiting_queue
         )
+
+    def _borrows_parked_row(self, req: Req) -> bool:
+        return isinstance(
+            self.tree_cache, UnifiedRadixCache
+        ) and self.tree_cache.session.will_lend_record(req)
 
     def _get_new_batch_prefill_raw(
         self,
@@ -5449,6 +5456,14 @@ class Scheduler(
             running_batch.batch_is_full = True
             return None, running_batch
 
+        if (
+            num_allocatable_reqs <= 0
+            and self.chunked_req is None
+            and self._full_pass_admits_no_one(running_batch)
+        ):
+            running_batch.batch_is_full = True
+            return None, running_batch
+
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
         # Get priority queue
@@ -5465,14 +5480,6 @@ class Scheduler(
                 ),
             )
         )
-
-        if (
-            num_allocatable_reqs <= 0
-            and self.chunked_req is None
-            and self._full_pass_admits_no_one(running_batch)
-        ):
-            running_batch.batch_is_full = True
-            return None, running_batch
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5638,9 +5645,7 @@ class Scheduler(
                 # An earlier release may have freed more rows than were taken since.
                 running_batch.batch_is_full = False
                 # A session turn borrows its parked row, so preempt no one for one.
-                num_held_rows += isinstance(
-                    self.tree_cache, UnifiedRadixCache
-                ) and self.tree_cache.session.will_lend_record(req)
+                num_held_rows += self._borrows_parked_row(req)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
