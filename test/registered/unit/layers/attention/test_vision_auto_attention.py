@@ -530,6 +530,19 @@ def test_fresh_offsets_time_single_images_only(stubbed, monkeypatch):
     assert probes and all(probe["bsz"] == 1 for probe in probes)
 
 
+def test_probe_mask_respects_container_headroom(monkeypatch):
+    call = _call([8, 8], bsz=2, seq_len=8)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1 << 30, 1 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    # Two 8192 x 8192 masks need 128 MiB on the host.
+    kwargs = dict(lengths=[8192, 8192], flatten_batch=False, maskless_sdpa=False)
+    monkeypatch.setattr(vision_auto, "host_memory_headroom_bytes", lambda: 80 << 20)
+    assert not vision_auto._fits(call, **kwargs)
+    monkeypatch.setattr(vision_auto, "host_memory_headroom_bytes", lambda: 128 << 20)
+    assert vision_auto._fits(call, **kwargs)
+
+
 def test_packed_video_only_budgets_a_mask_when_sdpa_needs_one(stubbed):
     call = _call([8] * 130, bsz=1, seq_len=1040)
     lengths = [1024] * 256

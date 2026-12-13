@@ -38,7 +38,6 @@ import time
 from typing import Any, Callable, Iterable, Optional
 
 import msgspec
-import psutil
 import torch
 import torch.nn as nn
 
@@ -63,6 +62,7 @@ from sglang.srt.layers.attention.vision import (
     resolve_precomputed_max_seqlen,
     resolve_seqlens,
 )
+from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -846,10 +846,16 @@ def _fits(
     needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
     free, _ = torch.cuda.mem_get_info(q.device)
     idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
-    # SDPA builds the mask on the host, then copies it to the GPU.
-    return needed + mask <= free + idle and (
-        mask == 0 or mask <= psutil.virtual_memory().available
-    )
+    if needed + mask > free + idle:
+        return False
+    if not mask:
+        return True
+    # SDPA builds the mask on the host, within the worker's cgroup limit.
+    try:
+        return mask <= host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        # A probe is optional. Skip it if its host allocation cannot be bounded.
+        return False
 
 
 def _describe(key: tuple) -> str:
