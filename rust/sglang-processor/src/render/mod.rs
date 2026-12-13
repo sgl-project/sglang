@@ -86,8 +86,12 @@ pub enum ChatFormatter {
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
     Glm53(PromptFormatter),
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
-    /// semantics, while [`Self::render_request`] follows SGLang's.
-    KimiK3,
+    /// semantics, while [`Self::render_request`] follows SGLang's. `k31`
+    /// marks Kimi-K3.1 (`model_type` `kimi_k31`), whose encoder joins text
+    /// parts and maps the `medium` effort tier differently (`serving_kimi_k3.py`).
+    KimiK3 {
+        k31: bool,
+    },
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
@@ -178,8 +182,13 @@ impl ChatFormatter {
                     },
                 )
             }
-            ChatFormatter::KimiK3 => {
-                KimiK3Formatter::new(true)
+            ChatFormatter::KimiK3 { k31 } => {
+                let formatter = if *k31 {
+                    KimiK3Formatter::new_k31(true)
+                } else {
+                    KimiK3Formatter::new(true)
+                };
+                formatter
                     .render_prompt(request)
                     .map_err(|error| TemplateError::Renderer {
                         message: error.to_string(),
@@ -241,7 +250,7 @@ impl ChatFormatter {
             ChatFormatter::Glm53(formatter) => {
                 render_glm53(formatter, request, default_kwargs).map(text)
             }
-            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
+            ChatFormatter::KimiK3 { k31 } => render_kimi_k3(request, default_kwargs, *k31),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
@@ -355,7 +364,7 @@ impl ChatFormatter {
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41(_)
             | ChatFormatter::Glm53(_)
-            | ChatFormatter::KimiK3
+            | ChatFormatter::KimiK3 { .. }
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
             | ChatFormatter::Step3p5 { .. } => None,
@@ -411,7 +420,7 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { thinking, .. } => thinking
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
-            ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
+            ChatFormatter::KimiK3 { .. } => ThinkingTemplates::native(true, true)
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {

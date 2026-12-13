@@ -12,7 +12,20 @@ use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
+/// The checkpoint encoder's `_VALID_THINKING_EFFORTS`.
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
+
+/// `_KIMI_K3_LEVEL_BY_TIER`: OpenAI effort tiers mapped onto the nearest
+/// rendered level; K3.1 adds "medium", which its checkpoint then rejects.
+fn level_by_tier(k31: bool, tier: &str) -> Option<&'static str> {
+    match tier {
+        "minimal" | "low" => Some("low"),
+        "medium" => Some(if k31 { "medium" } else { "high" }),
+        "high" => Some("high"),
+        "xhigh" | "ultra" | "max" => Some("max"),
+        _ => None,
+    }
+}
 const TOKENIZER_ARGS: [&str; 8] = [
     "conversation",
     "messages",
@@ -30,6 +43,7 @@ const TOKENIZER_ARGS: [&str; 8] = [
 pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    k31: bool,
 ) -> Result<(RenderedPrompt, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -50,6 +64,16 @@ pub(crate) fn render(
         prefix = content.to_owned();
         messages.pop();
     }
+    // K3.1's `_render_content_segments` joins all-text content into one string
+    // when the message carries no nonempty reasoning, letting BPE merge across
+    // part boundaries; K3 always encodes part by part. The join happens inside
+    // the encoder, after the continuation split, so a parts-list final turn is
+    // never extracted.
+    if k31 {
+        for message in &mut messages {
+            join_text_parts(message)?;
+        }
+    }
 
     // The template kwargs: the request's, with `reasoning_effort` moved to the
     // request effort, then what `reasoning` implies and the server's defaults.
@@ -64,8 +88,25 @@ pub(crate) fn render(
     for (key, value) in defaults {
         kwargs.entry(key).or_insert_with(|| value.clone());
     }
-    // Kimi's `apply_chat_template` and `build_chat_segments` take these as their
-    // own arguments: SGLang truncates or pads the ids, or fails on a duplicate argument.
+    // The adapter drops the kwargs it passes the encoder itself; `conversation`
+    // and `tools` it rejects. The rest reach `build_chat_segments` and fail as
+    // a duplicate or unexpected argument, which Dynamo cannot reproduce.
+    for arg in [
+        "tokenize",
+        "return_dict",
+        "image_prompts",
+        "add_generation_prompt",
+    ] {
+        kwargs.remove(arg);
+    }
+    for arg in ["conversation", "tools"] {
+        if kwargs.contains_key(arg) {
+            return Err(format!(
+                "chat_template_kwargs cannot set {arg:?}; use the request fields instead"
+            )
+            .into());
+        }
+    }
     if TOKENIZER_ARGS.iter().any(|arg| kwargs.contains_key(*arg)) {
         return Err(RenderError::Declined(
             "Kimi K3 tokenizer arguments in chat_template_kwargs".into(),
@@ -74,25 +115,58 @@ pub(crate) fn render(
     let thinking = kwargs
         .get("thinking")
         .is_none_or(|thinking| minijinja::Value::from_serialize(thinking).is_true());
-    let supported = |effort: &Value| {
-        effort
-            .as_str()
-            .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
+    // The adapter accepts the levels its tier map produces: K3.1's "medium"
+    // passes here and fails the encoder's assertion below, as the checkpoint's
+    // does (`_VALID_THINKING_EFFORTS` excludes it).
+    let adapter_levels: &[&str] = if k31 {
+        &["low", "medium", "high", "max"]
+    } else {
+        &THINKING_EFFORTS
     };
+    if let Some(ctk_effort) = kwargs.get("thinking_effort").filter(|e| !e.is_null())
+        && !ctk_effort
+            .as_str()
+            .is_some_and(|e| adapter_levels.contains(&e))
+    {
+        return Err(
+            format!("chat_template_kwargs.thinking_effort must be one of {adapter_levels:?}; got {ctk_effort}").into(),
+        );
+    }
+    // `_prepare_reasoning_effort`: the kwargs effort replaces the request
+    // effort; the server default fills what both left unset.
     let effort = kwargs_effort
         .as_ref()
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
-    // The tokenizer's default is `max`.
+    // The tokenizer's default is `max`; "none" disables thinking instead. The
+    // adapter maps the tier only when the explicit kwargs (the request's, then
+    // the server defaults') `thinking` is not false — not the resolved toggle.
+    let kwargs_thinking = request["chat_template_kwargs"]
+        .get("thinking")
+        .filter(|thinking| !thinking.is_null())
+        .or_else(|| defaults.get("thinking"));
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
-            .unwrap_or_else(|| "max".into()),
+        None if kwargs_thinking == Some(&Value::Bool(false)) => "max".into(),
+        None => match effort {
+            Some(effort) if effort.is_null() || *effort == "none" => "max".into(),
+            Some(effort) => match effort.as_str().and_then(|tier| level_by_tier(k31, tier)) {
+                Some(level) => level.into(),
+                None => {
+                    return Err(
+                        format!("Kimi K3 does not support reasoning_effort {effort}").into(),
+                    );
+                }
+            },
+            None => "max".into(),
+        },
     };
     // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
-    if thinking && !supported(&thinking_effort) {
+    if thinking
+        && !thinking_effort
+            .as_str()
+            .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
+    {
         return Err(format!("unsupported thinking_effort {thinking_effort}").into());
     }
     let tools = match request["tools"].as_array() {
@@ -169,7 +243,12 @@ pub(crate) fn render(
         ));
     }
     // SGLang renders every declared tool, whatever the tool_choice.
-    let prompt = KimiK3Formatter::new(false)
+    let formatter = if k31 {
+        KimiK3Formatter::new_k31(false)
+    } else {
+        KimiK3Formatter::new(false)
+    };
+    let prompt = formatter
         .render_prompt(&encoder_input)
         .map_err(|error| error.to_string())?;
     Ok((prompt, prefix))
@@ -211,12 +290,48 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if message["role"] == "developer" {
         message["role"] = "system".into();
     }
-    // A system turn with tools renders only its declaration; Dynamo rejects
-    // tools on other turns, which SGLang ignores.
+    // `_validate_kimi_k3_message_tools`: a message declares tools only as a
+    // contentless system or developer turn, each an explicit `function` with
+    // a valid name. A system turn with tools renders only its declaration.
     let tools = message.as_object_mut().and_then(|m| m.remove("tools"));
-    if let Some(Value::Array(tools)) = tools.filter(|_| message["role"] == "system")
+    if let Some(Value::Array(tools)) = tools
         && !tools.is_empty()
     {
+        if message["role"] != "system" {
+            return Err(format!(
+                "only a system or developer message can declare tools, got role {}",
+                message["role"]
+            )
+            .into());
+        }
+        let contentless = match &message["content"] {
+            Value::Null => true,
+            Value::String(text) => text.is_empty(),
+            Value::Array(parts) => parts.is_empty(),
+            _ => false,
+        };
+        if !contentless {
+            return Err("a message that declares tools must have no content".into());
+        }
+        for tool in &tools {
+            // `type` defaults to "function", so a missing one is caught here.
+            if tool["type"].as_str() != Some("function") {
+                return Err("message tool 'type' must be 'function'".into());
+            }
+            let name = tool["function"]["name"].as_str().unwrap_or_default();
+            let valid = !name.is_empty()
+                && name.len() <= 256
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !valid {
+                return Err(format!("invalid message tool name {name:?}").into());
+            }
+        }
         message["tools"] = tools.iter().map(tool_dump).collect::<Result<_, _>>()?;
         message["content"] = "".into();
     }
@@ -233,6 +348,29 @@ fn neutralize(value: &mut Value) {
         Value::Object(fields) => fields.values_mut().for_each(neutralize),
         _ => {}
     }
+}
+
+/// K3.1's `_render_content_segments` join: an all-text parts list with no
+/// nonempty `reasoning_content`/`reasoning` becomes one string.
+fn join_text_parts(message: &mut Value) -> Result<(), RenderError> {
+    if ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|key| message[*key].as_str().is_some_and(|text| !text.is_empty()))
+        || !message["content"].is_array()
+    {
+        return Ok(());
+    }
+    let mut joined = String::new();
+    for part in message["content"].take().as_array().into_iter().flatten() {
+        // Python's `str(part["text"])` stringifies; other JSON values print
+        // unlike it, and a missing key raises.
+        match part["text"].as_str() {
+            Some(text) => joined.push_str(text),
+            None => return Err(RenderError::Declined("Kimi K3 non-string text".into())),
+        }
+    }
+    message["content"] = joined.into();
+    Ok(())
 }
 
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's

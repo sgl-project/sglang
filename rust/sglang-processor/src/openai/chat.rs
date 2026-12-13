@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3 { .. } => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),

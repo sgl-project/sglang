@@ -66,7 +66,12 @@ pub fn select_chat_formatter(
             };
         }
         if kimi_k3_formatter_for(&model_type_lower, &display_name_lower, true).is_some() {
-            return (Some(ChatFormatter::KimiK3), None);
+            return (
+                Some(ChatFormatter::KimiK3 {
+                    k31: is_kimi_k31(&model_type_lower, &display_name_lower),
+                }),
+                None,
+            );
         }
         if model_type_lower.as_deref() == Some("inkling_mm_model")
             && let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower)
@@ -197,6 +202,25 @@ impl ModelIdentity {
                 .architectures
                 .iter()
                 .any(|architecture| architecture == "KimiK25ForConditionalGeneration")
+    }
+}
+
+/// Dynamo's K3.1 rule (`kimi_k3_formatter_for`): `model_type` is
+/// authoritative; only without one do the served name's K3.1 spellings
+/// decide. Call only once `kimi_k3_formatter_for` has accepted the family.
+fn is_kimi_k31(model_type_lower: &Option<String>, display_name_lower: &str) -> bool {
+    match model_type_lower.as_deref() {
+        Some(model_type) => model_type == "kimi_k31",
+        None => [
+            "kimi-k3.1",
+            "kimi_k3.1",
+            "kimik3.1",
+            "kimi-k31",
+            "kimi_k31",
+            "kimik31",
+        ]
+        .iter()
+        .any(|needle| display_name_lower.contains(needle)),
     }
 }
 

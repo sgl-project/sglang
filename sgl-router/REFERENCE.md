@@ -765,9 +765,12 @@ through `/generate`; thinking follows the template's `enable_thinking` (on by de
 
 ## Kimi-K3
 
-Kimi-K3 renders through `rust/sglang-processor` (dynamo-render's XTML formatter
-with SGLang's request semantics) and is tokenized with the checkpoint's chunked
+Kimi-K3 and Kimi-K3.1 render through `rust/sglang-processor` (dynamo-render's
+XTML formatter
+with SGLang's request semantics) and are tokenized with the checkpoint's chunked
 tiktoken encoding; shapes the formatter renders differently go to the worker.
+K3.1 (`model_type` `kimi_k31`) shares K3's spec, parsers and tokenizer; its own
+effort map and reasoning-aware text-part join are reproduced.
 `--tokenizer-backend fast` applies to its `tiktoken.model` and encodes about 15x
 faster than the default tiktoken-rs backend.
 `--tokenizer-path` accepts a

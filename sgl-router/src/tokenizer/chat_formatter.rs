@@ -234,13 +234,28 @@ impl ChatFormatter {
     /// tokenized with the checkpoint's chunked encoding.
     pub fn kimi_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
         let model_type = model_type.map(str::to_lowercase);
-        let PromptFormatter::OAI(formatter) =
-            kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
+        let name = model_name(model_id);
+        let PromptFormatter::OAI(formatter) = kimi_k3_formatter_for(&model_type, &name, false)?;
+        // `kimi_k3_formatter_for`'s version rule: `model_type` is
+        // authoritative; only without one do the name's K3.1 spellings decide.
+        let k31 = match model_type.as_deref() {
+            Some(model_type) => model_type == "kimi_k31",
+            None => [
+                "kimi-k3.1",
+                "kimi_k3.1",
+                "kimik3.1",
+                "kimi-k31",
+                "kimi_k31",
+                "kimik31",
+            ]
+            .iter()
+            .any(|needle| name.contains(needle)),
+        };
         Some(Self {
             formatter,
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
+            processor: Some(ProcessorFormatter::KimiK3 { k31 }),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
@@ -322,7 +337,7 @@ impl ChatFormatter {
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        matches!(self.processor, Some(ProcessorFormatter::KimiK3 { .. }))
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -1421,6 +1436,30 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
+    }
+
+    #[test]
+    fn kimi_native_detects_k31() {
+        // `model_type` is authoritative; the name only decides without one.
+        for (model_type, model_id, k31) in [
+            (Some("kimi_k31"), "served-name", true),
+            (Some("kimi_k31"), "moonshotai/kimi-k3", true),
+            (Some("kimi_k3"), "moonshotai/Kimi-K3.1-Pro", false),
+            (None, "moonshotai/Kimi-K3.1-Pro", true),
+            (None, "moonshotai/kimi_k31", true),
+            (None, "moonshotai/Kimi-K3", false),
+        ] {
+            let enc = ChatFormatter::kimi_native(model_type, model_id).unwrap();
+            assert_eq!(
+                matches!(
+                    enc.processor,
+                    Some(ProcessorFormatter::KimiK3 { k31: true })
+                ),
+                k31,
+                "model_type={model_type:?} model_id={model_id}"
+            );
+        }
+        assert!(ChatFormatter::kimi_native(Some("llama"), "kimi-k3").is_none());
     }
 
     #[test]

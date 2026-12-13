@@ -677,6 +677,11 @@ mod tests {
             .render(&request)
             .unwrap()
             .contains("<|open|>message"));
+        assert!(resolve("kimi_k31")
+            .unwrap()
+            .render(&request)
+            .unwrap()
+            .contains("<|open|>message"));
         assert_eq!(resolve("deepseek_v41").unwrap().render(&serde_json::json!({"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}]})).unwrap(),
             "<｜begin▁of▁sentence｜><｜System｜>S<｜User｜>hi<｜Assistant｜></think>");
         assert_eq!(
