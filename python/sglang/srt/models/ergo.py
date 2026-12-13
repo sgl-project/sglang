@@ -1025,8 +1025,11 @@ class ErgoMoEFeedForward(nn.Module):
             # Every rank runs its own experts on every token; the partial sums
             # are reduce-scattered onto the rows instead of all-reduced.
             rows = all_rows[: sp.num_tokens]
+            # The routed finalize writes straight into the symmetric reduce-scatter
+            # buffer where it can (SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE); otherwise
+            # _run_routed_experts copies its result there.
             return sp.reduce_scatter_computed(
-                lambda out: self._run_routed_experts(rows), rows.dtype
+                lambda out: self._run_routed_experts(rows, out=out), rows.dtype
             )
         # An all-to-all backend routes this rank's rows, the slice the replicated
         # path routes, and keeps the result: nothing to gather.
