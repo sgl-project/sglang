@@ -181,6 +181,7 @@ def _band(
             IdTranslation(table=pool.full_to_swa_index_mapping) if window else None
         ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+        sub_pool=sub_pool,
     )
     # Per sub-pool: a window's copy is indexed and masked in window slots.
     patch_cpu_copy_methods(view, band=band)
