@@ -134,6 +134,8 @@ class _SessionConfig:
     language: Optional[str] = None
     client_model: Optional[str] = None
     sampling_params: Optional[Dict[str, Any]] = None
+    # Empty or None means the adapter's static prompt_template is used.
+    rendered_text: Optional[str] = None
     configured: bool = False
 
 
@@ -388,6 +390,10 @@ class RealtimeConnection:
         self.config.sampling_params = self.adapter.build_sampling_params(
             TranscriptionRequest(language=self.config.language)
         )
+        self.config.rendered_text = self.adapter.build_prompt(
+            request=TranscriptionRequest(language=self.config.language),
+            tokenizer=self.tokenizer_manager.tokenizer,
+        )
         self.config.configured = True
 
         # Side effects: log + ack.
@@ -591,6 +597,7 @@ class RealtimeConnection:
                 audio_data=wav_data,
                 sampling_params=self.config.sampling_params,
                 is_last=is_last,
+                rendered_text=self.config.rendered_text,
             )
         except Exception:
             logger.exception(
