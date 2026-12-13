@@ -104,8 +104,7 @@ class PrefillRetractPause:
             or req.start_send_idx >= len(req.origin_input_ids)
             or getattr(sender, "kv_mgr", None) is not self.manager
             or req.return_logprob
-            or req.mm_inputs is not None
-            or req.input_embeds is not None
+            or not req.resumable_by_rebootstrap
             or req.session is not None
             or req.beam_group is not None
         ):
