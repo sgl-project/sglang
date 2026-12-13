@@ -181,7 +181,10 @@ aborts, free tokens before and after retraction, and each candidate's
 private tokens, avoided demand, and committed and protected lengths. The
 summary counts how often the policy would switch when the baseline already
 fit with one victim. It also reports a suffix-token replay proxy assuming
-the protected prefix is still resident on resume. Actual replay, restore
+the protected prefix is still resident on resume. Switches with an abort
+count toward `proposed_switches` and `switches_with_aborts`. They are
+excluded from both replay proxies and potential victim savings because
+an aborted request never resumes. Actual replay, restore
 cost, and end-to-end outcomes require the paired runtime experiment above.
 
 On a configured single-GPU host, start a server from this worktree with an

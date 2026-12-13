@@ -128,6 +128,7 @@ def summarize(lines):
             "actual_victims",
             "actual_aborts",
             "proposed_switches",
+            "switches_with_aborts",
             "switches_when_baseline_used_one_victim",
             "potential_victims_saved",
             "actual_suffix_token_proxy_on_switches",
@@ -148,6 +149,10 @@ def summarize(lines):
         if not victims or proposed == victims[0]:
             continue
         summary["proposed_switches"] += 1
+        # Compare replay and savings only when all victims were requeued.
+        if event["abort_count"]:
+            summary["switches_with_aborts"] += 1
+            continue
         summary["switches_when_baseline_used_one_victim"] += len(victims) == 1
         summary["potential_victims_saved"] += len(victims) - 1
         suffix = {
