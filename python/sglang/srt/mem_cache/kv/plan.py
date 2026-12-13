@@ -16,8 +16,6 @@ import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
-    INDEX_K_PART,
-    INDEX_K_SCALE,
     KV_PART,
     STATE_PART,
     FullLifetime,
@@ -26,6 +24,7 @@ from sglang.srt.mem_cache.kv.decl import (
     KVLifetime,
     MHAGeometry,
     MLAGeometry,
+    PartDecl,
     PartGeometry,
     RequestGeometry,
     RequestLifetime,
@@ -52,10 +51,13 @@ from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.unit import (
     IDENTITY_VERSION,
     LAYER_MAJOR,
+    SLOTS,
     TypeRows,
     UnitLayout,
     draft_owner,
     identity,
+    start_aligns,
+    token_replicas,
 )
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
@@ -293,6 +295,47 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             sub_pool=name,
             target_layer_ids=lambda rows: _target_layer_ids(sub_pool, rows),
             fused_draft=self.fused_draft,
+        )
+
+    def part_decls(self, name: str) -> Tuple[PartDecl, ...]:
+        """Every part sub-pool ``name`` holds, as the planner normalizes
+        parts: the target's, one per geometry its layers declare (none in a
+        band without target layers), then each fused draft runner's rows over
+        its lanes there."""
+        sub_pool = self.sub_pool(name)
+        declared = sub_pool.parts
+        if not declared and sub_pool.layer_ids:
+            declared = (
+                PlannedPart(
+                    name=sub_pool.geometry.part_name,
+                    geometry=sub_pool.geometry,
+                    layer_ids=sub_pool.layer_ids,
+                ),
+            )
+        parts = tuple(
+            PartDecl(
+                name=part.name,
+                lifetime=sub_pool.lifetime,
+                geometry=part.geometry,
+                layer_ids=part.layer_ids,
+            )
+            for part in declared
+        )
+        draft = None if self.fused_draft is None else self.fused_draft.parts.get(name)
+        if draft is None:
+            return parts
+        geometry = draft.geometry
+        return parts + tuple(
+            PartDecl(
+                name=geometry.part_name,
+                lifetime=sub_pool.lifetime,
+                geometry=geometry,
+                layer_ids=lanes,
+                owner=draft_owner(runner),
+                token_replicas=draft.token_replicas,
+            )
+            for runner in range(len(self.fused_draft.runners))
+            if (lanes := tuple(self.fused_draft.lanes_for(runner, name)))
         )
 
     def layout_identity(self) -> str:
@@ -635,13 +678,6 @@ def _needs_unit_layout(geometry: PartGeometry) -> bool:
     )
 
 
-def _part_name(geometry: PartGeometry) -> str:
-    """The name a composite sub-pool routes a geometry's layers by."""
-    if isinstance(geometry, UnitPartGeometry):
-        return geometry.part_name
-    return INDEX_K_PART if isinstance(geometry, IndexKeyGeometry) else KV_PART
-
-
 def _has_unit_view(geometry: PartGeometry) -> bool:
     """Whether a view reads the geometry's part from a composite unit: what
     `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
@@ -661,32 +697,21 @@ def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart
             name=name,
             layer_num=layer_num,
             bytes_per_token=geometry.bytes_per_token,
-            rows=_index_key_rows(geometry),
+            rows=tuple(
+                (family.name, family.row_bytes, family.dtype)
+                for family in geometry.families()
+            ),
         )
     if isinstance(geometry, MLAGeometry):
+        (family,) = geometry.families()
         return LayerMajorRows(
             name=name,
             layer_num=layer_num,
-            row_bytes=geometry.row_bytes(),
-            dtype=geometry.kv_cache_dtype,
+            row_bytes=family.row_bytes,
+            dtype=family.dtype,
+            value_width=family.value_width,
         )
     return geometry.unit_part(name=name, layer_num=layer_num)
-
-
-def _index_key_rows(geometry: IndexKeyGeometry) -> tuple:
-    """An index-key blob's row families, the page's keys then their scales, at
-    the geometry's bytes per token: FP4 pairs keep exponent-byte scales, FP8
-    keys FP32 ones."""
-    key_dtype, scale_dtype = (
-        (torch.float4_e2m1fn_x2, torch.float8_e8m0fnu)
-        if geometry.use_fp4
-        else (torch.float8_e4m3fn, torch.float32)
-    )
-    key_bytes = geometry.key_bytes_per_token
-    return (
-        (INDEX_K_PART, key_bytes, key_dtype),
-        (INDEX_K_SCALE, geometry.bytes_per_token - key_bytes, scale_dtype),
-    )
 
 
 def _planned_parts(
@@ -700,7 +725,7 @@ def _planned_parts(
             )
     parts = tuple(
         PlannedPart(
-            name=_part_name(geometry), geometry=geometry, layer_ids=tuple(layer_ids)
+            name=geometry.part_name, geometry=geometry, layer_ids=tuple(layer_ids)
         )
         for geometry, layer_ids in entries
     )
@@ -933,5 +958,9 @@ def plan_kv_storage(
         fused_draft=fused_draft,
     )
     for sub_pool in plan.sub_pools:
-        plan.unit_layout(sub_pool.name).validate()
+        layout = plan.unit_layout(sub_pool.name)
+        declared = () if layout.strategy == SLOTS else plan.part_decls(sub_pool.name)
+        layout.validate(
+            start_align=start_aligns(declared), replicas=token_replicas(declared)
+        )
     return plan

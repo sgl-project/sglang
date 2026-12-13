@@ -18,10 +18,11 @@ plain runs of token entries, so such a composition is refused.
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, Dict, List, Protocol, Tuple, runtime_checkable
+from typing import ClassVar, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import RowFamily
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.unit import (
     LAYER_MAJOR,
@@ -76,6 +77,8 @@ class LayerMajorRows(UnitPart):
     row_bytes: int
     # What a row holds: row_bytes // itemsize elements of it.
     dtype: torch.dtype = torch.uint8
+    # The elements at a row's start a value read takes (`TypeRows.value_width`).
+    value_width: Optional[int] = None
 
     @property
     def page_addressable(self) -> bool:
@@ -100,6 +103,7 @@ class LayerMajorRows(UnitPart):
                 row_stride=row,
                 rows_per_page=p,
                 row_shape=(1, row // self.dtype.itemsize),
+                value_width=self.value_width,
                 dtype=self.dtype,
             ),
         )
@@ -191,6 +195,10 @@ class UnitPartGeometry(Protocol):
     part_name: str
 
     def requires_unit_layout(self) -> bool: ...
+
+    def families(self) -> Tuple[RowFamily, ...]:
+        """The row families whose readers ask its regions a start alignment
+        (`RowFamily.start_align`); none asks of a part that declares none."""
 
     def unit_part(self, *, name: str, layer_num: int) -> UnitPart: ...
 

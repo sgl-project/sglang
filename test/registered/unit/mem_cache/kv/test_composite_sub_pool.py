@@ -75,6 +75,9 @@ class _PagedRows(msgspec.Struct, frozen=True, kw_only=True):
     def requires_unit_layout(self) -> bool:
         return True
 
+    def families(self):
+        return ()
+
     def unit_part(self, *, name, layer_num):
         return LayerMajorRows(name=name, layer_num=layer_num, row_bytes=self.row_bytes)
 
@@ -92,6 +95,9 @@ class _TokenRows(msgspec.Struct, frozen=True, kw_only=True):
 
     def requires_unit_layout(self) -> bool:
         return True
+
+    def families(self):
+        return ()
 
     def unit_part(self, *, name, layer_num):
         return TokenRows(
@@ -113,6 +119,9 @@ class _Blobs(msgspec.Struct, frozen=True, kw_only=True):
 
     def requires_unit_layout(self) -> bool:
         return True
+
+    def families(self):
+        return ()
 
     def unit_part(self, *, name, layer_num):
         return PageBlobs(

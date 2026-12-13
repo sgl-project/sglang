@@ -27,10 +27,12 @@ from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
     KV_PART,
     FullLayerParts,
+    FullLifetime,
     IndexKeyGeometry,
     MHAGeometry,
     MLAGeometry,
     MLARowFormat,
+    PartDecl,
     StateGeometry,
     StateReplay,
     WindowLayers,
@@ -44,13 +46,20 @@ from sglang.srt.mem_cache.kv.layout.base import check_physical_id_bound
 from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.layout.unit import (
     LAYER_MAJOR,
+    REPLICATED,
     SLOTS,
     TOKEN_MAJOR,
     TypeRows,
     UnitLayout,
+    encode_dtype,
     flat_rows,
     identity,
+    layer_major,
+    replicated,
     rows_view,
+    start_aligns,
+    token_major,
+    token_replicas,
 )
 from sglang.srt.mem_cache.kv.memory.arena import plan_bands
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan, plan_kv_storage
@@ -431,6 +440,25 @@ _DSA = _Target(
     state=(0, 2),
     state_geometry=_state(conv=((3, 16), (3, 16), (3, 16)), temporal=(2, 8, 8)),
 )
+# DSA's FP4 index keys: 64 B of key pairs and 4 exponent bytes a token.
+_DSA_FP4 = msgspec.structs.replace(
+    _DSA,
+    full_parts=(
+        FullLayerParts(
+            layer_ids=(1, 3),
+            geometry=IndexKeyGeometry(index_head_dim=128, use_fp4=True),
+        ),
+    ),
+)
+# Index keys on one of the two latent layers, as a layer that skips top-k has.
+_DSA_PARTIAL = msgspec.structs.replace(
+    _DSA,
+    full_parts=(
+        FullLayerParts(layer_ids=(3,), geometry=IndexKeyGeometry(index_head_dim=128)),
+    ),
+)
+# Two full layers of equal 64 B K and V rows.
+_TWO_FULL = _Target(full=(0, 1), full_geometry=_mha(2, 16))
 # Several window sub-pools: window 32 and window 128 layers beside full ones.
 _TWO_WINDOWS = msgspec.structs.replace(
     _SWA,
@@ -583,6 +611,8 @@ _FUSED = {
         msgspec.structs.replace(_MLA_KDA, full_geometry=_mla(_FP8, rank=24)),
         None,
     ),
+    "plain_dsa_fp4": (_DSA_FP4, None),
+    "dsa_partial_index": (_DSA_PARTIAL, None),
     "gdn_decode_ring": (_gdn_rings(decode=True, speculative=False), None),
     "gdn_spec_ring": (
         _gdn_rings(decode=False, speculative=True, draft_tokens=4),
@@ -671,6 +701,14 @@ _FUSED = {
         _MLA_KDA,
         _Draft(num_layers=1, full=(0,), full_geometry=_kv(2, 8), dcp_size=4),
     ),
+    # Two host layers of equal K and V widths: the balance's ties go by family
+    # before layer, which moves rows but no size.
+    "replicas2_two_mha_layers": (
+        _TWO_FULL,
+        _Draft(num_layers=1, full=(0,), full_geometry=_kv(2, 8), dcp_size=2),
+    ),
+    # A draft's rows after MXFP8 K and V rows and their scale rows.
+    "mxfp8_draft": (_MXFP8, _Draft(num_layers=1, full=(0,), full_geometry=_kv(1, 8))),
     # Lanes across runners: a replicated head on three runners, a per-depth
     # head on two, and a per-depth head mixing full and window depths.
     "replicated_three_runners": (
@@ -1022,6 +1060,68 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                                 f"{where} layer {layer}",
                             )
 
+    def test_strategies_place_every_pinned_case(self):
+        """Every token sub-pool of every case pinned in both sections, its parts
+        as the planner normalizes them placed by the strategy its pinned layout
+        names, is that pinned layout, field for field and in order, so it keeps
+        its identity; a draft replicated over DCP ranks takes the replicated
+        strategy, and only it. Every sub-pool's normalized parts name each part
+        and writer its pinned layout holds. The oracle is the JSON, not the
+        specs that laid the cases out."""
+        place = {
+            TOKEN_MAJOR: token_major,
+            REPLICATED: replicated,
+            LAYER_MAJOR: layer_major,
+        }
+        cases = [
+            ("layouts", n, lambda g=g: build_unified_bundle(g))
+            for n, g in _CONFIGS.items()
+        ]
+        cases += [
+            ("fused_draft_layouts", n, lambda n=n: build_fused_case(n)[0])
+            for n in _FUSED
+        ]
+        self.assertEqual(
+            sorted((section, name) for section, name, _ in cases),
+            sorted(
+                (section, name)
+                for section in ("layouts", "fused_draft_layouts")
+                for name in self.golden[section]
+            ),
+        )
+        for section, name, build in cases:
+            with self.subTest(case=name):
+                plan = build().storage.plan
+                pinned = self.golden[section][name]["unit_layouts"]
+                self.assertEqual(sorted(pinned), sorted(s.name for s in plan.sub_pools))
+                for sub_pool, layout in pinned.items():
+                    parts = plan.part_decls(sub_pool)
+                    self.assertEqual(
+                        {
+                            (t["part"], t.get("owner", "target"))
+                            for t in layout["types"]
+                        },
+                        {(part.name, part.owner) for part in parts},
+                        sub_pool,
+                    )
+                    if layout["strategy"] == SLOTS:
+                        continue
+                    self.assertEqual(
+                        layout["strategy"] == REPLICATED,
+                        any(part.token_replicas > 1 for part in parts),
+                        sub_pool,
+                    )
+                    placed = place[layout["strategy"]](
+                        parts, page_size=layout["page_size"]
+                    )
+                    self.assertEqual(
+                        msgspec.json.decode(
+                            msgspec.json.encode(placed, enc_hook=encode_dtype)
+                        ),
+                        layout,
+                        sub_pool,
+                    )
+
     def test_rows_view_follows_the_unit_formula_and_refuses_misfits(self):
         """Contract A's layer-major page (P = 4): K rows of 16 B from byte 0, V
         rows of 32 B from 64, label rows of 32 B from 192, 320 B a page, all of
@@ -1186,10 +1286,14 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         family), which a view's lookup would never reach; a latent's value
         prefix one element wider than its row; in pages of one token, where
         no second row shows the stride, K rows a byte off their two-byte
-        elements apart; and window K rows of shape (-1, -8), the bytes of
-        (1, 8), which a view would take as its tensor's shape. A state of no
-        elements builds: the short-conv trunk's temporal state, of shape
-        (0, 0, 0)."""
+        elements apart; window K rows of shape (-1, -8), the bytes of (1, 8),
+        which a view would take as its tensor's shape; a layer-major page's
+        latent rows one short of its 16 tokens, each still inside the page and
+        apart from the others; and a draft's rows repeated over four DCP
+        replicas, claimed by a runner that does not declare them. Their
+        declared writer holds them, 64 a unit beside the target's 16, which
+        only its declaration (`token_replicas`) admits. A state of no elements
+        builds: the short-conv trunk's temporal state, of shape (0, 0, 0)."""
         describe = KVStoragePlan.unit_layout
 
         def changed(layout, change):
@@ -1255,6 +1359,27 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 ),
             )
 
+        def short_page(layout):
+            first = layout.types[0]
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(rows, rows_per_page=rows.rows_per_page - 1)
+                    if rows is first and layout.strategy == LAYER_MAJOR
+                    else rows,
+                ),
+            )
+
+        def other_writer(layout):
+            return changed(
+                layout,
+                lambda rows: (
+                    msgspec.structs.replace(rows, owner="draft.1")
+                    if rows.owner == "draft.0"
+                    else rows,
+                ),
+            )
+
         def fused(case):
             return lambda: build_fused_case(case)
 
@@ -1276,6 +1401,18 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 negative_dims,
                 r"target kv\.k rows have shape \(-1, -8\)",
             ),
+            (
+                fused("plain_dsa"),
+                short_page,
+                "target kv.kv rows are 15 a layer_major unit of page size 16; "
+                "their readers take 16",
+            ),
+            (
+                fused("replicas4_mla_host"),
+                other_writer,
+                "draft.1 kv.k rows are 64 a replicated unit of page size 16; "
+                "their readers take 16",
+            ),
         ):
             setup_allocator_context()
             with (
@@ -1294,6 +1431,97 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             ((0, 0, 0), torch.float32),
             [(rows.row_shape, rows.dtype) for rows in plan.unit_layout("mamba").types],
         )
+        setup_allocator_context()
+        plan = build_fused_case("replicas4_mla_host")[0].storage.plan
+        layout = plan.unit_layout("full")
+        self.assertEqual(
+            [(rows.owner, rows.rows_per_page) for rows in layout.types],
+            [("target", 16), ("draft.0", 64), ("draft.0", 64)],
+        )
+        layout.validate(replicas=token_replicas(plan.part_decls("full")))
+        with self.assertRaisesRegex(ValueError, "draft.0 kv.k rows are 64"):
+            layout.validate()
+
+    def test_a_unit_layout_refuses_regions_off_their_readers_alignment(self):
+        """`UnitLayout.validate` with the start alignments a plan's parts
+        declare (`start_aligns`), as a plan checks each token layout: K rows
+        whose region starts at byte 8, or in units of 312 B, fit their BF16
+        elements but not the 16 B their readers need."""
+
+        def page(*, k_offset=0, page_bytes=320):
+            return UnitLayout(
+                strategy=LAYER_MAJOR,
+                page_size=4,
+                page_bytes=page_bytes,
+                types=(
+                    TypeRows(
+                        part="kv",
+                        family="k",
+                        layer_ids=(7,),
+                        layer_offsets=(k_offset,),
+                        row_stride=16,
+                        rows_per_page=4,
+                        row_shape=(8,),
+                        dtype=torch.bfloat16,
+                    ),
+                ),
+            )
+
+        aligns = start_aligns(
+            (
+                PartDecl(
+                    name="kv",
+                    lifetime=FullLifetime(),
+                    geometry=_mha(1, 8),
+                    layer_ids=(7,),
+                ),
+            )
+        )
+        self.assertEqual(aligns[("target", "kv", "k")], 16)
+        page().validate(start_align=aligns)
+        for layout in (page(k_offset=8), page(page_bytes=312)):
+            layout.validate()
+            with self.assertRaisesRegex(ValueError, "cannot start a region"):
+                layout.validate(start_align=aligns)
+
+    def test_a_unit_layout_holds_the_rows_its_readers_take(self):
+        """`UnitLayout.validate` counts each row type's rows a unit: a
+        four-token layer-major page of 64 B holds four K rows of 16 B, so
+        three, each inside the page and apart, are refused; a slot holds one,
+        even where its layout names four tokens. A draft repeated over DCP
+        replicas: `test_an_invalid_layout_stops_the_pool_build`."""
+        k = TypeRows(
+            part="kv",
+            family="k",
+            layer_ids=(7,),
+            layer_offsets=(0,),
+            row_stride=16,
+            rows_per_page=4,
+            row_shape=(8,),
+            dtype=torch.bfloat16,
+        )
+        page = UnitLayout(strategy=LAYER_MAJOR, page_size=4, page_bytes=64, types=(k,))
+        page.validate()
+        UnitLayout(
+            strategy=SLOTS,
+            page_size=1,
+            page_bytes=16,
+            types=(msgspec.structs.replace(k, rows_per_page=1),),
+        ).validate()
+        for layout, reason in (
+            (
+                msgspec.structs.replace(
+                    page, types=(msgspec.structs.replace(k, rows_per_page=3),)
+                ),
+                "rows are 3 a layer_major unit of page size 4; their readers take 4",
+            ),
+            (
+                msgspec.structs.replace(page, strategy=SLOTS),
+                "rows are 4 a slots unit of page size 4; their readers take 1",
+            ),
+        ):
+            with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
+                layout.validate()
 
     def test_packed_rows_read_as_one_run(self):
         """Contract A's token-major entry (P = 4, 96 B, K rows of 16 B at

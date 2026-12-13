@@ -4,18 +4,20 @@ A sub-pool's unit is one page of ``page_size`` tokens, or one entry for state
 and request sub-pools. Its ``UnitLayout`` names how the planner laid the unit
 out and lists every row type it holds: one family of one part across the
 layers (a draft runner's lanes) that read it, each layer's offset in the unit
-and how the rows step through it. Views take their tensors from it
-(`rows_view`); PD peers and L3 namespaces compare its canonical encoding
-(`identity`).
+and how the rows step through it. The placement strategies lay declared parts
+out (`token_major`, `replicated`, `layer_major`); views take their tensors
+from a layout (`rows_view`); PD peers and L3 namespaces compare its canonical
+encoding (`identity`).
 """
 
 import hashlib
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import PartDecl, RowFamily, sub_pool_name
 from sglang.srt.mem_cache.layout.token_major import (
     ROW_ALIGN_BYTES,
     DenseEntryLayout,
@@ -34,7 +36,8 @@ SLOTS = "slots"
 # The identity encoding's version; persisted namespaces name it (`ul1-`).
 IDENTITY_VERSION = 1
 
-# The families of a target's K, V and latent rows.
+# The families of a layer's K, V and latent rows. A target's must be whole
+# 16 B units, and a view's per-layer host projection copies them.
 KV_FAMILIES = ("k", "v", "kv")
 
 
@@ -91,7 +94,12 @@ class UnitLayout(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
                 return rows
         raise KeyError(f"the unit holds no {owner} {part}.{family} rows")
 
-    def validate(self) -> None:
+    def validate(
+        self,
+        *,
+        start_align: Optional[Mapping[Tuple[str, str, str], int]] = None,
+        replicas: Optional[Mapping[Tuple[str, str, str], int]] = None,
+    ) -> None:
         """Refuse rows a reader could not take or could not find: one row type
         for each (owner, part, family), since a view looks its rows up by that
         key (`rows`); one layer id per offset, each id once (or no id for the
@@ -101,8 +109,14 @@ class UnitLayout(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
         zero dimension none); a value prefix (`value_width`) within the row;
         rows a whole number of elements apart and stepping forward, since a
         view strides by elements, even where a unit holds one row or rows of
-        no bytes; and every row of the unit inside it, on a multiple of its
-        element size and overlapping no other row."""
+        no bytes; as many rows a unit as their readers take: one in a slot,
+        else one a token, times the DCP replicas ``replicas`` names for an
+        (owner, part, family) whose declared writer repeats its rows over
+        them; every row of the unit inside it and overlapping no other row;
+        and each layer's region (its first row in every unit) on a multiple
+        of its element size and of what ``start_align`` names for its (owner,
+        part, family), which with whole-element strides puts every row on a
+        multiple of its element size."""
         keys = set()
         for rows in self.types:
             key = (rows.owner, rows.part, rows.family)
@@ -136,18 +150,37 @@ class UnitLayout(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
                     f"step {rows.row_stride} B from row to row; a view steps "
                     "forward by whole elements"
                 )
+            count = (
+                1
+                if self.strategy == SLOTS
+                else self.page_size * (replicas or {}).get(key, 1)
+            )
+            if rows.rows_per_page != count:
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows are "
+                    f"{rows.rows_per_page} a {self.strategy} unit of page size "
+                    f"{self.page_size}; their readers take {count}"
+                )
         spans = []
         for rows in self.types:
+            align = math.lcm(
+                rows.dtype.itemsize,
+                (start_align or {}).get((rows.owner, rows.part, rows.family), 1),
+            )
+            starts = [o for o in rows.layer_offsets if o % align]
+            if starts or self.page_bytes % align:
+                start = starts[0] if starts else self.page_bytes + rows.layer_offsets[0]
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows cannot start a "
+                    f"region at byte {start} of {self.page_bytes}-byte units; their "
+                    f"readers need multiples of {align} B"
+                )
             itemsize = rows.dtype.itemsize
             row_bytes = math.prod(rows.row_shape) * itemsize
             for offset in rows.layer_offsets if row_bytes else ():
                 for r in range(rows.rows_per_page):
                     start = offset + r * rows.row_stride
-                    if (
-                        start < 0
-                        or start % itemsize
-                        or start + row_bytes > self.page_bytes
-                    ):
+                    if start < 0 or start + row_bytes > self.page_bytes:
                         raise ValueError(
                             f"{rows.owner} {rows.part}.{rows.family}: a {row_bytes}-byte "
                             f"row of {rows.dtype} at byte {start} does not fit a "
@@ -289,31 +322,28 @@ def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
 def replicated_token_layout(parts, region):
     """Keep target rows intact across equal-width replicated draft entries.
 
-    Target rows are greedily balanced across the replicas' padding prefixes.
-    A target token strides over every replica; draft tokens stride over one.
+    Target rows are greedily balanced across the replicas' padding prefixes
+    (`_balance`). A target token strides over every replica; draft tokens
+    stride over one.
     """
     replicas = region.token_replicas
-    used = [0] * replicas
-    offsets = {p.name: [None] * p.layer_num for p in parts}
-    rows = sorted(
-        (
-            (p.row_bytes(), p.name, layer, p)
+    slots, prefix = _balance(
+        [
+            (p.row_bytes(), p.name, layer, (p.name, layer))
             for p in parts
             for layer in range(p.layer_num)
-        ),
-        key=lambda row: (-row[0], row[1], row[2]),
+        ],
+        replicas=replicas,
     )
-    for nbytes, name, layer, part in rows:
-        bucket = min(range(replicas), key=used.__getitem__)
-        offsets[name][layer] = (bucket, used[bucket])
-        used[bucket] += align_part_offset(nbytes)
-    prefix = max(used)
     stride = align_entry_bytes(prefix + region.entry_bytes())
     target = tuple(
         msgspec.structs.replace(
             p,
             layer_offsets=tuple(
-                bucket * stride + offset for bucket, offset in offsets[p.name]
+                replica * stride + offset
+                for replica, offset in (
+                    slots[p.name, layer] for layer in range(p.layer_num)
+                )
             ),
         )
         for p in parts
@@ -329,4 +359,286 @@ def replicated_token_layout(parts, region):
     return (
         DenseEntryLayout(entry_bytes=stride * replicas, parts=target + all_draft),
         DenseEntryLayout(entry_bytes=stride, parts=draft),
+    )
+
+
+def _balance(rows, *, replicas: int):
+    """Where each of ``rows`` (row bytes, family, layer, key) goes in an
+    owner token's entry of ``replicas`` prefixes: largest first, ties by
+    family and then layer, each into the prefix holding the fewest bytes
+    (the first of equal ones), on a 16 B boundary there. Each key's
+    ``(replica, offset)``, and the longest prefix."""
+    used = [0] * replicas
+    slots = {}
+    for row_bytes, _, _, key in sorted(rows, key=lambda row: (-row[0], row[1], row[2])):
+        replica = min(range(replicas), key=used.__getitem__)
+        slots[key] = (replica, used[replica])
+        used[replica] += align_part_offset(row_bytes)
+    return slots, max(used)
+
+
+def start_aligns(parts: Sequence[PartDecl]) -> Dict[Tuple[str, str, str], int]:
+    """The start alignment each of ``parts``' row families asks of its
+    regions, by the (owner, part, family) its rows are typed by."""
+    return {
+        (part.owner, part.name, family.name): family.start_align
+        for part in parts
+        for family in part.geometry.families()
+    }
+
+
+def token_replicas(parts: Sequence[PartDecl]) -> Dict[Tuple[str, str, str], int]:
+    """The DCP replicas each of ``parts``' row families repeats a token's row
+    over, by the (owner, part, family) its declared writer types its rows by."""
+    return {
+        (part.owner, part.name, family.name): part.token_replicas
+        for part in parts
+        for family in part.geometry.families()
+    }
+
+
+def token_major(parts: Sequence[PartDecl], *, page_size: int) -> UnitLayout:
+    """Token entries side by side, every row one entry from the next: per
+    part, the target's first, its layers' rows side by side, a layer's
+    family rows in order, each padded to 16 B; the entry padded to 32 B."""
+    parts = _admitted(parts, strategy=TOKEN_MAJOR)
+    offsets, end = _entry_offsets(parts, start=0)
+    entry = align_entry_bytes(end)
+    return _layout(
+        strategy=TOKEN_MAJOR,
+        page_size=page_size,
+        page_bytes=page_size * entry,
+        parts=parts,
+        types=[
+            _rows(
+                part=part,
+                family=family,
+                layer_offsets=layer_offsets,
+                row_stride=entry,
+                rows_per_page=page_size,
+            )
+            for part, per_family in zip(parts, offsets)
+            for family, layer_offsets in zip(part.geometry.families(), per_family)
+        ],
+    )
+
+
+def replicated(parts: Sequence[PartDecl], *, page_size: int) -> UnitLayout:
+    """Token entries of a draft replicated over DCP ranks: an owner token's
+    entry holds one stride per replica. The target's rows are balanced over
+    the replicas' prefixes (`_balance`), a token's rows a whole entry apart;
+    the draft's rows follow the longest prefix as in a token entry, one
+    stride apart, ``replicas`` rows a token."""
+    parts = _admitted(parts, strategy=REPLICATED)
+    target = [part for part in parts if part.owner == "target"]
+    drafts = parts[len(target) :]
+    counts = {part.token_replicas for part in drafts}
+    if len(counts) != 1 or counts == {1} or any(p.token_replicas != 1 for p in target):
+        raise ValueError(
+            "the replicated strategy places the target's rows once a token and "
+            "one draft repeated over more than one DCP replica; got target "
+            f"replicas {[p.token_replicas for p in target]} and draft replicas "
+            f"{sorted(counts)}"
+        )
+    (replicas,) = counts
+    slots, prefix = _balance(
+        [
+            (family.row_bytes, family.name, layer, (p, f, layer))
+            for p, part in enumerate(target)
+            for f, family in enumerate(part.geometry.families())
+            for layer in range(_layer_count(part))
+        ],
+        replicas=replicas,
+    )
+    draft_offsets, end = _entry_offsets(drafts, start=prefix)
+    stride = align_entry_bytes(end)
+    entry = replicas * stride
+    types = [
+        _rows(
+            part=part,
+            family=family,
+            layer_offsets=tuple(
+                replica * stride + offset
+                for replica, offset in (
+                    slots[p, f, layer] for layer in range(_layer_count(part))
+                )
+            ),
+            row_stride=entry,
+            rows_per_page=page_size,
+        )
+        for p, part in enumerate(target)
+        for f, family in enumerate(part.geometry.families())
+    ]
+    types += [
+        _rows(
+            part=part,
+            family=family,
+            layer_offsets=layer_offsets,
+            row_stride=stride,
+            rows_per_page=page_size * replicas,
+        )
+        for part, per_family in zip(drafts, draft_offsets)
+        for family, layer_offsets in zip(part.geometry.families(), per_family)
+    ]
+    return _layout(
+        strategy=REPLICATED,
+        page_size=page_size,
+        page_bytes=page_size * entry,
+        parts=parts,
+        types=types,
+    )
+
+
+def layer_major(parts: Sequence[PartDecl], *, page_size: int) -> UnitLayout:
+    """A page of regions, one per part, layer and family in that order (the
+    target's parts first), each holding the page's rows of its family a row
+    apart and starting where the previous one ended, which must be a
+    multiple of its rows' element size and of the start alignment their
+    readers need (`UnitLayout.validate`); the page stride rounded to a
+    multiple of the page size, 16 B and every family's page grid."""
+    parts = _admitted(parts, strategy=LAYER_MAJOR)
+    types, cursor = [], 0
+    for part in parts:
+        families = part.geometry.families()
+        offsets: List[List[int]] = [[] for _ in families]
+        for _ in range(_layer_count(part)):
+            for family, layer_offsets in zip(families, offsets):
+                layer_offsets.append(cursor)
+                cursor += page_size * family.row_bytes
+        types += [
+            _rows(
+                part=part,
+                family=family,
+                layer_offsets=tuple(layer_offsets),
+                row_stride=family.row_bytes,
+                rows_per_page=page_size,
+            )
+            for family, layer_offsets in zip(families, offsets)
+        ]
+    grid = math.lcm(
+        page_size,
+        ROW_ALIGN_BYTES,
+        *(family.page_grid for part in parts for family in part.geometry.families()),
+    )
+    return _layout(
+        strategy=LAYER_MAJOR,
+        page_size=page_size,
+        page_bytes=-(-cursor // grid) * grid,
+        parts=parts,
+        types=types,
+    )
+
+
+def _admitted(parts: Sequence[PartDecl], *, strategy: str) -> Tuple[PartDecl, ...]:
+    """``parts`` in the order ``strategy`` places them, the target's before
+    the drafts', each in declaration order, once it admits each of them:
+    only the replicated strategy places a part repeated over DCP replicas,
+    a layer-major page holds no draft's part, and a target's K, V and latent
+    rows are whole 16 B units."""
+    for part in parts:
+        if part.token_replicas != 1 and strategy != REPLICATED:
+            raise ValueError(
+                f"{strategy} places one row a token; {part.owner} part "
+                f"{part.name!r} repeats over {part.token_replicas} DCP replicas"
+            )
+        if part.owner != "target" and strategy == LAYER_MAJOR:
+            raise ValueError(
+                f"a layer-major page holds no draft's rows; {part.owner} "
+                f"declares part {part.name!r}"
+            )
+        if part.owner == "target":
+            _check_row_alignment(
+                sub_pool_name(part.lifetime),
+                **{
+                    family.name: family.row_bytes
+                    for family in part.geometry.families()
+                    if family.name in KV_FAMILIES
+                },
+            )
+    target = tuple(part for part in parts if part.owner == "target")
+    return target + tuple(part for part in parts if part.owner != "target")
+
+
+def _layer_count(part: PartDecl) -> int:
+    """The rows a token holds of each of ``part``'s families: one per layer,
+    or one for a part without layers."""
+    return max(1, len(part.layer_ids))
+
+
+def _entry_offsets(
+    parts: Sequence[PartDecl], *, start: int
+) -> Tuple[List[List[Tuple[int, ...]]], int]:
+    """Per part, per family, each layer's row offset in a token entry whose
+    parts start at byte ``start`` (a 16 B boundary): a part's layers side by
+    side, a layer's family rows in order, each padded to 16 B. Also the byte
+    the last part ends at."""
+    offsets, cursor = [], start
+    for part in parts:
+        rows = [
+            align_part_offset(family.row_bytes) for family in part.geometry.families()
+        ]
+        layers = _layer_count(part)
+        offsets.append(
+            [
+                tuple(cursor + i * sum(rows) + sum(rows[:j]) for i in range(layers))
+                for j in range(len(rows))
+            ]
+        )
+        cursor += layers * sum(rows)
+    return offsets, cursor
+
+
+def _layout(
+    *,
+    strategy: str,
+    page_size: int,
+    page_bytes: int,
+    parts: Sequence[PartDecl],
+    types: Sequence[TypeRows],
+) -> UnitLayout:
+    """``parts``' placed row ``types`` as a checked unit layout (`validate`),
+    the target's part by part, then the drafts' part by part and within a
+    part family by family over the runners writing it: the order a draft's
+    rows were bound in, which identities encode."""
+    drafts = list(dict.fromkeys(part.name for part in parts if part.owner != "target"))
+    order = {
+        (part.owner, part.name, family.name): (
+            (False, p, f)
+            if part.owner == "target"
+            else (True, drafts.index(part.name), f, p)
+        )
+        for p, part in enumerate(parts)
+        for f, family in enumerate(part.geometry.families())
+    }
+    layout = UnitLayout(
+        strategy=strategy,
+        page_size=page_size,
+        page_bytes=page_bytes,
+        types=tuple(
+            sorted(types, key=lambda rows: order[rows.owner, rows.part, rows.family])
+        ),
+    )
+    layout.validate(start_align=start_aligns(parts), replicas=token_replicas(parts))
+    return layout
+
+
+def _rows(
+    *,
+    part: PartDecl,
+    family: RowFamily,
+    layer_offsets: Tuple[int, ...],
+    row_stride: int,
+    rows_per_page: int,
+) -> TypeRows:
+    return TypeRows(
+        part=part.name,
+        family=family.name,
+        layer_ids=part.layer_ids,
+        layer_offsets=layer_offsets,
+        row_stride=row_stride,
+        rows_per_page=rows_per_page,
+        row_shape=family.row_shape,
+        value_width=family.value_width,
+        dtype=family.dtype,
+        owner=part.owner,
     )
