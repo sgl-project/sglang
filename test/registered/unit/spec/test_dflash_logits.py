@@ -573,6 +573,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
             sampling_params_pool=SimpleNamespace(table=None)
         ),
         _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
+        _megakernel_dflash_runtime=None,
         _target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(
                 model=SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
@@ -582,6 +583,16 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
     sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
     assert sampler == ("corrector sampler", 4)
     assert worker._corrector_sampler is sampler
+
+    # A bound runtime picks its round's phases on the same call; with no corrector
+    # head of its own it returns None and the rollout stays the corrector's.
+    asked = []
+    worker._megakernel_dflash_runtime = SimpleNamespace(
+        draft_sampler=lambda lm_head: asked.append(lm_head)
+    )
+    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
+    assert sampler == ("corrector sampler", 4)
+    assert asked == [worker._target_worker.model_runner.model.lm_head]
 
 
 def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
@@ -998,6 +1009,8 @@ class _SparseHead(VocabParallelEmbedding):
         (dict(block_verification=True), False),
         # 1000 splits evenly over TP 4, but the LM head pads each shard to 256.
         (dict(vocab_size=1000), False),
+        # Processor padded vocab_size to match LM head, with fewer valid columns.
+        (dict(valid_vocab_limit=1000), False),
         # No vocab-parallel head, so verify never gets a vocab shard.
         (dict(lm_head=None), False),
     ],
@@ -1020,13 +1033,21 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
         has_selector=True,
         block_verification=False,
         vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
+        valid_vocab_limit=None,
         lm_head=_SparseHead(),
     )
     args.update(case)
+    valid_vocab_limit = (
+        args["vocab_size"]
+        if args["valid_vocab_limit"] is None
+        else args["valid_vocab_limit"]
+    )
     with envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.override(args["enabled"]):
         built = sparse_mod.DFlashSparseVerify.create(
             logits_processor=SimpleNamespace(
-                final_logit_softcapping=args["softcap"], vocab_size=args["vocab_size"]
+                final_logit_softcapping=args["softcap"],
+                vocab_size=args["vocab_size"],
+                valid_vocab_limit=valid_vocab_limit,
             ),
             tp_size=args["tp_size"],
             has_selector=args["has_selector"],
