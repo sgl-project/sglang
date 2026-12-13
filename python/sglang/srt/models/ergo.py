@@ -64,6 +64,8 @@ if envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get() and not _ROUTER_GEMV:
     )
 _ROUTER_GEMV_SLICES_PER_CTA = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA.get()
 _ROUTER_GEMV_STAGE_W = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W.get()
+# SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: the persistent experts layers' router beside the shared expert.
+_ROUTER_SIDE_STREAM = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM.get()
 # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP (+ _TOPK): all-reduce EP router beside the shared expert.
 _ROUTER_SIDE_STREAM_EP = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP.get()
 _ROUTER_SIDE_STREAM_EP_TOPK = (
@@ -441,12 +443,15 @@ class ErgoMoEFeedForward(nn.Module):
     def _persistent_experts_forward(self, x: torch.Tensor, pack: bool) -> torch.Tensor:
         # The kernel routes, runs the window experts, normalizes and sums the
         # routes, and all-reduces them with the shared partial (pack) itself.
+        side = None
+        if _ROUTER_SIDE_STREAM and x.is_cuda:
+            side = _SideRouterLogits(x, self.gate_kernel)
         sh, _ = self.shared_up_proj(x)
         sh, _ = self.shared_down_proj(relu2(sh, fast_math=False), skip_all_reduce=pack)
         routed, sh_sum = forward_ergo_persistent_experts(
             weights=self.persistent_experts,
             hidden_states=x,
-            router_logits=self.compute_router_logits(x),
+            router_logits=self.compute_router_logits(x) if side is None else side.get(),
             router_bias=self.router_bias,
             shared_partial=sh if pack else None,
             routed_scaling_factor=self.routed_scaling_factor,

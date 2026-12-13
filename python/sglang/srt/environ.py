@@ -2828,6 +2828,11 @@ class Envs:
     # before the PDL wait instead of loading the WMMA fragments from global memory
     # (same fragments, same logits).
     SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W = EnvBool(False)
+    # Ergo MoE layers on the persistent experts kernel (decode / target verify, <= 8
+    # rows): the router logits on a side stream forked at the MoE input, concurrent with
+    # the shared expert's up / relu2 / down, joined before the experts kernel. Same
+    # kernels and logits (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM = EnvBool(False)
     # Ergo MoE layers on the all-reduce EP path (no persistent experts), decode / target
     # verify with the sharded shared expert: the router logits on a side stream forked
     # at the MoE input, concurrent with the shared expert, joined before top-k. Same
