@@ -2549,6 +2549,29 @@ class TestErgoServingBundle(CustomTestCase):
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
+    def test_explicit_moe_a2a_none_keeps_allreduce_ep(self):
+        from sglang.srt.server_args import ServerArgs
+
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        tok = SimpleNamespace(control_protocol=None)
+        for explicit, expected in ((True, "none"), (False, "deepep_v2")):
+            with self.subTest(explicit=explicit), patch(target, return_value=tok):
+                kw = {"ep_size": 4, "moe_a2a_backend": "none"}
+                kw["_moe_a2a_backend_explicitly_set"] = explicit
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                self.assertEqual(resolution_result(sa, "moe_a2a_backend"), expected)
+        with (
+            patch(target, return_value=tok),
+            self.assertRaisesRegex(ValueError, "all-reduce EP"),
+        ):
+            sa = ServerArgs(model_path="dummy", ep_size=4, moe_a2a_backend="mori")
+            sa.resolve_once()
+            collect_model_override_declarations("ErgoForCausalLM", sa, None)
+
 
 if __name__ == "__main__":
     unittest.main()

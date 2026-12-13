@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "_moe_a2a_backend_explicitly_set",
 )
 # fmt: on

@@ -13,7 +13,11 @@ from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
+from sglang.kernels.ops.moe.ergo import pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -23,7 +27,7 @@ from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
@@ -229,6 +233,11 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
+        # --moe-a2a-backend none with EP: all-reduce EP over the attention TP group.
+        self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
+        if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
+            msg = "Ergo all-reduce EP (--moe-a2a-backend none) needs attention TP"
+            raise ValueError(f"{msg} over the whole EP group (no attention DP).")
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
@@ -254,6 +263,7 @@ class ErgoMoEFeedForward(nn.Module):
         self.experts = FusedMoE(**ex, no_combine=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.shared_up_proj = _lin.ColumnParallelLinear(
@@ -264,6 +274,8 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
     def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+        if self.allreduce_ep:
+            return self._allreduce_ep_forward(x, fb)
         sh, _ = self.shared_up_proj(x)
         sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
         if self.attn_tp_size == 1:
@@ -283,6 +295,31 @@ class ErgoMoEFeedForward(nn.Module):
                 g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
                 head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
                 routed = head if q == 0 else torch.cat((head, tail), 0)
+        sh_sc = self.shared_expert_output_norm.scale
+        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
+        return (routed.float() + sh_n.float()).to(x.dtype)
+
+    def _allreduce_ep_forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+        # Every rank holds all tokens: its local experts run on all of them and
+        # one all-reduce sums the ranks' partials. In decode and verify, the
+        # TP-sharded shared expert's partial rides the same all-reduce, packed
+        # apart from the routed rows because its RMSNorm follows the reduction.
+        mode = fb.forward_mode
+        pack = self.shard_shared_expert and (
+            mode.is_decode_or_idle() or mode.is_target_verify()
+        )
+        sh, _ = self.shared_up_proj(x)
+        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False), skip_all_reduce=pack)
+        routed, n = self._run_routed_experts(x), x.shape[0]
+        grp = get_parallel().attn_tp_group
+        if pack:
+            with use_symmetric_memory(grp):
+                buf = sh.new_empty((2 * n, sh.shape[-1]))
+            pack_shared_routed(buf, sh, routed, 0)
+            buf = grp.all_reduce(buf) if n else buf
+            sh, routed = buf[:n], buf[n:]
+        elif n:
+            routed = grp.all_reduce(routed)
         sh_sc = self.shared_expert_output_norm.scale
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)

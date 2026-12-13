@@ -40,11 +40,14 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     if cfg.ep_size > 1:
+        # An explicit --moe-a2a-backend none keeps all-reduce EP: every rank holds
+        # all tokens and one attention-TP all-reduce sums the ranks' partials.
         if cfg.moe_a2a_backend == "none":
-            overrides["moe_a2a_backend"] = "deepep_v2"
+            if not cfg._moe_a2a_backend_explicitly_set:
+                overrides["moe_a2a_backend"] = "deepep_v2"
         elif cfg.moe_a2a_backend != "deepep_v2":
-            msg = f"Ergo EP>1 requires deepep_v2; got {cfg.moe_a2a_backend!r}."
-            raise ValueError(msg)
+            msg = "Ergo EP>1 requires deepep_v2 (default) or none (all-reduce EP)"
+            raise ValueError(f"{msg}; got {cfg.moe_a2a_backend!r}.")
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
