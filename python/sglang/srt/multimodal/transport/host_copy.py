@@ -51,6 +51,8 @@ class _DeviceStaging(threading.local):
         self.buffers = None
         # The last copy out of each buffer; it must finish before a refill.
         self.copied = [None, None]
+        # The buffer the next chunk fills; it alternates across features too.
+        self.next_slot = 0
         # Once pinning fails, this thread copies plainly until then (monotonic s).
         self.retry_at = 0.0
 
@@ -60,7 +62,7 @@ _device_staging = _DeviceStaging()
 # Live private mappings of shared-memory feature segments not fully copied, by address.
 # Their pages fault in on first touch, which copy_ to the GPU takes on one thread.
 _shm_mappings = weakref.WeakValueDictionary()
-# Disjoint byte ranges of each tracked mapping already copied: their pages are resident.
+# Sorted disjoint byte ranges of each tracked mapping already read: they are resident.
 _copied_ranges = weakref.WeakKeyDictionary()
 
 
@@ -122,11 +124,9 @@ def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     A source that is a tracked shared-memory mapping is read on several threads
     into two pinned buffers, each copied to the GPU while the other refills.
     """
-    if not _stages_to_device(dst=dst, src=src):
-        dst.copy_(src, non_blocking=True)
-        return
-    _mark_copied(src)
-    buffers = _pinned_buffers()
+    staged = _stages_to_device(dst=dst, src=src)
+    _mark_read(src)
+    buffers = _pinned_buffers() if staged else None
     if buffers is None:
         dst.copy_(src, non_blocking=True)
         return
@@ -136,11 +136,17 @@ def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:
         landing, converted = dst.view(-1).view(torch.uint8), None
     else:
         # Bytes land in the source dtype and are converted on the GPU, as copy_ does.
-        landing = torch.empty(_H2D_STAGING_BYTES, dtype=torch.uint8, device=dst.device)
+        # No larger than the source, which bounds copy_'s own temporary.
+        landing = torch.empty(
+            min(src_bytes.numel(), _H2D_STAGING_BYTES),
+            dtype=torch.uint8,
+            device=dst.device,
+        )
         converted = dst.view(-1)
-    for index, start in enumerate(range(0, src_bytes.numel(), _H2D_STAGING_BYTES)):
+    for start in range(0, src_bytes.numel(), _H2D_STAGING_BYTES):
         end = min(start + _H2D_STAGING_BYTES, src_bytes.numel())
-        slot = index % 2
+        slot = _device_staging.next_slot
+        _device_staging.next_slot = 1 - slot
         if _device_staging.copied[slot] is not None:
             _device_staging.copied[slot].synchronize()
         buffer = buffers[slot][: end - start]
@@ -186,15 +192,40 @@ def _is_cold(src: torch.Tensor) -> bool:
     )
 
 
-def _mark_copied(src: torch.Tensor) -> None:
-    """Record the cold bytes of ``src`` as read; a fully read mapping is untracked."""
+def _mark_read(src: torch.Tensor) -> None:
+    """Record the bytes a copy of ``src`` reads; a fully read mapping is untracked."""
+    if not _shm_mappings or not src.is_cpu or src.numel() == 0:
+        return
     storage = src.untyped_storage()
-    mapping = _shm_mappings[storage.data_ptr()]
+    mapping = _shm_mappings.get(storage.data_ptr())
+    if mapping is None:
+        return
+    # The span a strided view reads within, which covers a contiguous one exactly.
     start = src.data_ptr() - storage.data_ptr()
-    copied = _copied_ranges.setdefault(mapping, [])
-    copied.append((start, start + src.nbytes))
-    if sum(last - first for first, last in copied) == storage.nbytes():
+    elements = 1 + sum(
+        (size - 1) * stride for size, stride in zip(src.shape, src.stride())
+    )
+    read = _merged(
+        [
+            *_copied_ranges.get(mapping, ()),
+            (start, start + elements * src.element_size()),
+        ]
+    )
+    if read == [(0, storage.nbytes())]:
         del _shm_mappings[storage.data_ptr()]
+        _copied_ranges.pop(mapping, None)
+    else:
+        _copied_ranges[mapping] = read
+
+
+def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
 
 
 def _pinned_buffers() -> Optional[list[torch.Tensor]]:

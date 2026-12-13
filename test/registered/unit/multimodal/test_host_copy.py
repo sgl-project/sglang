@@ -225,6 +225,7 @@ class TestCopyToDevice(CustomTestCase):
     def _reset():
         host_copy._device_staging.buffers = None
         host_copy._device_staging.copied = [None, None]
+        host_copy._device_staging.next_slot = 0
         host_copy._device_staging.retry_at = 0.0
         host_copy._reset_copy_workers()
 
@@ -250,12 +251,13 @@ class TestCopyToDevice(CustomTestCase):
         """Slices of one mapping, as a long video encoded in frame groups, stage while
         cold; bytes an earlier copy read are resident, where copy_ is faster."""
         src = self._tracked(torch.randn(1024))
-        first, second = src.chunk(2)
         cases = [
-            ("cold first half", first, True),
-            ("first half again", first, False),
-            ("across the copied half", src[256:768], False),
-            ("cold second half", second, True),
+            ("cold first quarter", src[:256], True),
+            ("first quarter again", src[:256], False),
+            ("across into the second quarter", src[128:384], False),
+            ("second quarter, partly read by that plain copy", src[256:512], False),
+            ("cold last quarter", src[768:], True),
+            ("cold third quarter", src[512:768], True),
             ("whole mapping, fully read", src, False),
         ]
         for name, view, staged in cases:
@@ -294,6 +296,42 @@ class TestCopyToDevice(CustomTestCase):
             ):
                 self._assert_same_as_copy(self._tracked(value.to(src_dtype)), dst_dtype)
                 self.assertGreater(copies.call_count, 1)
+
+    @_nvidia_only
+    def test_conversion_scratch_is_no_larger_than_a_single_chunk_source(self):
+        """copy_ converts through a source-sized temporary; staging must not need more."""
+        src = self._tracked(torch.randn(64))
+        with patch.object(torch, "empty", wraps=torch.empty) as empties:
+            self._assert_same_as_copy(src, torch.bfloat16)
+        scratch = [
+            call.args[0]
+            for call in empties.call_args_list
+            if call.kwargs.get("dtype") == torch.uint8
+            and torch.device(call.kwargs.get("device", "cpu")).type == "cuda"
+        ]
+        self.assertEqual(scratch, [src.nbytes])
+
+    @_nvidia_only
+    def test_single_chunk_features_alternate_buffers(self):
+        """Consecutive one-chunk features must not wait on a queued copy out of one
+        buffer while the other is free, and a reused buffer must still wait."""
+        sources = [
+            self._tracked(((torch.arange(1024) + i) % 251).to(torch.uint8))
+            for i in range(3)
+        ]
+        expected = [src.cuda() for src in sources]
+        outs = [torch.zeros_like(value) for value in expected]
+        synchronize = torch.cuda.Event.synchronize
+        with patch.object(
+            torch.cuda.Event, "synchronize", autospec=True, side_effect=synchronize
+        ) as waits:
+            torch.cuda._sleep(200_000_000)  # keeps every queued copy waiting
+            for out, src in zip(outs, sources):
+                copy_to_device(dst=out, src=src)
+        torch.cuda.synchronize()
+        self.assertEqual(waits.call_count, 1)
+        for out, value in zip(outs, expected):
+            self.assertTrue(torch.equal(out, value))
 
     @_nvidia_only
     def test_refill_waits_for_the_previous_copy_out_of_its_buffer(self):
