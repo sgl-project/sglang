@@ -1,6 +1,6 @@
 import inspect
 import logging
-from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
 
 from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.entrypoints.openai.protocol import (
@@ -239,7 +239,12 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str, *, finished: bool = False
+        self,
+        chunk_text: str,
+        *,
+        finished: bool = False,
+        finish_reason: Optional[dict] = None,
+        stop_token_ids: Optional[Sequence[int]] = None,
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -251,6 +256,10 @@ class FunctionCallParser:
         results = self.detector.parse_streaming_segments(chunk_text, self.tools)
         if finished:
             results.extend(self.detector.finish_streaming_segments(self.tools))
+            if finish_reason is not None:
+                self.raise_for_unparsed_call(
+                    finish_reason, stop_token_ids=stop_token_ids
+                )
         return [(result.normal_text, result.calls) for result in results]
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
@@ -285,21 +294,31 @@ class FunctionCallParser:
         sp_result = self.detector.finish(self.tools)
         return sp_result.normal_text, sp_result.calls
 
-    def raise_for_unparsed_call(self, finish_reason: Optional[dict]) -> None:
+    def raise_for_unparsed_call(
+        self,
+        finish_reason: Optional[dict],
+        stop_token_ids: Optional[Sequence[int]] = None,
+    ) -> None:
         """Raise the ToolCallParseError the detector recorded for a call it
         dropped, when the model ended the turn itself.
 
-        A response cut by the token limit, an abort or a stop string may end
-        inside a call; its finish reason already says so.
+        A response cut by the token limit, an abort, a stop string, or a
+        caller stop token id may end inside a call; its finish reason already
+        says so.
         """
         error = getattr(self.detector, "parse_error", None)
         if (
-            error is not None
-            and isinstance(finish_reason, dict)
-            and finish_reason.get("type") == "stop"
-            and not isinstance(finish_reason.get("matched"), str)
+            error is None
+            or not isinstance(finish_reason, dict)
+            or finish_reason.get("type") != "stop"
         ):
-            raise error
+            return
+        matched = finish_reason.get("matched")
+        if isinstance(matched, str):
+            return
+        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
+            return
+        raise error
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False
