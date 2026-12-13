@@ -1,0 +1,567 @@
+{
+ "version": "2.0",
+ "topo_file_path": "/usr/local/Ascend/driver/topo/950/atlas_850_1.json",
+ "rank_count": 8,
+ "rank_list": [
+  {
+   "device_id": 0,
+   "local_id": 0,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df051200",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df051800",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df051700",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df051600",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df051500",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df051400",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df051300",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 1,
+   "local_id": 1,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df053201",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df053801",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df053701",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df053601",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df053501",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df053401",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df053301",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 2,
+   "local_id": 2,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df055202",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df055802",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df055702",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df055602",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df055502",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df055402",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df055302",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 3,
+   "local_id": 3,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df057203",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df057803",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df057703",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df057603",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df057503",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df057403",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df057303",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 4,
+   "local_id": 4,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df059204",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df059804",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df059704",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df059604",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df059504",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df059404",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df059304",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 5,
+   "local_id": 5,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df05b205",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df05b805",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df05b705",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df05b605",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df05b505",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df05b405",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df05b305",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 6,
+   "local_id": 6,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df05d206",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df05d806",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df05d706",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df05d606",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df05d506",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df05d406",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df05d306",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "device_id": 7,
+   "local_id": 7,
+   "level_list": [
+    {
+     "net_layer": 0,
+     "net_instance_id": "sp_0_srv_5",
+     "net_type": "TOPO_FILE_DESC",
+     "net_attr": "",
+     "rank_addr_list": [
+      {
+       "addr_type": "EID",
+       "addr": "000000000041050000100000df05f207",
+       "ports": [
+        "1/1"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000047050000100000df05f807",
+       "ports": [
+        "1/7"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000046050000100000df05f707",
+       "ports": [
+        "1/6"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000045050000100000df05f607",
+       "ports": [
+        "1/5"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000044050000100000df05f507",
+       "ports": [
+        "1/4"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000043050000100000df05f407",
+       "ports": [
+        "1/3"
+       ],
+       "plane_id": "plane_1"
+      },
+      {
+       "addr_type": "EID",
+       "addr": "000000000042050000100000df05f307",
+       "ports": [
+        "1/2"
+       ],
+       "plane_id": "plane_1"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

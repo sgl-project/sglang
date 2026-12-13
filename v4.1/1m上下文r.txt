@@ -1,0 +1,1034 @@
+Xshell 8 (Build 0107)
+Copyright (c) 2026 NetSarang Computer, Inc. All rights reserved.
+
+Type `help' to learn how to use Xshell prompt.
+[C:\~]$ 
+
+Connecting to 192.168.45.96:22...
+Connection established.
+To escape to local shell, press 'Ctrl+Alt+]'.
+
+Authorized users only. All activities may be monitored and reported.
+
+WARNING! The remote SSH server rejected X11 forwarding request.
+
+Authorized users only. All activities may be monitored and reported.
+Activate the web console with: systemctl enable --now cockpit.socket
+
+Last login: Sun Dec 13 00:48:15 2026 from 192.168.57.188
+cd "/home/y30082119"
+
+
+Welcome to 6.6.0-159.4.24.178.oe2403sp4.aarch64
+
+System information as of time: 	Sun Dec 13 12:55:47 AM CST 2026
+
+System load: 	14.19
+Memory used: 	.8%
+Swap used: 	1.2%
+Usage On: 	7%
+IP address: 	192.168.45.96
+IP address: 	192.168.122.1
+IP address: 	172.17.0.1
+Users online: 	3
+
+
+[root@localhost ~]# cd "/home/y30082119"
+[root@localhost y30082119]# ipa
+-bash: ipa: command not found
+[root@localhost y30082119]# ip a
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host noprefixroute 
+       valid_lft forever preferred_lft forever
+2: enp34s0f1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000
+    link/ether 88:ce:3f:25:4c:ad brd ff:ff:ff:ff:ff:ff
+    inet 192.168.45.96/21 brd 192.168.47.255 scope global noprefixroute enp34s0f1
+       valid_lft forever preferred_lft forever
+    inet6 fe80::8ace:3fff:fe25:4cad/64 scope link noprefixroute 
+       valid_lft forever preferred_lft forever
+3: enp161s0f0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state DOWN group default qlen 1000
+    link/ether d4:88:66:60:06:7c brd ff:ff:ff:ff:ff:ff
+4: enp161s0f1: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state DOWN group default qlen 1000
+    link/ether d4:88:66:60:06:7d brd ff:ff:ff:ff:ff:ff
+5: enp145s0f0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state DOWN group default qlen 1000
+    link/ether ac:dc:ca:b1:14:96 brd ff:ff:ff:ff:ff:ff
+6: enp145s0f1: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state DOWN group default qlen 1000
+    link/ether ac:dc:ca:b1:14:97 brd ff:ff:ff:ff:ff:ff
+7: virbr0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN group default qlen 1000
+    link/ether 52:54:00:df:45:fe brd ff:ff:ff:ff:ff:ff
+    inet 192.168.122.1/24 brd 192.168.122.255 scope global virbr0
+       valid_lft forever preferred_lft forever
+8: ipourma0@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::3f:200:10:0:df08:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+9: ipourma1@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::3f:500:10:0:df08:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+10: ipourma2@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::3f:300:10:0:df08:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+11: ipourma3@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::3f:400:10:0:df08:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+12: ipourma4@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::600:10:0:df08:118/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::3f:600:10:0:df08:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::7:600:10:0:df08:818/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::6:600:10:0:df08:718/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::5:600:10:0:df08:618/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::4:600:10:0:df08:518/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::3:600:10:0:df08:418/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::2:600:10:0:df08:318/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::1:600:10:0:df08:218/64 scope global 
+       valid_lft forever preferred_lft forever
+13: ipourma5@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::7f:200:10:0:df0a:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+14: ipourma6@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::7f:300:10:0:df0a:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+15: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN group default 
+    link/ether 3e:e8:ec:ab:59:a7 brd ff:ff:ff:ff:ff:ff
+    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+       valid_lft forever preferred_lft forever
+16: ipourma7@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::7f:400:10:0:df0a:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+17: ipourma8@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::7f:500:10:0:df0a:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+18: ipourma9@NONE: <NOARP,UP,LOWER_UP> mtu 4094 qdisc fq_codel state UNKNOWN group default qlen 1000
+    link/none 
+    inet6 ::7f:600:10:0:df0a:b18/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::47:600:10:0:df0a:818/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::46:600:10:0:df0a:718/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::45:600:10:0:df0a:618/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::44:600:10:0:df0a:518/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::43:600:10:0:df0a:418/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::42:600:10:0:df0a:318/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::41:600:10:0:df0a:218/64 scope global 
+       valid_lft forever preferred_lft forever
+    inet6 ::40:600:10:0:df0a:118/64 scope global 
+       valid_lft forever preferred_lft forever
+[root@localhost y30082119]# ll /home/weight/DeepSeek-V4.1-Flash-1017/
+total 498350460
+-rw-r--r--. 1 root root        16722 Dec  9 03:26 chat_template.jinja
+-rw-r--r--. 1 root root         3311 Dec  9 03:26 config.json
+-rw-r--r--. 1 root root           26 Dec  9 03:26 configuration.json
+drwxr-xr-x. 3 root root         4096 Dec  9 03:26 encoding
+drwxr-xr-x. 3 root root         4096 Dec  9 03:26 inference
+-rw-r--r--. 1 root root         1084 Dec  9 03:26 LICENSE
+-rw-r--r--. 1 root root    970533624 Dec  9 03:27 model-00001-of-00048.safetensors
+-rw-r--r--. 1 root root   1323858272 Dec  9 03:27 model-00002-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:35 model-00003-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:38 model-00004-of-00048.safetensors
+-rw-r--r--. 1 root root   7405953784 Dec  9 03:39 model-00005-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:40 model-00006-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:46 model-00007-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:51 model-00008-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:51 model-00009-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 03:51 model-00010-of-00048.safetensors
+-rw-r--r--. 1 root root   7405953784 Dec  9 03:57 model-00011-of-00048.safetensors
+-rw-r--r--. 1 root root   7389759032 Dec  9 04:04 model-00012-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:05 model-00013-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:06 model-00014-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:10 model-00015-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:15 model-00016-of-00048.safetensors
+-rw-r--r--. 1 root root   7405956128 Dec  9 04:17 model-00017-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:19 model-00018-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:20 model-00019-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:29 model-00020-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:30 model-00021-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:32 model-00022-of-00048.safetensors
+-rw-r--r--. 1 root root   7400713088 Dec  9 04:34 model-00023-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:46 model-00024-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:45 model-00025-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 04:49 model-00026-of-00048.safetensors
+-rw-r--r--. 1 root root   7395337384 Dec  9 04:51 model-00027-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:11 model-00028-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:11 model-00029-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:15 model-00030-of-00048.safetensors
+-rw-r--r--. 1 root root   7395337384 Dec  9 05:17 model-00031-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:33 model-00032-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:32 model-00033-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 05:43 model-00034-of-00048.safetensors
+-rw-r--r--. 1 root root   7395337384 Dec  9 05:43 model-00035-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:00 model-00036-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:02 model-00037-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:10 model-00038-of-00048.safetensors
+-rw-r--r--. 1 root root   7395337384 Dec  9 06:09 model-00039-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:21 model-00040-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:23 model-00041-of-00048.safetensors
+-rw-r--r--. 1 root root   7389761368 Dec  9 06:27 model-00042-of-00048.safetensors
+-rw-r--r--. 1 root root   1323837624 Dec  9 06:15 model-00043-of-00048.safetensors
+-rw-r--r--. 1 root root   2652728736 Dec  9 06:22 model-00044-of-00048.safetensors
+-rw-r--r--. 1 root root   2573998176 Dec  9 06:26 model-00045-of-00048.safetensors
+-rw-r--r--. 1 root root   2706402896 Dec  9 06:28 model-00046-of-00048.safetensors
+-rw-r--r--. 1 root root 101535150936 Dec  9 09:47 model-00047-of-00048.safetensors
+-rw-r--r--. 1 root root 101537926640 Dec  9 09:43 model-00048-of-00048.safetensors
+-rw-r--r--. 1 root root      7470294 Dec  9 06:27 model.safetensors.index.json
+-rw-r--r--. 1 root root         5231 Dec  9 03:26 README.md
+-rw-r--r--. 1 root root          801 Dec  9 06:27 tokenizer_config.json
+-rw-r--r--. 1 root root      6367257 Dec  9 06:27 tokenizer.json
+[root@localhost y30082119]# cd /home/y30082119
+[root@localhost y30082119]# bash 9.2login.sh 
+root@localhost:/workspace# cd /home/y30082119
+root@localhost:/home/y30082119# #!/bin/bash
+# PD ·  : prefill 192.168.45.96:30000 + decode 192.168.45.97:30000
+# sgl-router v2: PD   ɫ   worker    /server_info  Զ ʶ  ,
+#     Ҫ --pd-disaggregation / --prefill / --decode ( ϲ          ʧ  )
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+# =====      =====
+P_IP=192.168.45.96
+D_IP=192.168.45.97
+WORKER_PORT=30000
+MODEL_NAME=dsv4
+ROUTER_HOST=0.0.0.0
+ROUTER_PORT=8000
+LOG=/tmp/router.log
+
+SGL_ROUTER_BIN="${SGL_ROUTER_BIN:-$(command -v sgl-router)}"
+if [[ -z "$SGL_ROUTER_BIN" ]]; then
+  echo "ERROR:  Ҳ    sgl-router,    SGL_ROUTER_BIN=/path/to/sgl-router ָ  " >&2
+  exit 1
+fi
+
+# router ֻ     ʱ  һ ν ɫ; warmup  ڼ     plain     Ҳ    ָ ,
+#   ˱         /health ͨ       router
+wait_health() {
+  local url="$1" n=0
+  until curl -sf "$url/health" >/dev/null 2>&1; do
+    (( n++ ))
+    if (( n > 900 )); then
+      echo "ERROR: $url/health 900s δ    ,   ȷ   prefill/decode         " >&2
+      return 1
+    fi
+    (( n % 30 == 1 )) && echo "waiting $url/health ... (${n}s)"
+    sleep 1
+  done
+  echo "ready: $url"
+}
+
+wait_health "http://$P_IP:$WORKER_PORT" || exit 1
+wait_health "http://$D_IP:$WORKER_PORT" || exit 1
+
+# ȷ Ͻ ɫ ϱ   ȷ
+for ip in "$P_IP" "$D_IP"; do
+  printf '%s /server_info -> ' "$ip"
+  curl -sf "http://$ip:$WORKER_PORT/server_info" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print("mode=%s bootstrap_port=%s" % (d.get("disaggregation_mode"), d.get("disaggregation_bootstrap_port")))' \
+    || { echo "  ȡ /server_info ʧ  "; exit 1; }
+done
+
+echo "starting sgl-router on ${ROUTER_HOST}:${ROUTER_PORT}"
+"$SGL_ROUTER_BIN" \
+  --model-id "$MODEL_NAME" \
+  --worker-urls "http://$P_IP:$WORKER_PORT" "http://$D_IP:$WORKER_PORT" \
+  2>&1 | tee "$LOG"\meout-secs 3600 \
+ready: http://192.168.45.96:30000
+ready: http://192.168.45.97:30000
+192.168.45.96 /server_info -> mode=prefill bootstrap_port=8998
+192.168.45.97 /server_info -> mode=decode bootstrap_port=8998
+starting sgl-router on 0.0.0.0:8000
+Error: resolve configuration from CLI flags
+
+Caused by:
+    --policy round_robin requires --chat-routing legacy; the default routing supports power_of_two, cache_aware and session_aware
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv41 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 127.0.0.1 \
+    --port 6688
+2026-12-12T17:40:37.132797Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T17:40:37.132825Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T17:40:37.132833Z  INFO sgl_router: sgl-router 0.1.0 starting on 127.0.0.1:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T17:40:37.133172Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv41
+2026-12-12T17:40:37.134537Z  INFO sgl_router: listening on 127.0.0.1:6688
+2026-12-12T17:40:37.134530Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T17:40:37.134578Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T17:40:37.177049Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T17:40:37.177110Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T17:40:37.185003Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.96:30000 backend_mode=Plain resolved_mode=Prefill backend_bootstrap_port=None resolved_bootstrap_port=Some(8998)
+2026-12-12T17:40:37.185047Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T17:40:37.215666Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T17:40:37.229873Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.96:30000
+^C2026-12-12T17:40:53.847691Z  INFO sgl_router: got SIGINT, shutting down without the readiness drain
+2026-12-12T17:40:53.848733Z  INFO sgl_router: shutdown complete inflight_drain_secs=0
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv41 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 \
+    --port 6688
+2026-12-12T17:41:17.567773Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T17:41:17.567803Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T17:41:17.567811Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T17:41:17.568193Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv41
+2026-12-12T17:41:17.569666Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T17:41:17.569927Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T17:41:17.569961Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T17:41:17.611403Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T17:41:17.611458Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T17:41:17.617603Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.96:30000 backend_mode=Plain resolved_mode=Prefill backend_bootstrap_port=None resolved_bootstrap_port=Some(8998)
+2026-12-12T17:41:17.617646Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T17:41:17.650524Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T17:41:17.665524Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.96:30000
+2026-12-12T17:46:24.978698Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:24.978736Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:24.978780Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:24.983270Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:24.983291Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:24.983305Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:24.988557Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:24.988580Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:24.988594Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:24.993499Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:24.993518Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:24.993533Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:24.999909Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:24.999930Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:24.999943Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:25.004469Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:25.004487Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:25.004500Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:25.010481Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:25.010503Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:25.010516Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+2026-12-12T17:46:25.016340Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv41 stage=Some(Prefill) error=no candidates
+2026-12-12T17:46:25.016358Z  WARN sgl_router::server::error: service unavailable model=dsv41 reason="no_prefill_workers_available"
+2026-12-12T17:46:25.016370Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1
+^C2026-12-12T17:49:12.118895Z  INFO sgl_router: got SIGINT, shutting down without the readiness drain
+2026-12-12T17:49:12.119609Z  INFO sgl_router: shutdown complete inflight_drain_secs=0
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 \
+    --port 6688
+2026-12-12T17:49:18.256722Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T17:49:18.256751Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T17:49:18.256758Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T17:49:18.257133Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv4
+2026-12-12T17:49:18.258481Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T17:49:18.258666Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T17:49:18.258691Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T17:49:18.300224Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T17:49:18.300289Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T17:49:18.306955Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.96:30000 backend_mode=Plain resolved_mode=Prefill backend_bootstrap_port=None resolved_bootstrap_port=Some(8998)
+2026-12-12T17:49:18.306996Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T17:49:18.338854Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T17:49:18.353771Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.96:30000
+2026-12-12T17:55:30.381368Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/generate status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="310e1e096fff465b8edb1c68ce47e0d6" model="dsv4" stream=false images=0 videos=0 audios=0 latency_ms=83392
+2026-12-12T18:01:30.023791Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=3650633042013473959 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.023985Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.024031Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="aaa63e983a724e2ba7f5d6ef9e574afa" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300004
+2026-12-12T18:01:30.028789Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=345335120751413376 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.028924Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.028954Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="4775f2f09e2a48839b8b07843e524f7d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300005
+2026-12-12T18:01:30.034830Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=7924287895147709703 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.034977Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.035005Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="c878327410e342ca87436c07272aaa1f" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300005
+2026-12-12T18:01:30.039498Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.97:30000/
+2026-12-12T18:01:30.039532Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.97:30000" engine_rid="89469133c39b40fdafadef08d9558849" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300004
+2026-12-12T18:01:30.045324Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=7411520815508399320 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.045464Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.045493Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="5fb04c15919745208d1606e8a8258536" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300004
+2026-12-12T18:01:30.049363Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=4501669195289742750 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.049480Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.049502Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="a9d9e3f2cf4b400aa04ddc32301431e1" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300003
+2026-12-12T18:01:30.055864Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=1267817745172298060 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.055960Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.056000Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="c7634022065042be890d083e3ac5bc34" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300004
+2026-12-12T18:01:30.061535Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=3194093392558814086 error=upstream timed out: worker http://192.168.45.96:30000/
+2026-12-12T18:01:30.061646Z  WARN sgl_router::server::error: upstream request timed out upstream=http://192.168.45.96:30000/
+2026-12-12T18:01:30.061668Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=504 outcome="error" worker="http://192.168.45.96:30000" engine_rid="cf3d18e376624054834d648d79f723d4" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300004
+2026-12-12T18:04:57.126908Z  INFO sgl_router: got SIGTERM, shutting down
+2026-12-12T18:04:57.126947Z  INFO sgl_router::server::shutdown: draining: /readyz now 503, waiting before the server stops accepting drain_secs=30
+2026-12-12T18:05:27.128579Z  INFO sgl_router::server::shutdown: drain pause elapsed; the server now stops accepting drain_secs=30
+2026-12-12T18:05:27.129759Z  INFO sgl_router: shutdown complete inflight_drain_secs=0
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 --port 6688 \
+    --request-timeout-secs 3600 \
+    --stale-request-timeout-secs 3600 \
+    --stream-idle-timeout-secs 600
+2026-12-12T18:07:08.012339Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T18:07:08.012418Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T18:07:08.012426Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T18:07:08.012824Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv4
+2026-12-12T18:07:08.014439Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T18:07:08.014474Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T18:07:08.014533Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T18:07:08.014766Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=1 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.014802Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=1 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:08.015093Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=1 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:08.015123Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=1 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.116865Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=2 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:08.117195Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=2 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:08.117242Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=2 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.117267Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=2 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.318255Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=3 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.318281Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempts=3
+2026-12-12T18:07:08.318316Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=3 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:08.318322Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempts=3
+2026-12-12T18:07:08.318321Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=3 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:08.318334Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempts=3
+2026-12-12T18:07:08.318337Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=3 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.318341Z  WARN sgl_router::workers::introspect: introspect: no `served_model_name` on /model_info or /server_info; registering worker with empty model_ids worker_url=http://192.168.45.97:30000
+2026-12-12T18:07:08.318343Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempts=3
+2026-12-12T18:07:08.318349Z  WARN sgl_router::workers::introspect: introspect: no `served_model_name` on /model_info or /server_info; registering worker with empty model_ids worker_url=http://192.168.45.96:30000
+2026-12-12T18:07:08.318382Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T18:07:08.318390Z  INFO sgl_router::workers::manager: no --enable-http2 reading from /server_info; using the negotiating client (HTTP/1.1 in cleartext) worker_url=http://192.168.45.97:30000
+2026-12-12T18:07:08.318390Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T18:07:08.318397Z  INFO sgl_router::workers::manager: no --enable-http2 reading from /server_info; using the negotiating client (HTTP/1.1 in cleartext) worker_url=http://192.168.45.96:30000
+2026-12-12T18:07:08.318802Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=1 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.318833Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=1 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.420639Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=2 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.421110Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=2 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.622078Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=3 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.622103Z  WARN sgl_router::state::kv_events::index: kv-events: /server_info introspection failed; skipping subscriber worker_url=http://192.168.45.96:30000 error=/server_info failed after 3 attempts: network error: error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:08.622462Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=3 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:08.622487Z  WARN sgl_router::state::kv_events::index: kv-events: /server_info introspection failed; skipping subscriber worker_url=http://192.168.45.97:30000 error=/server_info failed after 3 attempts: network error: error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.016652Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=1 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:38.016698Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=1 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.016724Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=1 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:38.016744Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=1 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.118565Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=2 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:38.118591Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=2 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.118924Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=2 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:38.118954Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=2 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.319851Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempt=3 error=error sending request for url (http://192.168.45.96:30000/model_info)
+2026-12-12T18:07:38.319865Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/model_info attempts=3
+2026-12-12T18:07:38.319880Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=3 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.319885Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempts=3
+2026-12-12T18:07:38.319890Z  WARN sgl_router::workers::introspect: introspect: no `served_model_name` on /model_info or /server_info; registering worker with empty model_ids worker_url=http://192.168.45.96:30000
+2026-12-12T18:07:38.320262Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=1 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.320296Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempt=3 error=error sending request for url (http://192.168.45.97:30000/model_info)
+2026-12-12T18:07:38.320303Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/model_info attempts=3
+2026-12-12T18:07:38.320317Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempt=3 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.320321Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.97:30000 url=http://192.168.45.97:30000/server_info attempts=3
+2026-12-12T18:07:38.320325Z  WARN sgl_router::workers::introspect: introspect: no `served_model_name` on /model_info or /server_info; registering worker with empty model_ids worker_url=http://192.168.45.97:30000
+2026-12-12T18:07:38.320869Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=1 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.421565Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=2 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.421927Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=2 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.622777Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.96:30000" attempt=3 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.622803Z  WARN sgl_router::state::kv_events::index: kv-events: /server_info introspection failed; skipping subscriber worker_url=http://192.168.45.96:30000 error=/server_info failed after 3 attempts: network error: error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T18:07:38.623172Z  WARN sgl_router::state::kv_events::discovery: kv-events discovery: /server_info request failed; will retry worker_url="http://192.168.45.97:30000" attempt=3 error=error sending request for url (http://192.168.45.97:30000/server_info)
+2026-12-12T18:07:38.623191Z  WARN sgl_router::state::kv_events::index: kv-events: /server_info introspection failed; skipping subscriber worker_url=http://192.168.45.97:30000 error=/server_info failed after 3 attempts: network error: error sending request for url (http://192.168.45.97:30000/server_info)
+^C2026-12-12T18:08:05.348881Z  INFO sgl_router: got SIGINT, shutting down without the readiness drain
+2026-12-12T18:08:05.349758Z  INFO sgl_router: shutdown complete inflight_drain_secs=0
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# unset ALL_PROXY all_proxy^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 --port 6688 \
+    --request-timeout-secs 3600 \
+    --stale-request-timeout-secs 3600 \
+    --stream-idle-timeout-secs 600
+2026-12-12T19:12:14.297742Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T19:12:14.297777Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T19:12:14.297786Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T19:12:14.298206Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv4
+2026-12-12T19:12:14.299739Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T19:12:14.300095Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T19:12:14.300126Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T19:12:14.344113Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T19:12:14.344178Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T19:12:14.384655Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T19:12:16.301006Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=1 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T19:12:18.403860Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=2 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T19:12:20.607375Z  WARN sgl_router::workers::introspect: introspect: request failed; will retry worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempt=3 error=error sending request for url (http://192.168.45.96:30000/server_info)
+2026-12-12T19:12:20.607407Z  WARN sgl_router::workers::introspect: introspect: failed after retries; treating the endpoint as absent worker_url=http://192.168.45.96:30000 url=http://192.168.45.96:30000/server_info attempts=3
+2026-12-12T19:12:20.607437Z ERROR sgl_router::workers::manager: worker manager: refused to register worker due to mixed PD/plain configuration worker_url=http://192.168.45.96:30000 error=worker WorkerId("http://192.168.45.96:30000") for model ModelId("dsv4") would mix PD (plain) with plain workers on the same model    sgl-router does not support mixed pools. Use one of: only Plain workers, or only Prefill+Decode workers.
+^C2026-12-12T19:12:28.309799Z  INFO sgl_router: got SIGINT, shutting down without the readiness drain
+2026-12-12T19:12:28.311234Z  INFO sgl_router: shutdown complete inflight_drain_secs=0
+2026-12-12T19:12:28.311432Z  WARN sgl_router::state::kv_events::index: kv-events pump: receiver closed unexpectedly; exiting
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# unset ALL_PROXY all_proxy^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 --port 6688 \
+    --request-timeout-secs 3600 \
+    --stale-request-timeout-secs 3600 \
+    --stream-idle-timeout-secs 600
+2026-12-12T19:28:15.767783Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T19:28:15.767814Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T19:28:15.767824Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T19:28:15.768227Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv4
+2026-12-12T19:28:15.769807Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T19:28:15.769998Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T19:28:15.770027Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T19:28:15.812015Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T19:28:15.812083Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T19:28:15.819389Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.96:30000 backend_mode=Plain resolved_mode=Prefill backend_bootstrap_port=None resolved_bootstrap_port=Some(8998)
+2026-12-12T19:28:15.819430Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T19:28:15.852508Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T19:28:15.863346Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.96:30000
+2026-12-12T19:33:47.500042Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="710e2476a78a4208ada73d681a6c7224" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300123
+2026-12-12T19:33:47.509665Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="75b7b70860f5457db4c10cc6a53c4757" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300112
+2026-12-12T19:33:47.547098Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="6cade26bbe2c4295aecc3ebb0efcf1f0" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300164
+2026-12-12T19:33:47.553620Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="f039e3a23b2842439c23a484b68f1c31" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300166
+2026-12-12T19:33:47.553734Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="bb85542976c448c1953a8f382c9ecbac" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300161
+2026-12-12T19:33:47.554005Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="61769f981fdf424ab120ae7b5f574433" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300151
+2026-12-12T19:33:47.555030Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="a2fe5ce5ab49469195fb4288ee855886" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300184
+2026-12-12T19:33:47.557687Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="e2627b7205884fccb10d2f42040da9cc" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=300191
+2026-12-12T19:36:45.889346Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="a51a55f8291a47889749b5cdd390ccfd" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6589
+2026-12-12T19:36:46.229250Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ac2c9b02a9f14fc299ace2da0996e742" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6924
+2026-12-12T19:36:46.234372Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="0ee54cffbabd466baf42c260ba009121" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6924
+2026-12-12T19:36:46.237570Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="cd14ba2ffed44325853c98b5e254861a" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6922
+2026-12-12T19:36:46.238183Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1f5adf60331244d4b7b03ce298a9c9a7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6901
+2026-12-12T19:36:46.239096Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="e5d0264f80764f7fa803e09e81847ecd" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6918
+2026-12-12T19:36:46.242523Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ac879eedef3d4a529fbe32b489d98011" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6916
+2026-12-12T19:36:46.243365Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="256f28c1109a4c87b8b811bccff0f047" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6912
+2026-12-12T19:37:35.731723Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="f1fdddf3248846e690e60653b5f86c14" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6314
+2026-12-12T19:37:36.038777Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="cdf16f193d074016ae09896342645ffb" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6594
+2026-12-12T19:37:36.043309Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="198c0b33e1c1455d9b99c4ee96fb9959" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6615
+2026-12-12T19:37:36.043400Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="cea88e7c85b1450a9996ee7c4765135d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6605
+2026-12-12T19:37:36.043526Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="497de1d49011493fb26cc2411e5653f9" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6610
+2026-12-12T19:37:36.044050Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="79726d1cb5544bf3948835ee05c62403" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6621
+2026-12-12T19:37:36.048239Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ea82880735b84c5b9156f201dd57ccc4" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6598
+2026-12-12T19:37:36.048430Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="05ba0b0ae0cd4ccdab7757990dc9ab6c" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6593
+2026-12-12T19:37:42.255188Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="eea6046d650948ce9cbdd50870ccc7d3" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6520
+2026-12-12T19:37:42.582275Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="52a8d3b0616f481dab6939cae6c9180e" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6530
+2026-12-12T19:37:42.582405Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="35fb1410734a4e2097b99565a2168718" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6531
+2026-12-12T19:37:42.582626Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="389da5e34e6d49428d547c5a638c99bf" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6541
+2026-12-12T19:37:42.586655Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="c4f995ec11be49b590901d49494fbdcb" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6533
+2026-12-12T19:37:42.587313Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="2b8b2daa60824245a3cad511eb289b8a" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6534
+2026-12-12T19:37:42.587376Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="9b791ce9b78944c39c3764516c36cfb2" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6540
+2026-12-12T19:37:42.587438Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1a478d762c80490a9089849dc9343380" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6538
+2026-12-12T19:37:48.699668Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="8e454a748615485ca8bb83e600681a1c" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6441
+2026-12-12T19:37:49.040458Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="a4775903ff7f48428dbc24129dfbf61d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6454
+2026-12-12T19:37:49.045428Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="46c03d16af334610baef5645b5de6fa8" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6458
+2026-12-12T19:37:49.045518Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="4739031fbae648d5977b4200a1acb2b4" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6413
+2026-12-12T19:39:20.802354Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="be65c2533bdd4b93a0b4d6c1943b9187" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6300
+2026-12-12T19:39:21.135364Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="2a960a4f2bc945819f2ff1c264141bf7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6638
+2026-12-12T19:39:21.136243Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="663e1e23e49e4efd979f2a89e8256ad7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6629
+2026-12-12T19:39:21.141647Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="2a3cfe644ba64279b57aa10c16b0792c" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6618
+2026-12-12T19:39:21.141723Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="0ee9d3676e894f06969b9b36a46b8838" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6629
+2026-12-12T19:39:21.146117Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="e38a331f2e8d433ebab1e9570485cd3d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6628
+2026-12-12T19:39:21.146151Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7c970e04ea6e464ba55de757c6ec2b5f" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6617
+2026-12-12T19:39:21.147147Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="897ea41e80df4786b645ea09c7251527" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6613
+2026-12-12T19:39:27.272682Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="e52c62c235b14d99b84c85e17e1faa62" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6467
+2026-12-12T19:39:27.604496Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="c11759f622d14049829dae8d70e80280" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6457
+2026-12-12T19:39:27.608612Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="399f986fc23048cfbd54d26fd6fe5cc7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6469
+2026-12-12T19:39:27.609102Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="63ec4bf1be1f4d5f8d6a69a30756e9ec" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6456
+2026-12-12T19:39:27.609217Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="494c26a3abba4076b23069b21da43388" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6457
+2026-12-12T19:39:27.610034Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ee5227deb4fc473989922a7e3f4f1c79" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6467
+2026-12-12T19:39:27.610169Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="fd9c539624c14cdfbc9d49f1b36667fb" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6458
+2026-12-12T19:39:27.610739Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="30210c8cdb5349699dd9bda92607a4f5" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6464
+2026-12-12T19:45:24.314362Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ec2eb7e772e84d02932acc3b415fed33" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6433
+2026-12-12T19:45:24.659204Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="e25596a8ff8b4c29a57afeaa417ce342" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6753
+2026-12-12T19:45:24.659321Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="348ba35694aa47f185f9e578e9f778a5" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6758
+2026-12-12T19:45:24.659364Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ba2ed111802e4e8882289f90d7c383f4" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6784
+2026-12-12T19:45:24.660184Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="76cc3ebc9a974efb9c5c337172268712" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6770
+2026-12-12T19:45:24.660438Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1c501e7e914445289b9a99a42ffc7e78" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6750
+2026-12-12T19:45:24.660596Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7e9b1fb87ace46539c37decd1655555f" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6765
+2026-12-12T19:45:24.661250Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="9e03a99889c74176b1dba7f80afa774d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6777
+2026-12-12T19:45:37.152505Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="8f2d4993c7834723818250f19cc5119a" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6069
+2026-12-12T19:45:38.229170Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="9a37aae3ee144b909f77c17d97e1f801" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6627
+2026-12-12T19:45:38.582270Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ec5196cc7cca4990b731fe4784f4f755" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6701
+2026-12-12T19:45:38.582389Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7bc32d8f5d164c348db2f47071cb0c0e" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6918
+2026-12-12T19:45:38.582832Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="758fff11c5224a928b2c9b272778f71b" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6889
+2026-12-12T19:45:39.237719Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="2fe206b719f64d8182137b0db83f2c10" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6669
+2026-12-12T19:45:39.573364Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="560acca48c3d417abd458f73b4bc1ff0" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6567
+2026-12-12T19:45:39.573967Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="0102c664ad384fbe99cb09334aedf575" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6596
+2026-12-12T19:46:46.743233Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="fdd01fd53f084aee91376b8d4f627767" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6100
+2026-12-12T19:46:47.090393Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7e2cb898cf194b26a795835632fbb4dc" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6436
+2026-12-12T19:46:47.090731Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="d1190ea7aef9425ba20e35a6f5510ca0" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6442
+2026-12-12T19:46:47.091071Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="bd6d73fe4c72492cb7b9cafd3e131fb3" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6432
+2026-12-12T19:46:59.902206Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="93cb7de0927b4980b92ceece0a4b0cc6" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6252
+2026-12-12T19:47:00.251001Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1e5403cb9ae340cdbba7241d7e4a36f3" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6571
+2026-12-12T19:47:00.930699Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="d4e4c9de1ffd47f49e5a16cb0bbcd056" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6838
+2026-12-12T19:47:01.288711Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="78a9891326624aa7863e85d60397850a" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6530
+2026-12-12T19:48:01.268254Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="365eb915f44f477f8c2820629bfdcfd7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5816
+2026-12-12T19:48:01.296824Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="8304f8e132724eb5975fab091059c504" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5839
+2026-12-12T19:48:12.538737Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7c40ba8911c640ecb541dc6d19d40b66" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5633
+2026-12-12T19:48:16.043231Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="5ce113dbac2b481e9b4be2430f8746da" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5794
+2026-12-12T19:49:10.935249Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="dc574420434a48ec9a9a6bdde6ebcab8" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5318
+2026-12-12T19:49:22.303147Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="0892e4983031453db180142222d75879" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5157
+2026-12-12T19:52:37.955427Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1358299149964e1ba6ec0ffd2f5871d7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6328
+2026-12-12T19:52:38.306293Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="800689da121d4ed2a9fe3651fc86a743" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6668
+2026-12-12T19:52:38.306480Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="57917280b70545f190100c80bf27aa8f" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6663
+2026-12-12T19:52:38.306559Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="c5af261483444642a19d2cc8fa73af93" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6653
+2026-12-12T19:52:38.307006Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="cb3f4a430b4146a882f267f3ef1d8f85" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6675
+2026-12-12T19:52:38.307213Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="83ee1df7f9f44849bf3dc9346f8a4227" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6658
+2026-12-12T19:52:38.307654Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="00afb327d2a04ce787256a5b3a0d1161" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6649
+2026-12-12T19:52:38.307687Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="db1b877280dd42a79f32e0e1f23abccc" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6643
+2026-12-12T19:52:51.364263Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1619c213ebf24ca082bd4ec5c8fd8165" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6582
+2026-12-12T19:52:52.098165Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="c4cbfb803a87480cb6ac17bda31073e9" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=7258
+2026-12-12T19:52:52.457224Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="ecccfef7deb74dc7a9e4eb5f9a8dbb1c" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=7054
+2026-12-12T19:52:52.458055Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="700ec8d273d543568d383f9a497908aa" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=7113
+2026-12-12T19:52:52.791932Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="64ca2aa33f204ce3bf12d7e5f83178f9" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=7209
+2026-12-12T19:52:52.792190Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="558989638e2043d68e89ffc3c78596cc" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=7000
+2026-12-12T19:52:53.479412Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="9d47ed2180ec482a9c3b0d46e9b95d4b" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6822
+2026-12-12T19:52:53.479925Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="db4ab71b728e49bdb86e0c5d3b3cec38" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6793
+2026-12-12T19:56:38.289796Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1f1245438a8d4ab7ae73e41ba10cd110" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6623
+2026-12-12T19:56:38.320602Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="8149f167d529412b97a28fcbcd474f6d" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6664
+2026-12-12T19:56:38.653150Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="7f7a4f470a5e4020a45fb329604d22b0" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6992
+2026-12-12T19:56:38.654012Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="136eb07ba35949d49fdc9873969b33de" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=6982
+2026-12-12T19:57:42.535823Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="1f97d1f64c2a40718f9b74eda4f7bd37" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5416
+2026-12-12T19:57:55.546471Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=200 outcome="success" worker="http://192.168.45.97:30000" engine_rid="28e6e710a773460e9324fab39a6c5073" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=5465
+2026-12-12T20:04:48.913821Z  INFO sgl_router: got SIGTERM, shutting down
+2026-12-12T20:04:48.913856Z  INFO sgl_router::server::shutdown: draining: /readyz now 503, waiting before the server stops accepting drain_secs=30
+Killed
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# ^C
+root@localhost:/home/y30082119# sgl-router     --model-id dsv4     --no-tokenizer     --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000     --host 0.0.0.0 --port 6688     --request-timeout-secs 3600     --stale-request-timeout-secs 3600     --stream-idle-timeout-secs 600^C
+root@localhost:/home/y30082119# #!/bin/bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://192.168.45.96:30000 http://192.168.45.97:30000 \
+    --host 0.0.0.0 --port 6688 \
+    --request-timeout-secs 3600 \
+    --stale-request-timeout-secs 3600 \
+    --stream-idle-timeout-secs 600
+2026-12-12T20:50:41.976455Z  INFO sgl_router::server::routes::chat: request body cap max_body_bytes=33554432 source="default"
+2026-12-12T20:50:41.976485Z  WARN sgl_router: shutdown drain leaves no room under terminationGracePeriodSeconds for the in-flight drain that follows it; raise the grace period to at least the drain plus in-flight request time, or lower the drain. If the grace period is already higher, declare it with --termination-grace-secs shutdown_drain_secs=30 termination_grace_secs=30 grace_declared=false
+2026-12-12T20:50:41.976494Z  INFO sgl_router: sgl-router 0.1.0 starting on 0.0.0.0:6688 configured_decode_policy=PowerOfTwo
+2026-12-12T20:50:41.976865Z  INFO sgl_router::tokenizer: tokenizer disabled; workers tokenize requests model=dsv4
+2026-12-12T20:50:41.978278Z  INFO sgl_router: listening on 0.0.0.0:6688
+2026-12-12T20:50:41.978462Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.96:30000 (Plain)
+2026-12-12T20:50:41.978486Z  INFO sgl_router::workers::manager: discovery: +worker http://192.168.45.97:30000 (Plain)
+2026-12-12T20:50:42.018260Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.97:30000 backend_mode=Plain resolved_mode=Decode backend_bootstrap_port=None resolved_bootstrap_port=None
+2026-12-12T20:50:42.018341Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.97:30000 supports_inline_system=false
+2026-12-12T20:50:42.030772Z  INFO sgl_router::workers::manager: /server_info overrode discovery-backend classification worker_url=http://192.168.45.96:30000 backend_mode=Plain resolved_mode=Prefill backend_bootstrap_port=None resolved_bootstrap_port=Some(8998)
+2026-12-12T20:50:42.030823Z  INFO sgl_router::workers::manager: /v1/messages keeps inline system turns in place only while every worker of the model reports supports_inline_system worker_url=http://192.168.45.96:30000 supports_inline_system=false
+2026-12-12T20:50:42.056246Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.97:30000
+2026-12-12T20:50:42.078797Z  INFO sgl_router::state::kv_events::index: kv-events: worker is not publishing; cache-aware routing disabled for this worker worker_url=http://192.168.45.96:30000
+2026-12-12T20:56:44.412973Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.413036Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=1974597163450115373 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.413095Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.413135Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=6216964625441273421 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.413232Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.413254Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=7166927191451083653 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.413619Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.413651Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=5926990021164975863 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.414234Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.414288Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=1806434498858180120 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.414338Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.414373Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=1069536304461405537 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.414415Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.414408Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414450Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=8332172320151348908 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.414489Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414526Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414588Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414740Z  WARN sgl_router::proxy: worker closed the connection before answering; failing for a fresh dispatch worker=http://192.168.45.96:30000 error=error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (SendRequest): connection closed before message completed
+2026-12-12T20:56:44.414761Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=8421284923717193571 error=upstream closed the connection before answering: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.414855Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414883Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414851Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.414933Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.422015Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=3684239939891894187 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422058Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=6552893853947185005 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422096Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422159Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="c66a216642bb46ec8b9c0e025ab73218" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331385
+2026-12-12T20:56:44.422185Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=7773635718773189145 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422304Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422325Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422339Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.422341Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=7979232456347576751 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422352Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="8d581dbf83f74f05a38960ea255bcdf7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331303
+2026-12-12T20:56:44.422461Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422530Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="c5143e45e67c41f48f974e6b1c53f5b7" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331360
+2026-12-12T20:56:44.422588Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.422602Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=4936947101298487100 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422603Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.422653Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422692Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="be0c9cabf78b4df4ad76766a3a5af927" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331333
+2026-12-12T20:56:44.422707Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=490380817252275554 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.422806Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.422837Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="15681133c159469ba62e116f518fbcbb" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331303
+2026-12-12T20:56:44.423260Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.423357Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="1949e63dd8b24c058427a88d6972c570" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331307
+2026-12-12T20:56:44.423386Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.423400Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=2545142974118374280 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:56:44.423874Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:56:44.424446Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.424562Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.424591Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:56:44.424608Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.424631Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="4cc89edb10464efa842ec61a43eed089" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331387
+2026-12-12T20:56:44.424981Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.425078Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.425590Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.425636Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.427203Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.428677Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.428735Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.429581Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.429642Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.429696Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=899628514610381151 error=worker circuit breaker open: http://192.168.45.96:30000
+2026-12-12T20:56:44.429767Z  WARN sgl_router::server::error: service unavailable upstream=http://192.168.45.96:30000 reason="breaker_open"
+2026-12-12T20:56:44.429796Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="error" worker="http://192.168.45.96:30000" engine_rid="f1d18d80e6c54a78b87a73e00fff9e00" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=331314
+2026-12-12T20:56:44.430165Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.430393Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.430723Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.433153Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:56:44.433194Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:57:08.057141Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:08.057179Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:08.057208Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1159
+2026-12-12T20:57:08.454417Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:08.454455Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:08.454505Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1531
+2026-12-12T20:57:08.831971Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:08.832001Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:08.832051Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1881
+2026-12-12T20:57:09.056737Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.056766Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.056803Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2078
+2026-12-12T20:57:09.140902Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.140932Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.140956Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2134
+2026-12-12T20:57:09.232842Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.232874Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.232926Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2201
+2026-12-12T20:57:09.329776Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.329803Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.329858Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2270
+2026-12-12T20:57:09.412343Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.412374Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.412432Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2327
+2026-12-12T20:57:09.494189Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.494220Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.494240Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2381
+2026-12-12T20:57:09.542472Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.542503Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.542560Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2404
+2026-12-12T20:57:09.613247Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.613278Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.613307Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2446
+2026-12-12T20:57:09.615117Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.615141Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.615166Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2449
+2026-12-12T20:57:09.753070Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.753105Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.753127Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2509
+2026-12-12T20:57:09.796199Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.796227Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.796248Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2524
+2026-12-12T20:57:09.839517Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.839558Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.839616Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2542
+2026-12-12T20:57:09.868687Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.868720Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.868752Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2544
+2026-12-12T20:57:09.901875Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.901907Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.901928Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2552
+2026-12-12T20:57:09.933320Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.933347Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.933392Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2555
+2026-12-12T20:57:09.963272Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.963307Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.963334Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2560
+2026-12-12T20:57:09.986989Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.987023Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.987049Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2555
+2026-12-12T20:57:09.991718Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.991744Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.991788Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2557
+2026-12-12T20:57:09.994209Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:09.994239Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:09.994301Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2560
+2026-12-12T20:57:10.602800Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:10.602836Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:10.602873Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2500
+2026-12-12T20:57:10.607847Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:10.607879Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:10.607913Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=3389
+2026-12-12T20:57:11.003082Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.003112Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.003134Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2502
+2026-12-12T20:57:11.380671Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.380699Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.380722Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2504
+2026-12-12T20:57:11.592954Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.592981Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.593032Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:11.690271Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.690299Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.690356Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2505
+2026-12-12T20:57:11.779877Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.779902Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.779923Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2502
+2026-12-12T20:57:11.871229Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.871255Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.871274Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2497
+2026-12-12T20:57:11.960229Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:11.960261Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:11.960300Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2503
+2026-12-12T20:57:12.057184Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.057214Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.057235Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2519
+2026-12-12T20:57:12.093568Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.093595Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.093616Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2506
+2026-12-12T20:57:12.207561Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.207588Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.207608Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:12.209067Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.209093Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.209114Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2510
+2026-12-12T20:57:12.301527Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.301555Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.301576Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2504
+2026-12-12T20:57:12.360966Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.360992Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.361012Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2520
+2026-12-12T20:57:12.433505Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.433533Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.433557Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:12.466649Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.466675Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.466701Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2516
+2026-12-12T20:57:12.527580Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.527611Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.527634Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2519
+2026-12-12T20:57:12.717098Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.717126Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.717148Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2562
+2026-12-12T20:57:12.731636Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.731665Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.731685Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2559
+2026-12-12T20:57:12.732718Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.732742Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.732757Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.732761Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2560
+2026-12-12T20:57:12.732779Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.732808Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2560
+2026-12-12T20:57:12.735290Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:12.735310Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:12.735325Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2563
+2026-12-12T20:57:13.196400Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:13.196428Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:13.196456Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:13.342107Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:13.342137Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:13.342155Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=5887
+2026-12-12T20:57:13.553369Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:13.553399Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:13.553426Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2505
+2026-12-12T20:57:13.913997Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:13.914027Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:13.914095Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2505
+2026-12-12T20:57:14.149885Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.149917Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.149966Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2513
+2026-12-12T20:57:14.247236Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.247265Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.247284Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2512
+2026-12-12T20:57:14.335174Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.335203Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.335224Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2511
+2026-12-12T20:57:14.432605Z  WARN sgl_router::server::routes::chat::forward: prefill failed prefill_url=http://192.168.45.96:30000 bootstrap_room=4297765893487210712 error=upstream unreachable: worker http://192.168.45.96:30000/
+2026-12-12T20:57:14.432747Z  WARN sgl_router::server::error: upstream worker unreachable upstream=http://192.168.45.96:30000/ error=worker http://192.168.45.96:30000/: post /v1/chat/completions: error sending request for url (http://192.168.45.96:30000/v1/chat/completions): client error (Connect): tcp connect error: Connection refused (os error 111)
+2026-12-12T20:57:14.433435Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=502 outcome="error" worker="http://192.168.45.96:30000" engine_rid="617344f75ac44cfd840a0d5964b9e4fa" model="dsv4" stream=true images=0 videos=0 audios=0 latency_ms=2517
+2026-12-12T20:57:14.433774Z  WARN sgl_router::proxy::abort: engine abort failed error=error sending request for url (http://192.168.45.96:30000/abort_request)
+2026-12-12T20:57:14.439427Z  WARN sgl_router::proxy::abort: engine abort failed error=HTTP status client error (401 Unauthorized) for url (http://192.168.45.97:30000/abort_request)
+2026-12-12T20:57:14.517570Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.517602Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.517680Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2513
+2026-12-12T20:57:14.614036Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.614067Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.614092Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2512
+2026-12-12T20:57:14.656498Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.656528Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.656556Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2513
+2026-12-12T20:57:14.793637Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.793668Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.793689Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2517
+2026-12-12T20:57:14.813261Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.813291Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.813313Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2520
+2026-12-12T20:57:14.859743Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.859772Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.859795Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2514
+2026-12-12T20:57:14.913887Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:14.913914Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:14.913941Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:15.013102Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.013134Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.013157Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2510
+2026-12-12T20:57:15.023456Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.023494Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.023565Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2504
+2026-12-12T20:57:15.090200Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.090228Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.090251Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2518
+2026-12-12T20:57:15.458278Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.458315Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.458343Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2553
+2026-12-12T20:57:15.476095Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.476130Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.476218Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2553
+2026-12-12T20:57:15.478696Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.478726Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.478758Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2555
+2026-12-12T20:57:15.479381Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.479407Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.479446Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2556
+2026-12-12T20:57:15.481590Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.481619Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.481645Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2558
+2026-12-12T20:57:15.750797Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.750830Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.750857Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2510
+2026-12-12T20:57:15.876331Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:15.876363Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:15.876395Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=5179
+2026-12-12T20:57:16.106018Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.106048Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.106079Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2508
+2026-12-12T20:57:16.465284Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.465312Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.465379Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2507
+2026-12-12T20:57:16.702855Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.702883Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.702906Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2509
+2026-12-12T20:57:16.798359Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.798385Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.798409Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2507
+2026-12-12T20:57:16.883277Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.883304Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.883336Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2503
+2026-12-12T20:57:16.967337Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:16.967365Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:16.967389Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2489
+2026-12-12T20:57:17.038318Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.038349Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.038373Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2476
+2026-12-12T20:57:17.115135Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.115161Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.115185Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2457
+2026-12-12T20:57:17.150921Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.150948Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.151067Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2450
+2026-12-12T20:57:17.280720Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.280746Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.280771Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2401
+2026-12-12T20:57:17.311519Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.311548Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.311600Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2391
+2026-12-12T20:57:17.336747Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.336780Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.336805Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2374
+2026-12-12T20:57:17.338286Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.338311Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.338336Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2376
+2026-12-12T20:57:17.411403Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.411435Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.411460Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2312
+2026-12-12T20:57:17.433382Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.433415Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.433439Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2294
+2026-12-12T20:57:17.433805Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.433827Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.433847Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2294
+2026-12-12T20:57:17.644252Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.644279Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.644303Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2013
+2026-12-12T20:57:17.648763Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.648790Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.648815Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2001
+2026-12-12T20:57:17.653268Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.653302Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.653328Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2005
+2026-12-12T20:57:17.653612Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.653640Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.653662Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=2006
+2026-12-12T20:57:17.656229Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.656251Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.656270Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1993
+2026-12-12T20:57:17.677110Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.677141Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.677166Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1882
+2026-12-12T20:57:17.704727Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.704756Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.704780Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=4312
+2026-12-12T20:57:17.718487Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.718514Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.718538Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1567
+2026-12-12T20:57:17.745929Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.745957Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.745978Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1233
+2026-12-12T20:57:17.796818Z  WARN sgl_router::server::routes::chat::reorg: reorg selection failed model=dsv4 stage=Some(Prefill) error=no candidates
+2026-12-12T20:57:17.796850Z  WARN sgl_router::server::error: service unavailable model=dsv4 reason="no_prefill_workers_available"
+2026-12-12T20:57:17.796876Z  INFO sgl_router::server::app: http_request pod_id=localhost.localdomain request_id=- method=POST path=/v1/chat/completions status=503 outcome="backpressure" worker="" engine_rid="" model="" stream=false images=0 videos=0 audios=0 latency_ms=1890
