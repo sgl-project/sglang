@@ -560,8 +560,9 @@ class _OneImageSdpa(vision.VisionSdpaAttention):
 
 
 @pytest.mark.parametrize("incumbent", ["default", "sdpa"])
+@pytest.mark.parametrize("one_image_per_call", [False, True])
 def test_implicit_offsets_probe_the_segments_kernels_resolve(
-    stubbed, monkeypatch, incumbent
+    stubbed, monkeypatch, incumbent, one_image_per_call
 ):
     """Gemma 3 sends SigLIP one image at a time without offsets, so kernels split
     a probe by bsz and seq_len. A 256x64 probe sent as one 16384-row sequence
@@ -575,6 +576,7 @@ def test_implicit_offsets_probe_the_segments_kernels_resolve(
         num_heads=HEADS,
         num_kv_heads=HEADS,
         flatten_batch=True,
+        one_image_per_call=one_image_per_call,
     )
     call = _call([4096], bsz=1, seq_len=4096, cu_seqlens=None, forward_metadata=None)
     layer.forward(**call, max_seqlen=None)
@@ -585,7 +587,10 @@ def test_implicit_offsets_probe_the_segments_kernels_resolve(
         )
         assert int(offsets[-1]) == probe["q"].shape[0]
         assert int(offsets.diff().max()) == probe["max_seqlen"]
-    assert any(probe["bsz"] > 1 for probe in probes) == (incumbent == "default")
+    assert any(probe["bsz"] == 1 for probe in probes)
+    assert any(probe["bsz"] > 1 for probe in probes) == (
+        incumbent == "default" and not one_image_per_call
+    )
 
 
 def test_an_edge_out_of_memory_keeps_the_default_and_the_request(stubbed, monkeypatch):

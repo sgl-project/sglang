@@ -1591,6 +1591,7 @@ class VisionAttention(nn.Module):
         packed_input: bool = False,
         measure_backends: bool = False,
         dp_warms_all_ranks: bool = False,
+        one_image_per_call: bool = False,
         **kwargs,
     ):
         """``measure_backends`` lets a caller-owned ``qkv_backend`` be replaced,
@@ -1670,6 +1671,7 @@ class VisionAttention(nn.Module):
                 self.qkv_backend = VisionAutoAttention(
                     incumbent=self.qkv_backend_name,
                     incumbent_backend=qkv_backend,
+                    one_image_per_call=one_image_per_call,
                     **backend_kwargs,
                 )
         else:
@@ -1706,7 +1708,9 @@ class VisionAttention(nn.Module):
                 )
 
                 self.qkv_backend = VisionAutoAttention(
-                    incumbent=incumbent, **backend_kwargs
+                    incumbent=incumbent,
+                    one_image_per_call=one_image_per_call,
+                    **backend_kwargs,
                 )
             else:
                 self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](**backend_kwargs)

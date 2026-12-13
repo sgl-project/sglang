@@ -290,6 +290,7 @@ class VisionAutoAttention(nn.Module):
         *,
         incumbent: str,
         incumbent_backend: Optional[VisionAttentionBackend] = None,
+        one_image_per_call: bool = False,
         **ctor_kwargs,
     ):
         super().__init__()
@@ -317,8 +318,8 @@ class VisionAutoAttention(nn.Module):
                 logger.debug("vision attention auto: %s unavailable (%s)", name, exc)
         # Layers with different successful constructors cannot share decisions.
         self._backend_names = tuple(sorted(self._backends))
-        # A flatten_batch SDPA asserts bsz == 1, so its callers send one image at a time.
-        self._one_image_per_call = (
+        # Gemma 3 slices the input per image even when the backend accepts batches.
+        self._one_image_per_call = one_image_per_call or (
             isinstance(self._backends[incumbent], VisionSdpaAttention)
             and self._flatten_batch
         )
@@ -487,6 +488,7 @@ class VisionAutoAttention(nn.Module):
             _physical_batch(call, self._flatten_batch),
             _dense_batch(call),
             call["cu_seqlens"] is None,
+            self._one_image_per_call,
         )
         self._layer_shape = _LAYER_SHAPES.setdefault(shape, shape)
         return self._layer_shape
@@ -992,12 +994,14 @@ def _layer_label(layer_shape: tuple) -> str:
         physical,
         dense,
         implicit,
+        one_image_per_call,
     ) = layer_shape
     return (
         f"{str(dtype).removeprefix('torch.')} {heads}x{head_dim} "
         f"strides {q_stride},{k_stride},{v_stride} scale {scale!r} {incumbent}"
         f" flatten={flatten_batch} maskless={maskless_sdpa} physical={physical}"
         f" dense={dense} implicit={implicit} backends {','.join(backends)}"
+        f"{' single-image' if one_image_per_call else ''}"
     )
 
 
