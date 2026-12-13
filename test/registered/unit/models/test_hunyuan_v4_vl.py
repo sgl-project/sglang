@@ -5627,7 +5627,7 @@ def test_minimal_cli_preserves_graph_overlap_and_memory_defaults(
         if "mem_fraction_static" in values
     ]
     assert memory_declarations == [
-        ("_handle_gpu_memory_settings", cfg["mem_fraction_static"])
+        ("handle_mem_fraction_static", cfg["mem_fraction_static"])
     ]
     assert resolution_result(explicit, "mem_fraction_static") == 0.83
     assert resolution_result(explicit, "disable_overlap_schedule") is True
@@ -5890,6 +5890,10 @@ def test_hy4_request_table_reserve_matches_the_runtime_table():
         attn_dp_size=1,
         mambaish_config=None,
         _unified_sized=None,
+        post_capture_kv_active=False,
+    )
+    sizer._post_capture_decode_graph_max_bs = lambda: (
+        KVCacheConfigurator._post_capture_decode_graph_max_bs(sizer)
     )
     with get_context().override_server_args(max_running_requests=None):
         for token_capacity in (H200_NO_SPEC_KV_TOKENS, 4 * HY4_CONTEXT_LEN):
