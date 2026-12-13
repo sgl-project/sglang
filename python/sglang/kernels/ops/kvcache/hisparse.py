@@ -36,11 +36,9 @@ def _spec_copy_workspace_bytes(batch: int, capacity: int) -> int:
     cursor = place(cursor, rows * 4)  # raw device rows
     cursor = place(cursor, rows * 8)  # address-sorted host rows
     cursor = place(cursor, rows * 4)  # address-sorted device rows
-    cursor = place(cursor, batch * (_SPEC_COPY_MAX_BUCKETS + 1) * 4)
-    cursor = place(cursor, batch * 8)
-    cursor = place(cursor, batch * 8)
-    cursor = place(cursor, batch * 4)
-    cursor = place(cursor, 16)
+    cursor = place(cursor, batch * (_SPEC_COPY_MAX_BUCKETS + 1) * 4)  # bucket offsets
+    cursor = place(cursor, batch * 4)  # per-request miss counts
+    cursor = place(cursor, 16)  # global min/max host row span
     return cursor
 
 

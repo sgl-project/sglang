@@ -13,6 +13,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef USE_ROCM
+#include <atomic>
+#include <mutex>
+#endif
 
 namespace sglang {
 
@@ -531,8 +535,6 @@ __global__ void __launch_bounds__(kSpecProbeThreads, 1) load_cache_to_device_buf
     int64_t page_size,
     int64_t* __restrict__ raw_src,
     int32_t* __restrict__ raw_dst,
-    uint64_t* __restrict__ req_min,
-    uint64_t* __restrict__ req_max,
     int32_t* __restrict__ req_count,
     uint64_t* __restrict__ global_min,
     uint64_t* __restrict__ global_max,
@@ -747,8 +749,6 @@ __global__ void __launch_bounds__(kSpecProbeThreads, 1) load_cache_to_device_buf
     }
     if (lane == 0) {
       req_count[bid] = snap_count;
-      req_min[bid] = lo;
-      req_max[bid] = hi;
       if (snap_count > 0) {
         atomicMin(reinterpret_cast<unsigned long long*>(global_min), static_cast<unsigned long long>(lo));
         atomicMax(reinterpret_cast<unsigned long long*>(global_max), static_cast<unsigned long long>(hi));
@@ -1129,8 +1129,6 @@ struct SpecCopyLayout {
   size_t sorted_src;
   size_t sorted_dst;
   size_t offsets;
-  size_t req_min;
-  size_t req_max;
   size_t req_count;
   size_t global_min;
   size_t bytes;
@@ -1150,8 +1148,6 @@ inline SpecCopyLayout spec_copy_layout(int64_t batch, int64_t capacity) {
   layout.sorted_src = place(rows * sizeof(int64_t));
   layout.sorted_dst = place(rows * sizeof(int32_t));
   layout.offsets = place(static_cast<size_t>(batch) * static_cast<size_t>(kSpecCopyMaxBuckets + 1) * sizeof(int32_t));
-  layout.req_min = place(static_cast<size_t>(batch) * sizeof(uint64_t));
-  layout.req_max = place(static_cast<size_t>(batch) * sizeof(uint64_t));
   layout.req_count = place(static_cast<size_t>(batch) * sizeof(int32_t));
   layout.global_min = place(2 * sizeof(uint64_t));
   layout.bytes = cursor;
@@ -1364,7 +1360,7 @@ __global__ void spec_bucketed_copy(
       }
     }
     const int local = table[group * width + bucket] + rest - prefix[group];
-    return group * capacity + local;
+    return static_cast<int64_t>(group) * capacity + local;
   };
 
   const char* host_base = static_cast<const char*>(host_cache);
@@ -1381,7 +1377,7 @@ __global__ void spec_bucketed_copy(
   int64_t src_loc = 0;
   int32_t dst_loc = 0;
   auto resolve = [&](int64_t row) {
-    const int pos = lookup(static_cast<int>(row));
+    const int64_t pos = lookup(static_cast<int>(row));
     src_loc = sorted_src[pos];
     dst_loc = sorted_dst[pos];
   };
@@ -1432,32 +1428,57 @@ __global__ void spec_bucketed_copy(
 // event APIs below are not aliased for USE_ROCM, so that build stays on one stream.
 #ifndef USE_ROCM
 struct SpecCommitOverlap {
-  cudaStream_t stream;
-  cudaEvent_t ready;
-  cudaEvent_t done;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ready = nullptr;
+  cudaEvent_t done = nullptr;
+  std::atomic<bool> initialized{false};
 };
 
 inline SpecCommitOverlap* spec_commit_overlap(int device) {
-  static SpecCommitOverlap slots[16] = {};
+  static SpecCommitOverlap slots[16];
+  static std::mutex init_mutex;
   if (device < 0 || device >= 16) {
     return nullptr;
   }
   SpecCommitOverlap* slot = &slots[device];
-  if (slot->stream != nullptr) {
+  if (slot->initialized.load(std::memory_order_acquire)) {
     return slot;
   }
-  if (cudaStreamCreateWithFlags(&slot->stream, cudaStreamNonBlocking) != cudaSuccess ||
-      cudaEventCreateWithFlags(&slot->ready, cudaEventDisableTiming) != cudaSuccess ||
-      cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming) != cudaSuccess) {
-    slot->stream = nullptr;
+  std::lock_guard<std::mutex> lock(init_mutex);
+  if (slot->initialized.load(std::memory_order_relaxed)) {
+    return slot;
+  }
+  int prev_device = -1;
+  const bool switched = (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device);
+  if (switched && cudaSetDevice(device) != cudaSuccess) {
     return nullptr;
   }
+  cudaStream_t s = nullptr;
+  cudaEvent_t r = nullptr;
+  cudaEvent_t d = nullptr;
+  const bool ok = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&r, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&d, cudaEventDisableTiming) == cudaSuccess;
+  if (!ok) {
+    if (d != nullptr) cudaEventDestroy(d);
+    if (r != nullptr) cudaEventDestroy(r);
+    if (s != nullptr) cudaStreamDestroy(s);
+    if (switched) cudaSetDevice(prev_device);
+    return nullptr;
+  }
+  if (switched) {
+    cudaSetDevice(prev_device);
+  }
+  slot->stream = s;
+  slot->ready = r;
+  slot->done = d;
+  slot->initialized.store(true, std::memory_order_release);
   return slot;
 }
 #endif
 
 __global__ void spec_init_copy_span(unsigned long long* span) {
-  span[0] = ~unsigned long long{0};
+  span[0] = ~0ull;
   span[1] = 0;
 }
 
@@ -1607,15 +1628,20 @@ void load_cache_to_device_buffer_spec(
   auto* sorted_src = reinterpret_cast<int64_t*>(copy_bytes + copy_layout.sorted_src);
   auto* sorted_dst = reinterpret_cast<int32_t*>(copy_bytes + copy_layout.sorted_dst);
   auto* copy_offsets = reinterpret_cast<int32_t*>(copy_bytes + copy_layout.offsets);
-  auto* req_min = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.req_min);
-  auto* req_max = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.req_max);
   auto* req_copy_count = reinterpret_cast<int32_t*>(copy_bytes + copy_layout.req_count);
   auto* global_min = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.global_min);
   auto* global_max = global_min + 1;
-  const cudaStream_t stream = LaunchKernel::resolve_device(device);
+  const auto stream = LaunchKernel::resolve_device(device);
   LaunchKernel(dim3(1), 1, stream)(spec_init_copy_span, reinterpret_cast<unsigned long long*>(global_min));
   const int copy_buckets = spec_copy_buckets(static_cast<int>(bs));
   const int copy_smem = spec_copy_smem_bytes(copy_buckets, static_cast<int>(bs));
+  RuntimeCheck(
+      copy_smem <= 48 * 1024,
+      "speculative copy shared memory (",
+      copy_smem,
+      " bytes) exceeds 48 KiB for batch size ",
+      bs,
+      ".");
   constexpr int hash_mask = CompactHashPosition<WORKSPACE_CAPACITY>::MASK;
   LaunchKernel(dim3(static_cast<uint32_t>(bs)), kSpecProbeThreads, stream)(
       load_cache_to_device_buffer_spec_gather_kernel<
@@ -1654,8 +1680,6 @@ void load_cache_to_device_buffer_spec(
       page_size,
       raw_src,
       raw_dst,
-      req_min,
-      req_max,
       req_copy_count,
       global_min,
       global_max,
@@ -1673,14 +1697,12 @@ void load_cache_to_device_buffer_spec(
       copy_offsets,
       WORKSPACE_CAPACITY,
       copy_buckets);
-  cudaStream_t commit_stream = stream;
+  auto commit_stream = stream;
 #ifndef USE_ROCM
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   cudaStreamGetCaptureInfo(stream, &capture_status, nullptr);
-  int device_index = 0;
-  cudaGetDevice(&device_index);
   SpecCommitOverlap* overlap =
-      capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device_index) : nullptr;
+      capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device.device_id) : nullptr;
   if (overlap != nullptr) {
     CHECK_CUDA(cudaEventRecord(overlap->ready, stream));
     CHECK_CUDA(cudaStreamWaitEvent(overlap->stream, overlap->ready, 0));

@@ -673,8 +673,11 @@ class TestHiSparseSpec(CustomTestCase):
             _SPEC_COPY_WORKSPACE_HELD,
         )
 
-        _SPEC_COPY_WORKSPACE.clear()
-        _SPEC_COPY_WORKSPACE_HELD.clear()
+        # Keep any previously active workspace alive in _SPEC_COPY_WORKSPACE_HELD
+        # so earlier CUDA-graph tests in the same process never lose their buffers.
+        prev_workspace = _SPEC_COPY_WORKSPACE.pop(DEVICE, None)
+        if prev_workspace is not None:
+            _SPEC_COPY_WORKSPACE_HELD.append(prev_workspace)
         hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         state = _make_state(
