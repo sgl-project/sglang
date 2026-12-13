@@ -68,7 +68,6 @@ def _top_p_pass_kernel(
     part_ptr,
     tail_ptr,
     bounds_ptr,
-    max_key_ptr,
     num_rows,
     vocab_size,
     num_tiles,
@@ -129,16 +128,18 @@ def _top_p_pass_kernel(
         hi = tl.sum(tl.where(j == first, cand, 0), axis=0)
         lo = tl.where(first == 0, lo, prev_cand + 1)
         if PASS == 1:
-            row_max_key = tl.max(
-                tl.load(
-                    max_key_ptr + row * NUM_CHUNKS + t,
-                    mask=t < num_tiles,
-                    other=0,
-                ),
-                axis=0,
-            )
-            hi = tl.minimum(hi, row_max_key)
-            lo = tl.minimum(lo, hi)
+            total_mass = tl.sum(tl.where(j == FANOUT - 1, mass, 0.0), axis=0)
+            if total_mass < target:
+                row_max_key = tl.max(
+                    tl.load(
+                        tail_ptr + row * stride_row + t * FANOUT,
+                        mask=t < num_tiles,
+                        other=0.0,
+                    ).to(tl.int32, bitcast=True),
+                    axis=0,
+                )
+                hi = tl.minimum(hi, row_max_key)
+                lo = tl.minimum(lo, hi)
         if tile == 0:
             tl.store(bounds_ptr + (PASS * num_rows + row) * 2, lo)
             tl.store(bounds_ptr + (PASS * num_rows + row) * 2 + 1, hi)
@@ -169,7 +170,10 @@ def _top_p_pass_kernel(
         out_part = part_ptr + PASS * stride_pass + row * stride_row + tile * FANOUT
         tl.store(out_part + j, tl.sum(mass_acc, axis=0))
         if PASS == 0:
-            tl.store(max_key_ptr + row * NUM_CHUNKS + tile, tile_max_key)
+            tl.store(
+                tail_ptr + row * stride_row + tile * FANOUT,
+                tile_max_key.to(tl.float32, bitcast=True),
+            )
         if PASS == PASSES - 1:
             out_tail = tail_ptr + row * stride_row + tile * FANOUT
             tl.store(out_tail + j, tl.sum(tail_acc, axis=0))
@@ -275,9 +279,6 @@ def top_p_renorm_probs_triton(
     bounds = torch.empty(
         (_TOP_P_PASSES + 1, batch_size, 2), dtype=torch.int32, device=device
     )
-    max_keys = torch.empty(
-        (batch_size, num_chunks), dtype=torch.int32, device=device
-    )
     top_ps = top_ps.contiguous()
     num_tiles = triton.cdiv(vocab_size, _TOP_P_CHUNK)
     grid = (batch_size, num_tiles)
@@ -289,7 +290,6 @@ def top_p_renorm_probs_triton(
             part,
             tail,
             bounds,
-            max_keys,
             batch_size,
             vocab_size,
             num_tiles,
