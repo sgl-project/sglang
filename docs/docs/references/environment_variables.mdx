@@ -140,6 +140,11 @@ SGLang supports various environment variables that can be used to configure its 
   </thead>
   <tbody>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the Kimi K3.1 MI35x runtime optimizations accompanying the AMD monokernel: a pre-planned verify replay reuses its staged inputs (`SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`), DFLASH decode's small device copies run as one launch (`SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`), and the DFLASH Mamba commit indices are built in one kernel (`SGLANG_OPT_DFLASH_COMMIT_METADATA`). Unset child switches follow this value; explicitly set child values take precedence, including `0`. Existing backend and capability checks still apply. This does not enable the monokernel backend itself.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the Kimi K3.1 GB300 runtime optimizations accompanying the NVIDIA megakernel: SGLang's DFLASH, custom all-reduce size, TRT-LLM MLA workspace and spec TP sync settings take their GB300 values, DCP push-combine rows per call rise from 1024 to 1536, K3 all-reduce fusion (`SGLANG_K3_AR_FUSION`) is forced on, and server argument resolution sets `CUDA_MODULE_LOADING=EAGER` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` for every spawned process. Unset child switches follow this value; explicitly set child values take precedence, including `0`. Existing backend and capability checks still apply. Simulation and debug controls remain independent. This does not enable the megakernel backend itself.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>

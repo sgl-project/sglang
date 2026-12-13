@@ -2965,6 +2965,14 @@ class KVCacheConfigurator:
             mla_pool_class = PageInterleaveMLATokenToKVPool
             mla_pool_kwargs["shard_spec"] = self.kv_shard_spec
             mla_pool_kwargs["shard_group"] = self.kv_shard_group
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.get()
+        ):
+            # the cast saturates out-of-range keys, so a target pool never takes it
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,

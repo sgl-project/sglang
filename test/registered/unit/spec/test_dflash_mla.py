@@ -337,6 +337,43 @@ class TestDFlashMLA(CustomTestCase):
         expected[[3, 4, 8]] = torch.cat((latent, rope), dim=-1)[[0, 1, 3]]
         torch.testing.assert_close(pool.kv_buffer[0], expected, rtol=0, atol=0)
 
+    def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
+        """The cast-on-write saturates an out-of-range key (a BF16 512 lands as 448 in
+        e4m3fn), so with its switch on a target MLA pool must keep the torch cast."""
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+        from sglang.srt.mem_cache import memory_pool
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        def build(*, is_draft_worker, spec_algorithm):
+            configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+            configurator.model_config = SimpleNamespace(
+                kv_lora_rank=KV_LORA, qk_rope_head_dim=ROPE
+            )
+            configurator.is_draft_worker = is_draft_worker
+            configurator.spec_algorithm = spec_algorithm
+            configurator.kv_cache_dtype = torch.float8_e4m3fn
+            configurator.kv_shard_rank = None
+            configurator.device = "cpu"
+            configurator.layer_info = SimpleNamespace(
+                num_effective_layers=1, start_layer=0, end_layer=1
+            )
+            return configurator._build_mla_kv_pool(
+                max_total_num_tokens=8, mla_pool_class=MLATokenToKVPool
+            )
+
+        with (
+            envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.override(True),
+            patch.object(kcc, "_is_hip", True),
+            patch.object(kcc.KVCacheConfigurator, "pool_page_size", 1),
+            patch.object(memory_pool, "is_hip", lambda: True),
+        ):
+            dflash = SpeculativeAlgorithm.DFLASH
+            target = build(is_draft_worker=False, spec_algorithm=dflash)
+            draft = build(is_draft_worker=True, spec_algorithm=dflash)
+        self.assertFalse(target.rocm_fp8_cast_on_write)
+        self.assertTrue(draft.rocm_fp8_cast_on_write)
+
 
 if __name__ == "__main__":
     unittest.main()

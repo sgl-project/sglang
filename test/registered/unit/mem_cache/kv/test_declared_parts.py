@@ -1465,7 +1465,7 @@ class TestDeclaredParts(CustomTestCase):
                     if mode in ring_keyword:
                         ring_rows.append(kw[ring_keyword[mode]])
 
-                def scatter(*args):
+                def scatter(*args, **kwargs):
                     conv_destinations.append(args[2])
 
                 target = {

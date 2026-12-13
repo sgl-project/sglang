@@ -83,6 +83,7 @@ class _FusedAcceptRound:
             kda.accept_count = state_pool.accept_count
             kda.accept_count.fill_(7)
         self.hybrid = object.__new__(HybridLinearAttnBackend)
+        self.hybrid.conv_scatter_raw_indices = False
         self.hybrid.linear_attn_backend = kda
 
     def layer(self, layer_id):

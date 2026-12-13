@@ -79,22 +79,27 @@ def _conv_finish_add_rmsnorm_kernel(
     G: tl.constexpr,
     GS: tl.constexpr,
     TAPS: tl.constexpr,
+    GP: tl.constexpr,
 ):
     t = tl.program_id(0)
-    g = tl.arange(0, G)
+    # GP = next_pow2(G): the tile's groups past G are masked out and add zero to the norm.
+    g = tl.arange(0, GP)
     c = g[:, None] * GS + tl.arange(0, GS)[None, :]
+    live = c < H
     pos = t % block_size
-    acc = tl.zeros((G, GS), tl.float32)
+    acc = tl.zeros((GP, GS), tl.float32)
     for j in tl.static_range(TAPS):
-        d = tl.load(D1 + t * d1_stride_t + j * d1_stride_j + g).to(tl.float32)
-        coef = tl.load(BASE + j * H + c).to(tl.float32) + d[:, None]
-        x = tl.load(X + (t - j) * H + c, mask=(pos >= j) & (c >= 0), other=0.0)
+        d = tl.load(D1 + t * d1_stride_t + j * d1_stride_j + g, mask=g < G, other=0.0)
+        coef = tl.load(BASE + j * H + c, mask=live, other=0.0).to(tl.float32)
+        coef += d.to(tl.float32)[:, None]
+        x = tl.load(X + (t - j) * H + c, mask=(pos >= j) & live, other=0.0)
         acc += coef * x.to(tl.float32)
-    s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(R + t * H + c).to(tl.float32)
-    tl.store(RO + t * H + c, s.to(RO.dtype.element_ty))
+    r = tl.load(R + t * H + c, mask=live, other=0.0).to(tl.float32)
+    s = acc.to(tl.bfloat16).to(tl.float32) + r
+    tl.store(RO + t * H + c, s.to(RO.dtype.element_ty), mask=live)
     rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
-    w = tl.load(W + c).to(tl.float32)
-    tl.store(Y + t * H + c, (s * rstd * w).to(Y.dtype.element_ty))
+    w = tl.load(W + c, mask=live, other=0.0).to(tl.float32)
+    tl.store(Y + t * H + c, (s * rstd * w).to(Y.dtype.element_ty), mask=live)
 
 
 def conv_prepare(
@@ -119,7 +124,8 @@ def conv_prepare(
     )
     group_size = h // num_groups
     # 64 groups x 16 channels per program: 8 programs per row at H = 8192. Arbitrary, not tuned.
-    bg = min(num_groups, 64)
+    # A group count that is not a power of two takes its largest power-of-two divisor up to 64.
+    bg = min(num_groups & -num_groups, 64)
     _conv_prepare_kernel[(m, num_groups // bg)](
         coefficients,
         hidden_states,
@@ -174,15 +180,22 @@ def conv_finish_add_rmsnorm(
         num_groups,
         h // num_groups,
         taps,
+        triton.next_power_of_2(num_groups),
         num_warps=8,
     )
     return out, residual_out
 
 
 def conv_applies(
-    hidden_states: torch.Tensor, *, block_size: int, taps: int, num_groups: int
+    hidden_states: torch.Tensor,
+    *,
+    block_size: int,
+    taps: int,
+    num_groups: int,
+    any_num_groups: bool = False,
 ) -> bool:
-    """Whether the fused kernels cover this convolution (power-of-two groups and group size, BF16 rows)."""
+    """Whether the fused kernels cover this convolution (power-of-two group size, BF16 rows, and a
+    power-of-two group count unless ``any_num_groups``)."""
     h = hidden_states.shape[-1]
     group_size = h // num_groups
     return (
@@ -190,7 +203,7 @@ def conv_applies(
         and hidden_states.is_contiguous()
         and hidden_states.dtype == torch.bfloat16
         and num_groups * group_size == h
-        and num_groups & (num_groups - 1) == 0
+        and (any_num_groups or num_groups & (num_groups - 1) == 0)
         and group_size & (group_size - 1) == 0
         and 1 <= taps <= block_size
     )
