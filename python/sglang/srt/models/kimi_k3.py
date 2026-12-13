@@ -3203,11 +3203,13 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         zero_allocator: BumpAllocator,
         **kwargs,
     ):
+        if not self.use_output_gate:
+            return super().forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
         self._cached_output_gate = None
-        self._gate_hidden_states = None
-        if self.use_output_gate:
-            self._gate_hidden_states = hidden_states
-            self._fork_output_gate(hidden_states)
+        self._gate_hidden_states = hidden_states
+        self._fork_output_gate(hidden_states)
         try:
             return super().forward(
                 positions, hidden_states, forward_batch, zero_allocator, **kwargs

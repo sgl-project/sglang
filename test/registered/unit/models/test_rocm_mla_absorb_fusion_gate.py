@@ -604,6 +604,32 @@ class TestGateStateDoesNotOutliveForward(CustomTestCase):
         self.assertIs(attn._gate_hidden_states, None)
 
 
+class TestUngatedForwardLeavesNoGateState(CustomTestCase):
+    def test_ungated_forward_neither_reads_nor_raises_on_gate_state(self):
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        base = KimiK3MLAAttention.__mro__[1]
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = False
+
+        attn = _Attn()
+        x = torch.zeros(1)
+        with mock.patch.object(base, "forward", lambda self, *a, **k: "done"):
+            self.assertEqual(attn.forward(x, x, None, None), "done")
+
+        def failing(self, *args, **kwargs):
+            raise RuntimeError("attention failed")
+
+        with (
+            mock.patch.object(base, "forward", failing),
+            self.assertRaisesRegex(RuntimeError, "attention failed"),
+        ):
+            attn.forward(x, x, None, None)
+
+
 class TestRocmAbsorbGateNeedsGfx95(CustomTestCase):
     def test_monokernel_absorb_takes_no_gate_off_gfx95(self):
         """The monokernel flag alone does not make the absorb consume the K3 gate."""

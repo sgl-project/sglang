@@ -394,6 +394,7 @@ def reduce_covered(
         and out.shape == (T, heads, w_vc.shape[2])
         and out.is_contiguous()
         and not _shares_storage(out, acc_partial)
+        and not _shares_storage(out, w_vc)
         and (lse_partial is None or not _shares_storage(out, lse_partial))
     )
 
@@ -428,6 +429,8 @@ def mla_reduce_v_absorb(
     H = w_vc.shape[0] if w_vc.dim() == 3 else -1
     if not out.is_contiguous():
         raise ValueError("out must be contiguous for mla_reduce_v_absorb")
+    if gate is not None and _shares_storage(out, gate):
+        raise ValueError("out must not share storage with its gate")
     if not reduce_covered(
         acc_partial,
         H,

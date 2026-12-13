@@ -967,6 +967,12 @@ def test_absorb_outputs_are_contiguous_and_own_their_storage():
     with pytest.raises(ValueError, match="share storage"):
         mla_v_absorb(attn, w_vc, out_same_storage)
 
+    shares_w = w_vc.reshape(-1)[: T * H * N].view(T, H, N)
+    assert not reduce_covered(acc, H, w_vc, shares_w, lse_partial=lse, active_splits=8)
+    fresh = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="share storage with its gate"):
+        mla_reduce_v_absorb(lse, acc, 8, w_vc, fresh, gate=fresh.view(T, H * N))
+
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("heads,tokens", [(12, 8), (12, 16), (96, 48)])
