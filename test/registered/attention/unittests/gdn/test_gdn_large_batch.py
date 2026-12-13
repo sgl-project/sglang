@@ -1,4 +1,5 @@
-"""Gated delta rule decode at a batch whose sequence-heads exceed 65535.
+"""Gated delta rule decode and prefill at a batch whose sequence-heads exceed
+65535.
 
 CUDA grid axes 1 and 2 stop at 65535, so a kernel that puts batch x heads on
 one of them fails to launch once the running batch reaches 4096 with 16 value
@@ -127,6 +128,45 @@ class TestGdnDecodeLargeBatch(CustomTestCase):
             ref_out, ref_state = run(rows)
             torch.testing.assert_close(out[rows], ref_out, atol=0, rtol=0)
             torch.testing.assert_close(state[rows], ref_state, atol=0, rtol=0)
+
+    def test_chunked_prefill(self):
+        """A ragged prefill of more sequences than 65535 / heads."""
+        from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+        Kp = Vp = 64
+        lens = torch.tensor([1 + i % 5 for i in range(B)], device="cuda")
+        T = int(lens.sum())
+        cu = torch.zeros(B + 1, device="cuda", dtype=torch.int32)
+        cu[1:] = lens.cumsum(0)
+        q = _rand(1, T, H, Kp, seed=20).bfloat16()
+        k = _rand(1, T, H, Kp, seed=21).bfloat16()
+        v = _rand(1, T, HV, Vp, seed=22).bfloat16()
+        g = -torch.rand(1, T, HV, device="cuda")
+        beta = torch.rand(1, T, HV, device="cuda").bfloat16()
+        state0 = _rand(B, HV, Vp, Kp, seed=23) * 0.1
+
+        def run(lo, hi):
+            a, b = int(cu[lo]), int(cu[hi])
+            state = state0[lo:hi].clone()
+            o, _, _ = chunk_gated_delta_rule(
+                *(t[:, a:b] for t in (q, k, v, g, beta)),
+                initial_state=state,
+                initial_state_indices=torch.arange(
+                    hi - lo, device="cuda", dtype=torch.int32
+                ),
+                cu_seqlens=(cu[lo : hi + 1] - cu[lo]).contiguous(),
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+            )
+            return o, state
+
+        out, state = run(0, B)
+        for lo in range(0, B, CHUNK):
+            hi = min(lo + CHUNK, B)
+            ref_out, ref_state = run(lo, hi)
+            a, b = int(cu[lo]), int(cu[hi])
+            torch.testing.assert_close(out[:, a:b], ref_out, atol=0, rtol=0)
+            torch.testing.assert_close(state[lo:hi], ref_state, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
