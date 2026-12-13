@@ -11,9 +11,11 @@ graph launch.
 
 Correctness contract:
 
-- The caller only routes here when the replay is padding-free
-  (raw_bs == padded bs) and TBO / LoRA are off, so every
-  Python-visible branch inside the backends is constant per key.
+- The caller only routes here when TBO / LoRA are off and the replay is
+  padding-free (raw_bs == padded bs) or, outside ragged verify mode, a padded
+  replay of a backend-declared DSV4 glue whose prep reads only the padded
+  slots; so every Python-visible branch inside the backends is constant per
+  key.
 - Python side effects (each backend's ``forward_metadata`` object) are
   snapshotted at capture time and re-installed on every replay; the graph
   replays only the device ops that refresh the tensors those objects point to.
@@ -38,6 +40,8 @@ import logging
 from typing import Any, Dict, List
 
 import torch
+
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,17 @@ class MetadataGlueGraph:
     def run(self, attn_backend, fb_view, key) -> None:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
         captured glue graph once it is ready."""
+        backends = self._leaves(attn_backend)
+        if any(
+            backend.requires_eager_metadata_for(fb_view.forward_mode)
+            for backend in backends
+        ):
+            # A mode-specific requirement must not disable other replay keys.
+            self.disabled = any(backend.requires_eager_metadata for backend in backends)
+            self.eager += 1
+            attn_backend.init_forward_metadata_out_graph(fb_view)
+            return
+
         st = self._states.get(key)
         if st is None:
             st = {"warmups": 0, "graph": None, "meta": None}
@@ -111,7 +126,9 @@ class MetadataGlueGraph:
             return
 
         if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream()
+            self._capture_stream = torch.cuda.Stream(
+                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            )
         graph = torch.cuda.CUDAGraph()
         try:
             # captured while serving: other threads may use CUDA meanwhile
