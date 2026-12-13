@@ -1413,6 +1413,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                # Compact verify ran the target on only verify_lens rows per request.
+                scored_lens=layout.verify_lens if run_compact else None,
             )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
