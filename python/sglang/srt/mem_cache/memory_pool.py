@@ -649,6 +649,8 @@ class MambaPool:
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
     replayssm_is_mamba2 = False
+    # Verify scratch rows are batch positions (stable request rows under PP spec).
+    verify_scratch_by_request_unit = False
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -2209,6 +2211,11 @@ class KVCache(abc.ABC):
         """Identity of the allocation whose post-capture bytes this pool reports."""
         return self
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        """Back the first ``num_tokens`` slots of a post-capture pool before
+        finalization."""
+        raise NotImplementedError(type(self).__name__)
+
     # Prepared before final KV sizing; reused by the host pool after resizing.
     # page_first MHA uses separate K/V buffers; page_unified uses one page buffer.
     hicache_write_back_staging: (
@@ -2724,6 +2731,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             else KVBufferLayout(self.kv_cache_layout),
         )
 
+    def get_kv_scale_buf_infos(self):
+        """(ptrs, lens, item_lens) for per-token KV scale buffers, k then v.
+
+        Same convention as the MXFP8 flat layout: one row per token slot, so a
+        page's scales are ``page_size`` consecutive rows.
+        """
+        tensors = self.k_scale_buffer + self.v_scale_buffer
+        ptrs = [t.data_ptr() for t in tensors]
+        lens = [t.nbytes for t in tensors]
+        item_lens = [t[0].nbytes * self.page_size for t in tensors]
+        return ptrs, lens, item_lens
+
     def _mha_scale_buffers(self):
         from sglang.srt.mem_cache.device_pool_info import KVScaleBuffers, KVScaleLayout
 
@@ -3118,6 +3137,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
     def post_capture_backed_bytes(self) -> int:
         return self._post_capture_owner.backed_bytes if self._post_capture_owner else 0
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self._post_capture_owner.ensure_prefix(min(int(num_tokens), self.size))
+
     def _clear_buffers(self):
         del self.k_buffer
         del self.v_buffer
@@ -3199,7 +3221,19 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 v_cpu = self.v_buffer[layer_id][chunk_indices].to(
                     "cpu", non_blocking=True
                 )
-                kv_cache_cpu[-1].append([k_cpu, v_cpu])
+                entry = [k_cpu, v_cpu]
+                if self.k_scale_buffer is not None:
+                    # Quantized (FP4) payloads dequantize against their
+                    # per-token scales; a restored slot needs them too.
+                    entry += [
+                        self.k_scale_buffer[layer_id][chunk_indices].to(
+                            "cpu", non_blocking=True
+                        ),
+                        self.v_scale_buffer[layer_id][chunk_indices].to(
+                            "cpu", non_blocking=True
+                        ),
+                    ]
+                kv_cache_cpu[-1].append(entry)
         current_platform.synchronize()
         return kv_cache_cpu
 
@@ -3224,6 +3258,15 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 v_chunk = v_cpu.to(self.v_buffer[0].device, non_blocking=True)
                 self.k_buffer[layer_id][chunk_indices] = k_chunk
                 self.v_buffer[layer_id][chunk_indices] = v_chunk
+                entry = kv_cache_cpu[layer_id][i // chunk_size]
+                if self.k_scale_buffer is not None:
+                    device = self.k_scale_buffer[0].device
+                    self.k_scale_buffer[layer_id][chunk_indices] = entry[2].to(
+                        device, non_blocking=True
+                    )
+                    self.v_scale_buffer[layer_id][chunk_indices] = entry[3].to(
+                        device, non_blocking=True
+                    )
         current_platform.synchronize()
 
     def _get_key_buffer(self, layer_id: int):
@@ -4716,6 +4759,9 @@ class HybridLinearKVPool(KVCache):
     @property
     def post_capture_backed_bytes(self) -> int:
         return self.full_kv_pool.post_capture_backed_bytes
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
 
     def finalize_backing(self, config) -> None:
         # Only the attention KV is resized; the mamba state cache is fixed pre-capture.
