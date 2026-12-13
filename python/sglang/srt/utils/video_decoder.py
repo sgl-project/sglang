@@ -34,11 +34,11 @@ def _try_cuda_backend() -> bool:
     return _cuda_backend_enabled
 
 
-def _is_cpu_engine() -> bool:
+def _pin_decoded_frames() -> bool:
     # Lazy import to avoid circular dependency issues and unnecessary imports on module load
-    from sglang.srt.utils.device import is_cpu
+    from sglang.srt.utils.device import is_pin_memory_available
 
-    return is_cpu()
+    return is_pin_memory_available()
 
 
 class VideoDecoderWrapper:
@@ -162,13 +162,13 @@ class VideoDecoderWrapper:
 
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
-            if _is_cpu_engine():
+            if not _pin_decoded_frames():
                 return batch.data
             return batch.data if batch.data.is_cuda else batch.data.pin_memory()
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
             output = torch.from_numpy(arr)
-            return output if _is_cpu_engine() else output.pin_memory()
+            return output if not _pin_decoded_frames() else output.pin_memory()
 
     def _parallel_decode(self, indices, num_threads):
         """Decode frames using multiple VideoDecoder instances in parallel threads."""
@@ -202,7 +202,7 @@ class VideoDecoderWrapper:
                 results[idx] = future.result()
 
         output = torch.cat(results, dim=0)
-        if _is_cpu_engine():
+        if not _pin_decoded_frames():
             return output
         return output if output.is_cuda else output.pin_memory()
 
