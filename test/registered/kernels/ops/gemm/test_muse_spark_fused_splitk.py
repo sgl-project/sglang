@@ -6,6 +6,8 @@ of a tile, shows up here as a bit mismatch. Partials are pre-filled with NaN, so
 before it is visible poisons the output.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -192,3 +194,7 @@ def test_joint_fused_waits_survive_compilation():
     assert compiled
     for c in compiled:
         assert c.asm["ttgir"].count("scf.while") == 2
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
