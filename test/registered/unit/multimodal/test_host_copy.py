@@ -246,17 +246,27 @@ class TestCopyToDevice(CustomTestCase):
         )
 
     @_nvidia_only
-    def test_partial_copies_keep_remaining_chunks_eligible_for_staging(self):
+    def test_slices_stage_only_bytes_no_earlier_copy_read(self):
+        """Slices of one mapping, as a long video encoded in frame groups, stage while
+        cold; bytes an earlier copy read are resident, where copy_ is faster."""
         src = self._tracked(torch.randn(1024))
-        with patch.object(
-            host_copy, "_copy_bytes", wraps=host_copy._copy_bytes
-        ) as copies:
-            for chunk in src.chunk(2):
-                copies.reset_mock()
-                self._assert_same_as_copy(chunk, src.dtype)
-                self.assertGreater(copies.call_count, 0)
-                self.assertIn(src.data_ptr(), host_copy._shm_mappings)
-        self._assert_same_as_copy(src, src.dtype)
+        first, second = src.chunk(2)
+        cases = [
+            ("cold first half", first, True),
+            ("first half again", first, False),
+            ("across the copied half", src[256:768], False),
+            ("cold second half", second, True),
+            ("whole mapping, fully read", src, False),
+        ]
+        for name, view, staged in cases:
+            with (
+                self.subTest(name),
+                patch.object(
+                    host_copy, "_copy_bytes", wraps=host_copy._copy_bytes
+                ) as copies,
+            ):
+                self._assert_same_as_copy(view, src.dtype)
+                self.assertEqual(copies.call_count > 0, staged)
         self.assertNotIn(src.data_ptr(), host_copy._shm_mappings)
 
     @_nvidia_only

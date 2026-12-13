@@ -57,9 +57,11 @@ class _DeviceStaging(threading.local):
 
 _device_staging = _DeviceStaging()
 
-# Live private mappings of shared-memory feature segments not yet copied, by address.
+# Live private mappings of shared-memory feature segments not fully copied, by address.
 # Their pages fault in on first touch, which copy_ to the GPU takes on one thread.
 _shm_mappings = weakref.WeakValueDictionary()
+# Disjoint byte ranges of each tracked mapping already copied: their pages are resident.
+_copied_ranges = weakref.WeakKeyDictionary()
 
 
 def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
@@ -123,10 +125,7 @@ def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     if not _stages_to_device(dst=dst, src=src):
         dst.copy_(src, non_blocking=True)
         return
-    # A slice faults in only its own pages. Other video chunks can still be cold.
-    storage = src.untyped_storage()
-    if src.nbytes == storage.nbytes():
-        _shm_mappings.pop(storage.data_ptr(), None)
+    _mark_copied(src)
     buffers = _pinned_buffers()
     if buffers is None:
         dst.copy_(src, non_blocking=True)
@@ -168,10 +167,34 @@ def _stages_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> bool:
         or dst.shape != src.shape
         or not (src.is_contiguous() and dst.is_contiguous())
         # Memory that is already resident copies faster without staging.
-        or _shm_mappings.get(src.untyped_storage().data_ptr()) is None
+        or not _is_cold(src)
         # Measured: one thread copies no faster than copy_.
         or _workers.get()[1] == 1
     )
+
+
+def _is_cold(src: torch.Tensor) -> bool:
+    """Whether ``src`` lies in a tracked mapping, in bytes no earlier copy read."""
+    storage = src.untyped_storage()
+    mapping = _shm_mappings.get(storage.data_ptr())
+    if mapping is None:
+        return False
+    start = src.data_ptr() - storage.data_ptr()
+    end = start + src.nbytes
+    return all(
+        end <= first or last <= start for first, last in _copied_ranges.get(mapping, ())
+    )
+
+
+def _mark_copied(src: torch.Tensor) -> None:
+    """Record the cold bytes of ``src`` as read; a fully read mapping is untracked."""
+    storage = src.untyped_storage()
+    mapping = _shm_mappings[storage.data_ptr()]
+    start = src.data_ptr() - storage.data_ptr()
+    copied = _copied_ranges.setdefault(mapping, [])
+    copied.append((start, start + src.nbytes))
+    if sum(last - first for first, last in copied) == storage.nbytes():
+        del _shm_mappings[storage.data_ptr()]
 
 
 def _pinned_buffers() -> Optional[list[torch.Tensor]]:
