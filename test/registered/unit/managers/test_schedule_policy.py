@@ -97,14 +97,16 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "routing-key"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
                         planner = _make_planner(
                             policy, priority=True, low_first=low_first
                         )
-                        order = planner.calc_priority(_mixed_queue(n))
+                        order = planner.calc_priority(
+                            _mixed_queue(n), running_reqs=_running()
+                        )
                         priorities = [r.priority for r in order]
                         self.assertEqual(
                             priorities, sorted(priorities, reverse=not low_first)
@@ -373,21 +375,9 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
-class TestRoutingKeyWithPriority(CustomTestCase):
-    def setUp(self):
-        # calc_priority reads the disaggregation mode.
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
-
+class TestRoutingKeyWithPriority(_ServerArgsTestCase):
     def sort(self, running_keys, *, low_values_first=False):
-        policy = SchedulePlanner(
-            policy="routing-key",
-            tree_cache=RadixCache.create_simulated(),
-            enable_hierarchical_cache=True,
-            enable_priority_scheduling=True,
-            schedule_low_priority_values_first=low_values_first,
-        )
+        policy = _make_planner("routing-key", priority=True, low_first=low_values_first)
         running_reqs = [
             _make_req(f"run{i}", "", [i], routing_key=key)
             for i, key in enumerate(running_keys)
