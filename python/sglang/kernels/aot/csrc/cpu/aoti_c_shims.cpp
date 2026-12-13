@@ -13,9 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <ATen/Tensor.h>
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/inductor/aoti_torch/utils.h>
-#include <torch/extension.h>
 
 #include <optional>
 #include <string>
@@ -123,8 +123,8 @@ void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& 
 
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
 
-static inline at::Tensor* to_tensor(AtenTensorHandle h) {
-  return h ? torch::aot_inductor::tensor_handle_to_tensor_pointer(h) : nullptr;
+static inline at::Tensor& to_tensor(AtenTensorHandle h) {
+  return *torch::aot_inductor::tensor_handle_to_tensor_pointer(h);
 }
 
 static inline std::optional<at::Tensor> to_opt_tensor(AtenTensorHandle h) {
@@ -142,6 +142,11 @@ static inline std::optional<std::string> to_opt_string(const char* s) {
   return std::string(s);
 }
 
+static inline std::optional<std::vector<int64_t>> to_opt_int64_vec(const int64_t* const* p, int64_t len) {
+  if (!p || !*p || len <= 0) return std::nullopt;
+  return std::vector<int64_t>(*p, *p + len);
+}
+
 extern "C" {
 
 int aoti_torch_cpu_multimodal_rotary_embedding_cpu(
@@ -155,24 +160,17 @@ int aoti_torch_cpu_multimodal_rotary_embedding_cpu(
     bool mrope_interleaved,
     bool is_neox,
     void* unused_out) {
-  try {
-    std::optional<std::vector<int64_t>> mrope_vec;
-    if (mrope_section && *mrope_section && mrope_section_size > 0) {
-      mrope_vec = std::vector<int64_t>(*mrope_section, *mrope_section + mrope_section_size);
-    }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     multimodal_rotary_embedding_cpu(
-        *to_tensor(positions),
-        *to_tensor(query),
-        *to_tensor(key),
+        to_tensor(positions),
+        to_tensor(query),
+        to_tensor(key),
         head_size,
-        *to_tensor(cos_sin),
-        mrope_vec,
+        to_tensor(cos_sin),
+        to_opt_int64_vec(mrope_section, mrope_section_size),
         mrope_interleaved,
         is_neox);
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_fp8_scaled_mm_cpu(
@@ -185,21 +183,17 @@ int aoti_torch_cpu_fp8_scaled_mm_cpu(
     int32_t out_dtype,
     bool is_vnni,
     AtenTensorHandle* out) {
-  try {
-    std::vector<int64_t> bs_vec(block_size, block_size + block_size_len);
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     at::Tensor res = fp8_scaled_mm_cpu(
-        *to_tensor(mat1),
-        *to_tensor(mat2),
-        *to_tensor(scales2),
-        bs_vec,
+        to_tensor(mat1),
+        to_tensor(mat2),
+        to_tensor(scales2),
+        std::vector<int64_t>(block_size, block_size + block_size_len),
         to_opt_tensor(bias),
         static_cast<at::ScalarType>(out_dtype),
         is_vnni);
     *out = torch::aot_inductor::new_tensor_handle(std::move(res));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_fused_experts_cpu(
@@ -223,24 +217,20 @@ int aoti_torch_cpu_fused_experts_cpu(
     bool is_vnni,
     const char* activation,
     AtenTensorHandle* out) {
-  try {
-    std::optional<std::vector<int64_t>> bs_vec;
-    if (block_size && *block_size && block_size_len > 0) {
-      bs_vec = std::vector<int64_t>(*block_size, *block_size + block_size_len);
-    }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     at::Tensor res = fused_experts_cpu(
-        *to_tensor(hidden_states),
-        *to_tensor(w1),
-        *to_tensor(w2),
-        *to_tensor(topk_weights),
-        *to_tensor(topk_ids),
+        to_tensor(hidden_states),
+        to_tensor(w1),
+        to_tensor(w2),
+        to_tensor(topk_weights),
+        to_tensor(topk_ids),
         inplace,
         moe_comp_method,
         to_opt_tensor(w1_scale),
         to_opt_tensor(w2_scale),
         to_opt_tensor(w1_zero),
         to_opt_tensor(w2_zero),
-        bs_vec,
+        to_opt_int64_vec(block_size, block_size_len),
         to_opt_tensor(w1_bias),
         to_opt_tensor(w2_bias),
         to_opt_double(alpha),
@@ -248,10 +238,7 @@ int aoti_torch_cpu_fused_experts_cpu(
         is_vnni,
         to_opt_string(activation));
     *out = torch::aot_inductor::new_tensor_handle(std::move(res));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_shared_expert_cpu(
@@ -269,15 +256,11 @@ int aoti_torch_cpu_shared_expert_cpu(
     int64_t block_size_len,
     bool is_vnni,
     AtenTensorHandle* out) {
-  try {
-    std::optional<std::vector<int64_t>> bs_vec;
-    if (block_size && *block_size && block_size_len > 0) {
-      bs_vec = std::vector<int64_t>(*block_size, *block_size + block_size_len);
-    }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     at::Tensor res = shared_expert_cpu(
-        *to_tensor(hidden_states),
-        *to_tensor(w1),
-        *to_tensor(w2),
+        to_tensor(hidden_states),
+        to_tensor(w1),
+        to_tensor(w2),
         to_opt_tensor(fused_experts_out),
         to_opt_double(routed_scaling_factor),
         inplace,
@@ -285,13 +268,10 @@ int aoti_torch_cpu_shared_expert_cpu(
         use_fp8_w8a16,
         to_opt_tensor(w1_scale),
         to_opt_tensor(w2_scale),
-        bs_vec,
+        to_opt_int64_vec(block_size, block_size_len),
         is_vnni);
     *out = torch::aot_inductor::new_tensor_handle(std::move(res));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_qkv_proj_with_rope(
@@ -317,21 +297,17 @@ int aoti_torch_cpu_qkv_proj_with_rope(
     AtenTensorHandle* out0,
     AtenTensorHandle* out1,
     AtenTensorHandle* out2) {
-  try {
-    std::optional<std::vector<int64_t>> bs_vec;
-    if (block_size && *block_size && block_size_len > 0) {
-      bs_vec = std::vector<int64_t>(*block_size, *block_size + block_size_len);
-    }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto [t0, t1, t2] = qkv_proj_with_rope(
-        *to_tensor(hidden_states),
-        *to_tensor(q_a_proj_weight),
-        *to_tensor(q_b_proj_weight),
-        *to_tensor(kv_a_proj_weight),
-        *to_tensor(w_kc),
-        *to_tensor(q_a_layernorm_weight),
-        *to_tensor(kv_a_layernorm_weight),
-        *to_tensor(positions),
-        *to_tensor(cos_sin_cache),
+        to_tensor(hidden_states),
+        to_tensor(q_a_proj_weight),
+        to_tensor(q_b_proj_weight),
+        to_tensor(kv_a_proj_weight),
+        to_tensor(w_kc),
+        to_tensor(q_a_layernorm_weight),
+        to_tensor(kv_a_layernorm_weight),
+        to_tensor(positions),
+        to_tensor(cos_sin_cache),
         eps,
         use_int8_w8a8,
         use_fp8_w8a16,
@@ -340,14 +316,11 @@ int aoti_torch_cpu_qkv_proj_with_rope(
         to_opt_tensor(kv_a_proj_scale),
         to_opt_tensor(w_scale),
         is_vnni,
-        bs_vec);
+        to_opt_int64_vec(block_size, block_size_len));
     *out0 = torch::aot_inductor::new_tensor_handle(std::move(t0));
     *out1 = torch::aot_inductor::new_tensor_handle(std::move(t1));
     *out2 = torch::aot_inductor::new_tensor_handle(std::move(t2));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_qkv_proj_with_rope_fused_weight(
@@ -374,20 +347,16 @@ int aoti_torch_cpu_qkv_proj_with_rope_fused_weight(
     AtenTensorHandle* out0,
     AtenTensorHandle* out1,
     AtenTensorHandle* out2) {
-  try {
-    std::optional<std::vector<int64_t>> bs_vec;
-    if (block_size && *block_size && block_size_len > 0) {
-      bs_vec = std::vector<int64_t>(*block_size, *block_size + block_size_len);
-    }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto [t0, t1, t2] = qkv_proj_with_rope_fused_weight(
-        *to_tensor(hidden_states),
-        *to_tensor(qkv_a_proj_weight),
-        *to_tensor(q_b_proj_weight),
-        *to_tensor(w_kc),
-        *to_tensor(q_a_layernorm_weight),
-        *to_tensor(kv_a_layernorm_weight),
-        *to_tensor(positions),
-        *to_tensor(cos_sin_cache),
+        to_tensor(hidden_states),
+        to_tensor(qkv_a_proj_weight),
+        to_tensor(q_b_proj_weight),
+        to_tensor(w_kc),
+        to_tensor(q_a_layernorm_weight),
+        to_tensor(kv_a_layernorm_weight),
+        to_tensor(positions),
+        to_tensor(cos_sin_cache),
         eps,
         use_int8_w8a8,
         use_fp8_w8a16,
@@ -395,46 +364,33 @@ int aoti_torch_cpu_qkv_proj_with_rope_fused_weight(
         to_opt_tensor(q_b_proj_scale),
         to_opt_tensor(w_scale),
         is_vnni,
-        bs_vec,
+        to_opt_int64_vec(block_size, block_size_len),
         q_lora_rank,
         kv_lora_rank,
         qk_rope_head_dim);
     *out0 = torch::aot_inductor::new_tensor_handle(std::move(t0));
     *out1 = torch::aot_inductor::new_tensor_handle(std::move(t1));
     *out2 = torch::aot_inductor::new_tensor_handle(std::move(t2));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_rmsnorm_cpu(AtenTensorHandle input, AtenTensorHandle weight, double eps, AtenTensorHandle* out) {
-  try {
-    at::Tensor res = rmsnorm_cpu(*to_tensor(input), *to_tensor(weight), eps);
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::Tensor res = rmsnorm_cpu(to_tensor(input), to_tensor(weight), eps);
     *out = torch::aot_inductor::new_tensor_handle(std::move(res));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 
 int aoti_torch_cpu_fused_add_rmsnorm_cpu(
     AtenTensorHandle input, AtenTensorHandle residual, AtenTensorHandle weight, double eps, void* unused_out) {
-  try {
-    fused_add_rmsnorm_cpu(*to_tensor(input), *to_tensor(residual), *to_tensor(weight), eps);
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { fused_add_rmsnorm_cpu(to_tensor(input), to_tensor(residual), to_tensor(weight), eps); });
 }
 
 int aoti_torch_cpu_silu_and_mul_cpu(AtenTensorHandle input, AtenTensorHandle* out) {
-  try {
-    at::Tensor res = silu_and_mul_cpu(*to_tensor(input));
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::Tensor res = silu_and_mul_cpu(to_tensor(input));
     *out = torch::aot_inductor::new_tensor_handle(std::move(res));
-    return AOTI_TORCH_SUCCESS;
-  } catch (...) {
-    return AOTI_TORCH_FAILURE;
-  }
+  });
 }
 }

@@ -5,6 +5,7 @@ python3 -m unittest test_cpu_graph.TestCPUGraph.test_mmlu_torch_compile_cpu
 
 import os
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -142,108 +143,165 @@ class _MiniTransformerBlock(torch.nn.Module):
         return self.mlp_down(gate) + normed
 
 
+@contextmanager
+def _isolated_cpu_cpp_wrapper_config():
+    import torch._inductor.config as inductor_config
+
+    original_cpp_wrapper = inductor_config.cpp_wrapper
+    original_custom_ops_to_c_shims = dict(
+        inductor_config.aot_inductor.custom_ops_to_c_shims
+    )
+    torch._dynamo.reset()
+    inductor_config.cpp_wrapper = False
+    inductor_config.aot_inductor.custom_ops_to_c_shims.clear()
+    try:
+        yield
+    finally:
+        inductor_config.cpp_wrapper = original_cpp_wrapper
+        inductor_config.aot_inductor.custom_ops_to_c_shims.clear()
+        inductor_config.aot_inductor.custom_ops_to_c_shims.update(
+            original_custom_ops_to_c_shims
+        )
+        torch._dynamo.reset()
+
+
 class TestCPUGraph(CustomTestCase):
     def test_cpu_cpp_wrapper_config_and_shims_registration(self):
-        from unittest.mock import patch
-
         import torch._inductor.config as ic
 
         from sglang.srt.model_executor.cpu_graph_runner import set_torch_compile_config
 
-        with patch.dict(os.environ, {"SGLANG_CPU_CPP_WRAPPER": "1"}):
+        with (
+            _isolated_cpu_cpp_wrapper_config(),
+            patch.dict(os.environ, {"SGLANG_CPU_CPP_WRAPPER": "1"}),
+        ):
             set_torch_compile_config()
             self.assertTrue(ic.cpp_wrapper)
             shims = ic.aot_inductor.custom_ops_to_c_shims
-            self.assertGreaterEqual(len(shims), 6)
-            registered_op_names = {op._schema.name for op in shims.keys()}
-            self.assertIn(
-                "sgl_kernel::multimodal_rotary_embedding_cpu", registered_op_names
-            )
-            self.assertIn("sgl_kernel::fp8_scaled_mm_cpu", registered_op_names)
-            self.assertIn("sgl_kernel::fused_experts_cpu", registered_op_names)
-            self.assertIn("sgl_kernel::shared_expert_cpu", registered_op_names)
-            self.assertIn("sgl_kernel::qkv_proj_with_rope", registered_op_names)
-            self.assertIn(
-                "sgl_kernel::qkv_proj_with_rope_fused_weight", registered_op_names
+            registered_op_names = {op._schema.name for op in shims}
+            self.assertEqual(
+                registered_op_names,
+                {
+                    "sgl_kernel::multimodal_rotary_embedding_cpu",
+                    "sgl_kernel::fp8_scaled_mm_cpu",
+                    "sgl_kernel::fused_experts_cpu",
+                    "sgl_kernel::shared_expert_cpu",
+                    "sgl_kernel::qkv_proj_with_rope",
+                    "sgl_kernel::qkv_proj_with_rope_fused_weight",
+                    "sgl_kernel::rmsnorm_cpu",
+                    "sgl_kernel::fused_add_rmsnorm_cpu",
+                    "sgl_kernel::silu_and_mul_cpu",
+                },
             )
 
     def test_cpu_cpp_wrapper_custom_ops_accuracy(self):
+        from torch._inductor.utils import run_and_get_cpp_code
 
         from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
         from sglang.srt.model_executor.runner_utils.cpu_c_shims import (
             enable_cpu_cpp_wrapper,
         )
 
-        register_fake_ops(1)
-        enable_cpu_cpp_wrapper()
+        with _isolated_cpu_cpp_wrapper_config():
+            register_fake_ops(1)
+            enable_cpu_cpp_wrapper()
 
-        class CustomOpModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.w = torch.nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+            class CustomOpModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.w = torch.nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
 
-            def forward(self, pos, q, k, cs):
-                torch.ops.sgl_kernel.multimodal_rotary_embedding_cpu(
-                    pos, q, k, 64, cs, [16, 24, 24], True, True
+                def forward(self, pos, q, k, cs, residual):
+                    torch.ops.sgl_kernel.multimodal_rotary_embedding_cpu(
+                        pos, q, k, 64, cs, [16, 24, 24], True, True
+                    )
+                    torch.ops.sgl_kernel.fused_add_rmsnorm_cpu(
+                        q, residual, self.w, 1e-5
+                    )
+                    normed = torch.ops.sgl_kernel.rmsnorm_cpu(q, self.w, 1e-5)
+                    return torch.ops.sgl_kernel.silu_and_mul_cpu(normed)
+
+            model = CustomOpModel()
+            pos = torch.zeros(3, 1, dtype=torch.int64)
+            q = torch.randn(1, 64, dtype=torch.bfloat16)
+            k = torch.randn(1, 64, dtype=torch.bfloat16)
+            residual = torch.randn(1, 64, dtype=torch.bfloat16)
+            cs = torch.randn(1024, 64, dtype=torch.bfloat16)
+
+            with torch.no_grad():
+                eager_out = model(pos, q.clone(), k.clone(), cs, residual.clone())
+                compiled = torch.compile(model, backend="inductor")
+                comp_out, cpp_code = run_and_get_cpp_code(
+                    compiled, pos, q.clone(), k.clone(), cs, residual.clone()
                 )
-                normed = torch.ops.sgl_kernel.rmsnorm_cpu(q, self.w, 1e-5)
-                act = torch.ops.sgl_kernel.silu_and_mul_cpu(normed)
-                return act
 
-        model = CustomOpModel()
-        pos = torch.zeros(3, 1, dtype=torch.int64)
-        q = torch.randn(1, 64, dtype=torch.bfloat16)
-        k = torch.randn(1, 64, dtype=torch.bfloat16)
-        cs = torch.randn(1024, 64, dtype=torch.bfloat16)
-
-        with torch.no_grad():
-            eager_out = model(pos, q.clone(), k.clone(), cs)
-            compiled = torch.compile(model, backend="inductor")
-            comp_out = compiled(pos, q.clone(), k.clone(), cs)
-
-        self.assertEqual(comp_out.shape, eager_out.shape)
-        self.assertTrue(torch.allclose(comp_out, eager_out, atol=1e-3, rtol=1e-3))
+            self.assertEqual(comp_out.shape, eager_out.shape)
+            self.assertTrue(torch.allclose(comp_out, eager_out, atol=1e-3, rtol=1e-3))
+            for c_symbol in (
+                "aoti_torch_cpu_multimodal_rotary_embedding_cpu",
+                "aoti_torch_cpu_fused_add_rmsnorm_cpu",
+                "aoti_torch_cpu_rmsnorm_cpu",
+                "aoti_torch_cpu_silu_and_mul_cpu",
+            ):
+                self.assertIn(c_symbol, cpp_code)
+            self.assertNotIn("aoti_torch_call_dispatcher", cpp_code)
 
     def test_cpu_cpp_wrapper_transformer_block_execution(self):
+        from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
         from sglang.srt.model_executor.runner_utils.cpu_c_shims import (
             enable_cpu_cpp_wrapper,
         )
 
-        enable_cpu_cpp_wrapper()
+        with _isolated_cpu_cpp_wrapper_config():
+            register_fake_ops(1)
+            enable_cpu_cpp_wrapper()
 
-        class MiniBlock(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.q_proj = torch.nn.Linear(
-                    256, 256, bias=False, dtype=torch.bfloat16
-                )
-                self.k_proj = torch.nn.Linear(
-                    256, 256, bias=False, dtype=torch.bfloat16
-                )
-                self.v_proj = torch.nn.Linear(
-                    256, 256, bias=False, dtype=torch.bfloat16
-                )
-                self.out_proj = torch.nn.Linear(
-                    256, 256, bias=False, dtype=torch.bfloat16
-                )
-                self.w_norm = torch.nn.Parameter(torch.randn(256, dtype=torch.bfloat16))
+            torch.manual_seed(0)
 
-            def forward(self, x):
-                q = self.q_proj(x)
-                k = self.k_proj(x)
-                v = self.v_proj(x)
-                attn = self.out_proj(q * k + v)
-                normed = torch.ops.sgl_kernel.rmsnorm_cpu(attn, self.w_norm, 1e-5)
-                return torch.ops.sgl_kernel.silu_and_mul_cpu(normed)
+            class MiniBlock(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.q_proj = torch.nn.Linear(
+                        256, 256, bias=False, dtype=torch.bfloat16
+                    )
+                    self.k_proj = torch.nn.Linear(
+                        256, 256, bias=False, dtype=torch.bfloat16
+                    )
+                    self.v_proj = torch.nn.Linear(
+                        256, 256, bias=False, dtype=torch.bfloat16
+                    )
+                    self.out_proj = torch.nn.Linear(
+                        256, 256, bias=False, dtype=torch.bfloat16
+                    )
+                    self.w_norm = torch.nn.Parameter(
+                        torch.randn(256, dtype=torch.bfloat16)
+                    )
 
-        model = MiniBlock()
-        x = torch.randn(4, 256, dtype=torch.bfloat16)
+                def forward(self, x):
+                    q = self.q_proj(x)
+                    k = self.k_proj(x)
+                    v = self.v_proj(x)
+                    attn = self.out_proj(q * k + v)
+                    normed = torch.ops.sgl_kernel.rmsnorm_cpu(attn, self.w_norm, 1e-5)
+                    return torch.ops.sgl_kernel.silu_and_mul_cpu(normed)
 
-        with torch.no_grad():
-            compiled = torch.compile(model, backend="inductor")
-            out = compiled(x)
+            model = MiniBlock()
+            x = torch.randn(4, 256, dtype=torch.bfloat16)
 
-        self.assertEqual(out.shape, (4, 128))
+            with torch.no_grad():
+                eager_out = model(x.clone())
+                compiled = torch.compile(model, backend="inductor")
+                out = compiled(x.clone())
+
+            self.assertEqual(out.shape, (4, 128))
+            self.assertTrue(torch.allclose(out, eager_out, atol=2e-2, rtol=2e-2))
+
+    def test_cpu_cpp_wrapper_skips_missing_shim_symbols(self):
+
+        from sglang.srt.model_executor.runner_utils import cpu_c_shims
+
+        with patch.object(cpu_c_shims.ctypes, "CDLL", return_value=SimpleNamespace()):
+            self.assertEqual(cpu_c_shims.get_cpu_custom_ops_to_c_shims(), {})
 
     def _resolve_cpu_graph_args(self, **overrides):
         args = ServerArgs(model_path="dummy", device="cpu", **overrides)
