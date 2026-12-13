@@ -172,6 +172,42 @@ class TestBlockFp8TupleInputLayout(CustomTestCase):
             self._eval(linear_768, k=768, dg_ue8m0=True, dg_supported=True, gemv=False)
         )
 
+    def test_early_rejections_skip_runtime_checks(self):
+        class NonFp8Linear:
+            quant_method = object()
+
+            @property
+            def small_m_w8a16(self):
+                raise AssertionError("non-FP8 layers must skip the W8A16 lookup")
+
+        w8a16 = _make_linear()
+        w8a16.small_m_w8a16 = True
+        with (
+            patch("sglang.kernels.fused_op.get_fused_op_backend") as backend,
+            patch("sglang.srt.runtime_context.get_forward") as forward,
+        ):
+            for linear in (
+                NonFp8Linear(),
+                _make_linear(block_quant=False),
+                _make_linear(use_marlin=True),
+                _make_linear(weight_block_size=[32, 32]),
+                w8a16,
+            ):
+                self.assertIsNone(
+                    get_block_fp8_tuple_input_layout(linear, 8, 4096, torch.bfloat16)
+                )
+            backend.assert_not_called()
+            forward.assert_not_called()
+
+    def test_sequence_parallel_and_sail_keep_unfused_layout(self):
+        with patch(
+            "sglang.srt.runtime_context.get_forward",
+            return_value=SimpleNamespace(sp_active=True),
+        ):
+            self.assertIsNone(self._eval(_make_linear()))
+        with patch("sglang.srt.layers.quantization.fp8_utils._is_sail", True):
+            self.assertIsNone(self._eval(_make_linear(), m=3))
+
     def test_small_m_w8a16_keeps_bf16_input(self):
         linear = _make_linear(n=2048, k=2048)
         linear.small_m_w8a16 = True

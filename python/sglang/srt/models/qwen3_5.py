@@ -99,6 +99,9 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    get_block_fp8_tuple_input_layout,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -333,12 +336,8 @@ def _block_fp8_tuple_layout(
 ) -> Optional[Tuple[bool, bool]]:
     """Return ``(scale_ue8m0, scale_transposed)`` if ``linear`` accepts a fused
     group-128 block-FP8 ``(q, scale)`` tuple on CUDA, else None."""
-    if not _is_cuda or num_tokens <= 0 or get_forward().sp_active:
+    if not _is_cuda or num_tokens <= 0:
         return None
-    from sglang.srt.layers.quantization.fp8_utils import (
-        get_block_fp8_tuple_input_layout,
-    )
-
     return get_block_fp8_tuple_input_layout(linear, num_tokens, hidden_dim, input_dtype)
 
 
@@ -1127,7 +1126,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
-            not _is_npu
+            _is_cuda
             and len(z_shape_og) == 3
             and z_shape_og[1] == nv
             and core_attn_out.shape[-1] == 128

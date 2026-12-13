@@ -1877,13 +1877,33 @@ def get_block_fp8_tuple_input_layout(
     """Return ``(scale_ue8m0, scale_transposed)`` if ``linear`` can directly
     consume a pre-quantized group-128 block-FP8 ``(q, scale)`` tuple, else None.
     """
+    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
+    quant_method = getattr(linear, "quant_method", None)
+    if not isinstance(quant_method, Fp8LinearMethod) or not quant_method.block_quant:
+        return None
+
     # Fp8LinearMethod.apply needs BF16 activations for its small-M W8A16 kernel.
     if m <= _FP8_MAX_TOKENS and getattr(linear, "small_m_w8a16", False):
         return None
 
+    if (
+        quant_method.use_marlin
+        or quant_method.use_npu_block_fp8
+        or quant_method.use_mxfp8
+        or (
+            quant_method.block_fp8_as_mxfp8
+            and getattr(linear, "block_fp8_mxfp8_ready", False)
+        )
+        or quant_method.w8a8_block_fp8_linear
+        is not deepgemm_w8a8_block_fp8_linear_with_fallback
+        or tuple(quant_method.weight_block_size) != (128, 128)
+    ):
+        return None
+
     from sglang.kernels.fused_op import get_fused_op_backend
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-    from sglang.srt.runtime_context import get_exec, get_lora
+    from sglang.srt.runtime_context import get_exec, get_forward, get_lora
 
     if (
         m <= 0
@@ -1891,6 +1911,8 @@ def get_block_fp8_tuple_input_layout(
         or k % 128 != 0
         or input_dtype != torch.bfloat16
         or _is_musa
+        or _is_sail  # SAIL DeepGEMM expects unpadded column-major scales.
+        or get_forward().sp_active
         or get_fused_op_backend() is not None
         or is_batch_invariant_mode_enabled()
         or torch.compiler.is_compiling()
@@ -1913,26 +1935,6 @@ def get_block_fp8_tuple_input_layout(
             return None
     except ValueError:
         pass
-
-    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
-
-    quant_method = getattr(linear, "quant_method", None)
-    if not isinstance(quant_method, Fp8LinearMethod):
-        return None
-    if not (
-        quant_method.block_quant
-        and not quant_method.use_marlin
-        and not quant_method.use_npu_block_fp8
-        and not quant_method.use_mxfp8
-        and not (
-            quant_method.block_fp8_as_mxfp8
-            and getattr(linear, "block_fp8_mxfp8_ready", False)
-        )
-        and quant_method.w8a8_block_fp8_linear
-        is deepgemm_w8a8_block_fp8_linear_with_fallback
-        and tuple(quant_method.weight_block_size) == (128, 128)
-    ):
-        return None
 
     weight = getattr(linear, "weight", None)
     weight_scale = getattr(linear, "weight_scale_inv", None)
