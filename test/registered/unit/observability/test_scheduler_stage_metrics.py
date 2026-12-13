@@ -48,6 +48,34 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
         )
         self.assertEqual(sum(wall_ns.values()), 100)
 
+    def test_gpu_wait_moves_out_of_its_stage(self):
+        # Counter reads at start, enter, exit and drain; the last delta (70) exceeds
+        # its span (40) and is capped so the categories still sum to wall time.
+        gpu_wait_ns = iter([1000, 1000, 1030, 1100])
+        recorder = SchedulerStageMetricsRecorder(
+            enabled=True, query_gpu_wait_ns=lambda: next(gpu_wait_ns)
+        )
+        recorder.start(wall_ns=0)
+
+        with patch(
+            "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+            side_effect=[10, 60],
+        ):
+            previous_stage = recorder.enter(SCHEDULER_STAGE_RUN_BATCH)
+            recorder.exit(previous_stage)
+
+        wall_ns = recorder.drain(wall_ns=100)
+
+        self.assertEqual(
+            wall_ns,
+            {
+                ("other", FORWARD_OVERLAP_NONE): 10,
+                ("run_batch", FORWARD_OVERLAP_NONE): 20,
+                ("wait_gpu", FORWARD_OVERLAP_NONE): 70,
+            },
+        )
+        self.assertEqual(sum(wall_ns.values()), 100)
+
     def test_backwards_clock_span_is_dropped(self):
         """A monotonic clock reset after restore must not drain negative wall time."""
         recorder = SchedulerStageMetricsRecorder(enabled=True)

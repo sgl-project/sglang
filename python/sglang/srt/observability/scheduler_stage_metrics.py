@@ -51,6 +51,10 @@ SCHEDULER_STAGE_CATEGORIES = (
 )
 _SCHEDULER_STAGE_CATEGORY_SET = frozenset(SCHEDULER_STAGE_CATEGORIES)
 
+# Filled from the GPU wait counter (observability/gpu_wait.py), never entered; not
+# in SCHEDULER_STAGE_CATEGORIES, so its series exists only on servers that report it.
+SCHEDULER_STAGE_WAIT_GPU = "wait_gpu"
+
 FORWARD_OVERLAP_FULL = "full"
 FORWARD_OVERLAP_PARTIAL = "partial"
 FORWARD_OVERLAP_NONE = "none"
@@ -74,14 +78,20 @@ class SchedulerStageMetricsRecorder:
     both observe active forward, ``partial`` when only one does, ``none`` otherwise
     (including unavailable timing). ``full`` can span a GPU gap, and ``none`` can
     span an entire forward; these labels do not measure overlapped/exposed seconds.
+
+    With ``query_gpu_wait_ns``, the scheduler thread's time blocked in CUDA calls is
+    moved out of the stage it happened in and into ``wait_gpu``; the rest of each
+    stage is host work.
     """
 
     enabled: bool
     query_forward_active: Callable[[], bool] | None = None
+    query_gpu_wait_ns: Callable[[], int] | None = None
     _current_stage: str = SCHEDULER_STAGE_OTHER
     _trace_stage: str | None = None
     _last_wall_ns: int | None = None
     _last_forward_active: bool = False
+    _last_gpu_wait_ns: int = 0
     _wall_ns: dict[tuple[str, str], int] = field(
         default_factory=lambda: defaultdict(int)
     )
@@ -93,6 +103,9 @@ class SchedulerStageMetricsRecorder:
         self._last_wall_ns = wall_ns
         self._last_forward_active = (
             self.query_forward_active() if self.query_forward_active else False
+        )
+        self._last_gpu_wait_ns = (
+            self.query_gpu_wait_ns() if self.query_gpu_wait_ns else 0
         )
         self._wall_ns.clear()
 
@@ -157,8 +170,23 @@ class SchedulerStageMetricsRecorder:
             overlap = FORWARD_OVERLAP_NONE
         # CRIU restore without a time namespace can move the monotonic clock
         # backwards. Drop that span so drained totals stay non-negative.
-        if wall_ns >= self._last_wall_ns:
-            self._wall_ns[self._current_stage, overlap] += wall_ns - self._last_wall_ns
+        if self.query_gpu_wait_ns is None:
+            if wall_ns >= self._last_wall_ns:
+                self._wall_ns[self._current_stage, overlap] += (
+                    wall_ns - self._last_wall_ns
+                )
+        else:
+            gpu_wait_ns = self.query_gpu_wait_ns()
+            waited_ns = gpu_wait_ns - self._last_gpu_wait_ns
+            self._last_gpu_wait_ns = gpu_wait_ns
+            if wall_ns >= self._last_wall_ns:
+                span_ns = wall_ns - self._last_wall_ns
+                # The waits happen on this thread between two wall reads; the cap
+                # only guards against the two reads' ordering.
+                waited_ns = min(waited_ns, span_ns)
+                if waited_ns:
+                    self._wall_ns[SCHEDULER_STAGE_WAIT_GPU, overlap] += waited_ns
+                self._wall_ns[self._current_stage, overlap] += span_ns - waited_ns
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
 

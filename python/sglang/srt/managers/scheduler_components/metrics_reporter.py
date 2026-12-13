@@ -25,6 +25,7 @@ from sglang.srt.observability.forward_pass_metrics import (
     WelfordAccumulator,
     wrap_forward_with_fpm,
 )
+from sglang.srt.observability.gpu_wait import thread_wait_ns_reader
 from sglang.srt.observability.metrics_collector import (
     DPCooperationInfo,
     QueueCount,
@@ -347,6 +348,11 @@ class SchedulerMetricsReporter:
                 if self.enable_metrics
                 and self.forward_pass_device_timer is not None
                 and self.scheduler.device == "cuda"
+                else None
+            ),
+            query_gpu_wait_ns=(
+                thread_wait_ns_reader()
+                if self.enable_metrics and envs.SGLANG_ENABLE_METRICS_GPU_WAIT.get()
                 else None
             ),
         )
