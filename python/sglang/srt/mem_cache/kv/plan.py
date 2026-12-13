@@ -1,21 +1,31 @@
 """The sub-pools a model's declarations need, their layouts and chain order.
 
-Parts with the same lifetime and allocation unit share a sub-pool. A sub-pool
-whose layers declare one geometry gets that geometry's layout; one whose
-layers declare several (a layer's KV and a part it keeps beside it) gets a
-composite unit holding each, in declaration order. In the unified buffer the
-sub-pools form one chain ordered by lifetime rank: the first grows up from the
-buffer's low end, the last grows down from its high end, any between float.
+Parts with the same lifetime and allocation unit share a sub-pool: the parts
+its layers declare, in declaration order, then a fused draft's. A placement
+strategy lays a token sub-pool's parts out (`kv/layout/unit.py`): layer by
+layer when the plan's ``layer_major`` input names the sub-pool, token by token
+otherwise. State and request sub-pools keep typed slots. In the unified buffer
+the sub-pools form one chain ordered by lifetime rank: the first grows up from
+the buffer's low end, the last grows down from its high end, any between float.
 """
 
 import math
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
+from typing import (
+    AbstractSet,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+)
 
 import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
-    FP8_DS_MLA,
     INDEX_K_PART,
     KV_PART,
     STATE_PART,
@@ -25,31 +35,38 @@ from sglang.srt.mem_cache.kv.decl import (
     KVLifetime,
     MHAGeometry,
     MLAGeometry,
+    PartDecl,
     PartGeometry,
     RequestGeometry,
     RequestLifetime,
+    RowGeometry,
     StateGeometry,
     StateLifetime,
     TensorPartDecl,
     WindowLifetime,
+    latent_rows_refusal,
     primary_window,
     sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
-from sglang.srt.mem_cache.kv.layout.composite import (
-    CompositeSubPoolSpec,
-    LayerMajorRows,
-    PageBlobs,
-    UnitPart,
-    UnitPartGeometry,
-)
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import (
+    IDENTITY_VERSION,
+    LAYER_MAJOR,
+    REPLICATED,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
+    checked,
+    draft_owner,
+    identity,
+    place,
+    start_aligns,
+    token_replicas,
+)
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
-from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
 class SubPoolExternal(msgspec.Struct, frozen=True, kw_only=True):
@@ -108,15 +125,19 @@ def window_tree_component(name: str) -> str:
     return name.upper()
 
 
-def _window_external(name: str) -> SubPoolExternal:
-    return SubPoolExternal(
-        host_pool=name,
-        tree_component=window_tree_component(name),
-        metrics="window",
-        label=name,
-        wire=WINDOW_WIRE,
-        wire_key=name,
-    )
+def sub_pool_external(name: str, lifetime: KVLifetime) -> SubPoolExternal:
+    """The external names of sub-pool ``name`` of ``lifetime``: a window's
+    derive from its name, the others' are fixed per lifetime."""
+    if isinstance(lifetime, WindowLifetime):
+        return SubPoolExternal(
+            host_pool=name,
+            tree_component=window_tree_component(name),
+            metrics="window",
+            label=name,
+            wire=WINDOW_WIRE,
+            wire_key=name,
+        )
+    return _EXTERNAL[type(lifetime)]
 
 
 # The order PD peers list state entries in: a window's before recurrent state.
@@ -178,38 +199,83 @@ class WireEntry(msgspec.Struct, frozen=True, kw_only=True):
     key: Optional[str] = None
 
 
-class PlannedPart(msgspec.Struct, frozen=True, kw_only=True):
-    """One geometry a composite sub-pool holds: the part name it is routed by,
-    and the layers that declare it."""
-
-    name: str
-    geometry: PartGeometry
-    layer_ids: Tuple[int, ...]
-
-
-# Omitting defaults from repr keeps existing plans' storage format tags stable.
-class PlannedSubPool(
-    msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True
-):
+class PlannedSubPool(msgspec.Struct, frozen=True, kw_only=True):
     name: str
     lifetime: KVLifetime
     # Entries per allocation unit: the page for token sub-pools, one entry (a
     # request's slot or row) for state and request sub-pools.
     unit: int
-    # The sub-pool's first geometry (its token KV) and the layers declaring it.
-    layer_ids: Tuple[int, ...]
-    geometry: PartGeometry
-    spec: SubPoolSpec
+    # Every part its units hold, as the planner normalizes parts: the target's
+    # in declaration order (its layers' KV or state first), then each fused
+    # draft runner's.
+    parts: Tuple[PartDecl, ...]
+    # Where those parts' rows lie in a unit, each row type bound to what reads it.
+    layout: UnitLayout
+    grow_direction: str
     external: SubPoolExternal
-    # Every geometry of a composite sub-pool, the first one included; empty
-    # when the sub-pool's layers declare one geometry.
-    parts: Tuple[PlannedPart, ...] = ()
+    # The typed slots of a state or request sub-pool; none for a token
+    # sub-pool, which its layout describes whole.
+    spec: Optional[SubPoolSpec] = None
 
-    def part(self, name: str) -> PlannedPart:
+    @property
+    def layer_ids(self) -> Tuple[int, ...]:
+        """The model layers its view serves: those of its first part, its
+        layers' KV or state; none in a band only a fused draft writes."""
+        first = self.parts[0]
+        return first.layer_ids if first.owner == "target" else ()
+
+    def part(self, name: str, *, owner: str = "target") -> PartDecl:
         for part in self.parts:
-            if part.name == name:
+            if (part.name, part.owner) == (name, owner):
                 return part
-        raise KeyError(f"sub-pool {self.name!r} holds no part {name!r}")
+        raise KeyError(f"sub-pool {self.name!r} holds no {owner} part {name!r}")
+
+
+def draft_parts(
+    fused_draft: Optional[FusedDraftPlacement], *, name: str, lifetime: KVLifetime
+) -> Tuple[PartDecl, ...]:
+    """The parts a fused draft's runners write in sub-pool ``name`` of
+    ``lifetime``: one per runner with lanes there (`runner_parts`), at the
+    sub-pool's own lifetime, whose policy (a state checkpoint interval) the
+    draft shares."""
+    if fused_draft is None:
+        return ()
+    return tuple(
+        msgspec.structs.replace(part, lifetime=lifetime)
+        for part in fused_draft.runner_parts(name)
+    )
+
+
+def bind_rows(
+    layout: UnitLayout,
+    *,
+    sub_pool: str,
+    target_layer_ids: Callable[[TypeRows], Tuple[int, ...]],
+    fused_draft: Optional[FusedDraftPlacement],
+) -> UnitLayout:
+    """Sub-pool ``sub_pool``'s ``layout`` with each row type bound to what
+    reads it: a target row type to the model layers ``target_layer_ids``
+    gives it, the fused draft's to the lanes each runner reads, one row type
+    per runner (`draft_owner`)."""
+    types = []
+    for rows in layout.types:
+        if rows.owner == "target":
+            types.append(
+                msgspec.structs.replace(rows, layer_ids=target_layer_ids(rows))
+            )
+            continue
+        for runner in range(len(fused_draft.runners)):
+            lanes = tuple(fused_draft.lanes_for(runner, sub_pool))
+            if lanes:
+                types.append(
+                    msgspec.structs.replace(
+                        rows,
+                        owner=draft_owner(runner),
+                        layer_ids=lanes,
+                        layer_offsets=tuple(rows.layer_offsets[i] for i in lanes),
+                    )
+                )
+    return msgspec.structs.replace(layout, types=tuple(types))
 
 
 class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
@@ -217,15 +283,61 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     # Chain order: the grow-up end first, the grow-down end last.
     sub_pools: Tuple[PlannedSubPool, ...]
     fused_draft: Optional[FusedDraftPlacement] = None
+    # The parts beyond the target's layers and its fused draft
+    # (`plan_kv_storage`'s ``parts``), each in the sub-pool of its lifetime.
+    extra_parts: Tuple[PartDecl, ...] = ()
 
     def storage_format_tag(self) -> Optional[str]:
-        """Separate persisted payloads by their layout and producer identity."""
-        if self.fused_draft is None:
+        """The L3 namespace of a plan whose pages no host pool's own tag
+        describes, one with a fused draft or a new feature: its unit layouts
+        and the draft checkpoint that writes the draft's rows. None leaves the
+        host pools' tags."""
+        if self.fused_draft is None and not self.uses_new_features():
             return None
-        import hashlib
+        producer = None if self.fused_draft is None else self.fused_draft.source
+        return f"ul{IDENTITY_VERSION}-" + identity(
+            self._cached_layouts(), producer=producer
+        )
 
-        descriptor = repr((self.page_size, self.sub_pools, self.fused_draft.source))
-        return "declared-" + hashlib.sha256(descriptor.encode()).hexdigest()[:24]
+    def unit_layout(self, name: str) -> UnitLayout:
+        """Where sub-pool ``name``'s bytes live (`kv/layout/unit.py`), each row
+        type bound to what reads it: the model layers the target's rows serve,
+        or the lanes one draft runner reads."""
+        return self.sub_pool(name).layout
+
+    def layout_identity(self) -> str:
+        """What PD peers must lay out alike (`kv/layout/unit.py`)."""
+        return identity(self._cached_layouts())
+
+    def uses_new_features(self) -> bool:
+        """Whether a peer or a host store that predates layout identities could
+        misread these pages, so only one that states this plan's identity may
+        share them: the plan keeps parts beyond the target's layers and its
+        fused draft, or lays a cached sub-pool out layer by layer."""
+        return bool(self.extra_parts) or any(
+            layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
+        )
+
+    def requires_peer_layout_identity(self) -> bool:
+        """Whether a PD peer that predates layout identities could misread these
+        units, so only one that states this plan's identity may pair: a host
+        store could (`uses_new_features`), or a state slot keeps its
+        recurrent rows on the speculative address granule. Servers before that
+        granule pack those slots, so a whole-slot transfer between the two
+        misplaces every slot after the first. A host store takes the rows
+        through the per-layer projection, whatever the slot's pitch."""
+        return self.uses_new_features() or any(
+            isinstance(s.spec, MambaSubPoolSpec) and s.spec.address_granule > 1
+            for s in self.cached_sub_pools()
+        )
+
+    def _cached_layouts(self) -> Tuple[Tuple[str, UnitLayout], ...]:
+        """The cached sub-pools' unit layouts, owner first: request sub-pools
+        never leave this process."""
+        return tuple(
+            (s.name, self.unit_layout(s.name))
+            for s in reversed(self.cached_sub_pools())
+        )
 
     def sub_pool(self, name: str) -> PlannedSubPool:
         for sub_pool in self.sub_pools:
@@ -233,14 +345,10 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
                 return sub_pool
         raise KeyError(f"the plan has no sub-pool {name!r}")
 
-    def specs(self) -> List[SubPoolSpec]:
-        """Specs in the order the unified buffer takes them: the owner first."""
-        return [s.spec for s in reversed(self.sub_pools)]
-
     def sink_bytes(self) -> int:
         """The padding sink at the low end of the buffer: every sub-pool's
         dummy writes (entry 0) land in it, so it spans the largest unit."""
-        return max(s.unit * s.spec.entry_bytes() for s in self.sub_pools)
+        return max(s.layout.page_bytes for s in self.sub_pools)
 
     def lifetime_types(self) -> frozenset:
         return frozenset(type(s.lifetime) for s in self.sub_pools)
@@ -525,91 +633,34 @@ def _verify_scratch_parts(
     return tuple(parts)
 
 
-def _needs_unit_layout(geometry: PartGeometry) -> bool:
-    """Whether a geometry is laid out only inside a composite unit, even alone."""
-    if isinstance(geometry, UnitPartGeometry):
-        return geometry.requires_unit_layout()
-    return isinstance(geometry, IndexKeyGeometry) or (
-        isinstance(geometry, MLAGeometry) and geometry.layer_major
-    )
-
-
-def _part_name(geometry: PartGeometry) -> str:
-    """The name a composite sub-pool routes a geometry's layers by."""
-    if isinstance(geometry, UnitPartGeometry):
-        return geometry.part_name
-    return INDEX_K_PART if isinstance(geometry, IndexKeyGeometry) else KV_PART
-
-
-def _has_unit_view(geometry: PartGeometry) -> bool:
-    """Whether a view reads the geometry's part from a composite unit: what
-    `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
-    return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
-        isinstance(geometry, MLAGeometry)
-        and geometry.layer_major
-        and geometry.row_format is not None
-        and geometry.row_format.name == FP8_DS_MLA
-    )
-
-
-def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart:
-    """A geometry's bytes in a composite unit."""
-    assert _has_unit_view(geometry), geometry
-    if isinstance(geometry, IndexKeyGeometry):
-        return PageBlobs(
-            name=name, layer_num=layer_num, bytes_per_token=geometry.bytes_per_token
-        )
-    if isinstance(geometry, MLAGeometry):
-        return LayerMajorRows(
-            name=name, layer_num=layer_num, row_bytes=geometry.row_bytes()
-        )
-    return geometry.unit_part(name=name, layer_num=layer_num)
-
-
-def _planned_parts(
+def _target_parts(
+    name: str,
+    lifetime: KVLifetime,
     entries: Sequence[Tuple[PartGeometry, Sequence[int]]],
-) -> Tuple[PlannedPart, ...]:
-    for geometry, _ in entries:
-        if isinstance(geometry, (StateGeometry, RequestGeometry)):
-            raise ValueError(
-                f"a {type(geometry).__name__} has no part in a composite unit; "
-                "only token layers' KV and the parts they keep beside it share one"
-            )
+) -> Tuple[PartDecl, ...]:
+    """The parts a sub-pool's layers declare, one per geometry in order of
+    first declaration, over the layers declaring it; none in a band without
+    target layers. The first is the layers' KV (or state); the others are
+    parts some of those layers keep beside it."""
     parts = tuple(
-        PlannedPart(
-            name=_part_name(geometry), geometry=geometry, layer_ids=tuple(layer_ids)
+        PartDecl(
+            name=geometry.part_name,
+            lifetime=lifetime,
+            geometry=geometry,
+            layer_ids=tuple(layer_ids),
         )
         for geometry, layer_ids in entries
+        if layer_ids
     )
-    names = [p.name for p in parts]
-    if len(set(names)) != len(names) or names[0] != KV_PART:
+    names = [part.name for part in parts]
+    if len(set(names)) != len(names):
         raise ValueError(
-            "layers of one sub-pool declare their KV in more than one geometry "
-            f"({[type(p.geometry).__name__ for p in parts]}); a sub-pool holds "
-            "one KV layout, beside which its layers may keep other parts"
+            f"layers of sub-pool {name!r} declare their KV in more than one "
+            f"geometry ({[type(p.geometry).__name__ for p in parts]}); a sub-pool "
+            "holds one KV layout, beside which its layers may keep other parts"
         )
-    for part in parts:
-        geometry = part.geometry
-        if (
-            isinstance(geometry, MLAGeometry)
-            and geometry.layer_major
-            and not _has_unit_view(geometry)
-        ):
-            fmt = geometry.row_format
-            raise ValueError(
-                f"layers {list(part.layer_ids)} declare layer-major latent rows "
-                f"as {'plain rows' if fmt is None else repr(fmt.name)}; they are "
-                f"stored only in the {FP8_DS_MLA!r} row format"
-            )
-        if not _has_unit_view(geometry):
-            raise ValueError(
-                f"layers {list(part.layer_ids)} keep {type(part.geometry).__name__} "
-                "KV, which no view reads from a composite unit yet; they cannot "
-                "keep other parts beside it"
-            )
-    kv_layers = set(parts[0].layer_ids)
     for part in parts[1:]:
-        stray = set(part.layer_ids) - kv_layers
+        stray = set(part.layer_ids) - set(parts[0].layer_ids)
         if stray:
             raise ValueError(
                 f"layers {sorted(stray)} keep a {part.name!r} part without KV in "
@@ -618,31 +669,88 @@ def _planned_parts(
     return parts
 
 
-def _composite_spec(
-    *,
-    name: str,
-    parts: Tuple[PlannedPart, ...],
-    page_size: int,
-    grow_direction: str,
-    fused_draft: Optional[FusedDraftPlacement],
-) -> CompositeSubPoolSpec:
-    if fused_draft is not None and fused_draft.region(name) is not None:
-        raise ValueError(
-            f"a fused draft cannot ride in composite sub-pool {name!r} yet"
-        )
-    return CompositeSubPoolSpec(
-        name=name,
-        layer_num=len(parts[0].layer_ids),
-        grow_direction=grow_direction,
-        page_size=page_size,
-        parts=tuple(
-            _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
-            for p in parts
-        ),
+def _paged_only(geometry: PartGeometry) -> bool:
+    """Whether a view reads the part's rows only from a layer-major page: index
+    keys (`IndexKeyView`) and latent rows stored in a row format
+    (`LayerMajorMLAView`). Its K/V and plain latent rows a view reads only from
+    token entries, as one run of rows (`MHAView`, `MLAView`)."""
+    return isinstance(geometry, IndexKeyGeometry) or (
+        isinstance(geometry, MLAGeometry) and geometry.row_format is not None
     )
 
 
-def _spec_for(
+def token_layout(
+    name: str, parts: Tuple[PartDecl, ...], *, page_size: int, layer_major: bool
+) -> UnitLayout:
+    """A token sub-pool's unit layout: its parts placed layer by layer when
+    the plan's ``layer_major`` input names it, replicated when a draft repeats
+    over DCP replicas, else token by token. A part no view reads from that
+    layout is refused."""
+    if parts[0].owner == "target" and parts[0].name != KV_PART:
+        raise ValueError(
+            f"sub-pool {name!r} keeps {parts[0].name!r} rows without the KV its "
+            "layers keep them beside"
+        )
+    for part in parts:
+        geometry = part.geometry
+        if isinstance(geometry, (StateGeometry, RequestGeometry)):
+            raise ValueError(
+                f"sub-pool {name!r}: a {type(geometry).__name__} has no rows in "
+                "a token unit; only token layers' KV and the parts they keep "
+                "beside it share one"
+            )
+        if layer_major and part.owner != "target":
+            # Draft views read token entries.
+            raise ValueError(
+                f"sub-pool {name!r}: a layer-major page holds no draft's rows; "
+                f"{part.owner} declares part {part.name!r}"
+            )
+        if (
+            isinstance(geometry, MHAGeometry)
+            and geometry.is_mxfp8
+            and (
+                geometry.kv_cache_dtype != torch.float8_e4m3fn
+                or geometry.head_dim != 128
+                or geometry.v_head_dim != 128
+            )
+        ):
+            raise ValueError("Unified MXFP8 requires E4M3 K/V with head_dim=128.")
+        if isinstance(geometry, RowGeometry) or _paged_only(geometry) == layer_major:
+            # Latent rows' view makes this check too; making it here refuses
+            # them before any arena is built.
+            reason = (
+                latent_rows_refusal(geometry, layer_major=layer_major)
+                if isinstance(geometry, MLAGeometry)
+                else None
+            )
+            if reason is not None:
+                raise ValueError(
+                    f"sub-pool {name!r}: {part.owner} part {part.name!r} on "
+                    f"layers {list(part.layer_ids)}: {reason}"
+                )
+            continue
+        if layer_major:
+            raise ValueError(
+                f"sub-pool {name!r}: layers {list(part.layer_ids)} keep "
+                f"{type(geometry).__name__} rows, which no view reads from a "
+                "layer-major page yet"
+            )
+        raise ValueError(
+            f"sub-pool {name!r}: layers {list(part.layer_ids)} keep "
+            f"{type(geometry).__name__} rows only a layer-major page's view "
+            "reads; name the sub-pool in the plan's layer_major"
+        )
+    strategy = (
+        LAYER_MAJOR
+        if layer_major
+        else REPLICATED
+        if any(part.token_replicas > 1 for part in parts)
+        else TOKEN_MAJOR
+    )
+    return place(parts, page_size=page_size, strategy=strategy)
+
+
+def _slot_spec(
     *,
     name: str,
     geometry: PartGeometry,
@@ -651,39 +759,10 @@ def _spec_for(
     fused_draft: Optional[FusedDraftPlacement],
     address_granule: int = 1,
 ) -> SubPoolSpec:
-    draft_region = None if fused_draft is None else fused_draft.region(name)
-    if isinstance(geometry, MLAGeometry) and geometry.row_format is not None:
-        raise ValueError(
-            f"sub-pool {name!r}: latent rows stored as {geometry.row_format.name!r} "
-            "are read only from the layer-major layout; declare layer_major"
-        )
-    if isinstance(geometry, MHAGeometry):
-        return MHASubPoolSpec(
-            name=name,
-            layer_num=layer_num,
-            head_num=geometry.head_num,
-            head_dim=geometry.head_dim,
-            v_head_dim=geometry.v_head_dim,
-            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
-            kv_cache_dtype=geometry.kv_cache_dtype,
-            is_mxfp8=geometry.is_mxfp8,
-            grow_direction=grow_direction,
-            draft_region=draft_region,
-        )
-    if isinstance(geometry, MLAGeometry):
-        return MLASubPoolSpec(
-            name=name,
-            layer_num=layer_num,
-            kv_lora_rank=geometry.kv_lora_rank,
-            qk_rope_head_dim=geometry.qk_rope_head_dim,
-            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
-            grow_direction=grow_direction,
-            draft_region=draft_region,
-        )
+    """A state or request sub-pool's typed slots."""
+    draft = None if fused_draft is None else fused_draft.parts.get(name)
     if isinstance(geometry, RequestGeometry):
-        assert fused_draft is None or fused_draft.region(name) is None, (
-            "a fused draft rides in no request entry"
-        )
+        assert draft is None, "a fused draft rides in no request entry"
         return RequestSubPoolSpec(
             name=name,
             layer_num=layer_num,
@@ -705,8 +784,34 @@ def _spec_for(
         extra_parts=geometry.extra_parts,
         replay=geometry.replay,
         grow_direction=grow_direction,
-        draft_region=draft_region,
+        draft=draft,
         address_granule=address_granule,
+    )
+
+
+def slot_layout(
+    *,
+    name: str,
+    spec: SubPoolSpec,
+    geometry: PartGeometry,
+    layer_ids: Tuple[int, ...],
+    fused_draft: Optional[FusedDraftPlacement],
+) -> UnitLayout:
+    """A state or request sub-pool's slot (`kv/layout/unit.py`), checked, each
+    row type bound to what reads it: a tensor part's rows to its own layers,
+    the other target rows to ``layer_ids``, a fused draft's block to each
+    runner's lanes."""
+    declared = (
+        geometry.extra_parts if isinstance(geometry, StateGeometry) else geometry.parts
+    )
+    own = {part.name: part.layer_ids for part in declared}
+    return checked(
+        bind_rows(
+            spec.unit_layout(page_size=1),
+            sub_pool=name,
+            target_layer_ids=lambda rows: own.get(rows.family, layer_ids),
+            fused_draft=fused_draft,
+        )
     )
 
 
@@ -716,9 +821,19 @@ def plan_kv_storage(
     page_size: int,
     fused_draft: Optional[FusedDraftPlacement] = None,
     speculative_num_draft_tokens: Optional[int] = None,
+    layer_major: AbstractSet[str] = frozenset(),
+    parts: Sequence[PartDecl] = (),
 ) -> KVStoragePlan:
-    """The unified-buffer plan for these declarations."""
+    """The unified-buffer plan for these declarations; the token sub-pools
+    ``layer_major`` names are laid out layer by layer. ``parts`` are parts
+    beyond the target's layers and its fused draft, each kept in the token
+    sub-pool of its lifetime after the target's parts (owner ``"target"``,
+    `token_parts`) or after its runner's (`FusedDraftPlacement.token_parts`),
+    each one family of rows no view reads (`RowGeometry`), one row a token
+    and named apart from the rows views read (``kv``, ``index_k``). A sub-pool
+    keeps one part of an owner and name."""
     assert page_size >= 1, f"page_size must be >= 1, got {page_size}"
+    extra_parts = tuple(parts)
     groups = _group_parts(decls, page_size, speculative_num_draft_tokens)
     if not any(isinstance(lt, FullLifetime) for lt, _ in groups):
         raise ValueError("unified storage needs a FULL virtual-id owner")
@@ -737,33 +852,93 @@ def plan_kv_storage(
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
             groups[key] = [(part.geometry, [])]
             names_by_key[key] = name
-        unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
+        unknown = sorted(set(fused_draft.parts) - set(names_by_key.values()))
         if unknown:
             raise ValueError(
-                f"fused draft regions {unknown} name no sub-pool of the plan "
+                f"fused draft parts in {unknown} name no sub-pool of the plan "
                 f"{sorted(names_by_key.values())}"
             )
+    tokens = {
+        name
+        for (lifetime, _), name in names_by_key.items()
+        if isinstance(lifetime, (FullLifetime, WindowLifetime))
+    }
+    if not set(layer_major) <= tokens:
+        raise ValueError(
+            f"layer_major names {sorted(set(layer_major) - tokens)}, which are "
+            f"no token sub-pools of the plan {sorted(tokens)}"
+        )
+    beside: Dict[Tuple[KVLifetime, int], List[PartDecl]] = {}
+    for part in extra_parts:
+        if not isinstance(part.geometry, RowGeometry):
+            # A view finds its rows under its part's canonical name, so a
+            # second part of view-bearing rows would read the first's.
+            raise ValueError(
+                f"{part.owner} part {part.name!r} declares "
+                f"{type(part.geometry).__name__} rows; a part beyond the "
+                "target's layers and its fused draft is one family of rows no "
+                "view reads (RowGeometry)"
+            )
+        if part.layer_ids:
+            raise ValueError(
+                f"{part.owner} part {part.name!r} names layers "
+                f"{list(part.layer_ids)}; a part beyond the target's layers and "
+                "its fused draft keeps one row a token"
+            )
+        if part.name in (KV_PART, INDEX_K_PART):
+            # Views, host copies and rank replication take rows of these
+            # names for the KV's and the indexer's keys.
+            raise ValueError(
+                f"{part.owner} part {part.name!r} takes the name of rows views "
+                f"read ({KV_PART!r}, {INDEX_K_PART!r}); a part beyond the "
+                "target's layers and its fused draft goes by a name of its own"
+            )
+        key = (part.lifetime, _unit(part.lifetime, page_size))
+        if names_by_key.get(key) not in tokens:
+            raise ValueError(
+                f"{part.owner} part {part.name!r} of {part.lifetime} has no token "
+                f"sub-pool in the plan {sorted(tokens)}"
+            )
+        beside.setdefault(key, []).append(part)
     chain = sorted(groups, key=lambda key: (*_chain_key(key), names_by_key[key]))
 
     sub_pools = []
     for i, key in enumerate(chain):
         lifetime, unit = key
-        entries = groups[key]
-        geometry, layer_ids = entries[0]
         name = names_by_key[key]
         grow_direction = "down" if i == len(chain) - 1 else "up" if i == 0 else "float"
-        parts = ()
-        if len(entries) > 1 or _needs_unit_layout(geometry):
-            parts = _planned_parts(entries)
-            spec = _composite_spec(
-                name=name,
-                parts=parts,
-                page_size=unit,
-                grow_direction=grow_direction,
-                fused_draft=fused_draft,
+        drafts = draft_parts(fused_draft, name=name, lifetime=lifetime)
+        extra = beside.get(key, [])
+        writers = {part.owner for part in drafts}
+        for part in extra:
+            if part.owner != "target" and part.owner not in writers:
+                raise ValueError(
+                    f"{part.owner} writes no lanes in sub-pool {name!r}, so it "
+                    f"keeps no {part.name!r} part there"
+                )
+        held = (
+            _target_parts(name, lifetime, groups[key])
+            + tuple(part for part in extra if part.owner == "target")
+            + drafts
+            + tuple(
+                msgspec.structs.replace(part, lifetime=lifetime)
+                for part in extra
+                if part.owner != "target"
+            )
+        )
+        keys = [(part.owner, part.name) for part in held]
+        if len(set(keys)) != len(keys):
+            raise ValueError(
+                f"sub-pool {name!r} keeps two parts of one owner and name: {keys}"
+            )
+        spec = None
+        if name in tokens:
+            layout = token_layout(
+                name, held, page_size=unit, layer_major=name in layer_major
             )
         else:
-            spec = _spec_for(
+            geometry, layer_ids = groups[key][0]
+            spec = _slot_spec(
                 name=name,
                 geometry=geometry,
                 layer_num=len(layer_ids),
@@ -775,27 +950,33 @@ def plan_kv_storage(
                     1 if speculative_num_draft_tokens is None else ADDRESS_GRANULE_BYTES
                 ),
             )
+            layout = slot_layout(
+                name=name,
+                spec=spec,
+                geometry=geometry,
+                layer_ids=tuple(layer_ids),
+                fused_draft=fused_draft,
+            )
         sub_pools.append(
             PlannedSubPool(
                 name=name,
                 lifetime=lifetime,
                 unit=unit,
-                layer_ids=tuple(layer_ids),
-                geometry=geometry,
+                parts=held,
+                layout=layout,
+                grow_direction=grow_direction,
+                external=sub_pool_external(name, lifetime),
                 spec=spec,
-                parts=parts,
-                external=(
-                    _window_external(name)
-                    if isinstance(lifetime, WindowLifetime)
-                    else _EXTERNAL[type(lifetime)]
-                ),
             )
         )
-    # The router routes a part other than KV by its name alone, across every
-    # sub-pool, so the parts kept beside KV need names unique to the plan.
+    # The router routes a part with layers other than KV by its name alone,
+    # across every sub-pool, so those parts need names unique to the plan; a
+    # part of one row per token may be kept in every sub-pool under one name.
     owners: Dict[str, str] = {}
     for sub_pool in sub_pools:
         for part in sub_pool.parts[1:]:
+            if part.owner != "target" or not part.layer_ids:
+                continue
             other = owners.setdefault(part.name, sub_pool.name)
             if other != sub_pool.name:
                 raise ValueError(
@@ -803,8 +984,19 @@ def plan_kv_storage(
                     f"{part.name!r} part; a part's name names it in the whole "
                     "plan, so each part needs its own"
                 )
-    return KVStoragePlan(
+    plan = KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
+        extra_parts=extra_parts,
     )
+    # Every layout the plan describes is checked, whatever produced it; one a
+    # strategy placed, or typed slots bound, was checked as it was made.
+    for sub_pool in plan.sub_pools:
+        declared = () if sub_pool.spec is not None else sub_pool.parts
+        checked(
+            plan.unit_layout(sub_pool.name),
+            start_align=tuple(sorted(start_aligns(declared).items())),
+            replicas=tuple(sorted(token_replicas(declared).items())),
+        )
+    return plan

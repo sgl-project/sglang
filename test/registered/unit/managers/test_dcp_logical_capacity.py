@@ -9,14 +9,18 @@ import torch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MLAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
-from sglang.test.unified_allocator_fixtures import arena_of, stand_in_views
+from sglang.test.unified_allocator_fixtures import (
+    arena_of,
+    stand_in_views,
+    token_sub_pool,
+)
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -34,13 +38,13 @@ def make_configurator(*, is_hybrid_swa=False, is_draft_worker=False):
 
 
 def make_unified_mamba_allocator(*, n_full_tokens, n_mamba_slots):
-    full = MLASubPoolSpec(
-        name="full",
+    full = token_sub_pool(
+        "full",
+        "down",
+        geometry=MLAGeometry(
+            kv_lora_rank=6, qk_rope_head_dim=2, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=3,
-        kv_lora_rank=6,
-        qk_rope_head_dim=2,
-        store_dtype=torch.bfloat16,
-        grow_direction="down",
     )
     mamba = MambaSubPoolSpec(
         name="mamba",
@@ -52,9 +56,9 @@ def make_unified_mamba_allocator(*, n_full_tokens, n_mamba_slots):
         grow_direction="up",
     )
     pool = arena_of(
-        total_bytes=full.entry_bytes() * n_full_tokens
+        [full, mamba],
+        total_bytes=full.layout.entry_bytes * n_full_tokens
         + mamba.entry_bytes() * n_mamba_slots,
-        sub_pool_specs=[full, mamba],
         device="cpu",
         enable_memory_saver=False,
         page_size=1,

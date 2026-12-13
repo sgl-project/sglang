@@ -147,6 +147,11 @@ class BaseTpWorker(ABC):
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
 
+    @property
+    def weights_version(self) -> Optional[str]:
+        """The version of the weights the worker's runners loaded."""
+        return self.model_runner.weights_version
+
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
 
@@ -424,8 +429,11 @@ class TpModelWorker(BaseTpWorker):
         sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        draft_weights_version: Optional[str] = None,
     ):
-        """Allocate KV cache pools only (no backends or cuda graphs)."""
+        """Allocate KV cache pools only (no backends or cuda graphs).
+        ``draft_weights_version`` names the weights a fused draft's loader
+        selected (`BaseModelLoader.weights_version`)."""
         if req_to_token_pool is not None:
             self.req_to_token_pool = req_to_token_pool
             self.model_runner.req_to_token_pool = req_to_token_pool
@@ -435,14 +443,18 @@ class TpModelWorker(BaseTpWorker):
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.model_runner.alloc_memory_pool(
-            memory_pool_config, draft_parallel_layout=draft_parallel_layout
+            memory_pool_config,
+            draft_parallel_layout=draft_parallel_layout,
+            draft_weights_version=draft_weights_version,
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
             mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             mr.alloc_memory_pool(
-                memory_pool_config, draft_parallel_layout=draft_parallel_layout
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+                draft_weights_version=draft_weights_version,
             )
 
         # Validation

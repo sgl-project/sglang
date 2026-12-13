@@ -38,11 +38,8 @@ from sglang.srt.mem_cache.kv.alloc.chain import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import FLUSH_ENDS, plan
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.kv.decl import StateGeometry
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_memory_pool import (
@@ -61,7 +58,7 @@ from sglang.test.unified_allocator_fixtures import (
     open_float_side,
     setup_allocator_context,
     stand_in_views,
-    tri_sub_pool_specs,
+    tri_sub_pools,
 )
 
 # Hermetic convention of this directory's pool tests: plain unittest.TestCase,
@@ -100,15 +97,15 @@ class TestUnifiedTriPool(_PoolTestCase):
         page_size=1,
         lazy_compaction=True,
     ):
-        full, swa, mamba = tri_sub_pool_specs()
+        full, swa, mamba = tri_sub_pools()
         total = (
-            n_full * full.entry_bytes()
-            + n_swa * swa.entry_bytes()
+            n_full * full.layout.entry_bytes
+            + n_swa * swa.layout.entry_bytes
             + n_state * mamba.entry_bytes()
         )
         pool = arena_of(
+            [full, swa, mamba],
             total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
             device=_DEV,
             enable_memory_saver=False,
             page_size=page_size,
@@ -486,15 +483,15 @@ class TestTriPagedFreeGroup(_PoolTestCase):
     """
 
     def _build_paged(self, page_size=4, n_full=64, n_swa=32, n_state=8):
-        full, swa, mamba = tri_sub_pool_specs()
+        full, swa, mamba = tri_sub_pools()
         total = (
-            n_full * full.entry_bytes()
-            + n_swa * swa.entry_bytes()
+            n_full * full.layout.entry_bytes
+            + n_swa * swa.layout.entry_bytes
             + n_state * mamba.entry_bytes()
         )
         pool = arena_of(
+            [full, swa, mamba],
             total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
             device=_DEV,
             enable_memory_saver=False,
             page_size=page_size,
@@ -1183,17 +1180,14 @@ class TestTriFactorySizing(_PoolTestCase):
         self.assertEqual(outcomes[True], outcomes[False])
 
     def _state_placement(self):
-        region = DraftStateRegion(
-            lane_num=2,
-            state=DraftStateGeometry(
-                conv_state_shapes=((3, 8),),
-                conv_dtype=torch.bfloat16,
-                temporal_state_shape=(0, 0, 0),
-                temporal_dtype=torch.float32,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(0, 0, 0),
+            temporal_dtype=torch.float32,
         )
         return FusedDraftPlacement.from_counts(
-            counts={"mamba": [1, 1]}, regions={"mamba": region}
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
         )
 
     def test_bs1_floor_fails_loud_before_construction(self):
@@ -1337,17 +1331,15 @@ class TestJointCapacityIsHonoured(_PoolTestCase):
     def _build(self, *, page_size, n_full, n_swa, n_state, lazy, specs):
         full, swa, mamba = specs
         total = (
-            n_full * full.entry_bytes()
-            + n_swa * swa.entry_bytes()
+            n_full * full.layout.entry_bytes
+            + n_swa * swa.layout.entry_bytes
             + n_state * mamba.entry_bytes()
         )
         pool = arena_of(
+            [full, swa, mamba],
             total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
             device=_DEV,
             enable_memory_saver=False,
-            # The allocator pages single tokens; ``page_size`` only scales
-            # the capacities.
             page_size=1,
         )
         kvcache = FakeUnifiedSWAKVPool(pool)
@@ -1375,7 +1367,7 @@ class TestJointCapacityIsHonoured(_PoolTestCase):
             for fl, sl, ml in ((4, 3, 1), (4, 2, 2), (6, 3, 1), (3, 5, 2)):
                 for n_full, n_swa, n_state in ((24, 16, 4), (32, 16, 8), (20, 12, 6)):
                     for lazy in (True,):
-                        specs = tri_sub_pool_specs(
+                        specs = tri_sub_pools(
                             full_layer_num=fl,
                             swa_layer_num=sl,
                             state_layer_num=ml,
@@ -1421,7 +1413,7 @@ class TestJointCapacityIsHonoured(_PoolTestCase):
         """Direct form: the joint answer, converted to float pages, must fit
         inside what `_region_bounds_pages` actually offers."""
         for page_size in (1, 4):
-            specs = tri_sub_pool_specs(
+            specs = tri_sub_pools(
                 full_layer_num=4,
                 swa_layer_num=3,
                 state_layer_num=1,
@@ -1460,13 +1452,15 @@ class TestFloatRelocationIsOrderedAgainstTheForward(_PoolTestCase):
     """
 
     def _tri(self, lazy=True):
-        full, swa, mamba = tri_sub_pool_specs(head_num=1, head_dim=8)
+        full, swa, mamba = tri_sub_pools(head_num=1, head_dim=8)
         total = (
-            48 * full.entry_bytes() + 32 * swa.entry_bytes() + 8 * mamba.entry_bytes()
+            48 * full.layout.entry_bytes
+            + 32 * swa.layout.entry_bytes
+            + 8 * mamba.entry_bytes()
         )
         pool = arena_of(
+            [full, swa, mamba],
             total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
             device=_DEV,
             enable_memory_saver=False,
         )

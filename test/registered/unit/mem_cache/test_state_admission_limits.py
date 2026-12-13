@@ -18,6 +18,7 @@ from sglang.test.unified_allocator_fixtures import (
     hold_band,
     largest_take,
     setup_allocator_context,
+    token_sub_pool,
 )
 
 # A request that holds no request row: no other holder of memory unless a
@@ -139,7 +140,6 @@ class TestStateAdmissionLimits(unittest.TestCase):
 
     def test_held_window_admission_is_its_take(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-        from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
         from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
         from sglang.test.unified_allocator_fixtures import (
             FakeKVCache,
@@ -150,13 +150,16 @@ class TestStateAdmissionLimits(unittest.TestCase):
 
         setup_allocator_context()
         specs = [
-            MHASubPoolSpec(
-                name=name,
+            token_sub_pool(
+                name,
+                direction,
+                geometry=MHAGeometry(
+                    head_num=1,
+                    head_dim=16,
+                    v_head_dim=16,
+                    kv_cache_dtype=torch.bfloat16,
+                ),
                 layer_num=1,
-                head_num=1,
-                head_dim=16,
-                store_dtype=torch.bfloat16,
-                grow_direction=direction,
             )
             for name, direction in (("full", "down"), ("swa", "float"))
         ]

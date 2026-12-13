@@ -830,6 +830,17 @@ class StaticKVStorage:
         """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
         return None
 
+    def layout_identity(self) -> None:
+        """See `KVStorage.layout_identity`: none; peers compare a static pool's
+        page size, dtype and item lengths instead."""
+        return None
+
+    def requires_layout_identity(self) -> bool:
+        return False
+
+    def uses_new_features(self) -> bool:
+        return False
+
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
 

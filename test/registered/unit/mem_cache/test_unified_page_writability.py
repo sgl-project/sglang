@@ -13,6 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -39,7 +40,7 @@ from sglang.test.unified_allocator_fixtures import (
     arena_of,
     setup_allocator_context,
     stand_in_views,
-    tri_sub_pool_specs,
+    tri_sub_pools,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -131,17 +132,17 @@ def _fence(usage: PageUsage, hazard: Hazard):
 def _chain(owner_grows="down"):
     """A full / window float / state chain over 48 + 32 + 8 entries. Call it
     inside any runtime override the chain must see."""
-    full, swa, mamba = tri_sub_pool_specs(head_num=1, head_dim=8)
+    full, swa, mamba = tri_sub_pools(head_num=1, head_dim=8)
     specs = [full, swa, mamba]
     if owner_grows == "up":
-        full = dataclasses.replace(full, grow_direction="up")
+        full = msgspec.structs.replace(full, grow_direction="up")
         mamba = dataclasses.replace(mamba, grow_direction="down")
         specs = [mamba, swa, full]
     pool = arena_of(
-        total_bytes=48 * full.entry_bytes()
-        + 32 * swa.entry_bytes()
+        specs,
+        total_bytes=48 * full.layout.entry_bytes
+        + 32 * swa.layout.entry_bytes
         + 8 * mamba.entry_bytes(),
-        sub_pool_specs=specs,
         device="cpu",
     )
     kvcache = FakeUnifiedSWAKVPool(pool)
