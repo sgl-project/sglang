@@ -9,41 +9,54 @@
 namespace sglang {
 
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-#if CUDA_VERSION >= 13000
-using CudaMemcpyBatchPtr = const void*;
-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
-    CudaMemcpyBatchPtr*,
-    CudaMemcpyBatchPtr*,
-    const size_t*,
-    size_t,
-    cudaMemcpyAttributes*,
-    size_t*,
-    size_t,
-    cudaStream_t);
-#else
 using CudaMemcpyBatchPtr = void*;
-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
-    CudaMemcpyBatchPtr*,
-    CudaMemcpyBatchPtr*,
-    size_t*,
-    size_t,
-    cudaMemcpyAttributes*,
-    size_t*,
-    size_t,
-    size_t*,
-    cudaStream_t);
-#endif
+// CUDA 13.0 removed failIdx from cudaMemcpyBatchAsync. Dispatch by the runtime
+// version of the libcudart that exports the dlsym'd symbol, not compile-time CUDA_VERSION.
+using CudaMemcpyBatchAsyncFnV13 = cudaError_t (*)(
+    void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
+using CudaMemcpyBatchAsyncFnV12 =
+    cudaError_t (*)(void**, void**, size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, size_t*, cudaStream_t);
 
-inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncFn {
-  static CudaMemcpyBatchAsyncFn cuda_memcpy_batch_async = []() {
-    void* symbol = dlsym(RTLD_DEFAULT, "cudaMemcpyBatchAsync");
-    return reinterpret_cast<CudaMemcpyBatchAsyncFn>(symbol);
+struct CudaMemcpyBatchAsyncEntry {
+  void* symbol = nullptr;
+  int runtime_version = 0;
+};
+
+inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
+  static const CudaMemcpyBatchAsyncEntry entry = []() {
+    CudaMemcpyBatchAsyncEntry result;
+    result.symbol = dlsym(RTLD_DEFAULT, "cudaMemcpyBatchAsync");
+    if (result.symbol == nullptr) {
+      return result;
+    }
+    using RuntimeGetVersionFn = cudaError_t (*)(int*);
+    RuntimeGetVersionFn get_rt_ver = nullptr;
+    // Query the exact libcudart DSO that owns cudaMemcpyBatchAsync; the JIT
+    // module itself may be linked against a different libcudart major version.
+    Dl_info info{};
+    if (dladdr(result.symbol, &info) != 0 && info.dli_fname != nullptr) {
+      if (void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)) {
+        get_rt_ver = reinterpret_cast<RuntimeGetVersionFn>(dlsym(handle, "cudaRuntimeGetVersion"));
+        dlclose(handle);
+      }
+    }
+    if (get_rt_ver == nullptr) {
+      get_rt_ver = reinterpret_cast<RuntimeGetVersionFn>(dlsym(RTLD_DEFAULT, "cudaRuntimeGetVersion"));
+    }
+    if (get_rt_ver == nullptr) {
+      get_rt_ver = &cudaRuntimeGetVersion;
+    }
+    int ver = 0;
+    if (get_rt_ver(&ver) == cudaSuccess) {
+      result.runtime_version = ver;
+    }
+    return result;
   }();
-  return cuda_memcpy_batch_async;
+  return entry;
 }
 
 inline auto call_cuda_memcpy_batch_async(
-    CudaMemcpyBatchAsyncFn copy_fn,
+    const CudaMemcpyBatchAsyncEntry& entry,
     CudaMemcpyBatchPtr* dsts,
     CudaMemcpyBatchPtr* srcs,
     size_t* sizes,
@@ -52,12 +65,13 @@ inline auto call_cuda_memcpy_batch_async(
     size_t* attrs_idxs,
     size_t num_attrs,
     cudaStream_t stream) -> cudaError_t {
-#if CUDA_VERSION >= 13000
-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
-#else
+  if (entry.runtime_version >= 13000) {
+    auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV13>(entry.symbol);
+    return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
+  }
+  auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV12>(entry.symbol);
   size_t fail_idx = std::numeric_limits<size_t>::max();
-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
-#endif
+  return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
 }
 #endif
 
@@ -200,8 +214,8 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  auto copy_fn = get_cuda_memcpy_batch_async();
-  if (copy_fn == nullptr) {
+  const auto copy_fn = get_cuda_memcpy_batch_async();
+  if (copy_fn.symbol == nullptr || copy_fn.runtime_version < 12080) {
     return false;
   }
 
