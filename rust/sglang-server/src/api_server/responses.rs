@@ -1242,6 +1242,7 @@ impl Responses<'_> {
                 },
                 tool_parser: parser,
                 tools,
+                beam_settlement: None,
             },
         })
     }

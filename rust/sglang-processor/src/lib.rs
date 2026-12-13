@@ -60,10 +60,12 @@ pub use openai::beam_tag::{
 };
 #[cfg(feature = "parser")]
 pub use parser::{
-    ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
-    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    parse_tool_calls_with_beam_closers, split_reasoning, tool_call_stream, tool_constraint,
+    ABORT_FINISH_EVENT, BEAM_NULL_USAGE_EVENT, BeamToolContext, ChatEvent, ChatFinishReason,
+    ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent, GEMMA4_REASONING_START,
+    ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
+    dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
+    parse_tool_calls_with_beam_context, split_reasoning, split_reasoning_with_answer_opened,
+    tool_call_stream, tool_call_stream_with_beam_context, tool_constraint, tool_definition_values,
 };
 #[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
 pub use py::parse_pydantic_bool;

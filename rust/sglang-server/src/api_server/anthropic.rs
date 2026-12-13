@@ -730,6 +730,7 @@ impl Anthropic<'_> {
                 },
                 tool_parser: parser,
                 tools,
+                beam_settlement: None,
             },
             tool_choice: chat_request.tool_choice,
             uses_tool_call_structural_tag,

@@ -22,7 +22,9 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls, tool_constraint};
+use sglang_processor::{
+    BeamToolContext, ToolConstraint, parse_tool_calls_with_beam_context, tool_constraint,
+};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -77,11 +79,12 @@ pub(crate) async fn parse_chat_tool_calls(
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
+    beam: &BeamToolContext<'_>,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls(parser, &content, tools).await {
+    match parse_tool_calls_with_beam_context(parser, &content, tools, beam).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);
@@ -382,6 +385,7 @@ mod tests {
             Some("qwen"),
             None,
             true,
+            &sglang_processor::BeamToolContext::default(),
         )
         .await;
         assert!(content.is_empty());
@@ -390,8 +394,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_parse_without_a_parser_passes_content_through() {
-        let (content, calls) =
-            parse_chat_tool_calls("<|python_tag|>call".into(), None, None, true).await;
+        let (content, calls) = parse_chat_tool_calls(
+            "<|python_tag|>call".into(),
+            None,
+            None,
+            true,
+            &sglang_processor::BeamToolContext::default(),
+        )
+        .await;
         assert_eq!(content, "<|python_tag|>call");
         assert!(calls.is_none());
     }

@@ -40,7 +40,6 @@ pub(crate) struct BeamToolDetector {
     buf: String,
     ended_at_answer: bool,
     current_tool_id: i64,
-    #[cfg(feature = "openai")]
     incomplete_calls: HashSet<i64>,
 }
 
@@ -78,7 +77,6 @@ impl BeamToolDetector {
             buf: String::new(),
             ended_at_answer,
             current_tool_id: 0,
-            #[cfg(feature = "openai")]
             incomplete_calls: HashSet::new(),
         }
     }
@@ -118,7 +116,6 @@ impl BeamToolDetector {
             name: name.to_owned(),
             parameters: String::new(),
         });
-        #[cfg(feature = "openai")]
         self.incomplete_calls.insert(idx);
         true
     }
@@ -351,7 +348,6 @@ impl BeamToolDetector {
             },
             parameters,
         });
-        #[cfg(feature = "openai")]
         if name_streamed {
             self.incomplete_calls.remove(&idx);
         }
@@ -381,7 +377,6 @@ impl ToolDetector for BeamToolDetector {
             buf: String::new(),
             ended_at_answer,
             current_tool_id: 0,
-            #[cfg(feature = "openai")]
             incomplete_calls: HashSet::new(),
         };
         let mut normal = String::new();
@@ -415,7 +410,6 @@ impl ToolDetector for BeamToolDetector {
         (normal, calls)
     }
 
-    #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         !self.incomplete_calls.is_empty()
     }
@@ -504,7 +498,6 @@ fn forward_unknown_tools() -> bool {
 enum ParamsFlush {
     Incremental,
     CallComplete,
-    #[cfg(feature = "openai")]
     StreamReconcile,
 }
 
@@ -877,7 +870,6 @@ impl JsonArrayToolDetector {
         let cur_json = crate::py::python_json(&val, false);
         match mode {
             ParamsFlush::CallComplete => self.emit_params_delta(calls, &cur_json),
-            #[cfg(feature = "openai")]
             ParamsFlush::StreamReconcile => {
                 let expected = match &val {
                     Value::String(s) => s.as_str(),
@@ -1089,7 +1081,6 @@ impl ToolDetector for JsonArrayToolDetector {
         (String::new(), calls)
     }
 
-    #[cfg(feature = "openai")]
     fn reconcile_unstreamed(&mut self) -> Vec<ToolCallItem> {
         if self.stalled {
             return Vec::new();

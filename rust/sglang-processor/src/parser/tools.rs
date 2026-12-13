@@ -1,7 +1,10 @@
-//! The tool schemas shared by output parsing and constrained generation.
+//! The tool schemas shared by output parsing and constrained generation
+//! (`entrypoints/openai/serving_chat.py:_check_for_unstreamed_tool_args`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dynamo_parsers::parsers::get_tool_parser_map;
 use dynamo_parsers::tool_calling::jail::{Annotated, apply_tool_calling_jail};
@@ -11,17 +14,26 @@ use dynamo_parsers::{
     try_tool_call_parse_aggregate_finalize,
 };
 use dynamo_protocols::types::{
-    ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage,
-    ChatCompletionTool, ChatCompletionToolChoiceOption, CreateChatCompletionStreamResponse,
-    FinishReason, FunctionCallStream, FunctionObject, FunctionType,
+    ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
+    ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
+    CreateChatCompletionStreamResponse, FinishReason, FunctionCallStream, FunctionObject,
+    FunctionType,
 };
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::beam_format::BeamThinkingClosers;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix};
+use crate::beam_format::BEAM_JSON_ARRAY_PARSER;
+use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector_with_prefix};
+
+/// Internal `Annotated.event` marker for a graceful scheduler abort so the
+/// streaming tool parser skips finalization and keeps the abort finish reason.
+pub const ABORT_FINISH_EVENT: &str = "sglang_abort_finish";
+
+/// Internal `Annotated.event` marker for Beam tool-stream chunks whose absent
+/// `usage` serializes as `"usage": null` (matching Pydantic `ChatCompletionStreamResponse`).
+pub const BEAM_NULL_USAGE_EVENT: &str = "sglang_beam_null_usage";
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -55,9 +67,13 @@ pub fn chat_tool_definitions(
 }
 
 fn definition(function: FunctionObject) -> ToolDefinition {
+    let parameters = function.parameters.map(|mut parameters| {
+        crate::schema_types::prepare_tool_schema(&mut parameters);
+        parameters
+    });
     ToolDefinition {
         name: function.name,
-        parameters: function.parameters,
+        parameters,
         strict: function.strict,
     }
 }
@@ -191,15 +207,30 @@ pub(super) fn post_tool_terminal_markers(parser: Option<&str>) -> &'static [&'st
 type ChunkStream =
     Pin<Box<dyn Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>>;
 
-/// The tools as the request lists them, which SGLang's detectors read.
-fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
+/// Beam parser context carried from grammar planning and reasoning splitting
+/// into tool-call parsing.
+#[derive(Debug, Clone, Default)]
+pub struct BeamToolContext<'a> {
+    pub constrained: bool,
+    pub prefix: &'a str,
+    pub answer_opened: Option<Arc<Vec<AtomicBool>>>,
+    pub thinking_closers: crate::BeamThinkingClosers,
+}
+
+/// Convert `ToolDefinition` slices into OpenAI tool JSON objects for SGLang
+/// detectors and Beam stop settlement.
+pub fn tool_definition_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
     tools
         .into_iter()
         .flatten()
         .map(|tool| {
             serde_json::json!({
                 "type": "function",
-                "function": {"name": tool.name, "parameters": tool.parameters},
+                "function": {
+                    "name": tool.name,
+                    "parameters": tool.parameters,
+                    "strict": tool.strict,
+                },
             })
         })
         .collect()
@@ -217,8 +248,216 @@ pub fn tool_call_stream<S>(
 where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
-    let tool_values = tool_values(tools.as_deref());
-    let Some(_) = tool_detector(parser, &tool_values) else {
+    tool_call_stream_with_beam_context(
+        parser,
+        tool_choice,
+        tools,
+        uses_tool_call_structural_tag,
+        &BeamToolContext::default(),
+        stream,
+    )
+}
+
+struct SplitChoice {
+    choice_idx: usize,
+    is_beam: bool,
+    logprobs_standalone: bool,
+    step_chunks: Vec<ChatCompletionMessageToolCallChunk>,
+    reconciled_chunks: Vec<ChatCompletionMessageToolCallChunk>,
+}
+
+fn choice_has_payload(choice: &ChatChoiceStream) -> bool {
+    choice.delta.content.is_some()
+        || choice.delta.reasoning_content.is_some()
+        || choice.delta.tool_calls.is_some()
+        || choice.logprobs.is_some()
+}
+
+fn choice_is_empty_nonterminal(choice: &ChatChoiceStream) -> bool {
+    choice.finish_reason.is_none()
+        && choice.logprobs.is_none()
+        && choice.delta.role.is_none()
+        && choice.delta.content.is_none()
+        && choice.delta.reasoning_content.is_none()
+        && choice.delta.refusal.is_none()
+        && choice.delta.tool_calls.as_ref().is_none_or(Vec::is_empty)
+}
+
+fn tool_call_chunk(call: ToolCallItem) -> ChatCompletionMessageToolCallChunk {
+    let named = !call.name.is_empty();
+    ChatCompletionMessageToolCallChunk {
+        index: call.tool_index as u32,
+        id: named.then(tool_call_id),
+        r#type: Some(FunctionType::Function),
+        function: Some(FunctionCallStream {
+            name: named.then_some(call.name),
+            arguments: Some(call.parameters),
+        }),
+        custom: None,
+    }
+}
+
+fn expand_beam_choice(
+    mut choice: ChatChoiceStream,
+    split: SplitChoice,
+    push: &mut impl FnMut(ChatChoiceStream, bool, bool),
+) {
+    let finish_reason = choice.finish_reason.take();
+    let content = choice.delta.content.take();
+    let mut reasoning_content = choice.delta.reasoning_content.take();
+    let mut refusal = choice.delta.refusal.take();
+    let mut logprobs = choice.logprobs.take();
+    let blank = |base: &ChatChoiceStream| {
+        let mut next = base.clone();
+        next.delta.content = None;
+        next.delta.reasoning_content = None;
+        next.delta.refusal = None;
+        next.delta.tool_calls = None;
+        next.finish_reason = None;
+        next.logprobs = None;
+        next
+    };
+    if let Some(reasoning) = reasoning_content.take() {
+        let mut frame = blank(&choice);
+        frame.delta.reasoning_content = Some(reasoning);
+        frame.delta.refusal = refusal.take();
+        frame.logprobs = logprobs.take();
+        push(frame, false, false);
+    }
+    if let Some(content) = content {
+        let mut frame = blank(&choice);
+        frame.delta.content = Some(content);
+        frame.delta.refusal = refusal.take();
+        if !split.logprobs_standalone {
+            frame.logprobs = logprobs.take();
+        }
+        push(frame, false, split.logprobs_standalone);
+    }
+    for call_chunk in split.step_chunks {
+        let mut frame = blank(&choice);
+        frame.delta.refusal = refusal.take();
+        frame.delta.tool_calls = Some(vec![call_chunk]);
+        push(frame, false, true);
+    }
+    for call_chunk in split.reconciled_chunks {
+        let mut frame = blank(&choice);
+        frame.delta.refusal = refusal.take();
+        frame.delta.tool_calls = Some(vec![call_chunk]);
+        push(frame, true, true);
+    }
+    if let Some(logprobs) = logprobs {
+        let mut frame = blank(&choice);
+        frame.delta.refusal = refusal.take();
+        frame.logprobs = Some(logprobs);
+        push(frame, false, false);
+    }
+    if let Some(finish_reason) = finish_reason {
+        let mut frame = blank(&choice);
+        frame.delta.refusal = refusal.take();
+        frame.finish_reason = Some(finish_reason);
+        push(frame, true, false);
+    }
+}
+
+fn expand_tool_call_frames(
+    mut response: CreateChatCompletionStreamResponse,
+    mut splits: VecDeque<SplitChoice>,
+) -> Vec<(CreateChatCompletionStreamResponse, bool)> {
+    let has_beam = splits.iter().any(|split| split.is_beam);
+    let choices = std::mem::take(&mut response.choices);
+    let usage = response.usage.take();
+    let mut frames: Vec<(CreateChatCompletionStreamResponse, bool, bool)> =
+        Vec::with_capacity(choices.len() + splits.len());
+    let mut push = |choice, omit_usage, null_usage_if_none| {
+        let mut frame = response.clone();
+        frame.choices = vec![choice];
+        frames.push((frame, omit_usage, null_usage_if_none));
+    };
+    for (choice_idx, mut choice) in choices.into_iter().enumerate() {
+        let Some(split) = splits
+            .front()
+            .is_some_and(|split| split.choice_idx == choice_idx)
+            .then(|| splits.pop_front().expect("checked"))
+        else {
+            if !(has_beam && choice_is_empty_nonterminal(&choice)) {
+                push(choice, false, false);
+            }
+            continue;
+        };
+        if split.is_beam {
+            expand_beam_choice(choice, split, &mut push);
+            continue;
+        }
+        let mut chunks = split.step_chunks;
+        chunks.extend(split.reconciled_chunks);
+        let mut emit_lead = |call_chunk, choice: &mut ChatChoiceStream| {
+            let mut lead = choice.clone();
+            lead.delta.content = choice.delta.content.take();
+            lead.delta.reasoning_content = choice.delta.reasoning_content.take();
+            lead.delta.refusal = choice.delta.refusal.take();
+            lead.delta.tool_calls = Some(vec![call_chunk]);
+            lead.finish_reason = None;
+            lead.logprobs = choice.logprobs.take();
+            push(lead, false, false);
+        };
+        if choice.finish_reason.is_some() {
+            for call_chunk in chunks {
+                emit_lead(call_chunk, &mut choice);
+            }
+            choice.delta.tool_calls = None;
+            push(choice, false, false);
+        } else {
+            let last = chunks.pop().expect("non-empty");
+            for call_chunk in chunks {
+                emit_lead(call_chunk, &mut choice);
+            }
+            choice.delta.tool_calls = Some(vec![last]);
+            push(choice, false, false);
+        }
+    }
+    if let Some(usage) = usage {
+        if has_beam {
+            for (frame, omit, _) in &mut frames {
+                if !*omit {
+                    frame.usage = Some(usage.clone());
+                }
+            }
+        } else if let Some((frame, _, _)) = frames.iter_mut().rev().find(|(_, omit, _)| !*omit) {
+            frame.usage = Some(usage);
+        }
+    }
+    frames
+        .into_iter()
+        .map(|(frame, _, null_usage_if_none)| {
+            let null_usage = has_beam && null_usage_if_none && frame.usage.is_none();
+            (frame, null_usage)
+        })
+        .collect()
+}
+
+/// Like [`tool_call_stream`], carrying Beam's constrained/prefix state and
+/// per-choice `answer_opened` flags from the reasoning splitter.
+pub fn tool_call_stream_with_beam_context<S>(
+    parser: &str,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    tools: Option<Vec<ToolDefinition>>,
+    uses_tool_call_structural_tag: bool,
+    beam: &BeamToolContext<'_>,
+    stream: S,
+) -> ChunkStream
+where
+    S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
+{
+    let tool_values = tool_definition_values(tools.as_deref());
+    let constrained = beam.constrained;
+    let thinking_closers = beam.thinking_closers;
+    let Some(_) = tool_detector_with_prefix(
+        parser,
+        &tool_values,
+        constrained,
+        beam.prefix,
+        thinking_closers,
+    ) else {
         let parser = dynamo_tool_parser_name(parser).to_owned();
         return Box::pin(apply_tool_calling_jail(
             Some(parser),
@@ -228,46 +467,150 @@ where
             stream,
         ));
     };
+    let is_beam = parser == "beam" || parser == BEAM_JSON_ARRAY_PARSER;
     let parser = parser.to_owned();
+    let prefix = beam.prefix.to_owned();
+    let answer_opened = beam.answer_opened.clone();
     Box::pin(async_stream::stream! {
         let mut detectors: HashMap<u32, Box<dyn ToolDetector>> = HashMap::new();
         let mut called = HashSet::new();
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
-            for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
+            let is_abort = is_beam && item.event.as_deref() == Some(ABORT_FINISH_EVENT);
+            let Some(mut response) = item.data.take() else {
+                yield item;
+                continue;
+            };
+            let mut splits = VecDeque::new();
+            let mut tool_stream_frame = false;
+            for (choice_idx, choice) in response.choices.iter_mut().enumerate() {
+                if answer_opened
+                    .as_deref()
+                    .and_then(|flags| flags.get(choice.index as usize))
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    if is_beam
+                        && choice.finish_reason.is_some()
+                        && choice_has_payload(choice)
+                    {
+                        splits.push_back(SplitChoice {
+                            choice_idx,
+                            is_beam: true,
+                            logprobs_standalone: false,
+                            step_chunks: Vec::new(),
+                            reconciled_chunks: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
                 let detector = detectors
                     .entry(choice.index)
-                    .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+                    .or_insert_with(|| {
+                        tool_detector_with_prefix(
+                            &parser,
+                            &tool_values,
+                            constrained,
+                            &prefix,
+                            thinking_closers,
+                        )
+                        .expect("checked")
+                    });
                 let text = match choice.delta.content.take() {
                     Some(ChatCompletionMessageContent::Text(text)) => text,
                     _ => String::new(),
                 };
-                let (normal, calls) = detector.parse_stream(&text, choice.finish_reason.is_some());
+                let is_terminal = choice.finish_reason.is_some();
+                let (normal, calls) = detector.parse_stream(&text, is_terminal && !is_abort);
+                let reconciled = if is_terminal {
+                    detector.reconcile_unstreamed()
+                } else {
+                    Vec::new()
+                };
                 choice.delta.content =
                     (!normal.is_empty()).then_some(ChatCompletionMessageContent::Text(normal));
-                if !calls.is_empty() {
+                let step_chunks: Vec<_> = calls.into_iter().map(tool_call_chunk).collect();
+                let reconciled_chunks: Vec<_> =
+                    reconciled.into_iter().map(tool_call_chunk).collect();
+                let total_chunks = step_chunks.len() + reconciled_chunks.len();
+                if total_chunks > 0 {
                     called.insert(choice.index);
-                    // Python streams an id and name only for a non-empty name.
-                    let calls = calls.into_iter().map(|call| {
-                        let named = !call.name.is_empty();
-                        ChatCompletionMessageToolCallChunk {
-                            index: call.tool_index as u32,
-                            id: named.then(tool_call_id),
-                            r#type: Some(FunctionType::Function),
-                            function: Some(FunctionCallStream {
-                                name: named.then_some(call.name),
-                                arguments: Some(call.parameters),
-                            }),
-                            custom: None,
-                        }
-                    });
-                    choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                if !is_abort
+                    && choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                    && !detector.has_incomplete_calls()
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
+                let needs_split = if is_beam {
+                    if total_chunks > 0 {
+                        total_chunks > 1
+                            || choice.delta.content.is_some()
+                            || choice.logprobs.is_some()
+                            || is_terminal
+                            || !reconciled_chunks.is_empty()
+                    } else {
+                        (choice.delta.content.is_some()
+                            && (is_terminal || choice.logprobs.is_some()))
+                            || (is_terminal
+                                && (choice.delta.reasoning_content.is_some()
+                                    || choice.logprobs.is_some()))
+                    }
+                } else {
+                    total_chunks > 1 || (is_terminal && total_chunks > 0)
+                };
+                if needs_split {
+                    splits.push_back(SplitChoice {
+                        choice_idx,
+                        is_beam,
+                        logprobs_standalone: is_beam,
+                        step_chunks,
+                        reconciled_chunks,
+                    });
+                } else if total_chunks > 0 {
+                    let mut single = step_chunks;
+                    single.extend(reconciled_chunks);
+                    choice.delta.tool_calls = Some(single);
+                    tool_stream_frame = true;
+                } else if choice.delta.content.is_some() {
+                    tool_stream_frame = true;
+                }
             }
-            yield item;
+            if splits.is_empty() {
+                if is_beam && !response.choices.is_empty() {
+                    response.choices.retain(|c| !choice_is_empty_nonterminal(c));
+                    if response.choices.is_empty() {
+                        continue;
+                    }
+                    if response.choices.iter().all(|c| !choice_has_payload(c)) {
+                        response.usage = None;
+                    } else if tool_stream_frame && response.usage.is_none() && item.event.is_none()
+                    {
+                        item.event = Some(BEAM_NULL_USAGE_EVENT.to_owned());
+                    }
+                }
+                item.data = Some(response);
+                yield item;
+            } else {
+                let mut frames = expand_tool_call_frames(response, splits);
+                let last = frames.pop();
+                for (frame, null_usage) in frames {
+                    yield Annotated {
+                        data: Some(frame),
+                        id: None,
+                        event: null_usage.then(|| BEAM_NULL_USAGE_EVENT.to_owned()),
+                        comment: None,
+                        error: None,
+                    };
+                }
+                if let Some((frame, null_usage)) = last {
+                    if null_usage && item.event.is_none() {
+                        item.event = Some(BEAM_NULL_USAGE_EVENT.to_owned());
+                    }
+                    item.data = Some(frame);
+                    yield item;
+                }
+            }
         }
     })
 }
@@ -279,19 +622,23 @@ pub async fn parse_tool_calls(
     text: &str,
     tools: Option<&[ToolDefinition]>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    parse_tool_calls_with_beam_closers(parser, text, tools, BeamThinkingClosers::Default).await
+    parse_tool_calls_with_beam_context(parser, text, tools, &BeamToolContext::default()).await
 }
 
-/// Like [`parse_tool_calls`], with the checkpoint's validated Beam thinking closers.
-pub async fn parse_tool_calls_with_beam_closers(
+/// Like [`parse_tool_calls`], carrying Beam's constrained/prefix state.
+pub async fn parse_tool_calls_with_beam_context(
     parser: &str,
     text: &str,
     tools: Option<&[ToolDefinition]>,
-    thinking_closers: BeamThinkingClosers,
+    beam: &BeamToolContext<'_>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) =
-        tool_detector_with_prefix(parser, &tool_values(tools), false, "", thinking_closers)
-    else {
+    let Some(detector) = tool_detector_with_prefix(
+        parser,
+        &tool_definition_values(tools),
+        beam.constrained,
+        beam.prefix,
+        beam.thinking_closers,
+    ) else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await

@@ -27,7 +27,6 @@ pub(crate) struct BeamThinkDetector {
     json_keys: HashMap<String, HashSet<String>>,
     grammar_start: Option<BeamGrammarStart>,
     thinking_closers: BeamThinkingClosers,
-    #[cfg(feature = "openai")]
     answer_opened: bool,
     buffered_reasoning: String,
     open_reasoning: String,
@@ -50,7 +49,6 @@ impl BeamThinkDetector {
             json_keys: options.beam.json_keys.clone(),
             grammar_start: options.beam.grammar_start,
             thinking_closers: options.beam.thinking_closers,
-            #[cfg(feature = "openai")]
             answer_opened: false,
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
@@ -81,7 +79,6 @@ impl BeamThinkDetector {
         }
     }
 
-    #[cfg(feature = "openai")]
     pub(crate) fn answer_opened(&self) -> bool {
         (self.constrained || self.grammar_start == Some(BeamGrammarStart::AtAnswer))
             && self.answer_opened
@@ -187,10 +184,7 @@ impl BeamThinkDetector {
             }
             Some((pos, 1)) => {
                 self.drain_buf(pos + CONTENT_OPEN.len());
-                #[cfg(feature = "openai")]
-                {
-                    self.answer_opened = true;
-                }
+                self.answer_opened = true;
                 self.state = if self.grammar_start == Some(BeamGrammarStart::AtAnswer) {
                     State::Verbatim
                 } else {

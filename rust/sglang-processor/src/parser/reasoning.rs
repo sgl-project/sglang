@@ -60,19 +60,21 @@ fn u32_ids<T: Copy + TryInto<u32>>(ids: &[T]) -> Vec<u32> {
     ids.iter().filter_map(|&id| id.try_into().ok()).collect()
 }
 
-/// Split a finished generation into `(reasoning_text, normal_text)`. Without
-/// a parser the text is all normal.
-pub fn split_reasoning<T: Copy + TryInto<u32>>(
+/// Split a finished generation into `(reasoning_text, normal_text, answer_opened)`.
+pub fn split_reasoning_with_answer_opened<T: Copy + TryInto<u32>>(
     name: Option<&str>,
     options: &ReasoningOptions,
     text: &str,
     token_ids: &[T],
-) -> (String, String) {
+) -> (String, String, bool) {
     let Some(name) = name else {
-        return (String::new(), text.to_owned());
+        return (String::new(), text.to_owned(), false);
     };
     match Backend::new(name, options) {
-        Backend::Sglang(mut detector) => detector.parse(text),
+        Backend::Sglang(mut detector) => {
+            let (reasoning, normal) = detector.parse(text);
+            (reasoning, normal, detector.answer_opened())
+        }
         Backend::Dynamo(parser) => {
             let mut parser = parser.into_inner().unwrap_or_else(PoisonError::into_inner);
             // The one-shot parse ignores the seeded streaming state, so a forced
@@ -84,9 +86,21 @@ pub fn split_reasoning<T: Copy + TryInto<u32>>(
                 _ => std::borrow::Cow::Borrowed(text),
             };
             let split = parser.detect_and_parse_reasoning(&text, &u32_ids(token_ids));
-            (split.reasoning_text, split.normal_text)
+            (split.reasoning_text, split.normal_text, false)
         }
     }
+}
+
+/// Split a finished generation into `(reasoning_text, normal_text)`. Without
+/// a parser the text is all normal.
+pub fn split_reasoning<T: Copy + TryInto<u32>>(
+    name: Option<&str>,
+    options: &ReasoningOptions,
+    text: &str,
+    token_ids: &[T],
+) -> (String, String) {
+    let (reasoning, normal, _) = split_reasoning_with_answer_opened(name, options, text, token_ids);
+    (reasoning, normal)
 }
 
 /// Stateful reasoning split for one streamed choice, built on the first frame.
@@ -139,6 +153,11 @@ impl ReasoningStreamSplitter {
                 (tail.reasoning_text, tail.normal_text)
             }
         }
+    }
+
+    /// True once a constrained Beam turn opened its answer section.
+    pub fn answer_opened(&self) -> bool {
+        matches!(&self.backend, Some(Backend::Sglang(d)) if d.answer_opened())
     }
 }
 

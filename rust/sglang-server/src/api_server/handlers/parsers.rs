@@ -3,8 +3,8 @@
 
 use sglang_processor::dynamo_parsers::ToolDefinition;
 use sglang_processor::{
-    BeamReasoningOptions, BeamTemplateInfo, BeamThinkingClosers, ReasoningOptions,
-    parse_tool_calls_with_beam_closers, split_reasoning,
+    BeamReasoningOptions, BeamTemplateInfo, BeamThinkingClosers, BeamToolContext, ReasoningOptions,
+    parse_tool_calls_with_beam_context, split_reasoning,
 };
 
 use crate::api_server::core::CoreError;
@@ -107,8 +107,12 @@ pub(crate) async fn parse_function_call(
             strict: None,
         })
         .collect();
+    let beam = BeamToolContext {
+        thinking_closers,
+        ..Default::default()
+    };
     let (calls, normal) =
-        parse_tool_calls_with_beam_closers(parser, text, Some(&definitions), thinking_closers)
+        parse_tool_calls_with_beam_context(parser, text, Some(&definitions), &beam)
             .await
             .map_err(CoreError::InvalidArgument)?;
     let calls = calls

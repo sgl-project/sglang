@@ -129,7 +129,6 @@ impl ThinkDetector {
         }
     }
 
-    #[cfg(feature = "openai")]
     pub(crate) fn answer_opened(&self) -> bool {
         match self {
             Self::Beam(detector) => detector.answer_opened(),

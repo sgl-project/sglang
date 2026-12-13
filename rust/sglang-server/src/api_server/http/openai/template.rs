@@ -1,5 +1,6 @@
 //! Chat prompt rendering: adapts the server's wire request to the
-//! `sglang-processor` formatters.
+//! `sglang-processor` formatters (`entrypoints/openai/protocol.py`,
+//! `entrypoints/openai/serving_chat.py`).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
