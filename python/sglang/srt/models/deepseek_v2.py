@@ -1077,6 +1077,11 @@ class DeepseekV2MoE(nn.Module):
             )
         ]
 
+    def mega_moe_buffer(self):
+        from sglang.srt.layers.moe.mega_moe import _mega_moe_buffer
+
+        return _mega_moe_buffer(self)
+
     def _can_dual_stream_graph(self, hidden_states: torch.Tensor) -> bool:
         return (
             _enable_pcg_dsv2_dual_stream
@@ -2192,6 +2197,9 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
+    # ModelRunner gathers full-head Q weights for --dcp-replicate-q-proj.
+    supports_dcp_replicated_q_proj = True
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2214,6 +2222,7 @@ class DeepseekV2AttentionMLA(
         is_nextn: bool = False,
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
+        enable_flashindexer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2327,6 +2336,9 @@ class DeepseekV2AttentionMLA(
                 )
                 if indexer_cls is IndexerKPool:
                     indexer_kwargs["skip_rope"] = skip_rope
+                # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
+                if enable_flashindexer:
+                    indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
 
         self.kv_b_proj = ColumnParallelLinear(
@@ -2902,6 +2914,11 @@ class DeepseekV2DecoderLayer(nn.Module):
                 reduce_results=False,
                 allow_fused_down=False,
             )
+        # Start the next layer's layer-split KV broadcast after the MoE when the
+        # MoE kernel cannot overlap another collective; otherwise before it.
+        self.prefetch_kv_after_mlp = (
+            self.is_layer_sparse and get_moe_a2a_backend().runs_persistent_kernel()
+        )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -3076,9 +3093,10 @@ class DeepseekV2DecoderLayer(nn.Module):
             topk_indices = None
         get_attn_tp_context().clear_attn_inputs()
 
-        maybe_prefetch_next_full_attention_kv(
-            forward_batch, next_full_attention_layer_id
-        )
+        if not self.prefetch_kv_after_mlp:
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, next_full_attention_layer_id
+            )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
@@ -3106,6 +3124,11 @@ class DeepseekV2DecoderLayer(nn.Module):
                 gemm_output_zero_allocator,
             )
         hidden_states = ffn_exit.finish(hidden_states)
+
+        if self.prefetch_kv_after_mlp:
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, next_full_attention_layer_id
+            )
 
         return (hidden_states, topk_indices)
 
@@ -3360,11 +3383,10 @@ class DeepseekV2Model(nn.Module):
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
-    def _dsa_forward_uses_topk(self) -> bool:
+    def _dsa_forward_uses_topk(self, forward_batch: ForwardBatch) -> bool:
         if not self.use_dsa:
             return False
-        backend = get_attn_backend()
-        backend = getattr(backend, "primary", backend)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         return not getattr(backend, "use_mha", False)
 
     def forward(
@@ -3376,7 +3398,7 @@ class DeepseekV2Model(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         total_num_layers = self.end_layer - self.start_layer
-        dsa_forward_uses_topk = self._dsa_forward_uses_topk()
+        dsa_forward_uses_topk = self._dsa_forward_uses_topk(forward_batch)
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)

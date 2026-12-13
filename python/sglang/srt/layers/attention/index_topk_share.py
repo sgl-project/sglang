@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
 from sglang.srt.layers.cp.utils import cp_gather_after_forward, is_cp_active
+from sglang.srt.model_executor.forward_context import get_attn_backend
 
 if TYPE_CHECKING:
     import torch
@@ -104,15 +105,10 @@ def write_mtp_seed(
     can convert prefill-only index representations (e.g. fused RAGGED logical
     offsets) into what the next draft decode consumes.
     """
-    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
-        resolve_attn_backend,
-    )
-
     select = forward_batch.spec_info.dsa_seed_topk_select
     src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
-    prepare_seed = getattr(
-        resolve_attn_backend(forward_batch), "prepare_mtp_seed_indices", None
-    )
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
+    prepare_seed = getattr(backend, "prepare_mtp_seed_indices", None)
     if prepare_seed is not None:
         src = prepare_seed(src, forward_batch.forward_mode)
     seed_buf[: src.shape[0]].copy_(src)

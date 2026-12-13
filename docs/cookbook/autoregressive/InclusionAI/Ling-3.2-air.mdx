@@ -178,7 +178,7 @@ The ShareGPT runs used 4× GB300 at TP4 with the native 256K-token RoPE configur
 <Accordion title="ShareGPT benchmark command">
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host localhost --port 30000 \
   --model inclusionAI/Ling-3.2-air \

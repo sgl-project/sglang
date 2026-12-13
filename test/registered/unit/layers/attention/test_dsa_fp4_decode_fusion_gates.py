@@ -568,6 +568,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             forward_context,
         )
         from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.runtime_context import get_parallel
 
         # 12 query rows with 8 real rows tests padding restoration to (12, 4) across all DCP=1 paths.
         q = fp4_index_hip.Fp4IndexQuery(
@@ -604,9 +605,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             forward_context(
                 ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
             ),
-            patch(
-                "sglang.srt.layers.dcp.layout.dsa_shards_index_k", return_value=False
-            ),
+            get_parallel().override(attn_dcp_size=1),
             patch.object(
                 fp4_index_hip,
                 "fp4_paged_mqa_logits",
@@ -627,9 +626,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             forward_context(
                 ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
             ),
-            patch(
-                "sglang.srt.layers.dcp.layout.dsa_shards_index_k", return_value=False
-            ),
+            get_parallel().override(attn_dcp_size=1),
             patch.object(
                 fp4_index_hip,
                 "fp4_paged_mqa_logits",
@@ -648,9 +645,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             forward_context(
                 ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
             ),
-            patch(
-                "sglang.srt.layers.dcp.layout.dsa_shards_index_k", return_value=False
-            ),
+            get_parallel().override(attn_dcp_size=1),
             patch.object(
                 fp4_index_hip,
                 "fp4_paged_mqa_logits",
@@ -669,7 +664,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             forward_context(
                 ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
             ),
-            patch("sglang.srt.layers.dcp.layout.dsa_shards_index_k", return_value=True),
+            get_parallel().override(attn_dcp_size=8),
             patch.object(
                 fp4_index_hip,
                 "fp4_paged_mqa_logits",
