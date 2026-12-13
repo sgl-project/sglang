@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
 
+_SM80 = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0), max_sm=(8, 0))})
 _SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
@@ -545,6 +546,14 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_small_batch_mxfp8",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.sm80_bf16_gemv",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.sm80_bf16_gemv:sm80_bf16_gemv",
+        capabilities=_SM80,
     )
 )
 register_kernel(
