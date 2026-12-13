@@ -464,6 +464,67 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             self.assertIsNone(self._request(attn), (rank, k, v_dim))
             self.assertIs(attn._gate_hidden_states, hidden)
 
+    def test_gate_applied_once_on_both_sides_of_the_row_limit(self):
+        """Through o_proj's wrapper, a layer's output is absorb * sigmoid(gate) with
+        the gate applied exactly once: by the attention that served the request,
+        by the finishing absorb when attention declined it, and past the row
+        limit, where no request is made, by rocm_absorb_v_bmm's absorb."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+        heads, k, v_dim = self._HEADS, 512, self._V_DIM
+        limit = _vab.REDUCE_MAX_TOKENS
+        torch.manual_seed(0)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        gates = []
+
+        def absorb(latent, weight, out, gate=None):
+            torch.bmm(latent.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            gates.append(gate)
+            return out
+
+        for rows, served in (
+            (limit - 1, True),
+            (limit, True),
+            (limit, False),
+            (limit + 1, None),
+        ):
+            gates.clear()
+            gate = torch.randn(rows, heads * v_dim).bfloat16()
+            latent = torch.randn(rows, heads, k).bfloat16()
+            want = torch.bmm(latent.transpose(0, 1), w_vc).transpose(0, 1)
+            want = want.flatten(1, 2) * torch.sigmoid(gate)
+            attn = self._attn(
+                mono_gate=gate,
+                w_vc=w_vc,
+                w_kc=torch.empty(1, dtype=torch.bfloat16),
+                _gate_hidden_states=torch.empty(rows, 64, dtype=torch.bfloat16),
+                _cached_output_gate=None,
+                _return_pre_o_proj=False,
+                _orig_o_proj_forward=lambda x, *args, **kwargs: x,
+            )
+            request = forward_mla_rocm._mla_value_projection(
+                attn, _batch(ForwardMode.TARGET_VERIFY), rows
+            )
+            with mock.patch.object(_vab, "mla_v_absorb", absorb):
+                if served is None:
+                    self.assertIsNone(request)
+                    x = forward_mla_rocm.rocm_absorb_v_bmm(attn, latent)
+                else:
+                    self.assertIs(request.gate, gate)
+                    if served:
+                        absorb(latent, request.weight, request.out, request.gate)
+                        request.projected = True
+                    x = forward_mla_rocm._finish_mla_value_projection(
+                        attn, latent.flatten(1, 2), request
+                    )
+            self.assertEqual(len(gates), 1, (rows, served))
+            self.assertIs(gates[0], gate)
+            self.assertIsNone(attn._gate_hidden_states)
+            got = attn._gated_o_proj_forward(x)
+            self.assertTrue(torch.equal(got, want), (rows, served))
+
     def test_finish_without_the_absorb_runs_the_bmm_and_the_gate_it_took(self):
         """A latent mla_v_absorb does not take (fp32 here) gets the bmm and the
         gate the request took, as rocm_absorb_v_bmm and the o_proj wrapper would
