@@ -10,6 +10,7 @@ The gfx95 caller carries one further term, ``not q_replicate_active``, which
 needs a ForwardBatch to evaluate and so is not part of that predicate.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -204,6 +205,144 @@ class TestIndexerFrontMlaRows(CustomTestCase):
                     mla_rows=rows,
                 )
             self.assertEqual(attn.attn_mqa.save_kv_cache, not stored)
+
+
+class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):
+    """Each prepare branch that runs the indexer offers it the KV rows and returns
+    them, so core stores the KV exactly when the front did not."""
+
+    T, H = 2, 4
+
+    def _attn(self, calls, front_stores, **overrides):
+        def indexer(**kwargs):
+            calls.append(kwargs)
+            if front_stores and "mla_rows" in kwargs:
+                kwargs["mla_rows"].stored = True
+            return "topk"
+
+        fields = dict(
+            current_attention_backend="dsa",
+            rotary_emb=None,
+            attn_mqa=_AbsorbedMqa(),
+            _skip_rope_for_dsa_tilelang_fused=lambda: False,
+            is_dcp_mla_decode_phase=lambda forward_batch: False,
+            is_dcp_q_replicate_phase=lambda forward_batch: False,
+            should_run_indexer=lambda prev_topk_indices: True,
+            _split_q_nope_pe=lambda q, latent: (
+                q[..., :128],
+                q[..., 128:],
+                latent[..., 512:].unsqueeze(1),
+            ),
+            indexer=indexer,
+            layer_id=_LAYER_ID,
+            q_lora_rank=16,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            qk_head_dim=192,
+            num_local_heads=self.H,
+            use_dsa=True,
+            use_deep_gemm_bmm=False,
+            alt_stream=None,
+            q_a_layernorm=lambda x: x,
+            kv_a_layernorm=lambda x: x,
+            q_b_proj=SimpleNamespace(weight=torch.empty(1)),
+            q_b_proj_forward=lambda q: torch.zeros(self.T, self.H, 192),
+            w_kc_qrep=None,
+            q_b_proj_qrep_weight=None,
+        )
+        fields.update(overrides)
+        return _RocmAttn(**fields)
+
+    def _prepare(self, attn, mode):
+        T, H = self.T, self.H
+        qkv = torch.zeros(T, 16 + 576)
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+            mock.patch.object(forward_mla_rocm, "_use_aiter", False),
+            mock.patch.object(
+                forward_mla_rocm,
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(fetch_qkv_latent=lambda: qkv),
+            ),
+            mock.patch.object(
+                forward_mla_rocm,
+                "rocm_absorb_q_bmm",
+                side_effect=lambda attn, q_nope, **kw: torch.zeros(H, T, 512),
+            ),
+        ):
+            return attn.forward_absorb_rocm_prepare(
+                torch.zeros(T, dtype=torch.int64),
+                torch.zeros(T, 8),
+                _batch(mode),
+                None,
+            )
+
+    def test_every_indexer_branch_hands_the_rows_on(self):
+        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+        T, H = self.T, self.H
+        pre = {
+            "q": torch.zeros(T, H * 192),
+            "latent": torch.zeros(T, 576),
+            "k_nope": torch.zeros(T, 512),
+            "q_lora": torch.zeros(T, 16),
+            "q_nope_out": torch.zeros(T, H, 512),
+        }
+        stream = mock.MagicMock()
+        # name, prepare's operands, forward mode, patches that pick the branch
+        branches = (
+            ("monokernel front", dict(_mono_pre=pre), ForwardMode.TARGET_VERIFY, ()),
+            ("q_lora", {}, ForwardMode.TARGET_VERIFY, ()),
+            (
+                "alt-stream decode capture",
+                dict(alt_stream=stream),
+                ForwardMode.DECODE,
+                (
+                    mock.patch(
+                        "sglang.srt.model_executor.runner.get_is_capture_mode",
+                        return_value=True,
+                    ),
+                    mock.patch.object(
+                        torch.cuda, "current_stream", return_value=stream
+                    ),
+                    mock.patch.object(
+                        torch.cuda, "stream", return_value=mock.MagicMock()
+                    ),
+                ),
+            ),
+        )
+        for name, operands, mode, patches in branches:
+            for offered, front_stores in ((False, False), (True, False), (True, True)):
+                with self.subTest(name, offered=offered, front_stores=front_stores):
+                    calls = []
+                    attn = self._attn(calls, front_stores, **operands)
+                    rows = (
+                        Fp8DsMlaRows(
+                            k_nope=torch.empty(T, 512), k_rope=torch.empty(T, 64)
+                        )
+                        if offered
+                        else None
+                    )
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        stack.enter_context(
+                            mock.patch.object(
+                                forward_mla_rocm,
+                                "_indexer_front_mla_rows",
+                                return_value=rows,
+                            )
+                        )
+                        state = self._prepare(attn, mode)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIs(calls[0].get("mla_rows"), rows)
+                    self.assertIs(state[-1], rows)
+                    with (
+                        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+                        self.assertRaises(_CoreDone),
+                    ):
+                        attn.forward_absorb_rocm_core(*state)
+                    self.assertEqual(attn.attn_mqa.save_kv_cache, not front_stores)
 
 
 class _Gfx1250Case(CustomTestCase):

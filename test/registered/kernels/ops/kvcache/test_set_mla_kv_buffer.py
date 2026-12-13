@@ -394,6 +394,79 @@ def test_set_mla_kv_buffer_fp8_ds_mla_matches_quantize_then_scatter(
     assert torch.equal(pool, expected)
 
 
+def _fp8_ds_mla_reference_rows(k_nope, k_rope, scale_ue8m0, scale=None):
+    """fp8_ds_mla rows from the format's definition: per 128-wide tile, scale =
+    max|x| / 448 (UE8M0: 2**ceil(log2(max(scale, 1e-4)))), x * (1 / scale) clamped
+    and rounded to e4m3fn; then the four fp32 scales and the bf16 RoPE bytes."""
+    tiles = k_nope.float().view(-1, 4, 128)
+    if scale is None:
+        scale = tiles.abs().amax(dim=-1) / 448.0
+    if scale_ue8m0:
+        scale = torch.exp2(torch.ceil(torch.log2(scale.double().clamp_min(1e-4))))
+        scale = scale.float()
+    q = (tiles * (1.0 / scale).unsqueeze(-1)).clamp(-448.0, 448.0)
+    q = q.to(torch.float8_e4m3fn).view(torch.uint8).view(-1, 512)
+    return torch.cat(
+        [q, scale.view(torch.uint8), k_rope.contiguous().view(torch.uint8)], dim=1
+    )
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None, reason="only the ROCm DSA pool writes through it"
+)
+@pytest.mark.parametrize("scale_ue8m0", [True, False])
+def test_fp8_ds_mla_bytes_match_an_independent_reference(scale_ue8m0):
+    """quantize_k_cache_separate and the one-launch writer, which share their tile
+    math, against a reference built from the format alone: exact power-of-two
+    scales and the bf16 neighbours either side, round-half-to-even fp8 midpoints,
+    a zero tile (UE8M0 floor), and a tile past the fp8 range."""
+    torch.manual_seed(0)
+    rows = 8
+    kv_a = torch.randn(rows, 576, device=DEVICE) * 4
+    # tile max 56 = 448 / 8: a scale of exactly 2**-3, then 56.25 and 55.75 either side
+    for row, peak in ((1, 56.0), (2, 56.25), (3, 55.75)):
+        kv_a[row, :128] = torch.linspace(-50, 50, 128)
+        kv_a[row, 7] = peak
+    # at scale 2**-3: 1.0625 and 1.1875 are fp8 midpoints, which round to 1.0 and 1.25
+    kv_a[1, 128:256] = 0.25
+    kv_a[1, 128] = 56.0
+    kv_a[1, 129:133] = torch.tensor([1.0625, 1.1875, -1.0625, -1.1875]) * 0.125
+    kv_a[4, 256:384] = 0 if scale_ue8m0 else 1e-3
+    kv_a[5, 384:] *= 1e4
+    kv_a = kv_a.bfloat16()
+    k_nope, k_rope = kv_a[:, :512].contiguous(), kv_a[:, 512:]
+    nope_part, rope_part = quantize_k_cache_separate(
+        k_nope, k_rope, scale_ue8m0=scale_ue8m0
+    )
+    got = torch.cat([nope_part.squeeze(1), rope_part.squeeze(1)], dim=1)
+    scale = None
+    if not scale_ue8m0:
+        # Triton's fp32 division on ROCm is not correctly rounded: the raw scale
+        # may be one ulp off max|x| / 448, and the bytes then follow that scale
+        scale = got[:, 512:528].contiguous().view(torch.float32)
+        exact = k_nope.float().view(-1, 4, 128).abs().amax(dim=-1) / 448.0
+        ulps = (scale.view(torch.int32) - exact.view(torch.int32)).abs()
+        assert ulps.max() <= 1
+    expected = _fp8_ds_mla_reference_rows(k_nope, k_rope, scale_ue8m0, scale)
+    assert torch.equal(got, expected)
+    pool = torch.zeros(CACHE_SIZE, 1, 656, dtype=torch.uint8, device=DEVICE)
+    loc = torch.arange(1, rows + 1, dtype=torch.int64, device=DEVICE)
+    set_mla_kv_buffer_fp8_ds_mla_triton(
+        pool,
+        loc,
+        k_nope,
+        k_rope,
+        scale_ue8m0=scale_ue8m0,
+        dcp_world_size=1,
+        dcp_rank=0,
+    )
+    assert torch.equal(pool[1 : rows + 1, 0], expected)
+    if scale_ue8m0:
+        scales = expected[:, 512:528].view(torch.float32)
+        assert scales[1, 0] == 2.0**-3 and scales[2, 0] == 2.0**-2
+        assert scales[3, 0] == 2.0**-3 and scales[4, 2] == 2.0**-13
+
+
 def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
     cache_k_nope = torch.randn((4, 1, 16), dtype=torch.float32, device=DEVICE)
     cache_k_rope = torch.randn((4, 1, 4), dtype=torch.float32, device=DEVICE)

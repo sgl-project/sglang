@@ -3,9 +3,10 @@
 Run it once per tree, with PYTHONPATH pointing at that tree. Two benches, one JSON
 line per case:
 
-- fp4_front_kv, decode / verify rows: the unfused sequence (k_norm, index-K store,
-  Q/gate pack, KV quantize + scatter) and, without --baseline, the one-launch
-  front that also stores the KV rows.
+- fp4_front_kv, decode / verify / draft-extend rows at 16..64 indexer heads, with
+  and without MLA rows: the unfused sequence (k_norm, index-K store, Q/gate pack,
+  and KV quantize + scatter when there are MLA rows) and, without --baseline, the
+  one-launch front, which stores the KV rows too when it is handed them.
 - fp8_ds_mla_kv, decode to prefill rows: the KV store alone, as quantize + scatter
   and, without --baseline, as the one-launch writer the pool takes for the rows
   no front stored. One line per DCP rank: a rank that owns none of a small
@@ -58,6 +59,7 @@ def graph_us(build, call, cold):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--only", choices=("fp4_front_kv", "fp8_ds_mla_kv"))
     args = parser.parse_args()
 
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
@@ -78,7 +80,6 @@ def main():
             set_mla_kv_buffer_fp8_ds_mla_triton,
         )
     kn = Fp32LayerNormHip(128).cuda()
-    heads = 32
     scale = 128**-0.5
 
     def quantize_and_scatter(s, world):
@@ -90,7 +91,13 @@ def main():
         else:
             set_mla_kv_buffer_dcp_sharded_triton(s["kv"], s["loc"], nope, rope)
 
-    for rows, world in ((8, 1), (32, 1), (96, 8), (288, 8)):
+    for heads, (rows, world), mla in (
+        (h, rw, m)
+        for h in ((16, 32, 48, 64) if args.only != "fp8_ds_mla_kv" else ())
+        for rw in ((1, 1), (8, 1), (32, 1), (128, 1), (512, 1), (96, 8), (288, 8))
+        for m in (True, False)
+    ):
+        # loc 1..rows: every rank owns rows / 8 of them
         rank = 3 if world > 1 else 0
         pages = rows // 64 + 2
 
@@ -119,7 +126,8 @@ def main():
                 kn(s["key"]), s["pay"], s["scl"], s["local"]
             )
             fp4_index_hip.indexer_q_fp4_head_gate(s["query"], s["gate"], scale)
-            quantize_and_scatter(s, world)
+            if mla:
+                quantize_and_scatter(s, world)
 
         def fused_call(s):
             fp4_index_hip.indexer_fp4_front_prenorm(
@@ -135,9 +143,13 @@ def main():
                 softmax_scale=scale,
                 k_dcp_world_size=world,
                 k_dcp_rank=rank,
-                mla_rows=Fp8DsMlaRows(k_nope=s["k_nope"], k_rope=s["k_rope"]),
-                mla_kv_buffer=s["kv"],
-                mla_scale_ue8m0=True,
+                mla_rows=(
+                    Fp8DsMlaRows(k_nope=s["k_nope"], k_rope=s["k_rope"])
+                    if mla
+                    else None
+                ),
+                mla_kv_buffer=s["kv"] if mla else None,
+                mla_scale_ue8m0=mla,
                 mla_dcp_world_size=world,
                 mla_dcp_rank=rank,
             )
@@ -151,8 +163,10 @@ def main():
                     json.dumps(
                         {
                             "bench": "fp4_front_kv",
+                            "heads": heads,
                             "rows": rows,
                             "dcp": world,
+                            "mla_rows": mla,
                             "variant": name,
                             "hot_us": round(graph_us(build, call, False), 3),
                             "cold_us": round(graph_us(build, call, True), 3),
@@ -163,7 +177,7 @@ def main():
 
     for world, rows, rank in (
         (w, r, k)
-        for w in (1, 2, 4, 8)
+        for w in ((1, 2, 4, 8) if args.only != "fp4_front_kv" else ())
         for r in (1, 8, 32, 128, 512, 2048, 4096, 8192, 16384)
         for k in range(w)
     ):
