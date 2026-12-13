@@ -427,6 +427,55 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         self._check_set(ref_logits, c["lengths"], page_table_1, captured)
         self._check_set(ref_logits, c["lengths"], page_table_1, eager)
 
+    def test_flydsl_logits_then_selector_on_the_batches_the_scorer_declines(self):
+        """What fp4_decode_topk runs for several requests and for 17..32 rows: FlyDSL's
+        logits, then topk_from_logits with the dispatch's blocks a row (16 above 16
+        rows), on mixed lengths and one crowded threshold bin, over scratch that is
+        reused and must come back zero."""
+        rows_cap = 32
+        ghist = torch.zeros(
+            (rows_cap, self.topk.hist_stride()), dtype=torch.int32, device="cuda"
+        )
+        cursor = torch.zeros((rows_cap, 32), dtype=torch.int32, device="cuda")
+        cand_idx = torch.empty((rows_cap, MAX_COLS), dtype=torch.int32, device="cuda")
+        cand_val = torch.empty((rows_cap, MAX_COLS), dtype=torch.float32, device="cuda")
+        cases = [
+            # four verify requests of mixed lengths: 32 rows
+            (8, [300_000, 70_000, 2_000, 2_051], False),
+            (8, [100_000] * 4, False),
+            # a crowded bin: every key of a page is the same
+            (8, [100_000] * 4, True),
+            # twenty decode requests: 20 rows
+            (1, [100_000, 70_000, 366_000, 2_050] * 5, False),
+        ]
+        for seed, (rows_per_seq, seq_lens, same_keys) in enumerate(cases):
+            c = _case(rows_per_seq, seq_lens, 70 + seed, same_keys=same_keys)
+            rows = c["lengths"].numel()
+            self.assertGreater(rows, 16)
+            blocks = 64 if rows <= 8 else (32 if rows <= 16 else 16)
+            page_table_1 = _slot_table(rows, c["width"], 70 + seed)
+            for step in range(3):
+                if step:
+                    # new queries and lengths over the scratch the last step used
+                    c["query"].payload.random_(0, 256)
+                    c["weights"].normal_(0, 0.05)
+                    c["lengths"].sub_(997 * step).clamp_(min=1)
+                logits = _flydsl_logits(c)
+                out = self.topk.topk_from_logits(
+                    logits,
+                    c["lengths"],
+                    page_table_1,
+                    ghist[:rows],
+                    cursor[:rows],
+                    cand_idx[:rows],
+                    cand_val[:rows],
+                    blocks,
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(int(ghist.count_nonzero()), 0)
+                self.assertEqual(int(cursor.count_nonzero()), 0)
+                self._check_set(logits, c["lengths"], page_table_1, out)
+
     def test_c4_4x8_and_decode_1x1_4x1_parity(self):
         """Specialized RW={1,8} and c4 (4x8) batches match FlyDSL logits and top-k oracle."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits

@@ -11,7 +11,7 @@ One JSON line per case. hot = one buffer set; cold = a distinct set per call (qu
 index K, tables, scratch) and a 512 MiB flush before each replay. Only the slot table,
 of which a call gathers 2048 entries a row, is shared.
 
-    PYTHONPATH=python python test/registered/kernels/benchmark/attention/bench_dsa_decode_topk.py
+    PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_decode_topk.py
 """
 
 import argparse
@@ -19,15 +19,6 @@ import json
 import statistics
 
 import torch
-
-from sglang.test.ci.ci_register import register_amd_ci
-
-register_amd_ci(
-    est_time=300,
-    stage="base-a-jit-kernel-benchmark",
-    runner_config="amd",
-    disabled="gfx950-only microbenchmark; the AMD benchmark lane runs on MI300",
-)
 
 CALLS = 10
 REPLAYS = 7
@@ -76,6 +67,18 @@ def emit(bench, case, variant, build, call):
     print(json.dumps(result), flush=True)
 
 
+def fp8_index_pages(count):
+    """FP8 index-K pages in the pool's layout: PAGE * 128 payload bytes, then one
+    positive FP32 scale a token."""
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+    payload = torch.randn(count, PAGE * 128, device="cuda").to(fp8_dtype)
+    scales = torch.rand(count, PAGE, device="cuda") + 0.5
+    return torch.cat([payload.view(torch.uint8), scales.view(torch.uint8)], dim=1).view(
+        fp8_dtype
+    )
+
+
 def bench_fp8():
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
@@ -93,9 +96,7 @@ def bench_fp8():
         def build():
             return {
                 "q": torch.randn(rows, HEADS, 128, device="cuda").to(fp8_dtype),
-                "kv": torch.randn(rows * pages, PAGE * 132, device="cuda").to(
-                    fp8_dtype
-                ),
+                "kv": fp8_index_pages(rows * pages),
                 "gate": torch.rand(rows, HEADS, device="cuda"),
                 "logits": torch.empty(rows, ctx, device="cuda"),
                 "ghist": torch.zeros(rows, stride, dtype=torch.int32, device="cuda"),
@@ -133,7 +134,8 @@ def bench_fp8():
 
 
 # (rows a request, each request's context, the graph's context width or 0 for the
-# rows' own). Every table is at least 65536 keys wide, fp4_topk_paged's lower limit.
+# rows' own). Tables are at least 65536 keys wide, fp4_topk_paged's lower limit,
+# except the crossover cases at the end.
 FP4_CASES = (
     (1, [100_000], 0),
     (8, [100_000], 0),
@@ -151,6 +153,18 @@ FP4_CASES = (
     (4, [100_000] * 4, 0),
     (8, [300_000, 70_000, 2_000, 2_051], 0),
     (1, [1 << 20, 2_000, 2_000, 2_000], 0),
+    # Crossover with the width: 32896, 60160 and 65536 columns. The first two are
+    # below fp4_topk_paged's lower limit, so they are timed here but never taken.
+    (1, [30_000], 0),
+    (8, [30_000], 0),
+    (1, [30_000] * 16, 0),
+    (8, [30_000] * 4, 0),
+    (8, [60_000], 0),
+    (1, [60_000] * 16, 0),
+    (8, [60_000] * 4, 0),
+    (8, [65_400], 0),
+    (1, [65_400] * 16, 0),
+    (8, [65_400] * 4, 0),
 )
 
 
@@ -186,6 +200,7 @@ def bench_fp4(baseline: bool):
             dtype=torch.int32,
             device="cuda",
         )
+        unit_starts = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
         slots = torch.randperm(seqs * width, device="cuda", generator=g)
         slots = slots.to(torch.int32).view(seqs, width)
         per_row_slots = slots.repeat_interleave(rows_per_seq, dim=0).contiguous()
@@ -231,11 +246,13 @@ def bench_fp4(baseline: bool):
             )
 
         def fast_topk(c):
+            # as metadata.topk_transform: a slot-table row and a unit-step cu_seqlens_q
+            # for every query row
             fast_topk_transform_fused(
                 score=flydsl(c),
                 lengths=lens,
-                page_table_size_1=slots,
-                cu_seqlens_q=starts,
+                page_table_size_1=per_row_slots,
+                cu_seqlens_q=unit_starts,
                 topk=TOPK,
                 row_starts=None,
             )

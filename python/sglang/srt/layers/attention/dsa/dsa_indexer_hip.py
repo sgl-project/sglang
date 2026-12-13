@@ -484,9 +484,10 @@ def _fp4_request_tables(
 
 # Rows the gfx950 FP4 decode top-k takes: up to four 8-row verify requests.
 _FP4_TOPK_MAX_ROWS = 32
-# Narrowest logits the gfx950 FP4 decode top-k takes. On MI355X it beats FlyDSL's
-# logits + the legacy fused top-k at every row length from 65536 columns and loses
-# on short rows of 32768-column and narrower tables.
+# Narrowest logits the gfx950 FP4 decode top-k takes. On MI355X it was faster than
+# FlyDSL's logits + the legacy fused top-k on every batch measured from 32896
+# columns up (test/manual/kernels/benchmark/attention/bench_dsa_decode_topk.py);
+# narrower tables are not measured, so they keep the legacy path.
 _FP4_TOPK_MIN_COLS = 65536
 _FP4_TOPK_MAX_EXTRA_STREAMS = 4
 
@@ -618,12 +619,17 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
         return None
     if not _fp4_topk_selector_reachable():
         return None
+    # The width the server's req_to_token rows have (ModelConfig publishes the served
+    # context_len on the config), then 4 more pages of slack. Logits narrower than
+    # _FP4_TOPK_MIN_COLS never take the selector, so reserve and build nothing for them.
+    context_len = getattr(config, "context_len", None) or config.max_position_embeddings
+    width = get_req_to_token_row_width(context_len)
+    max_cols = (-(-width // 64) + 4) * 64
+    if max_cols < _FP4_TOPK_MIN_COLS:
+        return None
     if loader.topk_select_module_or_none() is None:
         return None
     device = torch.cuda.current_device()
-    # the req_to_token row width, then 4 more pages of slack
-    width = get_req_to_token_row_width(config.max_position_embeddings)
-    max_cols = max((-(-width // 64) + 4) * 64, hip_topk.TOPK)
     scored = (
         indexer.n_heads == hip_logits.HEADS
         and loader.fp4_logits_modules_or_none() is not None

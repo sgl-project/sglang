@@ -588,15 +588,77 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             ),
         ):
             lanes_a = dsa_indexer_hip.fp4_topk_lanes(
-                indexer, SimpleNamespace(max_position_embeddings=1024)
+                indexer,
+                SimpleNamespace(max_position_embeddings=1 << 20, context_len=70000),
             )
             lanes_b = dsa_indexer_hip.fp4_topk_lanes(
-                indexer, SimpleNamespace(max_position_embeddings=4096)
+                indexer,
+                SimpleNamespace(max_position_embeddings=1 << 20, context_len=131072),
             )
-        self.assertGreaterEqual(lanes_a.max_cols, topk.TOPK)
+        self.assertGreaterEqual(lanes_a.max_cols, 70000)
+        self.assertLess(lanes_a.max_cols, lanes_b.max_cols)
         self.assertIsNot(lanes_a, lanes_b)
         self.assertIn(dsa_indexer_hip._FP4_TOPK_LANES_BUFFER, get_resources().buffers)
         get_resources().buffers.pop(dsa_indexer_hip._FP4_TOPK_LANES_BUFFER, None)
+
+    def test_fp4_topk_lanes_follow_the_served_context_and_skip_narrow_servers(self):
+        """The reservation is sized from the served context_len, not the checkpoint's
+        max_position_embeddings, and a server whose logits are all narrower than the
+        selector's minimum builds and reserves nothing."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.runtime_context import get_parallel
+
+        indexer = SimpleNamespace(
+            fp4_index_k=True, index_topk=topk.TOPK, n_heads=fp4_logits.HEADS
+        )
+        for context_len, max_positions, expected in (
+            (32768, 1 << 20, None),
+            (None, 32768, None),
+            (131072, 8192, 131072),
+            (None, 131072, 131072),
+        ):
+            with (
+                get_parallel().override(attn_dcp_size=1),
+                patch.object(
+                    dsa_indexer_hip.envs.SGLANG_DSA_FUSE_TOPK, "get", return_value=True
+                ),
+                patch(
+                    "sglang.srt.layers.attention.dsa.gfx950_fused_indexer.supported_hardware",
+                    return_value=True,
+                ),
+                patch.object(
+                    dsa_indexer_hip, "_fp4_topk_selector_reachable", return_value=True
+                ),
+                patch.object(
+                    loader, "topk_select_module_or_none", return_value=object()
+                ) as build,
+                patch.object(loader, "fp4_logits_modules_or_none", return_value=None),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch(
+                    "sglang.srt.mem_cache.allocation_sizing.get_req_to_token_row_width",
+                    side_effect=lambda ctx: ctx,
+                ),
+                patch.object(
+                    dsa_indexer_hip, "_new_fp4_topk_workspace", return_value=object()
+                ),
+                patch(
+                    "sglang.srt.runtime_context.get_resources",
+                    return_value=SimpleNamespace(buffers={}),
+                ),
+            ):
+                lanes = dsa_indexer_hip.fp4_topk_lanes(
+                    indexer,
+                    SimpleNamespace(
+                        max_position_embeddings=max_positions, context_len=context_len
+                    ),
+                )
+            if expected is None:
+                self.assertIsNone(lanes, (context_len, max_positions))
+                build.assert_not_called()
+            else:
+                self.assertGreaterEqual(lanes.max_cols, expected)
+                self.assertLess(lanes.max_cols, expected + 5 * 64)
 
     def test_fp4_topk_lanes_reserved_only_where_a_backend_takes_the_selector(self):
         """The workspaces are sized before the pools, so they are reserved only when the
@@ -605,7 +667,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
 
-        config = SimpleNamespace(max_position_embeddings=4096)
+        config = SimpleNamespace(max_position_embeddings=1 << 20, context_len=131072)
         indexer = SimpleNamespace(fp4_index_k=True, index_topk=2048, n_heads=32)
         for target, draft, algorithm, v2, reserved in (
             ("sgl-kernel", "torch", None, False, True),
