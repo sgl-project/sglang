@@ -835,7 +835,24 @@ stabilize_flashinfer_jit_paths() {
     TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
 
     FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
+    STABLE_CACHE_OK=1
     if [ ! -d "$STABLE_FI_DIR/flashinfer-data" ] || [ "$(cat "$STABLE_FI_DIR/.version" 2>/dev/null)" != "$FI_VERSION" ]; then
+        STABLE_CACHE_OK=0
+    else
+        # A same-version cache can still be incomplete (e.g. a runner lost a
+        # packaged file); accepting it would delete the freshly installed
+        # tree below and replace it with the broken cache. Require every
+        # file of the fresh install to exist in the cache, otherwise fall
+        # through and rebuild the cache from the fresh install.
+        while IFS= read -r rel_file; do
+            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
+                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
+                STABLE_CACHE_OK=0
+                break
+            fi
+        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
+    fi
+    if [ "$STABLE_CACHE_OK" != "1" ]; then
         rm -rf "$STABLE_FI_DIR"
         mkdir -p "$STABLE_FI_DIR"
         cp -a "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data"
@@ -975,6 +992,25 @@ setup_ld_library_path() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+set_diffusion_cache_root() {
+    # The diffusion cache (materialized overlay models alone are ~44 GB each) defaults
+    # to ~/.cache/sgl_diffusion, which lives on the runner's root disk and is not
+    # shared between runners on a host. Keep it under ~/.cache/sglang, which runners
+    # mount from the host's data disk next to the other model caches.
+    if [ -n "${SGLANG_DIFFUSION_CACHE_ROOT:-}" ]; then
+        echo "SGLANG_DIFFUSION_CACHE_ROOT already set: $SGLANG_DIFFUSION_CACHE_ROOT"
+    else
+        export SGLANG_DIFFUSION_CACHE_ROOT="${HOME}/.cache/sglang/sgl_diffusion"
+        echo "export SGLANG_DIFFUSION_CACHE_ROOT=\"$SGLANG_DIFFUSION_CACHE_ROOT\"" >> "$UV_VENV/env.sh"
+        if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT" >> "$GITHUB_ENV" || true
+        fi
+        echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT"
+    fi
+
+    mark_step_done "${FUNCNAME[0]}"
+}
+
 verify_imports() {
     $PIP_CMD list
 
@@ -1075,6 +1111,7 @@ main() {
     install_nccl
     prepare_runner
     setup_ld_library_path
+    set_diffusion_cache_root
     verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
         touch "$UV_VENV_COMPLETE_MARKER"

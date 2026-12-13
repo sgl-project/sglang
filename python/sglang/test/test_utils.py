@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.lang.global_config import global_config
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -1049,38 +1050,24 @@ def get_benchmark_args(
     max_concurrency=None,
     admin_api_key=None,
 ):
-    return SimpleNamespace(
+    return TrafficArgs(
         backend=backend,
         base_url=base_url,
-        host=None,
-        port=None,
         dataset_name=dataset_name,
         dataset_path=dataset_path,
-        model=None,
         tokenizer=tokenizer,
         num_prompts=num_prompts,
         sharegpt_output_len=sharegpt_output_len,
         sharegpt_context_len=sharegpt_context_len,
         random_input_len=random_input_len,
         random_output_len=random_output_len,
-        random_range_ratio=0.0,
         request_rate=request_rate,
-        multi=None,
-        output_file=None,
-        disable_tqdm=False,
         disable_stream=disable_stream,
-        return_logprob=False,
-        return_routed_experts=False,
         seed=seed,
         disable_ignore_eos=disable_ignore_eos,
-        extra_request_body=None,
-        apply_chat_template=False,
-        profile=None,
         lora_name=lora_name,
         lora_request_distribution=lora_request_distribution,
         lora_zipf_alpha=lora_zipf_alpha,
-        prompt_suffix="",
-        device=device,
         pd_separated=pd_separated,
         gsp_num_groups=gsp_num_groups,
         gsp_prompts_per_group=gsp_prompts_per_group,
