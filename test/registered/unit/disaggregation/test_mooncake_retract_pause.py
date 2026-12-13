@@ -87,6 +87,100 @@ def _scheduler():
 
 
 class TestMooncakeRetractPause(CustomTestCase):
+    def test_cancel_after_resume_supersedes_cached_success(self):
+        """A delayed RESUME after cancellation must not revive the request."""
+        inbox = SimpleQueue()
+        manager = _peer(DECODE, inbox)
+        scheduler = _scheduler()
+        receiver = Mock()
+        entry = SimpleNamespace(req=_Req(), kv_receiver=receiver)
+        queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda item: item.req)
+        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+            queue=queue, add=lambda req: move([entry], queue)
+        )
+        decode = pause.DecodeRetractPause(
+            SimpleNamespace(scheduler=scheduler, queue=Mock()), manager
+        )
+        rooms = pause.PauseRooms(OLD_ROOM, NEW_ROOM, PREFILL)
+        decode.attempts[OLD_ROOM] = pause.PauseAttempt(entry.req, rooms, parked=True)
+        scheduler.pause_state.paused = False
+        with patch.object(pause.time, "monotonic") as clock:
+            for now, step in (
+                (1.0, PauseStep.RESUME),
+                (20.0, PauseStep.CANCEL),
+                (21.0, PauseStep.RESUME),
+            ):
+                clock.return_value = now
+                manager.pause_messages.put(
+                    PauseMessage(step, OLD_ROOM, NEW_ROOM, *PREFILL)
+                )
+                decode.process()
+        self.assertEqual(
+            [inbox.get_nowait().step for _ in range(3)],
+            [PauseStep.RESUMED, PauseStep.CANCELLED, PauseStep.CANCELLED],
+        )
+        receiver.abort.assert_called_once()
+
+    def test_resume_after_lost_reply_expires(self):
+        """A lost RESUMED reply must not leave prefill retrying forever."""
+        inbox = SimpleQueue()
+        manager = _peer(PREFILL, inbox)
+        scheduler = _scheduler()
+        coordinator = pause.PrefillRetractPause(
+            SimpleNamespace(scheduler=scheduler, kv_manager=manager)
+        )
+        req = _Req()
+        req.kv.holds_kv = False
+        coordinator.attempts[OLD_ROOM] = pause.PauseAttempt(
+            req, pause.PauseRooms(OLD_ROOM, NEW_ROOM, DECODE), parked=True
+        )
+        move([req], coordinator.held)
+        with patch.object(pause.time, "monotonic") as clock:
+            clock.return_value = 1.0
+            coordinator.process()
+            clock.return_value = 100.0
+            scheduler.pause_state.paused = False
+            coordinator.process()
+            self.assertEqual(inbox.get_nowait().step, PauseStep.RESUME)
+            clock.return_value = 200.0
+            coordinator.process()
+            self.assertFalse(coordinator.attempts)
+            self.assertEqual(inbox.get_nowait().step, PauseStep.CANCEL)
+
+    def test_unreachable_decode_cannot_pin_drained_prefill(self):
+        """A missing PARKED reply cannot keep drained sender resources forever."""
+        inbox = SimpleQueue()
+        manager = _peer(PREFILL, inbox)
+        manager.fence_pause_transfer = Mock(return_value=DECODE)
+        manager.pause_transfer_drained = Mock(return_value=False)
+        manager.retire_pause_fence = Mock()
+        scheduler = _scheduler()
+        coordinator = pause.PrefillRetractPause(
+            SimpleNamespace(scheduler=scheduler, kv_manager=manager)
+        )
+        req = _Req()
+        req.disagg_kv_sender = Mock(kv_mgr=manager)
+        with patch.object(pause.time, "monotonic") as clock:
+            clock.return_value = 1.0
+            coordinator.start(req)
+            coordinator.process()
+            clock.return_value = 100.0
+            coordinator.process()
+            self.assertIs(req.owner_list, coordinator.draining)
+            scheduler.release_prefill_sender.assert_not_called()
+            manager.pause_transfer_drained.return_value = True
+            coordinator.process()
+            clock.return_value = 200.0
+            coordinator.process()
+            self.assertFalse(coordinator.attempts)
+            scheduler.request_retirer.abort.assert_called_once_with(req)
+            while not inbox.empty():
+                inbox.get_nowait()
+            clock.return_value = 201.0
+            coordinator.process()
+            self.assertEqual(inbox.get_nowait().step, PauseStep.CANCEL)
+            self.assertEqual(inbox.get_nowait().step, PauseStep.DRAINED)
+
     def test_mixed_version_peers_cannot_negotiate_restart_messages(self):
         versions = {0: (0, 0), 1: (1, 2)}
         old = {0: (0, 0), 1: (1, 1)}
@@ -224,6 +318,10 @@ class TestMooncakeRetractPause(CustomTestCase):
             ds.weight_updater.offload_tags.add("kv_cache")
             decode.process()
             self.assertIs(dst.owner_list, decode.held)
+            # Decode is alive but cannot resume until the weights are restored.
+            clock.return_value = 30.0
+            prefill.process()
+            decode.process()
             ds.weight_updater.offload_tags.clear()
             decode.process()
             prefill.process()
