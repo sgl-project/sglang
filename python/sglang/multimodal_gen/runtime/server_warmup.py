@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
+    auto_residency_static_skip_reason,
 )
 from sglang.multimodal_gen.runtime.utils.image_io import save_base64_image_to_path
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -131,10 +132,40 @@ def auto_residency_skip_reason(server_args: ServerArgs) -> str | None:
     return None
 
 
+def should_apply_pre_warmup_auto_residency(server_args: ServerArgs) -> bool:
+    return auto_residency_static_skip_reason(server_args) is None
+
+
 def _auto_residency_status(response: OutputBatch) -> str | None:
     if isinstance(response.output, dict):
         return response.output.get("status")
     return None
+
+
+async def maybe_apply_pre_warmup_auto_residency(
+    server_args: ServerArgs,
+    forward: Callable[[Req], Awaitable[OutputBatch]],
+) -> None:
+    """Choose a weight-feasible placement before the first serving forward."""
+    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+        AutoResidencyReq,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+        PLACEMENT_STATUS_ROLLBACK_FAILED,
+    )
+
+    if not should_apply_pre_warmup_auto_residency(server_args):
+        return
+    response = await forward(AutoResidencyReq(action="apply_static"))
+    status = _auto_residency_status(response)
+    if status == PLACEMENT_STATUS_ROLLBACK_FAILED:
+        raise RuntimeError(f"auto residency rollback failed: {response.error}")
+    if response.error is not None:
+        logger.warning(
+            "Pre-warmup residency placement was not applied; calibrating the "
+            "original placement: %s",
+            response.error,
+        )
 
 
 async def maybe_apply_auto_residency(
@@ -475,6 +506,39 @@ def _warm_replica_sync(
             response = forward(req, replica=replica)
         if response.error is not None:
             raise RuntimeError(response.error)
+
+
+def run_sync_startup_warmup(
+    server_args: ServerArgs,
+    forward: Callable[..., OutputBatch],
+) -> None:
+    """Run the server-style startup sequence through a synchronous client.
+
+    Offline ``DiffGenerator`` launches the same scheduler and workers as the
+    HTTP entrypoint, but its client API is synchronous. Adapting that call into
+    the shared async orchestration keeps static placement, one warmup probe,
+    and measured refinement identical across both entrypoints.
+    """
+
+    async def async_forward(req: Req, *, replica: int | None = None) -> OutputBatch:
+        return await asyncio.to_thread(forward, req, replica=replica)
+
+    async def run() -> None:
+        await maybe_apply_pre_warmup_auto_residency(server_args, async_forward)
+        if not should_run_synthetic_server_warmup(server_args):
+            return
+        try:
+            await run_async_client_warmup(server_args, async_forward)
+        except AutoResidencyProbeOOM:
+            if server_args.warmup_resolutions is not None:
+                raise
+            await maybe_apply_auto_residency(server_args, async_forward)
+            # As in the HTTP path, a shorter calibration probe cannot establish readiness.
+            await run_async_client_warmup(server_args, async_forward, rewarm=True)
+        else:
+            await maybe_apply_auto_residency(server_args, async_forward)
+
+    asyncio.run(run())
 
 
 def run_sync_client_warmup(

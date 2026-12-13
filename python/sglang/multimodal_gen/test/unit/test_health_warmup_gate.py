@@ -289,7 +289,9 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             with self.subTest(final_error=final_error):
                 client = AsyncSchedulerClient()
                 done = asyncio.Event()
-                args = SimpleNamespace(warmup_resolutions=None)
+                args = SimpleNamespace(
+                    warmup_resolutions=None, performance_mode="manual"
+                )
                 app = SimpleNamespace(
                     state=SimpleNamespace(server_args=args, server_warmup_done=done)
                 )
@@ -334,6 +336,7 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         client = AsyncSchedulerClient()
         args = SimpleNamespace(
             enable_metrics=False,
+            performance_mode="manual",
             media_gateway_key_file=None,
             api_key=None,
             admin_api_key=None,

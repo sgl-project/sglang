@@ -70,6 +70,7 @@ def generator(monkeypatch):
         prompt_file_path=None,
         batching_max_size=1,
         warmup_mode="off",
+        performance_mode="manual",
     )
     generator.local_scheduler_process = None
     generator.owns_scheduler_client = True
