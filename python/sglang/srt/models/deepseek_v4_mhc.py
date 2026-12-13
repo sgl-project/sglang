@@ -340,7 +340,7 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     )
     # Hopper keeps large batches on one stream; small decode and verify batches
     # leave enough idle SMs for the stats beside the sublayer body.
-    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 64)
+    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 128)
 
 
 def mix_stats(

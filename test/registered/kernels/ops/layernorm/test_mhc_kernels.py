@@ -368,7 +368,7 @@ def test_hopper_combine_norm(num_tokens):
     torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64, 128])
 def test_hopper_mhc_stats_stream_graph(num_tokens):
     from sglang.srt.layers.layernorm import RMSNorm
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -391,6 +391,9 @@ def test_hopper_mhc_stats_stream_graph(num_tokens):
     for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
         assert model_mhc.use_stats_stream(
             layer.hc_cfg, SimpleNamespace(forward_mode=mode), x
+        )
+        assert not model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x.new_empty(129, 4, 5120)
         )
     stream = layer.hc_stats_stream
 
