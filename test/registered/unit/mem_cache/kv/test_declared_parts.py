@@ -1194,7 +1194,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1207,7 +1206,7 @@ class TestDeclaredParts(CustomTestCase):
                     lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=24)},
+            lifetimes={"draft_swa": WindowLifetime(window=24)},
         )
         storage, _, _ = _build(
             state=True, window_with_state=True, fused_draft=placement
