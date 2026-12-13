@@ -66,19 +66,13 @@ def worker(rank, path):
         get_exec().mamba.override(enable_mamba_extra_buffer=True),
     ):
         initial = cfg._unified_config_from_budget(8 << 30)
-        initial_rows = (
-            cfg._unified_sized.request_rows,
-            cfg._unified_sized.scratch_rows,
-        )
+        initial_rows = cfg._unified_sized.request_rows
         resized = cfg._unified_config_from_budget(
             6 << 30, cap_tokens=initial.max_total_num_tokens
         )
         record = dict(
             initial_rows=initial_rows,
-            resized_rows=(
-                cfg._unified_sized.request_rows,
-                cfg._unified_sized.scratch_rows,
-            ),
+            resized_rows=cfg._unified_sized.request_rows,
             rank=rank,
             full_layers=len(full),
             state_layers=len(state),

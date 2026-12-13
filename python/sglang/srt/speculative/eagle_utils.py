@@ -825,7 +825,12 @@ def eagle_sample(
         return predict, accept_lens, accept_index
 
     bs = len(batch.seq_lens)
-    vocab_shard = logits_output.next_token_logits_vocab_shard
+    logits_layout = logits_output.next_token_logits_layout
+    vocab_shard = (
+        logits_layout.vocab
+        if logits_layout is not None and logits_layout.kind == "vocab"
+        else None
+    )
     if vocab_shard is not None and not _sharded_sampling_applies(
         verify_input=verify_input,
         facts=sampling_info.facts,
