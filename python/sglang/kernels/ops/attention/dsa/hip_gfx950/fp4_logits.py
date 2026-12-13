@@ -95,15 +95,13 @@ def fp4_paged_mqa_topk(
     else:
         if (
             out.ndim != 2
-            or out.shape[0] < rows
+            or out.shape[0] != rows
             or out.shape[1] != TOPK
             or out.dtype != torch.int32
             or out.device != dev
             or not out.is_contiguous()
         ):
-            raise ValueError(
-                f"out must be contiguous int32 [>={rows}, {TOPK}] on {dev}"
-            )
+            raise ValueError(f"out must be contiguous int32 [{rows}, {TOPK}] on {dev}")
     if rows == 0:
         return out
     seqs = block_tables.shape[0]

@@ -476,6 +476,29 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 self.assertEqual(int(cursor.count_nonzero()), 0)
                 self._check_set(logits, c["lengths"], page_table_1, out)
 
+    def test_out_must_hold_exactly_the_rows(self):
+        """The result is [rows, 2048]: a larger out would come back with rows the
+        kernel never wrote, so it is refused."""
+        c = _case(1, [4096], 9)
+        page_table_1 = _slot_table(1, c["width"], 9)
+        with self.assertRaisesRegex(ValueError, "out must be"):
+            self.fp4_logits.fp4_paged_mqa_topk(
+                c["query"],
+                c["weights"],
+                c["payload"],
+                c["scale"],
+                c["tables"],
+                c["starts"],
+                c["lengths"],
+                c["width"],
+                page_table_1,
+                self.ghist,
+                self.cursor,
+                self.cand_idx,
+                self.cand_val,
+                out=torch.full((8, TOPK), -7, dtype=torch.int32, device="cuda"),
+            )
+
     def test_c4_4x8_and_decode_1x1_4x1_parity(self):
         """Specialized RW={1,8} and c4 (4x8) batches match FlyDSL logits and top-k oracle."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits

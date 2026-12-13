@@ -46,14 +46,14 @@ def topk_from_logits(
     else:
         if (
             out.ndim != 2
-            or out.shape[0] < rows
+            or out.shape[0] != rows
             or out.shape[1] != TOPK
             or out.dtype != torch.int32
             or out.device != logits.device
             or not out.is_contiguous()
         ):
             raise ValueError(
-                f"out must be contiguous int32 [>={rows}, {TOPK}] on {logits.device}"
+                f"out must be contiguous int32 [{rows}, {TOPK}] on {logits.device}"
             )
     if rows == 0:
         return out

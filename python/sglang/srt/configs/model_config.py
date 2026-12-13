@@ -1773,8 +1773,10 @@ class ModelConfig:
             else:
                 self.context_len = derived_context_len
 
-        # Transfer context_len to HuggingFace config so models can access it
+        # Transfer context_len to HuggingFace config so models can access it; a
+        # multimodal wrapper builds its language model from the text config
         self.hf_config.context_len = self.context_len
+        self.hf_text_config.context_len = self.context_len
 
     def _derive_model_shapes(self):
         from sglang.srt.configs.dots3 import Dots3Config

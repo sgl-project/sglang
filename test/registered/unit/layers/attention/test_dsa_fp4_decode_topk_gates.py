@@ -29,7 +29,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
 
-        config = SimpleNamespace(max_position_embeddings=4096)
+        config = SimpleNamespace(max_position_embeddings=4096, context_len=131072)
         for fp4_index_k, dcp_size, reaches_hardware_check in (
             (True, 1, True),
             (True, 2, False),
@@ -555,7 +555,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             )
             dcp_spy.assert_called_once()
 
-    def test_fp4_topk_lanes_keyed_in_runtime_resources_and_cleared_on_reset(self):
+    def test_fp4_topk_lanes_keyed_in_runtime_resources(self):
         """FP4 top-k workspaces live in get_resources().buffers keyed by (device, max_cols, scored)."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
@@ -589,7 +589,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         ):
             lanes_a = dsa_indexer_hip.fp4_topk_lanes(
                 indexer,
-                SimpleNamespace(max_position_embeddings=1 << 20, context_len=70000),
+                SimpleNamespace(context_len=70000),
             )
             lanes_b = dsa_indexer_hip.fp4_topk_lanes(
                 indexer,
@@ -602,22 +602,35 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         get_resources().buffers.pop(dsa_indexer_hip._FP4_TOPK_LANES_BUFFER, None)
 
     def test_fp4_topk_lanes_follow_the_served_context_and_skip_narrow_servers(self):
-        """The reservation is sized from the served context_len, not the checkpoint's
-        max_position_embeddings, and a server whose logits are all narrower than the
-        selector's minimum builds and reserves nothing."""
+        """Kimi-K3.1 builds its language model from text_config, so ModelConfig must
+        publish the served context_len there; the reservation follows it, and a
+        server whose req_to_token rows stay below the selector's minimum (slack
+        excluded) builds and reserves nothing."""
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk
+        from sglang.srt.configs.model_config import ModelConfig
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
 
         indexer = SimpleNamespace(
             fp4_index_k=True, index_topk=topk.TOPK, n_heads=fp4_logits.HEADS
         )
-        for context_len, max_positions, expected in (
-            (32768, 1 << 20, None),
-            (None, 32768, None),
-            (131072, 8192, 131072),
-            (None, 131072, 131072),
+        for served, reserved in (
+            (32768, False),
+            (65280, False),
+            (65535, False),
+            (65536, True),
+            (None, True),
         ):
+            text_config = SimpleNamespace(max_position_embeddings=1 << 20)
+            model_config = ModelConfig.__new__(ModelConfig)
+            model_config.is_draft_model = False
+            model_config.hf_config = SimpleNamespace(
+                text_config=text_config,
+                architectures=["KimiK3ForConditionalGeneration"],
+            )
+            model_config.hf_text_config = text_config
+            model_config._derive_context_length(served)
+            self.assertEqual(text_config.context_len, served or 1 << 20)
             with (
                 get_parallel().override(attn_dcp_size=1),
                 patch.object(
@@ -647,18 +660,14 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                     return_value=SimpleNamespace(buffers={}),
                 ),
             ):
-                lanes = dsa_indexer_hip.fp4_topk_lanes(
-                    indexer,
-                    SimpleNamespace(
-                        max_position_embeddings=max_positions, context_len=context_len
-                    ),
-                )
-            if expected is None:
-                self.assertIsNone(lanes, (context_len, max_positions))
-                build.assert_not_called()
+                lanes = dsa_indexer_hip.fp4_topk_lanes(indexer, text_config)
+            if reserved:
+                width = served or 1 << 20
+                self.assertGreaterEqual(lanes.max_cols, width)
+                self.assertLess(lanes.max_cols, width + 5 * 64)
             else:
-                self.assertGreaterEqual(lanes.max_cols, expected)
-                self.assertLess(lanes.max_cols, expected + 5 * 64)
+                self.assertIsNone(lanes, served)
+                build.assert_not_called()
 
     def test_fp4_topk_lanes_reserved_only_where_a_backend_takes_the_selector(self):
         """The workspaces are sized before the pools, so they are reserved only when the
@@ -667,7 +676,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
 
-        config = SimpleNamespace(max_position_embeddings=1 << 20, context_len=131072)
+        config = SimpleNamespace(context_len=131072)
         indexer = SimpleNamespace(fp4_index_k=True, index_topk=2048, n_heads=32)
         for target, draft, algorithm, v2, reserved in (
             ("sgl-kernel", "torch", None, False, True),

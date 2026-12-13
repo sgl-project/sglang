@@ -50,7 +50,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         cls.cand_idx = torch.empty((rows, MAX_COLS), dtype=torch.int32, device="cuda")
         cls.cand_val = torch.empty((rows, MAX_COLS), dtype=torch.float32, device="cuda")
 
-    def _run(self, logits, lengths, page_table, blocks_per_row=32):
+    def _run(self, logits, lengths, page_table, blocks_per_row=32, out=None):
         out = self.topk.topk_from_logits(
             logits,
             lengths,
@@ -60,6 +60,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             self.cand_idx,
             self.cand_val,
             blocks_per_row,
+            out=out,
         )
         torch.cuda.synchronize()
         # zero in, zero out: a stale count corrupts the next call
@@ -187,6 +188,23 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         tables = self._tables(rows, width, 13)
         out = self._run(logits, lengths, tables, 64)
         self._check_set(logits, lengths, tables, out)
+
+    def test_out_must_hold_exactly_the_rows(self):
+        """The result is [rows, 2048]: a larger out would come back with rows the
+        kernel never wrote, so it is refused, zero rows included."""
+        for rows in (0, 1):
+            logits = torch.randn(rows, 4096, device="cuda")
+            lengths = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
+            tables = self._tables(max(rows, 1), 4096, 5)[:rows]
+            with self.assertRaisesRegex(ValueError, "out must be"):
+                self._run(
+                    logits,
+                    lengths,
+                    tables,
+                    out=torch.full((8, TOPK), -7, dtype=torch.int32, device="cuda"),
+                )
+            out = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
+            self.assertIs(self._run(logits, lengths, tables, out=out), out)
 
     def test_more_blocks_than_the_device_holds_at_once(self):
         """No block waits for another of its launch to start, so a grid the

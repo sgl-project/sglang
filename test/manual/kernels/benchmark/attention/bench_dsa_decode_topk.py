@@ -153,7 +153,7 @@ FP4_CASES = (
     (4, [100_000] * 4, 0),
     (8, [300_000, 70_000, 2_000, 2_051], 0),
     (1, [1 << 20, 2_000, 2_000, 2_000], 0),
-    # Crossover with the width: 32896, 60160 and 65536 columns. The first two are
+    # Crossover with the width: 30144, 60160 and 65536 columns. The first two are
     # below fp4_topk_paged's lower limit, so they are timed here but never taken.
     (1, [30_000], 0),
     (8, [30_000], 0),
