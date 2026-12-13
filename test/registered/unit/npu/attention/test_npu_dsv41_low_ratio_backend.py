@@ -37,6 +37,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DSV41_INDEX_PAGE_SIZE,
+    DeepSeekV4TokenToKVPool,
     get_dsv4_indexer_bytes_per_token,
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
@@ -336,9 +337,15 @@ class TestPoolFactory(CustomTestCase):
                 enable_hierarchical_cache=False,
             )
 
-        validate(SimpleNamespace(_unified_kv=True))
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool._unified_kv = True
+        validate(pool)
+        pool._unified_kv = False
         with self.assertRaisesRegex(ValueError, "KV layout"):
-            validate(SimpleNamespace(_unified_kv=False, compression_ratios=(0, 1, 2)))
+            validate(pool)
+        with self.assertRaisesRegex(ValueError, "KV layout"):
+            validate(SimpleNamespace(_unified_kv=True, compression_ratios=(0, 1, 2)))
+
         for ratios in ((0, 1), (0, 2), (0, 1, 2)):
             with self.subTest(ratios=ratios):
                 validate(self._pool(ratios, _unified_kv=False))

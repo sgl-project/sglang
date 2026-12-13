@@ -401,15 +401,12 @@ def validate_decode_radix_cache(
             "device-resident cache and is incompatible with "
             "--enable-hierarchical-cache."
         )
-    if getattr(model_config, "is_compressed_kv_arch", False) and not (
-        getattr(token_to_kv_pool, "_unified_kv", False)
-        or getattr(token_to_kv_pool, "supports_decode_radix_cache", False)
+    if getattr(model_config, "is_compressed_kv_arch", False) and not getattr(
+        token_to_kv_pool, "supports_decode_radix_cache", False
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
-            "requires the unified KV layout "
-            "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton) or the "
-            "Ascend V4.1 low-ratio KV layout."
+            "requires a KV layout that supports sharing prefix pages."
         )
     if model_config.is_hybrid_swa_compress:
         raise ValueError(

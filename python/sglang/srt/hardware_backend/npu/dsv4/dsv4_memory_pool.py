@@ -466,8 +466,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
     @property
     def supports_decode_radix_cache(self) -> bool:
-        # C1/C2 KV and index rows share the full page id. PD transfers the
-        # SWA tail and any pending C2 half-pair separately for each request.
+        """V4.1 C1/C2 KV and index rows share the full page ID.
+
+        PD transfers the SWA tail and any pending C2 half-pair per request.
+        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` checks draft KV
+        ownership separately.
+        """
         ratios = set(self.compression_ratios) - {0}
         return (
             self._is_v41_model()
