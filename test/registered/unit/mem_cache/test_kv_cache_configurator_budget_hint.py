@@ -209,6 +209,7 @@ class TestMultimodalEmbeddingCacheReservation(CustomTestCase):
         )
         with (
             envs.SGLANG_VLM_CACHE_SIZE_MB.override(256),
+            envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.override(1),
             envs.SGLANG_MM_FEATURE_CACHE_MB.override(1024),
         ):
             for (
@@ -253,8 +254,15 @@ class TestMultimodalEmbeddingCacheReservation(CustomTestCase):
                         mm_schedule.embedding_cache, MultiModalStaticCache
                     )
                     self.assertEqual(
-                        mm_schedule.embedding_cache.max_size, emb_mb * 1024 * 1024
+                        mm_schedule.embedding_cache.max_size, emb_mb << 20
                     )
+                    if emb_mb > 0:
+                        self.assertIsNotNone(mm_schedule.embedding_cache.host_tier)
+                        self.assertEqual(
+                            mm_schedule.embedding_cache.host_tier.buf.numel(), 1 << 20
+                        )
+                    else:
+                        self.assertIsNone(mm_schedule.embedding_cache.host_tier)
 
     def test_profile_available_bytes_forwards_disagg_and_architectures(self):
         cases = (

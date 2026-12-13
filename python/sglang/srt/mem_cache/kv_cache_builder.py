@@ -58,7 +58,10 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
-from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.static_kv_storage import (
+    has_per_token_kv_scales,
+    kv_storage_of,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multimodal.cache.prefix_identity import (
@@ -300,6 +303,9 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
                     and full_tokens_per_layer > 0
                 )
             )
+            # The MHA host pool rejects the TOKEN scale layout (FP4), so those
+            # pools use the cpu_tensor backup.
+            and not has_per_token_kv_scales(kv_cache)
         )
         schedule = get_schedule()
         priority_preemption = (
@@ -446,7 +452,10 @@ def _init_mm_embedding_cache(model_config: ModelConfig) -> None:
             getattr(model_config, "hf_config", None), "architectures", None
         ),
     )
-    init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
+    host_cache_size = (
+        envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get() if embedding_cache_size > 0 else 0
+    )
+    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
 
 def build_kv_cache(
