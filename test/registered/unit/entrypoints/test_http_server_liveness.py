@@ -58,7 +58,7 @@ class _TokenizingManager(TokenizerManager):
             self.init_tokenizer_executor()
 
     async def generate_request(self, obj, request):
-        input_ids, _ = await self._tokenize_texts(obj.text)
+        input_ids, _, _ = await self._tokenize_texts(obj.text)
         yield {"input_ids": input_ids}
 
 

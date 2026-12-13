@@ -79,7 +79,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             return await tokenize_task
 
         try:
-            input_ids, token_type_ids = asyncio.run(tokenize_and_probe_loop())
+            input_ids, token_type_ids, mask = asyncio.run(tokenize_and_probe_loop())
         finally:
             release_tokenization.set()
             watchdog.join(timeout=2)
@@ -89,6 +89,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
 
         self.assertEqual(input_ids, [1])
         self.assertIsNone(token_type_ids)
+        self.assertIsNone(mask)
         self.assertFalse(tokenization_did_not_start.is_set())
         self.assertFalse(watchdog.is_alive())
         self.assertFalse(
@@ -120,7 +121,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             self.assertIsNone(tokenizer.backend_tokenizer.padding)
             self.assertEqual(
                 asyncio.run(manager._tokenize_texts(["hello", "hello hello"])),
-                ([[1], [1, 1]], None),
+                ([[1], [1, 1]], None, None),
             )
         self.assertIs(manager.tokenizer, tokenizer)
         # A replacement must not keep using the old vocabulary.
@@ -129,7 +130,9 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             tokenizer_object=replacement, unk_token="[UNK]"
         )
         self.assertIsNone(manager._regular_tokenizer_for_worker())
-        self.assertEqual(asyncio.run(manager._tokenize_texts("hello")), ([3], None))
+        self.assertEqual(
+            asyncio.run(manager._tokenize_texts("hello")), ([3], None, None)
+        )
 
     def test_short_single_text_avoids_executor(self):
         started, release = threading.Event(), threading.Event()
@@ -147,17 +150,28 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
             wraps=manager.run_in_tokenizer_executor,
         ) as offload:
             self.assertEqual(
-                asyncio.run(manager._tokenize_texts("hello".ljust(256))), ([1], None)
+                asyncio.run(manager._tokenize_texts("hello".ljust(256))),
+                ([1], None, None),
             )
             offload.assert_not_awaited()
             self.assertEqual(
-                asyncio.run(manager._tokenize_texts("hello".ljust(257))), ([1], None)
+                asyncio.run(manager._tokenize_texts("hello".ljust(257))),
+                ([1], None, None),
             )
             self.assertEqual(
                 asyncio.run(manager._tokenize_texts(["hello", "hello"])),
-                ([[1], [1]], None),
+                ([[1], [1]], None, None),
             )
             self.assertEqual(offload.await_count, 2)
+            self.assertEqual(
+                asyncio.run(
+                    manager._tokenize_texts(
+                        "hello".ljust(257), return_special_tokens_mask=True
+                    )
+                ),
+                ([1], None, [0]),
+            )
+            self.assertEqual(offload.await_count, 3)
 
     def test_custom_tokenizers_keep_the_synchronous_path(self):
         loop_thread = threading.get_ident()
@@ -189,7 +203,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
                     manager.init_tokenizer_executor()
                     self.addCleanup(manager._tokenizer_executor.shutdown, wait=True)
                 self.assertEqual(
-                    asyncio.run(manager._tokenize_texts("hello")), ([1], None)
+                    asyncio.run(manager._tokenize_texts("hello")), ([1], None, None)
                 )
         self.assertEqual(calls, [loop_thread, loop_thread])
 

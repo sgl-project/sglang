@@ -7,8 +7,10 @@ import tilelang.language as T
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
+from sglang.srt.utils.device import is_sail
 
 tilelang.set_log_level("WARNING")
 
@@ -46,6 +48,7 @@ elif hasattr(tilelang.PassConfigKey, "TL_ENABLE_FAST_MATH"):
 
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
+_is_sm90 = is_sm90_supported()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 BF16 = "bfloat16"
@@ -57,20 +60,37 @@ UINT8 = "uint8"
 
 
 @lru_cache(maxsize=8)
-def _pick_inner_iter(seq: int, ni: int, cu: int, block_per_cu: int) -> int:
+def _pick_inner_iter(
+    seq: int,
+    ni: int,
+    cu: int,
+    block_per_cu: int,
+    any_divisor: bool = False,
+    head_blocks: int = 1,
+) -> int:
     """
-    Pick the largest valid inner_iter (power-of-two divisor of ni) that keeps
-    enough work per CU (seq * ni / inner_iter / cu >= block_per_cu), so we avoid
-    under-utilization while minimizing the number of partial groups.
+    Pick the largest valid inner_iter (a divisor of ni) that keeps enough work
+    per CU (seq * ni / inner_iter / cu >= block_per_cu), so we avoid
+    under-utilization while minimizing the number of partial groups. Only ni,
+    ni // 2, ni // 4, ... are tried; with any_divisor, a larger divisor is taken
+    when its seq * head_blocks * ni / inner_iter blocks fill the waves they need.
     """
 
     max_it = int(seq * ni / (cu * block_per_cu))
     it = ni
     while it >= 2:
         if it <= max_it and ni % it == 0:
-            return it
+            break
         it //= 2
-    return 1
+    if any_divisor:
+        # Two blocks of the FP8 partial kernel run on each SM; fewer, or a mostly
+        # empty last wave, was slower on H200 with 8 to 64 heads.
+        slots = 2 * cu
+        for larger in range(min(ni, max_it), it, -1):
+            blocks = seq * head_blocks * (ni // larger)
+            if ni % larger == 0 and blocks >= 0.8 * slots * -(-blocks // slots):
+                return larger
+    return it
 
 
 @tilelang.jit(
@@ -138,6 +158,20 @@ def sparse_attention_fwd_kernel_v1(
         REPLICATE_H = 1
 
     H_per_block = padded_H if REPLICATE_H == 1 else 64
+    preserve_sum_order = _is_sm90 and threads == 128 and H_per_block == 16 and BI == 64
+    if preserve_sum_order:
+        # FullCol MMA lays out two 8-column tiles per warp, with two
+        # adjacent columns per lane for each of two heads.
+        score_shape = [H_per_block, 4, 4, 2, 2]
+        score_layout = T.Fragment(
+            score_shape,
+            forward_thread_fn=lambda h, warp, lane, tile, pair: (
+                warp * 32 + (h % 8) * 4 + lane
+            ),
+            forward_index_fn=lambda h, warp, lane, tile, pair: (
+                (h // 8) * 4 + tile * 2 + pair
+            ),
+        )
 
     @T.prim_func
     def main(
@@ -168,6 +202,12 @@ def sparse_attention_fwd_kernel_v1(
             alpha = T.alloc_fragment([H_per_block], accum_dtype)
             m_i = T.alloc_fragment([H_per_block], accum_dtype)
             m_i_prev = T.alloc_fragment([H_per_block], accum_dtype)
+            if preserve_sum_order:
+                scores_by_warp = T.alloc_fragment(score_shape, accum_dtype)
+                pair_sum = T.alloc_fragment([H_per_block, 4, 4, 2], accum_dtype)
+                warp_sum = T.alloc_fragment([H_per_block, 4, 2], accum_dtype)
+                lane_sum = T.alloc_fragment([H_per_block, 4], accum_dtype)
+                T.annotate_layout({scores_by_warp: score_layout})
 
             T.fill(acc_o, 0)
             T.fill(sumexp, 0)
@@ -175,8 +215,6 @@ def sparse_attention_fwd_kernel_v1(
 
             b_i, g_i = by, bz
             s_i = bx if REPLICATE_H == 1 else (bx // REPLICATE_H)
-            q_i = s_i
-            max_kv_i = q_i
 
             H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64)
             H1 = H0 + H_per_block
@@ -229,12 +267,32 @@ def sparse_attention_fwd_kernel_v1(
                     acc_s[h_i, bi_i] = T.exp2(
                         acc_s[h_i, bi_i] * sm_scale - m_i[h_i] * sm_scale
                     )
-                T.reduce_sum(acc_s, sumexp_i, dim=1)  # is this a accumulate operator?
+                if preserve_sum_order:
+                    # Separate the two tiles through warp XOR 2, 1, then
+                    # combine them before the lane reduction. This preserves
+                    # the original kernel's logical warp XOR 4, 2, 1 order.
+                    for h, warp, lane, tile, pair in T.Parallel(
+                        H_per_block, 4, 4, 2, 2
+                    ):
+                        scores_by_warp[h, warp, lane, tile, pair] = acc_s[
+                            h, warp * 16 + tile * 8 + lane * 2 + pair
+                        ]
+                    T.reduce_sum(scores_by_warp, pair_sum, dim=4)
+                    # Batch both tiles for both heads to share CTA barriers.
+                    T.reduce_sum(pair_sum, warp_sum, dim=1, batch=4)
+                    T.reduce_sum(warp_sum, lane_sum, dim=2)
+                    T.reduce_sum(lane_sum, sumexp_i, dim=1)
+                else:
+                    T.reduce_sum(acc_s, sumexp_i, dim=1)
                 for h_i in T.Parallel(H_per_block):
                     sumexp[h_i] = sumexp[h_i] * alpha[h_i] + sumexp_i[h_i]
                 for h_i, d_i in T.Parallel(H_per_block, D):
                     acc_o[h_i, d_i] = acc_o[h_i, d_i] * alpha[h_i]
 
+                if preserve_sum_order:
+                    # TileLang can reuse the reduction workspace for S_shared.
+                    # Finish its cross-warp reads before overwriting it.
+                    T.sync_threads()
                 T.copy(acc_s, S_shared)
                 T.gemm(S_shared, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
 
@@ -250,9 +308,8 @@ def sparse_attention_fwd_kernel_v1(
     return main
 
 
-@tilelang.jit(
-    out_idx=[-1],
-    compile_flags=[
+def _sparse_attention_v2_compile_flags() -> list[str]:
+    flags = [
         "-O3",
         "-Wno-deprecated-declarations",
         "-U__CUDA_NO_HALF_OPERATORS__",
@@ -263,7 +320,15 @@ def sparse_attention_fwd_kernel_v1(
         "--expt-extended-lambda",
         "--ptxas-options=-v,--register-usage-level=10",
         "-DNDEBUG",
-    ],
+    ]
+    # TileLang compiles through its own backend, bypassing load_jit's filter.
+    # Preserve CUDA's ptxas tuning while using the same HGCC rules on SAIL.
+    return filter_hgcc_flags(flags) if is_sail() else flags
+
+
+@tilelang.jit(
+    out_idx=[-1],
+    compile_flags=_sparse_attention_v2_compile_flags(),
 )  # type: ignore
 def sparse_attention_fwd_kernel_v2(
     num_heads: int,
@@ -274,7 +339,10 @@ def sparse_attention_fwd_kernel_v2(
     kv_group: int = 1,
     sm_scale: Optional[float] = None,
     block_I: int = 64,
+    head_tile: int = 64,
 ):
+    assert block_I % 16 == 0, "the cooperative KV loader processes 16 rows per step"
+    assert head_tile in (16, 32, 64), "head_tile must be 16, 32 or 64"
     assert dim == tilelang.math.next_power_of_2(dim), (
         f"haven't check padding correctness yet, dim={dim}"
     )
@@ -312,13 +380,11 @@ def sparse_attention_fwd_kernel_v2(
     assert NI % 2 == 0, "NI should be a multiple of 2"
     D = dim
     D_tail = tail_dim
-    if num_heads > 64:
+    if num_heads > 64 and head_tile == 64:
         assert num_heads % 64 == 0, "head_kv should be a multiple of 64"
-        REPLICATE_H = num_heads // 64
-    else:
-        REPLICATE_H = 1
 
-    H_per_block = padded_H if REPLICATE_H == 1 else 64
+    H_per_block = min(padded_H, head_tile)
+    REPLICATE_H = tilelang.cdiv(num_heads, H_per_block)
 
     @T.prim_func
     def main(
@@ -378,7 +444,7 @@ def sparse_attention_fwd_kernel_v2(
             b_i, g_i = by, bz
             s_i = bx if REPLICATE_H == 1 else bx // REPLICATE_H
 
-            H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64)
+            H0 = g_i * padded_H + (bx % REPLICATE_H) * H_per_block
             H1 = H0 + H_per_block
 
             tx = T.get_thread_binding()
@@ -538,7 +604,7 @@ def sparse_attention_fwd_kernel_v2(
                     T.barrier_arrive(bar_2_128)
                     T.barrier_wait(bar_2_128, 0)
 
-                    for r in T.serial(4):
+                    for r in T.serial(BI // 16):
                         indices_tmp[0] = Indices[
                             b_i, s_i, g_i, (i_i * 2) * BI + r * 16 + (tx - 256) // 8
                         ]
@@ -585,7 +651,7 @@ def sparse_attention_fwd_kernel_v2(
                     T.barrier_arrive(bar_2_128)
                     T.barrier_wait(bar_2_128, 1)
 
-                    for r in T.serial(4):
+                    for r in T.serial(BI // 16):
                         indices_tmp[0] = Indices[
                             b_i, s_i, g_i, (i_i * 2 + 1) * BI + r * 16 + (tx - 256) // 8
                         ]
@@ -1178,6 +1244,19 @@ def sparse_mla_fwd_decode_partial_fp8(
     return main
 
 
+# Measured on H200 over 8-128 heads, cold L2: split wins at <= 1024 on every shape;
+# it first loses at 1536-2048. Re-tune when either kernel changes.
+_CUDA_BF16_SPLIT_MAX_TOKEN_HEADS = 1024
+
+
+def _use_cuda_bf16_split(*, num_tokens: int, num_heads: int) -> bool:
+    # Only swept on SM90; Blackwell keeps the single-pass kernel until measured.
+    if num_heads % 4 != 0 or not _is_sm90:
+        return False
+    padded_heads = max(1 << (num_heads - 1).bit_length(), 16)
+    return num_tokens * padded_heads <= _CUDA_BF16_SPLIT_MAX_TOKEN_HEADS
+
+
 def tilelang_sparse_fwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -1193,7 +1272,10 @@ def tilelang_sparse_fwd(
     assert topk % 64 == 0, "topk must be padded to a multiple of 64"
 
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    if _is_hip or is_fp8_kv:
+    use_cuda_bf16_split = not (_is_hip or is_fp8_kv) and _use_cuda_bf16_split(
+        num_tokens=q.shape[0], num_heads=num_heads
+    )
+    if _is_hip or is_fp8_kv or use_cuda_bf16_split:
         if is_fp8_kv:
             if q.dtype != kv.dtype:
                 q = q.to(kv.dtype)
@@ -1205,7 +1287,16 @@ def tilelang_sparse_fwd(
             else:
                 block_I, threads, block_per_cu, cu = 64, 256, 1, 304
             ni = topk // block_I
-            inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
+            # Any divisor is measured on CUDA only; ROCm keeps trying ni, ni // 2, ...
+            inner_iter = _pick_inner_iter(
+                q.shape[0],
+                ni,
+                cu,
+                block_per_cu,
+                any_divisor=not _is_hip,
+                # sparse_mla_fwd_decode_partial_fp8 runs 16 heads per block.
+                head_blocks=(num_heads + 15) // 16,
+            )
             kernel_partial = sparse_mla_fwd_decode_partial_fp8(
                 num_heads,
                 d_v,
@@ -1217,12 +1308,18 @@ def tilelang_sparse_fwd(
                 threads=threads,
             )
         else:
-            if _is_gfx95_supported:
-                block_I, threads, block_per_cu, cu = 64, 256, 2, 256
+            if use_cuda_bf16_split:
+                # One KV tile per CTA: the batch is too small to fill the GPU.
+                block_I, threads = 64, 256
+                ni = topk // block_I
+                inner_iter = 1
             else:
-                block_I, threads, block_per_cu, cu = 32, 128, 1, 304
-            ni = topk // block_I
-            inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
+                if _is_gfx95_supported:
+                    block_I, threads, block_per_cu, cu = 64, 256, 2, 256
+                else:
+                    block_I, threads, block_per_cu, cu = 32, 128, 1, 304
+                ni = topk // block_I
+                inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
             kernel_partial = sparse_mla_fwd_decode_partial(
                 num_heads,
                 d_v,
@@ -1252,7 +1349,39 @@ def tilelang_sparse_fwd(
             if tail_dim == 0
             else sparse_attention_fwd_kernel_v2
         )
-        kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
+        # Bound each SM12x block to 18 KiB of Q and 72 KiB of double-buffered
+        # KV, leaving room for scratch/barriers within its 99 KiB limit.
+        # Additional heads use separate blocks with the same shared layout.
+        if current_arch().is_sm(12) and d_v == 512 and tail_dim == 64:
+            kernel = sparse_attention_fwd_kernel_v2(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                block_I=32,
+                head_tile=16,
+            )
+        elif (
+            _is_sm90
+            and tail_dim == 0
+            and d_v == 512
+            and num_heads == 8
+            and q.shape[0] >= 1024
+        ):
+            # For larger 8-head batches, use four warps and one KV stage to
+            # reduce shared memory per CTA.
+            kernel = kernel_factory(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                num_stages=1,
+                threads=128,
+            )
+        else:
+            kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
         out = kernel(q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))  # type: ignore
     return out
 
