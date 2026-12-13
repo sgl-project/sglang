@@ -132,9 +132,10 @@ class LoadConfig:
     load_group: LoadGroup = field(default=_DEFAULT_LOAD_GROUP, repr=False)
 
     def __post_init__(self):
-        model_loader_extra_config = self.model_loader_extra_config or {}
-        if isinstance(model_loader_extra_config, str):
-            self.model_loader_extra_config = orjson.loads(model_loader_extra_config)
+        if isinstance(self.model_loader_extra_config, str):
+            self.model_loader_extra_config = orjson.loads(
+                self.model_loader_extra_config or "{}"
+            )
         self._verify_load_format()
 
         if self.ignore_patterns is not None and len(self.ignore_patterns) > 0:
