@@ -224,9 +224,9 @@ class TestFusedAcceptGraphRows(CustomTestCase):
         def build():
             r.kda.init_forward_metadata_in_graph(None)
             return r.kda._fused_accept_triton_indices(
-                cache_indices=static_slots,
-                query_start_loc=r.query_start_loc,
-                intermediate_state_cache=r.layer(0).intermediate_ssm,
+                static_slots,
+                r.query_start_loc.shape[0] - 1,
+                r.layer(0).intermediate_ssm.shape[1],
             )
 
         w_init, w_write = build()

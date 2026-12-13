@@ -4369,31 +4369,24 @@ class SchedulerDisaggregationDecodeMixin:
                             lifecycle.admit(row_ids)
                     else:
                         lifecycle.admit(row_ids)
-                model_runner = getattr(
-                    getattr(self, "tp_worker", None), "model_runner", None
+                linear = (
+                    getattr(
+                        self.tp_worker.model_runner.attn_backend,
+                        "linear_attn_backend",
+                        None,
+                    )
+                    if hasattr(self, "tp_worker")
+                    else None
                 )
-                linear_backend = getattr(
-                    getattr(model_runner, "attn_backend", None),
-                    "linear_attn_backend",
-                    None,
-                )
-                if (
-                    linear_backend is not None
-                    and getattr(linear_backend, "accept_count", None) is not None
-                ):
+                if getattr(linear, "accept_count", None) is not None:
+                    rows = new_prebuilt_batch.req_pool_indices
                     if get_schedule().runs_ahead_of_forwards:
                         self.forward_stream.wait_stream(self.schedule_stream)
                         with self.forward_stream_ctx:
-                            linear_backend.stage_fused_accept_requests(
-                                new_prebuilt_batch.req_pool_indices
-                            )
-                        new_prebuilt_batch.req_pool_indices.record_stream(
-                            self.forward_stream
-                        )
+                            linear.stage_fused_accept_requests(rows)
+                        rows.record_stream(self.forward_stream)
                     else:
-                        linear_backend.stage_fused_accept_requests(
-                            new_prebuilt_batch.req_pool_indices
-                        )
+                        linear.stage_fused_accept_requests(rows)
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:

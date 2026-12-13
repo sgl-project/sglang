@@ -772,52 +772,40 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
 
     def _fused_accept_triton_indices(
-        self,
-        *,
-        cache_indices: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        intermediate_state_cache: torch.Tensor,
+        self, cache_indices: torch.Tensor, batch_size: int, scratch_steps: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Request-row-indexed flat initial-state and write-row indices for Triton
-        fused-accept verify, hoisted onto shared forward metadata (built at layer 0)."""
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
-            batch_size = query_start_loc.shape[0] - 1
-            assert metadata.request_rows is not None, "fused-accept needs request rows"
-            request_rows = metadata.request_rows[:batch_size]
-            slots = cache_indices[:batch_size]
-            scratch_steps = intermediate_state_cache.shape[1]
-            valid = (request_rows > 0) & (slots >= 0)
-            write_rows = torch.where(valid, request_rows.to(torch.int32), -1)
+            rows = metadata.request_rows[:batch_size].to(torch.int64)
+            valid = (rows > 0) & (cache_indices[:batch_size] >= 0)
             step = self.accept_count.index_select(
-                0, write_rows.clamp_min(0).to(torch.int64)
+                0, torch.where(valid, rows, 0)
             ).clamp_(0, scratch_steps - 1)
-            init_indices = torch.where(valid, write_rows * scratch_steps + step, -1)
-            metadata.fused_accept_state_indices = init_indices.contiguous()
-            metadata.verify_state_indices = write_rows.contiguous()
+            write_rows = torch.where(valid, rows.to(torch.int32), -1)
+            metadata.fused_accept_state_indices = torch.where(
+                valid, write_rows * scratch_steps + step, -1
+            )
+            metadata.verify_state_indices = write_rows
         return metadata.fused_accept_state_indices, metadata.verify_state_indices
 
     def stage_fused_accept_requests(self, req_pool_indices: torch.Tensor) -> None:
-        """Stage PD decode requests' transferred SSM states from `temporal` into
-        step 0 of `intermediate_ssm` and reset `accept_count` to 0."""
+        """Stage PD decode requests' SSM states into step 0 of `intermediate_ssm`."""
         if self.accept_count is None or req_pool_indices.numel() == 0:
             return
         spec = self.state_pool.get_speculative_mamba2_params_all_layers()
         rows = req_pool_indices.to(torch.int64)
         slots = self._translate_mamba_indices(
             self.req_to_token_pool.get_mamba_indices(rows)
-        ).to(torch.int64)
+        ).to(torch.int32)
         valid = (rows > 0) & (slots >= 0)
-        safe_rows = torch.where(valid, rows, 0)
-        steps = torch.where(valid, 0, -1).to(torch.int32)
         HybridLinearAttnBackend._scatter_speculative_state_with_mask(
             dst=spec.intermediate_ssm[:, :, 0],
             src=spec.temporal.unsqueeze(2),
             dst_indices_raw=rows.to(torch.int32),
-            step_indices_raw=steps,
-            src_indices_raw=slots.to(torch.int32),
+            step_indices_raw=torch.where(valid, 0, -1).to(torch.int32),
+            src_indices_raw=slots,
         )
-        self.accept_count.index_fill_(0, safe_rows, 0)
+        self.accept_count.index_fill_(0, torch.where(valid, rows, 0), 0)
 
     @cached_property
     def _prefill_graph_min_engine_seqs(self):
@@ -1877,9 +1865,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             verify_cache_indices, verify_intermediate_indices = (
                 self._fused_accept_triton_indices(
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                    intermediate_state_cache=intermediate_state_cache,
+                    cache_indices,
+                    query_start_loc.shape[0] - 1,
+                    intermediate_state_cache.shape[1],
                 )
             )
 
