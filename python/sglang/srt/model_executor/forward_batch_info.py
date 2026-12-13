@@ -1219,6 +1219,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             spec_info=batch.spec_info,
             ragged_verify_layout=ragged_verify_layout,
         )
+        from sglang.srt.observability.stage_op_profiler import (
+            profile_recording_enabled,
+            record_profile_batch_requests,
+        )
+
+        if profile_recording_enabled():
+            record_profile_batch_requests(batch)
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,
         # and so does the plan's window. An NPU DCP target writes rank-local

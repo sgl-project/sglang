@@ -416,6 +416,10 @@ class GenerateReqInput:
     # Propagates trace context via Engine.generate/async_generate
     external_trace_header: Optional[Dict[str, Any]] = None
     received_time: Optional[float] = None
+    # Deterministic HTTP request/response correlation metadata
+    external_request_id: Optional[str] = field(default=None, kw_only=True)
+    response_id: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)
+    trace_id: Optional[str] = field(default=None, kw_only=True)
 
     # For EPD-disaggregated inference
     need_wait_for_mm_inputs: Optional[bool] = None
@@ -703,7 +707,7 @@ class GenerateReqInput:
             self.token_ids_logprob = None
         if self.return_sampling_mask is None:
             self.return_sampling_mask = False
-        for field_name in ("extra_key", "cache_salt"):
+        for field_name in ("extra_key", "cache_salt", "response_id"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(
@@ -753,6 +757,7 @@ class GenerateReqInput:
         self._normalize_bidir_prefix_len(num)
         self._normalize_extra_key(num)
         self._normalize_cache_salt(num)
+        self._normalize_response_id(num)
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
@@ -1083,6 +1088,28 @@ class GenerateReqInput:
         else:
             raise ValueError("cache_salt should be a list or a string.")
 
+    def _normalize_response_id(self, num):
+        """Normalize response_id for batch processing."""
+        if self.response_id is None:
+            return
+        if isinstance(self.response_id, str):
+            value = self.response_id or None
+            self.response_id = [value] * num
+        elif isinstance(self.response_id, list):
+            if len(self.response_id) != self.batch_size:
+                raise ValueError(
+                    "The length of response_id should be equal to the batch size."
+                )
+            if any(
+                value is not None and not isinstance(value, str)
+                for value in self.response_id
+            ):
+                raise ValueError("Every response_id should be a string or None.")
+            self.response_id = [value or None for value in self.response_id]
+            self.response_id = self.response_id * self.parallel_sample_num
+        else:
+            raise ValueError("response_id should be a list or a string.")
+
     def _normalize_kv_hints(self, num):
         """Normalize kv_hints for batch processing."""
         if self.kv_hints is None:
@@ -1258,6 +1285,13 @@ class GenerateReqInput:
             return_prompt_token_ids=self.return_prompt_token_ids,
             external_trace_header=self.external_trace_header,
             received_time=self.received_time,
+            external_request_id=self.external_request_id,
+            response_id=(
+                self.response_id[i]
+                if isinstance(self.response_id, list)
+                else self.response_id
+            ),
+            trace_id=self.trace_id,
             multi_item_delimiter_indices=(
                 self.multi_item_delimiter_indices[i]
                 if self.multi_item_delimiter_indices is not None
@@ -1407,6 +1441,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    # Deterministic HTTP request/response correlation metadata (defaulted tail fields)
+    external_request_id: Optional[str] = None
+    response_id: Optional[str] = None
+    trace_id: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

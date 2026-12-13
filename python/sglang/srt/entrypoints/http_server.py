@@ -565,10 +565,13 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+from sglang.srt.observability.request_correlation import RequestCorrelationMiddleware
+
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
     app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
 )
+app.add_middleware(RequestCorrelationMiddleware)
 
 
 def _anthropic_validation_message(raw_errors) -> str:
@@ -1004,8 +1007,14 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     """Serve an admitted generate request: `generate_request` after its
     contract check. A route that admits requests with its own parser calls
     this directly, so the body is not decoded and checked a second time."""
+    from sglang.srt.observability.request_correlation import (
+        apply_request_correlation,
+        attach_correlation_headers,
+    )
+
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    req_corr_id, _ = apply_request_correlation(obj, request, overwrite=True)
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
@@ -1051,20 +1060,51 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             if not done_sent:
                 yield b"data: [DONE]\n\n"
 
-        return StreamingResponse(
-            stream_results(),
-            media_type="text/event-stream",
-            background=_global_state.tokenizer_manager.create_abort_task(obj),
+        if (
+            obj.rid is None
+            and not isinstance(obj.text, list)
+            and not (
+                isinstance(obj.input_ids, list)
+                and obj.input_ids
+                and isinstance(obj.input_ids[0], list)
+            )
+        ):
+            obj.rid = uuid.uuid4().hex
+        return attach_correlation_headers(
+            StreamingResponse(
+                stream_results(),
+                media_type="text/event-stream",
+                background=_global_state.tokenizer_manager.create_abort_task(obj),
+            ),
+            request_id=req_corr_id,
+            fallback_id=obj.response_id or obj.rid,
         )
     else:
         try:
             ret = await _global_state.tokenizer_manager.generate_request(
                 obj, request
             ).__anext__()
-            return orjson_response(ret)
+            meta_id = (
+                ret.get("meta_info", {}).get("id")
+                if isinstance(ret, dict)
+                else (
+                    ret[0].get("meta_info", {}).get("id")
+                    if isinstance(ret, list) and ret and isinstance(ret[0], dict)
+                    else None
+                )
+            )
+            return attach_correlation_headers(
+                orjson_response(ret),
+                request_id=req_corr_id,
+                fallback_id=meta_id or obj.response_id or obj.rid,
+            )
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
-            return _create_error_response(e)
+            return attach_correlation_headers(
+                _create_error_response(e),
+                request_id=req_corr_id,
+                fallback_id=obj.response_id or obj.rid,
+            )
 
 
 @app.api_route("/encode", methods=["POST", "PUT"])
@@ -1961,13 +2001,31 @@ def _checkpoint_response(
 ##### OpenAI-compatible API endpoints #####
 
 
+def _correlation_response_headers(
+    raw_request: Request, result: Any, fallback_id: Any = None
+) -> Optional[dict[str, str]]:
+    from sglang.srt.observability.request_correlation import (
+        RESPONSE_REQUEST_ID_HEADER,
+        extract_request_correlation,
+        resolve_response_request_id,
+    )
+
+    req_id, _ = extract_request_correlation(raw_request)
+    candidate = getattr(result, "id", None)
+    if candidate is None:
+        candidate = fallback_id
+    resolved = resolve_response_request_id(req_id, candidate)
+    return {RESPONSE_REQUEST_ID_HEADER: resolved} if resolved is not None else None
+
+
 @app.post("/v1/completions", dependencies=[Depends(validate_json_request)])
 async def openai_v1_completions(request: CompletionRequest, raw_request: Request):
     """OpenAI-compatible text completion endpoint."""
+    result = await raw_request.app.state.openai_serving_completion.handle_request(
+        request, raw_request
+    )
     return model_json_response(
-        await raw_request.app.state.openai_serving_completion.handle_request(
-            request, raw_request
-        )
+        result, headers=_correlation_response_headers(raw_request, result)
     )
 
 
@@ -1976,10 +2034,11 @@ async def openai_v1_chat_completions(
     request: ChatCompletionRequest, raw_request: Request
 ):
     """OpenAI-compatible chat completion endpoint."""
+    result = await raw_request.app.state.openai_serving_chat.handle_request(
+        request, raw_request
+    )
     return model_json_response(
-        await raw_request.app.state.openai_serving_chat.handle_request(
-            request, raw_request
-        )
+        result, headers=_correlation_response_headers(raw_request, result)
     )
 
 
@@ -2211,20 +2270,34 @@ async def v1_decisions_request(
 @app.post("/v1/responses", dependencies=[Depends(validate_json_request)])
 async def v1_responses_request(request: ResponsesRequest, raw_request: Request):
     """Endpoint for the responses API with reasoning support."""
+    from sglang.srt.observability.request_correlation import (
+        attach_correlation_headers,
+        extract_request_correlation,
+    )
 
+    req_corr_id, _ = extract_request_correlation(raw_request)
     result = await raw_request.app.state.openai_serving_responses.create_responses(
         request, raw_request
     )
 
     # Handle streaming responses
     if isinstance(result, AsyncGenerator):
-        return StreamingResponse(
-            result,
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        return attach_correlation_headers(
+            StreamingResponse(
+                result,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            ),
+            request_id=req_corr_id,
+            fallback_id=request.request_id,
         )
 
-    return result
+    return model_json_response(
+        result,
+        headers=_correlation_response_headers(
+            raw_request, result, fallback_id=request.request_id
+        ),
+    )
 
 
 @app.get("/v1/responses/{response_id}")

@@ -836,6 +836,27 @@ class LogitsProcessor(nn.Module):
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
+        from sglang.srt.observability.stage_op_profiler import STAGE_LM_HEAD, prof_op
+
+        with prof_op(STAGE_LM_HEAD, "logits_processor"):
+            return self._forward_impl(
+                input_ids,
+                hidden_states,
+                lm_head,
+                logits_metadata,
+                aux_hidden_states=aux_hidden_states,
+                hidden_states_before_norm=hidden_states_before_norm,
+            )
+
+    def _forward_impl(
+        self,
+        input_ids,
+        hidden_states,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: Union[LogitsMetadata, ForwardBatch],
+        aux_hidden_states: Optional[AuxHiddenStates] = None,
+        hidden_states_before_norm: Optional[torch.Tensor] = None,
+    ) -> LogitsProcessorOutput:
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
         token_indices_to_pool = None

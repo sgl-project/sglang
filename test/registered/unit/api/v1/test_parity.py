@@ -98,6 +98,12 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "Encoder-dispatch state the tokenizer sets; --language-only is refused "
         "at startup.",
     ),
+    "external_request_id": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Populated at HTTP admission from x-request-id / request-id / "
+        "x-client-request-id headers for torch.profiler trace attribution; "
+        "overwritten on /generate so no client body value changes the response.",
+    ),
     "external_trace_header": (
         RustServer.IGNORED_BY_DESIGN,
         "Engine-API trace context; --enable-trace is refused at startup.",
@@ -175,6 +181,11 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "monotonic clock, which no client can read; a client's value moves "
         "only timing fields such as `meta_info.e2e_latency`.",
     ),
+    "response_id": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Populated by OpenAI and Anthropic entrypoints for torch.profiler "
+        "trace attribution; the response body itself uses `rid`.",
+    ),
     "return_bytes": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_entropy": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_flat_raw_output_top_logprobs": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),
@@ -212,6 +223,12 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.REFUSED,
         "Picks the positions whose label-token logprobs a prefill-only "
         "/generate request returns.",
+    ),
+    "trace_id": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Populated at HTTP admission from the W3C traceparent header for "
+        "torch.profiler trace attribution; overwritten on /generate so no "
+        "client body value changes the response.",
     ),
     "use_audio_in_video": (
         RustServer.IGNORED_BY_DESIGN,

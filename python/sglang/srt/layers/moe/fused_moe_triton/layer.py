@@ -1834,29 +1834,56 @@ class FusedMoE(torch.nn.Module):
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
 
-        dispatch_output = self._dispatch_with_pre_quant(
-            hidden_states, topk_output, pre_quant_input
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_EXPERT_FFN,
+            STAGE_MOE_FINALIZE,
+            STAGE_MOE_ROUTING,
+            prof_op,
+            prof_stage,
         )
 
-        combine_input = self.run_moe_core(
-            dispatch_output=dispatch_output,
-        )
+        with (
+            prof_stage(STAGE_MOE_ROUTING, layer_id=self.layer_id),
+            prof_op(STAGE_MOE_ROUTING, "dispatch", layer_id=self.layer_id),
+        ):
+            dispatch_output = self._dispatch_with_pre_quant(
+                hidden_states, topk_output, pre_quant_input
+            )
+
+        with (
+            prof_stage(STAGE_EXPERT_FFN, layer_id=self.layer_id),
+            prof_op(STAGE_EXPERT_FFN, "routed_experts", layer_id=self.layer_id),
+        ):
+            combine_input = self.run_moe_core(
+                dispatch_output=dispatch_output,
+            )
 
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)
 
-        with use_symmetric_memory(
-            get_parallel().tp_group, disabled=not is_allocation_symmetric()
-        ):
-            final_hidden_states = self.dispatcher.combine(combine_input=combine_input)
+        with prof_stage(STAGE_MOE_FINALIZE, layer_id=self.layer_id):
+            with (
+                prof_op(STAGE_MOE_FINALIZE, "combine", layer_id=self.layer_id),
+                use_symmetric_memory(
+                    get_parallel().tp_group, disabled=not is_allocation_symmetric()
+                ),
+            ):
+                final_hidden_states = self.dispatcher.combine(
+                    combine_input=combine_input
+                )
 
-            # TODO: should we add some conditions here?
-            final_hidden_states = final_hidden_states[
-                ..., :origin_hidden_states_dim
-            ].contiguous()
+                # TODO: should we add some conditions here?
+                final_hidden_states = final_hidden_states[
+                    ..., :origin_hidden_states_dim
+                ].contiguous()
 
-        if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+            if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
+                with prof_op(
+                    STAGE_MOE_FINALIZE, "ffn_tp_allreduce", layer_id=self.layer_id
+                ):
+                    final_hidden_states = tensor_model_parallel_all_reduce(
+                        final_hidden_states
+                    )
 
         return final_hidden_states
 

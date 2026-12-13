@@ -3013,6 +3013,8 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             request._is_anthropic_messages = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+        if adapted_request.response_id is None and isinstance(adapted_request.rid, str):
+            adapted_request.response_id = wire_response.response_id(adapted_request.rid)
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
         )
@@ -3511,6 +3513,8 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> ChatCompletionResponse | ErrorResponse | Response:
         """Handle non-streaming chat completion request"""
         wire = self.chat_wire.new_response(request, created=int(time.time()))
+        if adapted_request.response_id is None and isinstance(adapted_request.rid, str):
+            adapted_request.response_id = wire.response_id(adapted_request.rid)
         response = await self._chat_completion_response(
             adapted_request, request, raw_request, wire=wire
         )

@@ -47,6 +47,13 @@ from sglang.srt.layers.layer_boundary.row_transport import (
     validate_invocation,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.observability.stage_op_profiler import (
+    STAGE_ATTENTION,
+    STAGE_DENSE_FFN,
+    STAGE_MOE_FINALIZE,
+    STAGE_MOE_ROUTING,
+    prof_op,
+)
 from sglang.srt.runtime_context import get_forward
 
 if TYPE_CHECKING:
@@ -194,14 +201,22 @@ class StageBoundary:
         """
         if cache is not None:
             call["cache"] = cache
-        prepare = (
-            self._prepare_attention
-            if self.kind is StageKind.ATTENTION
-            else self._prepare_input
+        is_attn = self.kind is StageKind.ATTENTION
+        prepare = self._prepare_attention if is_attn else self._prepare_input
+        prep_stage = (
+            STAGE_ATTENTION
+            if is_attn
+            else (
+                STAGE_MOE_ROUTING
+                if getattr(self.declaration, "sparse", False)
+                else STAGE_DENSE_FFN
+            )
         )
-        hidden_states, forward_batch.residual_stream = prepare(
-            hidden_states, stream_of(forward_batch), forward_batch, **call
-        )
+        prep_op = "attn_prepare" if is_attn else "pre_ffn_norm"
+        with prof_op(prep_stage, prep_op):
+            hidden_states, forward_batch.residual_stream = prepare(
+                hidden_states, stream_of(forward_batch), forward_batch, **call
+            )
         return hidden_states
 
     def finish(self, hidden_states, forward_batch, *, update_context=None):
@@ -209,34 +224,46 @@ class StageBoundary:
         actual contribution, or an FFN's or a mixer's output with its sum
         completed or carried on. An FFN whose boundary has fusions (which may
         take a MoE finalize handoff) finishes through exit() instead."""
-        if self.uses_row_transport(forward_batch):
-            with self.exit(forward_batch, update_context=update_context) as output:
-                return output.finish(hidden_states)
-        if self.kind is StageKind.ATTENTION and self.plan.finishes_directly:
-            produced = self.plan.path_for(forward_batch).output
-            completion = (
-                partial(produced.sum_impl.run, forward_batch=forward_batch)
-                if produced.sum_impl is not None
-                else None
+        is_attn = self.kind is StageKind.ATTENTION
+        fin_stage = (
+            STAGE_ATTENTION
+            if is_attn
+            else (
+                STAGE_MOE_FINALIZE
+                if getattr(self.declaration, "sparse", False)
+                else STAGE_DENSE_FFN
             )
-            if produced.always_partial:
-                owed = DeclaredSum(produced.group, completion)
-            else:
-                owed = None
-                if completion is not None:
-                    hidden_states = completion(hidden_states)
-            return stream_of(forward_batch).record(
-                hidden_states,
-                bind_update(produced.update, forward_batch, update_context),
-                declared_sum=owed,
-            )
-        if self.kind is StageKind.FFN and self.plan.fusions is not None:
-            raise RuntimeError(
-                "an FFN whose boundary has fusions finishes through exit()"
-            )
-        return self.exit(forward_batch, update_context=update_context).finish(
-            hidden_states
         )
+        fin_op = "attn_finish" if is_attn else "ffn_finish"
+        with prof_op(fin_stage, fin_op):
+            if self.uses_row_transport(forward_batch):
+                with self.exit(forward_batch, update_context=update_context) as output:
+                    return output.finish(hidden_states)
+            if is_attn and self.plan.finishes_directly:
+                produced = self.plan.path_for(forward_batch).output
+                completion = (
+                    partial(produced.sum_impl.run, forward_batch=forward_batch)
+                    if produced.sum_impl is not None
+                    else None
+                )
+                if produced.always_partial:
+                    owed = DeclaredSum(produced.group, completion)
+                else:
+                    owed = None
+                    if completion is not None:
+                        hidden_states = completion(hidden_states)
+                return stream_of(forward_batch).record(
+                    hidden_states,
+                    bind_update(produced.update, forward_batch, update_context),
+                    declared_sum=owed,
+                )
+            if self.kind is StageKind.FFN and self.plan.fusions is not None:
+                raise RuntimeError(
+                    "an FFN whose boundary has fusions finishes through exit()"
+                )
+            return self.exit(forward_batch, update_context=update_context).finish(
+                hidden_states
+            )
 
     def outputs_on_cp_shards(self, forward_batch) -> bool:
         """Whether this batch's compute must return only this rank's CP rows,

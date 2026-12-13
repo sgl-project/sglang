@@ -25,6 +25,12 @@ from sglang.srt.observability.roctx_profiler import (
     stop_native_profiler,
     validate_native_profiler_activities,
 )
+from sglang.srt.observability.stage_op_profiler import (
+    begin_profile_trace_session,
+    end_profile_trace_session,
+    flush_profile_trace_metadata,
+    profile_recording_enabled,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_hip, is_npu
@@ -492,13 +498,16 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             ),
         )
         self.torch_profiler.start()
+        begin_profile_trace_session()
 
     def stop(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
 
         if _is_npu:
+            end_profile_trace_session()
             NPUTraceHandler.stop_capture(self.torch_profiler)
         else:
+            flush_profile_trace_metadata(self.torch_profiler)
             self.torch_profiler.stop()
             # Build filename with only non-zero ranks to maintain backward compatibility
             filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
@@ -665,4 +674,6 @@ def build_step_span_name(
             base = f"{base} {suffix}"
         if forward_id is not None:
             base = f"{base} forward_id={forward_id}"
+    elif forward_id is not None and profile_recording_enabled():
+        base = f"{base} forward_id={forward_id}"
     return f"{base}]"

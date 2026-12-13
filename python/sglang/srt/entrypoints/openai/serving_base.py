@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
@@ -84,13 +85,22 @@ class OpenAIServingBase(ABC):
         """Handle the specific request type with common pattern
         If you want to override this method, you should be careful to record the validation time.
         """
+        from sglang.srt.observability.request_correlation import (
+            apply_request_correlation,
+            attach_correlation_headers,
+            extract_request_correlation,
+        )
+
         received_time = monotonic_time()
+        req_corr_id, _ = extract_request_correlation(raw_request)
 
         try:
             # Validate request
             error_msg = self._validate_request(request)
             if error_msg:
-                return self.create_error_response(error_msg)
+                return attach_correlation_headers(
+                    self.create_error_response(error_msg), request_id=req_corr_id
+                )
 
             # Log the raw OpenAI request payload before conversion to tokenized form.
             request_logger = self.tokenizer_manager.request_logger
@@ -104,42 +114,82 @@ class OpenAIServingBase(ABC):
                 None, self._convert_to_internal_request, request, raw_request
             )
 
+            if isinstance(adapted_request, GenerateReqInput):
+                # Preallocate single-request RID so streaming responses always
+                # have a deterministic fallback x-request-id before streaming starts.
+                if (
+                    adapted_request.rid is None
+                    and not isinstance(adapted_request.text, list)
+                    and not (
+                        isinstance(adapted_request.input_ids, list)
+                        and adapted_request.input_ids
+                        and isinstance(adapted_request.input_ids[0], list)
+                    )
+                ):
+                    adapted_request.rid = uuid.uuid4().hex
+                req_corr_id, _ = apply_request_correlation(adapted_request, raw_request)
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
                 # Only set timing fields if adapted_request supports them
                 adapted_request.received_time = received_time
 
             # Note(Xinyuan): raw_request below is only used for detecting the connection of the client
             if hasattr(request, "stream") and request.stream:
-                return await self._handle_streaming_request(
+                result = await self._handle_streaming_request(
                     adapted_request, processed_request, raw_request
                 )
             else:
-                return await self._handle_non_streaming_request(
+                result = await self._handle_non_streaming_request(
                     adapted_request, processed_request, raw_request
                 )
+            if isinstance(adapted_request, GenerateReqInput):
+                fallback_id = (
+                    getattr(result, "id", None)
+                    or adapted_request.response_id
+                    or adapted_request.rid
+                )
+                attach_correlation_headers(
+                    result,
+                    request_id=req_corr_id,
+                    fallback_id=fallback_id,
+                )
+            return result
         except HTTPException as e:
-            return self.create_error_response(
-                message=e.detail, err_type=str(e.status_code), status_code=e.status_code
+            return attach_correlation_headers(
+                self.create_error_response(
+                    message=e.detail,
+                    err_type=str(e.status_code),
+                    status_code=e.status_code,
+                ),
+                request_id=req_corr_id,
             )
         except ValueError as e:
-            return self.create_error_response(
-                message=str(e),
-                err_type="BadRequest",
-                status_code=400,
+            return attach_correlation_headers(
+                self.create_error_response(
+                    message=str(e),
+                    err_type="BadRequest",
+                    status_code=400,
+                ),
+                request_id=req_corr_id,
             )
         except DS32EncodingError as e:
             logger.info(f"DS32EncodingError: {e}")
-            return self.create_error_response(
-                message=str(e),
-                err_type="BadRequest",
-                status_code=400,
+            return attach_correlation_headers(
+                self.create_error_response(
+                    message=str(e),
+                    err_type="BadRequest",
+                    status_code=400,
+                ),
+                request_id=req_corr_id,
             )
         except Exception as e:
             logger.exception(f"Error in request: {e}")
-            return self.create_error_response(
-                message=f"Internal server error: {str(e)}",
-                err_type="InternalServerError",
-                status_code=500,
+            return attach_correlation_headers(
+                self.create_error_response(
+                    message=f"Internal server error: {str(e)}",
+                    err_type="InternalServerError",
+                    status_code=500,
+                ),
+                request_id=req_corr_id,
             )
 
     @abstractmethod

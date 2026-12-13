@@ -163,6 +163,30 @@ def final_norm(
         Normalized tensor. Add and norm remain together to preserve the kernel's
         accumulation/rounding order; a snapshot is not used as the norm input.
     """
+    from sglang.srt.observability.stage_op_profiler import STAGE_LM_HEAD, prof_op
+
+    with prof_op(STAGE_LM_HEAD, "final_norm"):
+        return _final_norm_impl(
+            hidden_states,
+            forward_batch,
+            layernorm,
+            capture=capture,
+            finalize_norm=finalize_norm,
+            skip_empty=skip_empty,
+            **read_kwargs,
+        )
+
+
+def _final_norm_impl(
+    hidden_states,
+    forward_batch,
+    layernorm,
+    capture=None,
+    *,
+    finalize_norm=None,
+    skip_empty=False,
+    **read_kwargs,
+):
     hidden_states, residual = _plain_output(hidden_states, forward_batch).export(
         hidden_states, takes_handoff=finalize_norm is not None
     )

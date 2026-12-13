@@ -376,6 +376,9 @@ class Req(ReqDllmMixin):
     ):
         # Input and output info
         self.rid = rid
+        self.external_request_id: Optional[str] = None
+        self.response_id: str = rid
+        self.trace_id: Optional[str] = None
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (

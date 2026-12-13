@@ -55,11 +55,16 @@ def orjson_response(content: Any, status_code: int = 200) -> Response:
     return SGLangORJSONResponse(content=content, status_code=status_code)
 
 
-def model_json_response(content: Any) -> Any:
+def model_json_response(content: Any, headers: dict[str, str] | None = None) -> Any:
     """Serialize a pydantic result in one pass, skipping FastAPI's jsonable_encoder walk."""
     if not isinstance(content, BaseModel):
+        if headers and isinstance(content, Response):
+            for k, v in headers.items():
+                if k not in content.headers:
+                    content.headers[k] = v
         return content
     return Response(
         content=content.model_dump_json(by_alias=True),
         media_type="application/json",
+        headers=headers,
     )

@@ -250,11 +250,31 @@ class DeepEPMoE(FusedMoE):
                 topk_output,
             )
 
-        dispatch_output = self.dispatcher.dispatch(
-            hidden_states=hidden_states, topk_output=topk_output
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_EXPERT_FFN,
+            STAGE_MOE_FINALIZE,
+            STAGE_MOE_ROUTING,
+            prof_op,
+            prof_stage,
         )
-        combine_input = self.run_moe_core(dispatch_output)
-        return self.dispatcher.combine(combine_input=combine_input)
+
+        with (
+            prof_stage(STAGE_MOE_ROUTING, layer_id=self.layer_id),
+            prof_op(STAGE_MOE_ROUTING, "ep_dispatch", layer_id=self.layer_id),
+        ):
+            dispatch_output = self.dispatcher.dispatch(
+                hidden_states=hidden_states, topk_output=topk_output
+            )
+        with (
+            prof_stage(STAGE_EXPERT_FFN, layer_id=self.layer_id),
+            prof_op(STAGE_EXPERT_FFN, "routed_experts", layer_id=self.layer_id),
+        ):
+            combine_input = self.run_moe_core(dispatch_output)
+        with (
+            prof_stage(STAGE_MOE_FINALIZE, layer_id=self.layer_id),
+            prof_op(STAGE_MOE_FINALIZE, "ep_combine", layer_id=self.layer_id),
+        ):
+            return self.dispatcher.combine(combine_input=combine_input)
 
     def run_moe_core(
         self,

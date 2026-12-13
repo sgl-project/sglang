@@ -164,6 +164,31 @@ class RadixAttention(nn.Module):
         positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
+        with prof_op(STAGE_ATTENTION, "radix_attention", layer_id=self.graph_layer_id):
+            return self._forward_impl(
+                q,
+                k,
+                v,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                key_value_num_tokens=key_value_num_tokens,
+                positions=positions,
+                **kwargs,
+            )
+
+    def _forward_impl(
+        self,
+        q,
+        k,
+        v,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        key_value_num_tokens: Optional[int] = None,
+        positions: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
         if positions is not None:
             # Deferred: the fused-store module imports quantization, which imports this one.
             from sglang.srt.layers.attention.fused_set_kv_buffer import (

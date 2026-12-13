@@ -775,6 +775,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                         background=request.background and not request.stream,
                         require_reasoning=require_reasoning,
                     )
+                    from sglang.srt.observability.request_correlation import (
+                        apply_request_correlation,
+                    )
+
+                    apply_request_correlation(
+                        adapted_request,
+                        raw_request,
+                        response_id=request.request_id,
+                    )
 
                     generator = self._generate_with_builtin_tools(
                         request.request_id,
@@ -3863,6 +3872,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return_hidden_states=adapted_request.return_hidden_states,
                 background=adapted_request.background,
                 require_reasoning=adapted_request.require_reasoning,
+                external_request_id=adapted_request.external_request_id,
+                response_id=adapted_request.response_id or request_id,
+                trace_id=adapted_request.trace_id,
             )
 
             # Update sampling params with reduced max_tokens

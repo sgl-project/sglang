@@ -18,7 +18,7 @@ torch.cuda.CUDAGraph per shape.
 from __future__ import annotations
 
 import logging
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -253,9 +253,16 @@ class FullCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = self._device_module.graph
 
+        from sglang.srt.observability.stage_op_profiler import (
+            capture_graph_stage_map,
+            format_graph_key,
+        )
+
+        graph_key = format_graph_key(self._cuda_graph_runner, shape_key)
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
+            capture_graph_stage_map(graph_key, stream=self._capture_stream),
         ):
             self._precarve.mint()
             out = forward_fn()
@@ -290,7 +297,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
-        with graph_pool_replay_scope():
+        from sglang.srt.observability.stage_op_profiler import (
+            format_graph_key,
+            prof_graph_replay,
+            profile_recording_enabled,
+        )
+
+        replay_prof_ctx = (
+            prof_graph_replay(format_graph_key(self._cuda_graph_runner, shape_key))
+            if profile_recording_enabled()
+            else nullcontext()
+        )
+        with graph_pool_replay_scope(), replay_prof_ctx:
             if not has_replay_hooks():
                 self._graphs[shape_key].replay()
             else:  # a step may need replaying (paged experts' disk tier)

@@ -528,6 +528,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         return output_parallel
 
     def forward(self, input_):
+        from sglang.srt.observability.stage_op_profiler import STAGE_EMBEDDING, prof_op
+
+        with prof_op(STAGE_EMBEDDING, "vocab_embedding"):
+            return self._forward_impl(input_)
+
+    def _forward_impl(self, input_):
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(

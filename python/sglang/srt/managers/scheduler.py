@@ -3810,7 +3810,11 @@ class Scheduler(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
-        return Req(*args, **kwargs)
+        req = Req(*args, **kwargs)
+        req.external_request_id = getattr(recv_req, "external_request_id", None)
+        req.response_id = getattr(recv_req, "response_id", None) or req.rid
+        req.trace_id = getattr(recv_req, "trace_id", None)
+        return req
 
     def handle_generate_request(
         self,

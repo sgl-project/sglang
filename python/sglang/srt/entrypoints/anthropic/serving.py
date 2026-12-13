@@ -437,22 +437,32 @@ class AnthropicServing:
         raw_request: Request,
     ) -> Union[JSONResponse, StreamingResponse]:
         """Main entry point for /v1/messages endpoint."""
+        from sglang.srt.observability.request_correlation import (
+            attach_correlation_headers,
+            extract_request_correlation,
+        )
+
+        req_corr_id, _ = extract_request_correlation(raw_request)
         try:
             chat_request = self._convert_to_chat_completion_request(request)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.exception("Error converting Anthropic request: %s", e)
-            return self._error_response(
-                status_code=400,
-                error_type="invalid_request_error",
-                message=str(e),
+            return attach_correlation_headers(
+                self._error_response(
+                    status_code=400,
+                    error_type="invalid_request_error",
+                    message=str(e),
+                ),
+                request_id=req_corr_id,
             )
 
         if request.stream:
-            return await self._handle_streaming(chat_request, request, raw_request)
+            res = await self._handle_streaming(chat_request, request, raw_request)
         else:
-            return await self._handle_non_streaming(chat_request, request, raw_request)
+            res = await self._handle_non_streaming(chat_request, request, raw_request)
+        return attach_correlation_headers(res, request_id=req_corr_id)
 
     def _convert_to_chat_completion_request(
         self, anthropic_request: AnthropicMessagesRequest
@@ -1077,12 +1087,23 @@ class AnthropicServing:
                 message=error_msg,
             )
 
+        from sglang.srt.observability.request_correlation import (
+            apply_request_correlation,
+            attach_correlation_headers,
+        )
+
+        if not chat_request.rid:
+            chat_request.rid = f"msg_{uuid.uuid4().hex}"
         try:
-            # Convert to internal request
+            # Convert to engine request
             adapted_request, processed_request = (
                 self.openai_serving_chat._convert_to_internal_request(
                     chat_request, raw_request
                 )
+            )
+            adapted_request.response_id = adapted_request.rid
+            req_corr_id, _ = apply_request_correlation(
+                adapted_request, raw_request, response_id=adapted_request.rid
             )
             adapted_request.received_time = received_time
 
@@ -1121,9 +1142,20 @@ class AnthropicServing:
             # It's an error response (ORJSONResponse)
             return self._convert_openai_error_response(response)
 
-        # Convert to Anthropic response
-        anthropic_response = self._convert_response(response)
-        return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
+        # Convert to Anthropic response, preserving the preassigned Anthropic message ID
+        anthropic_response = self._convert_response(
+            response,
+            message_id=(
+                adapted_request.response_id
+                if isinstance(adapted_request.response_id, str)
+                else adapted_request.rid
+            ),
+        )
+        return attach_correlation_headers(
+            JSONResponse(content=anthropic_response.model_dump(exclude_none=True)),
+            request_id=req_corr_id,
+            fallback_id=anthropic_response.id,
+        )
 
     async def _handle_streaming(
         self,
@@ -1143,11 +1175,22 @@ class AnthropicServing:
                 message=error_msg,
             )
 
+        from sglang.srt.observability.request_correlation import (
+            apply_request_correlation,
+            attach_correlation_headers,
+        )
+
+        if not chat_request.rid:
+            chat_request.rid = f"msg_{uuid.uuid4().hex}"
         try:
             adapted_request, processed_request = (
                 self.openai_serving_chat._convert_to_internal_request(
                     chat_request, raw_request
                 )
+            )
+            adapted_request.response_id = adapted_request.rid
+            req_corr_id, _ = apply_request_correlation(
+                adapted_request, raw_request, response_id=adapted_request.rid
             )
             adapted_request.received_time = received_time
         except asyncio.CancelledError:
@@ -1167,17 +1210,21 @@ class AnthropicServing:
                 exception_name=type(e).__name__,
             )
 
-        return StreamingResponse(
-            self._generate_anthropic_stream(
-                adapted_request,
-                processed_request,
-                anthropic_request,
-                raw_request,
+        return attach_correlation_headers(
+            StreamingResponse(
+                self._generate_anthropic_stream(
+                    adapted_request,
+                    processed_request,
+                    anthropic_request,
+                    raw_request,
+                ),
+                media_type="text/event-stream",
+                background=self.openai_serving_chat.tokenizer_manager.create_abort_task(
+                    adapted_request
+                ),
             ),
-            media_type="text/event-stream",
-            background=self.openai_serving_chat.tokenizer_manager.create_abort_task(
-                adapted_request
-            ),
+            request_id=req_corr_id,
+            fallback_id=adapted_request.response_id or adapted_request.rid,
         )
 
     async def _generate_anthropic_stream(
@@ -1200,7 +1247,16 @@ class AnthropicServing:
         final_usage: Optional[AnthropicUsage] = None
         message_started = False
         had_content_delta = False
-        message_id = f"msg_{uuid.uuid4().hex}"
+        cand_id = getattr(adapted_request, "response_id", None) or getattr(
+            adapted_request, "rid", None
+        )
+        message_id = (
+            cand_id
+            if isinstance(cand_id, str) and cand_id.startswith("msg_")
+            else f"msg_{cand_id}"
+            if isinstance(cand_id, str) and cand_id
+            else f"msg_{uuid.uuid4().hex}"
+        )
         model = anthropic_request.model
 
         def _message_start_event(usage) -> MessageStartEvent:
@@ -1599,11 +1655,23 @@ class AnthropicServing:
                 had_content_delta = True
 
     def _convert_response(
-        self, response: ChatCompletionResponse
+        self,
+        response: ChatCompletionResponse,
+        *,
+        message_id: Optional[str] = None,
     ) -> AnthropicMessagesResponse:
         """Convert an OpenAI ChatCompletionResponse to an Anthropic Messages response."""
+        raw_id = message_id or response.id
+        resolved_id = (
+            raw_id
+            if isinstance(raw_id, str) and raw_id.startswith("msg_")
+            else f"msg_{raw_id}"
+            if isinstance(raw_id, str) and raw_id
+            else f"msg_{uuid.uuid4().hex}"
+        )
         if not response.choices:
             return AnthropicMessagesResponse(
+                id=resolved_id,
                 content=[TextBlock(text="")],
                 model=response.model,
                 stop_reason="end_turn",
@@ -1665,7 +1733,7 @@ class AnthropicServing:
             content.append(TextBlock(text=""))
 
         return AnthropicMessagesResponse(
-            id=f"msg_{uuid.uuid4().hex}",
+            id=resolved_id,
             content=content,
             model=response.model,
             stop_reason=stop_reason,

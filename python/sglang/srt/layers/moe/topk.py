@@ -934,6 +934,11 @@ class TopK(BaseFusedOp):
             rocm_router_reduce_partials(router_logits_partials, router_logits)
             router_logits_partials = None
 
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_MOE_ROUTING,
+            prof_op,
+        )
+
         if output_format == TopKOutputFormat.BYPASSED:
             return BypassedTopKOutput(
                 hidden_states=hidden_states,
@@ -946,8 +951,11 @@ class TopK(BaseFusedOp):
             )
         else:
             self.topk_config.torch_native = False
-            with use_symmetric_memory(
-                get_parallel().tp_group, disabled=not is_allocation_symmetric()
+            with (
+                prof_op(STAGE_MOE_ROUTING, "topk", layer_id=self.layer_id),
+                use_symmetric_memory(
+                    get_parallel().tp_group, disabled=not is_allocation_symmetric()
+                ),
             ):
                 topk_output = select_experts(
                     hidden_states=hidden_states,
@@ -959,7 +967,8 @@ class TopK(BaseFusedOp):
                     dynamic_expert_bias=dynamic_expert_bias,
                     router_logits_partials=router_logits_partials,
                 )
-        return self._apply_waterfill(topk_output, hidden_states.shape[0])
+        with prof_op(STAGE_MOE_ROUTING, "topk_waterfill", layer_id=self.layer_id):
+            return self._apply_waterfill(topk_output, hidden_states.shape[0])
 
     def forward_cpu(
         self,

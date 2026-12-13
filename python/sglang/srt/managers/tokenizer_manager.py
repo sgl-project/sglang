@@ -2460,6 +2460,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                external_request_id=obj.external_request_id,
+                response_id=obj.response_id
+                if isinstance(obj.response_id, str)
+                else obj.rid,
+                trace_id=obj.trace_id,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -5292,6 +5297,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if request is not None and envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get()
             else None
         )
+        if isinstance(obj, GenerateReqInput) and request is not None:
+            from sglang.srt.observability.request_correlation import (
+                apply_request_correlation,
+            )
+
+            apply_request_correlation(obj, request)
 
         external_trace_header = None
         if self.enable_trace:

@@ -343,27 +343,45 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
-        else:
-            topk_output = self.topk.empty_topk_output(hidden_states.device)
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_MOE_ROUTING,
+            prof_op,
+            prof_stage,
+        )
+
+        layer_id = getattr(self, "layer_id", None)
+        with prof_stage(STAGE_MOE_ROUTING, layer_id=layer_id):
+            if hidden_states.shape[0] > 0:
+                # router_logits: (num_tokens, n_experts)
+                with prof_op(STAGE_MOE_ROUTING, "router_fc", layer_id=layer_id):
+                    router_logits, _ = self.gate(hidden_states)
+                topk_output = self.topk(hidden_states, router_logits)
+            else:
+                topk_output = self.topk.empty_topk_output(hidden_states.device)
         final_hidden_states = self.experts(hidden_states, topk_output)
         return final_hidden_states.view(num_tokens, hidden_dim)
 
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-            )
-        else:
-            topk_output = self.topk.empty_topk_output(hidden_states.device)
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_MOE_ROUTING,
+            prof_op,
+            prof_stage,
+        )
+
+        layer_id = getattr(self, "layer_id", None)
+        with prof_stage(STAGE_MOE_ROUTING, layer_id=layer_id):
+            if hidden_states.shape[0] > 0:
+                # router_logits: (num_tokens, n_experts)
+                with prof_op(STAGE_MOE_ROUTING, "router_fc", layer_id=layer_id):
+                    router_logits, _ = self.gate(hidden_states)
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                )
+            else:
+                topk_output = self.topk.empty_topk_output(hidden_states.device)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
@@ -644,9 +662,16 @@ class Qwen3MoeAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        qkv, _ = self.qkv_proj(hidden_states)
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
 
-        q, k, v, rope_positions = self.apply_qk_norm_rope(qkv, positions, forward_batch)
+        layer_id = self.attn.graph_layer_id
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=layer_id):
+            qkv, _ = self.qkv_proj(hidden_states)
+
+        with prof_op(STAGE_ATTENTION, "qk_norm_rope", layer_id=layer_id):
+            q, k, v, rope_positions = self.apply_qk_norm_rope(
+                qkv, positions, forward_batch
+            )
 
         inner_state = q, k, v, forward_batch, rope_positions
         return None, forward_batch, inner_state
@@ -755,9 +780,14 @@ class Qwen3MoeAttention(nn.Module):
         if inner_state is None:
             return hidden_states
 
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
         q, k, v, fb, positions = inner_state
         attn_output = self.attn(q, k, v, fb, positions=positions)
-        output, _ = self.o_proj(attn_output)
+        with prof_op(
+            STAGE_ATTENTION, "o_projection", layer_id=self.attn.graph_layer_id
+        ):
+            output, _ = self.o_proj(attn_output)
         return output
 
     def forward(
@@ -885,26 +915,36 @@ class Qwen3MoeDecoderLayer(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
 
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-            capture=capture_output,
-            **kwargs,
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_ATTENTION,
+            STAGE_MOE_FINALIZE,
+            STAGE_MOE_ROUTING,
+            prof_stage,
         )
 
-        if hidden_states.shape[0] != 0:
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
+        with prof_stage(STAGE_ATTENTION, layer_id=self.layer_id):
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture_gathered=captured_last_layer_outputs,
+                capture=capture_output,
+                **kwargs,
             )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            if hidden_states.shape[0] != 0:
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        with prof_stage(STAGE_MOE_ROUTING, layer_id=self.layer_id):
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         hidden_states = self.mlp(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        with prof_stage(STAGE_MOE_FINALIZE, layer_id=self.layer_id):
+            hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
 

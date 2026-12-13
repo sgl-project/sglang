@@ -152,6 +152,30 @@ class Sampler(nn.Module):
         *,
         logprob_logits: Optional[torch.Tensor] = None,
     ):
+        from sglang.srt.observability.stage_op_profiler import STAGE_SAMPLING, prof_op
+
+        with prof_op(STAGE_SAMPLING, "sampler"):
+            return self._forward_impl(
+                logits_output,
+                sampling_info,
+                return_logprob,
+                top_logprobs_nums,
+                token_ids_logprobs,
+                positions,
+                logprob_logits=logprob_logits,
+            )
+
+    def _forward_impl(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        return_logprob: bool,
+        top_logprobs_nums: List[int],
+        token_ids_logprobs: List[List[int]],
+        positions: torch.Tensor,
+        *,
+        logprob_logits: Optional[torch.Tensor] = None,
+    ):
         """Run a sampler & compute logprobs and update logits_output accordingly.
 
         Args:
