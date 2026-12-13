@@ -27,7 +27,7 @@ class MlaValueProjection(msgspec.Struct, kw_only=True):
     ``out`` instead of the latent; ``projected`` says whether it did."""
 
     weight: torch.Tensor  # [H, kv_lora_rank, v_head_dim] bf16, any strides
-    out: torch.Tensor  # [T, H, v_head_dim] bf16, unit inner stride
+    out: torch.Tensor  # [T, H, v_head_dim] bf16, contiguous
     gate: Optional[torch.Tensor] = None  # raw [T, H * v_head_dim] bf16
     projected: bool = False
 
@@ -230,7 +230,7 @@ def _reduce_v_absorb_mt_kernel(
     lse = tl.load(LSE + row, mask=rs_ok, other=-3.4e38)
     lse_max = tl.max(lse, axis=1)
     w_sum = tl.sum(tl.exp2(lse - lse_max[:, None]), axis=1)
-    lse_norm = lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30))
+    log_w_sum = tl.log2(tl.maximum(w_sum, 1.0e-30))
     acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
     t_base = t.to(tl.int64) * KV_SPLITS * H_PADDED + h
     for kb in tl.static_range(K // BLOCK_K):
@@ -238,7 +238,7 @@ def _reduce_v_absorb_mt_kernel(
         x_acc = tl.zeros((16, BLOCK_K), dtype=tl.float32)
         for si in tl.static_range(ACTIVE_SPLITS):
             lse_s = tl.load(LSE + t_base + si * H_PADDED, mask=t_ok, other=-3.4e38)
-            sc = tl.where(t_ok, tl.exp2(lse_s - lse_norm), 0.0)
+            sc = tl.where(t_ok, tl.exp2(lse_s - lse_max - log_w_sum), 0.0)
             a_s = tl.load(
                 ACC + (t_base + si * H_PADDED)[:, None] * K + k[None, :],
                 mask=t_ok[:, None],
@@ -309,13 +309,11 @@ def mla_v_absorb(
         out.dim() != 3
         or out.shape != (T, H, N)
         or out.dtype != torch.bfloat16
-        or out.stride(-1) != 1
+        or not out.is_contiguous()
         or w_vc.device != dev
         or out.device != dev
     ):
-        raise ValueError(
-            f"out must be bf16 ({T}, {H}, {N}) with unit inner stride on {dev}"
-        )
+        raise ValueError(f"out must be contiguous bf16 ({T}, {H}, {N}) on {dev}")
     has_gate = gate is not None
     if has_gate:
         if not gate_covered(gate, T, H, N) or gate.device != dev:
@@ -358,7 +356,7 @@ def reduce_covered(
     """Coverage of mla_reduce_v_absorb: contiguous bf16 [T, splits, H_padded, K]
     partials of 1..REDUCE_MAX_TOKENS rows and ``heads`` <= H_padded query heads,
     bf16 w_vc [heads, K, N] (any strides, N % 32 == 0), and a bf16 [T, heads, N]
-    out with unit inner stride."""
+    contiguous out."""
     if acc_partial.dim() != 4 or w_vc.dim() != 3 or out.dim() != 3:
         return False
     T, kv_splits, h_padded, K = acc_partial.shape
@@ -416,6 +414,8 @@ def mla_reduce_v_absorb(
     the unfused pair in the last bf16 place.
     """
     H = w_vc.shape[0] if w_vc.dim() == 3 else -1
+    if not out.is_contiguous():
+        raise ValueError("out must be contiguous for mla_reduce_v_absorb")
     if not reduce_covered(
         acc_partial,
         H,
