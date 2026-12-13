@@ -125,9 +125,12 @@ def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     A source that is a tracked shared-memory mapping is read on several threads
     into two pinned buffers, each copied to the GPU while the other refills.
     """
-    staged = _stages_to_device(dst=dst, src=src)
-    _mark_read(src)
-    buffers = _pinned_buffers() if staged else None
+    buffers = None
+    if _shm_mappings:
+        staged = _stages_to_device(dst=dst, src=src)
+        _mark_read(src)
+        if staged:
+            buffers = _pinned_buffers()
     if buffers is None:
         dst.copy_(src, non_blocking=True)
         return
@@ -193,7 +196,7 @@ def _is_cold(src: torch.Tensor) -> bool:
 
 def _mark_read(src: torch.Tensor) -> None:
     """Record the bytes a copy of ``src`` reads; a fully read mapping is untracked."""
-    if not _shm_mappings or not src.is_cpu or src.numel() == 0:
+    if not src.is_cpu or src.numel() == 0:
         return
     storage = src.untyped_storage()
     mapping = _shm_mappings.get(storage.data_ptr())

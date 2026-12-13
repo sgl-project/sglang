@@ -379,12 +379,19 @@ class TestCopyToDevice(CustomTestCase):
 
     def test_untracked_on_hosts_where_staging_was_not_measured(self):
         """Off x86_64, a shared-memory source must stay untracked and be copy_ itself."""
-        with patch.object(host_copy, "_STAGES_H2D_ON_HOST", False):
+        with (
+            patch.object(host_copy, "_STAGES_H2D_ON_HOST", False),
+            patch.object(host_copy, "_shm_mappings", {}),
+            patch.object(host_copy, "_stages_to_device") as stages,
+            patch.object(host_copy, "_mark_read") as mark_read,
+            patch.object(host_copy, "_pinned_buffers") as buffers,
+        ):
             src = self._tracked(torch.randn(64, 32))
             self.assertNotIn(src.data_ptr(), host_copy._shm_mappings)
-            with patch.object(host_copy, "_pinned_buffers") as buffers:
-                self._assert_same_as_copy(src, src.dtype)
-                buffers.assert_not_called()
+            self._assert_same_as_copy(src, src.dtype)
+            stages.assert_not_called()
+            mark_read.assert_not_called()
+            buffers.assert_not_called()
 
     def test_tracking_ends_with_the_mapping(self):
         """A freed mapping's address may be reused by memory that is resident."""
