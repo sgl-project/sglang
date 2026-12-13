@@ -399,6 +399,7 @@ def _run_forced_splits(
         True,
         0,
         False,
+        0,
         num_warps=4,
         num_stages=3,
         launch_pdl=True,
