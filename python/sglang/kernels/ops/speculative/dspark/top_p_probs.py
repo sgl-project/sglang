@@ -99,8 +99,6 @@ def _run(
     temperatures,
     top_ps,
     rows_per_request,
-    masked_logits=None,
-    logit_thresholds=None,
 ) -> torch.Tensor:
     rows, vocab = logits.shape
     module = _jit_module()
@@ -114,8 +112,6 @@ def _run(
         probs,
         workspace,
         rows_per_request,
-        masked_logits,
-        logit_thresholds,
     )
     return probs
 
@@ -126,15 +122,11 @@ def top_p_probs(
     temperatures: torch.Tensor,
     top_ps: torch.Tensor,
     rows_per_request: int,
-    logit_thresholds: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FP32 ``[rows, vocab]``: ``softmax(logits / T)`` cut at top-p and renormalized.
     ``temperatures`` and ``top_ps`` hold one value per request, a request being
-    ``rows_per_request`` consecutive rows.
-
-    ``logit_thresholds`` (FP32 ``[rows]``), if given, receives each row's smallest kept
-    logit: the kept set is ``logits >= threshold``, in the logits' own values."""
-    return _run(logits, temperatures, top_ps, rows_per_request, None, logit_thresholds)
+    ``rows_per_request`` consecutive rows."""
+    return _run(logits, temperatures, top_ps, rows_per_request)
 
 
 def top_p_probs_softmax(
@@ -145,22 +137,3 @@ def top_p_probs_softmax(
 ) -> torch.Tensor:
     """The probabilities `top_p_probs` takes its threshold on, for tests."""
     return _run(logits, temperatures, None, rows_per_request)
-
-
-def top_p_mask_logits(
-    *,
-    logits: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_ps: torch.Tensor,
-    rows_per_request: int,
-    out: torch.Tensor | None = None,
-    logit_thresholds: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """The same cut as `top_p_probs`, left on the logits: FP32 ``[rows, vocab]`` holding
-    the logit of every kept token and ``-inf`` elsewhere. ``out`` may be ``logits``. For
-    a consumer that takes its own softmax (a fused accept kernel) and only needs top-p
-    to have been applied."""
-    if out is None:
-        out = torch.empty_like(logits)
-    _run(logits, temperatures, top_ps, rows_per_request, out, logit_thresholds)
-    return out

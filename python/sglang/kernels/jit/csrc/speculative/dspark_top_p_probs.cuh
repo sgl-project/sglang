@@ -56,15 +56,11 @@ struct Params {
   const float* temperatures;  // one per `rows_per_request` rows
   const float* top_ps;        // one per `rows_per_request` rows; nullptr for the softmax alone
   float* probs;               // [rows][vocab]: softmax, then the renormalized kept set
-  float* masked_logits;       // [rows][masked_stride], or nullptr; may be `logits`
   SliceStats* stats;          // [rows][num_slices]
   float* kept;                // [rows][num_slices]
-  float* kept_min;            // [rows][num_slices]: smallest kept logit of the slice
-  float* logit_thresholds;    // [rows], or nullptr
   float* row_top_p;           // [rows]
   const air::Counter<float>* counters;
   int64_t logits_stride;
-  int64_t masked_stride;
   uint32_t vocab;
   uint32_t slice_len;
   uint32_t num_slices;
@@ -103,10 +99,6 @@ SGL_DEVICE float block_max(float value, float* s_warp, float* s_block) {
   }
   __syncthreads();
   return *s_block;
-}
-
-SGL_DEVICE float block_min(float value, float* s_warp, float* s_block) {
-  return -block_max(-value, s_warp, s_block);
 }
 
 SGL_DEVICE float scaled_exp(float logit, float temperature, float max) {
@@ -210,15 +202,6 @@ __global__ __launch_bounds__(kThreads) void kept_sum_kernel(const __grid_constan
   }
   const float slice_sum = block_sum(thread_sum, s_warp, &s_block);
   if (threadIdx.x == 0) p.kept[row * p.num_slices + part] = slice_sum;
-  if (p.logit_thresholds != nullptr) {
-    const float* logits = p.logits + row * p.logits_stride;
-    float thread_min = std::numeric_limits<float>::infinity();
-    for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
-      if (probs[i] >= threshold) thread_min = fminf(thread_min, logits[i]);
-    }
-    const float slice_min = block_min(thread_min, s_warp, &s_block);
-    if (threadIdx.x == 0) p.kept_min[row * p.num_slices + part] = slice_min;
-  }
 }
 
 /// \brief One block per (slice, row): rescale what the threshold keeps, zero the rest, in place.
@@ -246,53 +229,13 @@ __global__ __launch_bounds__(kThreads) void renorm_kernel(const __grid_constant_
   }
 }
 
-/// \brief One block per (slice, row): the logits the threshold keeps, -inf for the rest.
-///        A softmax of the result has the support of the renormalized probabilities.
-__global__ __launch_bounds__(kThreads) void mask_logits_kernel(const __grid_constant__ Params p) {
-  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-  __shared__ float s_warp[kNumWarps];
-  __shared__ float s_block;
-  const uint32_t row = blockIdx.y;
-  const uint32_t part = blockIdx.x;
-  const float threshold = row_threshold(p, row);
-  const float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
-  const float* logits = p.logits + row * p.logits_stride;
-  float* masked = p.masked_logits + row * p.masked_stride;
-  const uint32_t begin = part * p.slice_len;
-  const uint32_t end = min(begin + p.slice_len, p.vocab);
-  float thread_min = -kNegInf;
-  for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
-    const bool keep = probs[i] >= threshold;
-    const float logit = logits[i];
-    if (keep) thread_min = fminf(thread_min, logit);
-    masked[i] = keep ? logit : kNegInf;
-  }
-  if (p.logit_thresholds != nullptr) {
-    const float slice_min = block_min(thread_min, s_warp, &s_block);
-    if (threadIdx.x == 0) p.kept_min[row * p.num_slices + part] = slice_min;
-  }
-}
-
-/// \brief One thread per row: the smallest logit the threshold keeps. A minimum has no
-///        order of evaluation, so every rank holding the same logits gets the same bits;
-///        `logit >= threshold` is the kept set wherever the softmax is monotone.
-__global__ void logit_threshold_kernel(const __grid_constant__ Params p, uint32_t rows) {
-  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= rows) return;
-  const float* kept_min = p.kept_min + row * p.num_slices;
-  float row_min = std::numeric_limits<float>::infinity();
-  for (uint32_t s = 0; s < p.num_slices; ++s)
-    row_min = fminf(row_min, kept_min[s]);
-  p.logit_thresholds[row] = row_min;
-}
-
 inline uint32_t num_slices(uint32_t vocab) {
   return std::clamp(host::div_ceil(vocab, kSliceLen), 1u, kMaxSlices);
 }
 
 /// \brief Byte offsets of the workspace regions, each aligned for its type.
 struct Layout {
-  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, kept_min, row_top_p, total;
+  size_t counters, histograms, count_histograms, buf1, buf2, stats, kept, row_top_p, total;
 
   Layout(uint32_t rows, uint32_t vocab) {
     using HistT = air::HisT<true, float>;
@@ -309,7 +252,6 @@ struct Layout {
     buf2 = take(buf_bytes);
     stats = take(sizeof(SliceStats) * num_slices(vocab) * rows);
     kept = take(sizeof(float) * num_slices(vocab) * rows);
-    kept_min = take(sizeof(float) * num_slices(vocab) * rows);
     row_top_p = take(sizeof(float) * rows);
     total = take(0);
   }
@@ -323,10 +265,8 @@ struct DSparkTopPProbsKernel {
   }
 
   /**
-   * \brief `probs` gets the renormalized kept set. With `masked_logits`, that tensor gets the
-   *        kept logits (-inf elsewhere) instead and `probs` keeps the plain softmax. With
-   *        `logit_thresholds`, that tensor also gets each row's smallest kept logit. With
-   *        `top_ps` absent, stop after the softmax (what the threshold is then taken on).
+   * \brief `probs` gets the renormalized kept set. With `top_ps` absent, stop after the
+   *        softmax (what the threshold is then taken on).
    */
   static void
   run(tvm::ffi::TensorView logits,
@@ -334,9 +274,7 @@ struct DSparkTopPProbsKernel {
       tvm::ffi::Optional<tvm::ffi::TensorView> top_ps,
       tvm::ffi::TensorView probs,
       tvm::ffi::TensorView workspace,
-      int64_t rows_per_request,
-      tvm::ffi::Optional<tvm::ffi::TensorView> masked_logits,
-      tvm::ffi::Optional<tvm::ffi::TensorView> logit_thresholds) {
+      int64_t rows_per_request) {
     using namespace host;
     using namespace dspark_top_p;
     auto R = SymbolicSize{"rows"};
@@ -362,21 +300,6 @@ struct DSparkTopPProbsKernel {
           .with_device<kDLCUDA>(device_)
           .with_dtype<float>()
           .verify(top_ps.value());
-    }
-    if (masked_logits.has_value()) {
-      CHECK_HOST(top_ps.has_value()) << "dspark_top_p_probs: masked logits need top_ps";
-      TensorMatcher({R, V})  //
-          .with_strides({-1, 1})
-          .with_device<kDLCUDA>(device_)
-          .with_dtype<float>()
-          .verify(masked_logits.value());
-    }
-    if (logit_thresholds.has_value()) {
-      CHECK_HOST(top_ps.has_value()) << "dspark_top_p_probs: logit thresholds need top_ps";
-      TensorMatcher({R})  //
-          .with_device<kDLCUDA>(device_)
-          .with_dtype<float>()
-          .verify(logit_thresholds.value());
     }
     TensorMatcher({W})  //
         .with_device<kDLCUDA>(device_)
@@ -409,16 +332,11 @@ struct DSparkTopPProbsKernel {
         .temperatures = static_cast<const float*>(temperatures.data_ptr()),
         .top_ps = top_ps.has_value() ? static_cast<const float*>(top_ps.value().data_ptr()) : nullptr,
         .probs = static_cast<float*>(probs.data_ptr()),
-        .masked_logits = masked_logits.has_value() ? static_cast<float*>(masked_logits.value().data_ptr()) : nullptr,
         .stats = reinterpret_cast<SliceStats*>(ws + layout.stats),
         .kept = reinterpret_cast<float*>(ws + layout.kept),
-        .kept_min = reinterpret_cast<float*>(ws + layout.kept_min),
-        .logit_thresholds =
-            logit_thresholds.has_value() ? static_cast<float*>(logit_thresholds.value().data_ptr()) : nullptr,
         .row_top_p = reinterpret_cast<float*>(ws + layout.row_top_p),
         .counters = counters,
         .logits_stride = logits.stride(0),
-        .masked_stride = masked_logits.has_value() ? masked_logits.value().stride(0) : 0,
         .vocab = vocab,
         .slice_len = div_ceil(vocab, slices),
         .num_slices = slices,
@@ -451,15 +369,8 @@ struct DSparkTopPProbsKernel {
           air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);
     }
 
-    if (masked_logits.has_value()) {
-      LaunchKernel(grid, kThreads, stream)(mask_logits_kernel, params);
-    } else {
-      LaunchKernel(grid, kThreads, stream)(kept_sum_kernel, params);
-      LaunchKernel(grid, kThreads, stream)(renorm_kernel, params);
-    }
-    if (logit_thresholds.has_value()) {
-      LaunchKernel(div_ceil(rows, kThreads), kThreads, stream)(logit_threshold_kernel, params, rows);
-    }
+    LaunchKernel(grid, kThreads, stream)(kept_sum_kernel, params);
+    LaunchKernel(grid, kThreads, stream)(renorm_kernel, params);
   }
 };
 

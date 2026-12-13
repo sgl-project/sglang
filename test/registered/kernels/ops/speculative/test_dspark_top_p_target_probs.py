@@ -21,7 +21,6 @@ from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.kernels.ops.speculative.dspark import top_p_probs as top_p_probs_module
 from sglang.kernels.ops.speculative.dspark.softmax_ties import softmax_temp_keep_ties
 from sglang.kernels.ops.speculative.dspark.top_p_probs import (
-    top_p_mask_logits,
     top_p_probs,
     top_p_probs_softmax,
 )
@@ -319,32 +318,6 @@ class TestTopPOneCall(TestTopPReferenceSoftmax):
                 one_call=True,
             )[:half]
             self.assertTrue(torch.equal(got[rows], want), request)
-
-    def test_masked_logits_keep_the_same_tokens(self):
-        for kind in KINDS:
-            logits = _logits(kind, 13)
-            probs = _target_probs(logits, 0.9, 1.3, one_call=True)
-            args = dict(
-                temperatures=torch.full((1, 1), 1.3, device=DEVICE),
-                top_ps=torch.full((1,), 0.9, device=DEVICE),
-                rows_per_request=ROWS,
-            )
-            thresholds = torch.empty(ROWS, device=DEVICE)
-            masked = top_p_mask_logits(
-                logits=logits, logit_thresholds=thresholds, **args
-            )
-            kept = probs > 0
-            # The per-row logit threshold reproduces the kept set on the raw logits.
-            self.assertTrue(torch.equal(logits >= thresholds[:, None], kept), kind)
-            from_probs = torch.empty(ROWS, device=DEVICE)
-            again = top_p_probs(logits=logits, logit_thresholds=from_probs, **args)
-            self.assertTrue(torch.equal(again, probs), kind)
-            self.assertTrue(torch.equal(from_probs, thresholds), kind)
-            self.assertTrue(torch.equal(masked[kept], logits[kept]), kind)
-            self.assertTrue(bool(torch.isneginf(masked[~kept]).all()), kind)
-            in_place = logits.clone()
-            top_p_mask_logits(logits=in_place, out=in_place, **args)
-            self.assertTrue(torch.equal(in_place, masked), kind)
 
     def test_other_logits_fall_back(self):
         """BF16 logits take the torch-softmax path, bit-identical."""
