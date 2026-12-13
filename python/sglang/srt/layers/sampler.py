@@ -39,6 +39,8 @@ from sglang.srt.utils.device import (
 
 if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
+        should_use_split_vocab_top_p,
+        softmax_top_p_min_p_renorm,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -259,6 +261,55 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+            elif (
+                is_cuda()
+                and not self.enable_deterministic
+                and not simple_sampling_case
+                and not return_logprob
+                and sampling_info.facts.need_min_p
+                and not sampling_info.facts.need_top_k
+                and sampling_info.sampling_seeds is None
+                and get_exec().kernel.sampling_backend == "flashinfer"
+                and should_use_split_vocab_top_p(
+                    logits,
+                    has_min_p=True,
+                    from_logits=True,
+                    has_top_p=sampling_info.facts.need_top_p,
+                )
+            ):
+                # Fuse softmax + top-p + min-p in place when logprobs do not
+                # need the unfiltered probability tensor.
+                filtered_probs = softmax_top_p_min_p_renorm(
+                    logits,
+                    temperatures=sampling_info.temperatures,
+                    top_p=(
+                        sampling_info.top_ps if sampling_info.facts.need_top_p else None
+                    ),
+                    min_p=sampling_info.min_ps,
+                    out=logits if logits.dtype == torch.float32 else None,
+                )
+                batch_next_token_ids = sampling_from_probs_torch(
+                    filtered_probs,
+                    sampling_seeds=None,
+                    positions=positions,
+                )
+                if return_sampling_mask:
+                    capture_probs = _select_sampling_mask_rows(
+                        filtered_probs, sampling_mask_batch_indices
+                    )
+                    capture_tokens = _select_sampling_mask_rows(
+                        batch_next_token_ids, sampling_mask_batch_indices
+                    )
+                    selected_weight = torch.gather(
+                        capture_probs, 1, capture_tokens.long().view(-1, 1)
+                    ).squeeze(1)
+                    sampling_mask_capture = _SamplingMaskCapture(
+                        weights=capture_probs,
+                        token_ids=None,
+                        selected_weight=selected_weight,
+                        batch_rows=sampling_mask_batch_indices,
+                    )
+                del filtered_probs
             else:
                 # Standard path: do softmax and sample from probs.
                 if self.enable_deterministic:

@@ -27,6 +27,8 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
 )
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    should_use_split_vocab_top_p,
+    softmax_top_p_min_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -1075,26 +1077,55 @@ def _tree_accept(
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
-        target_probs = sampling_softmax(
+        need_top_p = sampling_info.facts.need_top_p
+        need_min_p = sampling_info.facts.need_min_p
+        if (need_top_p or need_min_p) and should_use_split_vocab_top_p(
             next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
+            has_min_p=need_min_p,
+            from_logits=True,
+            has_top_p=need_top_p,
+        ):
+            target_probs = softmax_top_p_min_p_renorm(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                top_p=sampling_info.top_ps if need_top_p else None,
+                min_p=sampling_info.min_ps if need_min_p else None,
+                rows_per_request=verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+            maybe_detect_nan(
+                target_probs, "v2 verify: target_probs after fused softmax/renorm"
             )
+            if sampling_info.facts.need_top_k:
+                target_probs = top_k_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ks, verify_input.draft_token_num, dim=0
+                    ),
+                )
+                maybe_detect_nan(
+                    target_probs, "verify: target_probs after top_k_renorm"
+                )
+        else:
+            target_probs = sampling_softmax(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+            target_probs = _apply_joint_top_k_top_p(
+                target_probs,
+                sampling_info,
+                verify_input.draft_token_num,
+                top_k_renorm_prob,
+                top_p_renorm_prob,
+            )
+            if need_min_p:
+                target_probs = min_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.min_ps, verify_input.draft_token_num, dim=0
+                    ),
+                )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
         draft_probs = (
             verify_input.draft_probs

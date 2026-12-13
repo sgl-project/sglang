@@ -606,5 +606,384 @@ def test_memory_saver_cuda_graph_pause_resume_parity():
     assert torch.equal(out_buf, expected)
 
 
+def test_runtime_dispatch_crossover_policy():
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.sampling_renorm import should_use_split_vocab_top_p
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        small_v = torch.empty((64, 2048), device="cuda", dtype=torch.float32)
+        rows_16 = torch.empty((16, 32000), device="cuda", dtype=torch.float32)
+        rows_32 = torch.empty((32, 32000), device="cuda", dtype=torch.float32)
+        rows_64 = torch.empty((64, 32000), device="cuda", dtype=torch.float32)
+        rows_160 = torch.empty((160, 32000), device="cuda", dtype=torch.float32)
+        rows_208 = torch.empty((208, 32000), device="cuda", dtype=torch.float32)
+
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(False):
+            assert not should_use_split_vocab_top_p(rows_64, has_min_p=False)
+            assert not should_use_split_vocab_top_p(rows_64, has_min_p=True)
+
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True):
+            assert not should_use_split_vocab_top_p(small_v, has_min_p=True)
+            # Eager top_p-only crossover: [64, 160] deterministic, >= 64 non-det
+            assert not should_use_split_vocab_top_p(
+                rows_32, has_min_p=False, deterministic=True
+            )
+            assert should_use_split_vocab_top_p(
+                rows_64, has_min_p=False, deterministic=True
+            )
+            assert should_use_split_vocab_top_p(
+                rows_160, has_min_p=False, deterministic=True
+            )
+            assert not should_use_split_vocab_top_p(
+                rows_208, has_min_p=False, deterministic=True
+            )
+            assert should_use_split_vocab_top_p(
+                rows_208, has_min_p=False, deterministic=False
+            )
+            # Eager min_p crossover: >= 32
+            assert not should_use_split_vocab_top_p(rows_16, has_min_p=True)
+            assert should_use_split_vocab_top_p(rows_32, has_min_p=True)
+            assert should_use_split_vocab_top_p(rows_208, has_min_p=True)
+    finally:
+        reset_context()
+
+
+def test_sampling_renorm_env_parity_and_graph_capture():
+    from sglang.srt.environ import envs
+    from sglang.srt.layers import sampling_renorm as sr
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        vocab = 32000
+        logits = _make_mixed_logits(64, vocab, torch.float32, seed=21)
+        probs = torch.softmax(logits, dim=-1)
+        temps = torch.full((16, 1), 0.9, device="cuda", dtype=torch.float32)
+        top_ps_req = torch.linspace(0.7, 0.95, 16, device="cuda", dtype=torch.float32)
+        min_ps_req = torch.full((16,), 0.05, device="cuda", dtype=torch.float32)
+        top_ps_row = top_ps_req.repeat_interleave(4)
+
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(False):
+            ref_top_p = sr.top_p_renorm_prob(probs, top_ps_row, deterministic=True)
+            ref_both = sr.top_p_min_p_renorm_prob(
+                probs, top_ps_req, min_ps_req, deterministic=True, rows_per_request=4
+            )
+            ref_fused = sr.softmax_top_p_min_p_renorm(
+                logits,
+                temps,
+                top_ps_req,
+                min_ps_req,
+                deterministic=True,
+                rows_per_request=4,
+            )
+
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True):
+            got_top_p = sr.top_p_renorm_prob(probs, top_ps_row, deterministic=True)
+            got_both = sr.top_p_min_p_renorm_prob(
+                probs, top_ps_req, min_ps_req, deterministic=True, rows_per_request=4
+            )
+            got_fused = sr.softmax_top_p_min_p_renorm(
+                logits,
+                temps,
+                top_ps_req,
+                min_ps_req,
+                deterministic=True,
+                rows_per_request=4,
+            )
+            torch.testing.assert_close(got_top_p, ref_top_p, rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(got_both, ref_both, rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(got_fused, ref_fused, rtol=1e-4, atol=1e-5)
+
+            # Small-row eager warmup followed by CUDA Graph capture must succeed
+            # without JIT compilation inside capture and match eager parity.
+            sm_logits = _make_mixed_logits(8, vocab, torch.float32, seed=22)
+            sm_temps = torch.full((2, 1), 0.9, device="cuda", dtype=torch.float32)
+            sm_top_p = torch.full((2,), 0.95, device="cuda", dtype=torch.float32)
+            sm_min_p = torch.full((2,), 0.05, device="cuda", dtype=torch.float32)
+            sm_out = torch.empty_like(sm_logits)
+            sr.softmax_top_p_min_p_renorm(
+                sm_logits,
+                sm_temps,
+                sm_top_p,
+                sm_min_p,
+                out=sm_out,
+                rows_per_request=4,
+            )
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                sr.softmax_top_p_min_p_renorm(
+                    sm_logits,
+                    sm_temps,
+                    sm_top_p,
+                    sm_min_p,
+                    out=sm_out,
+                    rows_per_request=4,
+                )
+            graph.replay()
+            torch.cuda.synchronize()
+            expected_sm = softmax_top_p_min_p_renorm(
+                sm_logits, sm_temps, sm_top_p, sm_min_p, rows_per_request=4
+            )
+            torch.testing.assert_close(sm_out, expected_sm, rtol=1e-4, atol=1e-5)
+    finally:
+        reset_context()
+
+
+def test_sampler_min_p_and_return_logprob_safety():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers import sampler as sampler_module
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
+    from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+    from sglang.srt.server_args import ServerArgs
+
+    publish(ServerArgs(model_path="dummy", sampling_backend="flashinfer"), role="test")
+    try:
+        sampler = Sampler.__new__(Sampler)
+        torch.nn.Module.__init__(sampler)
+        sampler.enable_deterministic = False
+        sampler.use_ascend_backend = False
+        sampler.rl_on_policy_target = None
+        sampler.use_log_softmax_logprob = False
+        sampler.sampling_mask_max_tokens = 4096
+        sampler.tp_sync_group = None
+        sampler.cp_sync_group = None
+        sampler.output_logprob_processor = OutputLogprobProcessor()
+
+        bs, vocab = 32, 32000
+        base_logits = _make_mixed_logits(bs, vocab, torch.float32, seed=31)
+        temps = torch.full((bs, 1), 0.9, device="cuda", dtype=torch.float32)
+        top_ps = torch.full((bs,), 0.9, device="cuda", dtype=torch.float32)
+        min_ps = torch.full((bs,), 0.05, device="cuda", dtype=torch.float32)
+        top_ks = torch.full((bs,), vocab, device="cuda", dtype=torch.int32)
+        positions = torch.zeros((bs,), device="cuda", dtype=torch.int64)
+
+        def _make_info(*, mask_rows=None):
+            return SimpleNamespace(
+                temperatures=temps,
+                top_ps=top_ps,
+                min_ps=min_ps,
+                top_ks=top_ks,
+                sampling_seeds=None,
+                grammars=None,
+                sampling_mask_batch_indices=mask_rows,
+                sampling_support_logprobs_capture_indices=None,
+                facts=SamplingFacts(
+                    all_greedy=False,
+                    need_top_k=False,
+                    need_top_p=True,
+                    need_min_p=True,
+                    max_top_k=vocab,
+                ),
+            )
+
+        # 1. return_logprob=False: fused split-vocab path executes and draws in-support tokens.
+        called = {"fused": 0}
+        orig_fused = sampler_module.softmax_top_p_min_p_renorm
+
+        def _spy_fused(*args, **kwargs):
+            called["fused"] += 1
+            return orig_fused(*args, **kwargs)
+
+        with (
+            envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True),
+            patch.object(
+                sampler_module, "softmax_top_p_min_p_renorm", side_effect=_spy_fused
+            ),
+        ):
+            logits_out = LogitsProcessorOutput(next_token_logits=base_logits.clone())
+            tokens = sampler(
+                logits_out,
+                _make_info(mask_rows=torch.arange(4, device="cuda")),
+                return_logprob=False,
+                top_logprobs_nums=[0] * bs,
+                token_ids_logprobs=[None] * bs,
+                positions=positions,
+            )
+            assert called["fused"] == 1
+            expected_probs = softmax_top_p_min_p_renorm(
+                base_logits, temps, top_ps, min_ps
+            )
+            chosen_probs = expected_probs.gather(1, tokens.long().unsqueeze(1)).squeeze(
+                1
+            )
+            assert bool((chosen_probs > 0).all().item())
+            assert logits_out.sampling_mask_output is not None
+
+        # 2. return_logprob=True: unfiltered logprobs must NOT be overwritten.
+        ref_logprobs = torch.log_softmax(base_logits / temps, dim=-1)
+        results = {}
+        for enabled in (False, True):
+            with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(enabled):
+                logits_out = LogitsProcessorOutput(
+                    next_token_logits=base_logits.clone()
+                )
+                tokens = sampler(
+                    logits_out,
+                    _make_info(),
+                    return_logprob=True,
+                    top_logprobs_nums=[5] * bs,
+                    token_ids_logprobs=[None] * bs,
+                    positions=positions,
+                )
+                results[enabled] = (tokens, logits_out)
+                chosen_ref = ref_logprobs.gather(1, tokens.long().unsqueeze(1)).squeeze(
+                    1
+                )
+                got_lp = logits_out.next_token_logprobs.to(
+                    device="cuda", dtype=torch.float32
+                )
+                torch.testing.assert_close(got_lp, chosen_ref, rtol=1e-4, atol=1e-4)
+        # Top-5 unfiltered logprobs must match identically between env=0 and env=1.
+        for row in range(bs):
+            torch.testing.assert_close(
+                results[True][1].next_token_top_logprobs_val[row].float(),
+                results[False][1].next_token_top_logprobs_val[row].float(),
+                rtol=1e-4,
+                atol=1e-4,
+            )
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize(
+    "need_top_p,need_top_k,need_min_p",
+    [
+        (True, False, False),
+        (True, False, True),
+        (True, True, True),
+        (False, False, True),
+    ],
+)
+def test_eagle_and_dflash_verify_env_parity(need_top_p, need_top_k, need_min_p):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.runtime_context import get_parallel, publish, reset_context
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative import eagle_utils
+    from sglang.srt.speculative.dflash_utils import (
+        build_speculative_verify_target_probs,
+    )
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        bs, draft_num, vocab = 16, 4, 32000
+        logits = _make_mixed_logits(bs * draft_num, vocab, torch.float32, seed=41)
+        temps = torch.full((bs, 1), 0.9, device="cuda", dtype=torch.float32)
+        top_ps = torch.full(
+            (bs,), 0.9 if need_top_p else 1.0, device="cuda", dtype=torch.float32
+        )
+        top_ks = torch.full(
+            (bs,), 64 if need_top_k else vocab, device="cuda", dtype=torch.int32
+        )
+        min_ps = torch.full(
+            (bs,), 0.05 if need_min_p else 0.0, device="cuda", dtype=torch.float32
+        )
+        sampling_info = SimpleNamespace(
+            temperatures=temps,
+            top_ps=top_ps,
+            top_ks=top_ks,
+            min_ps=min_ps,
+            sampling_seeds=None,
+            facts=SamplingFacts(
+                all_greedy=False,
+                need_top_k=need_top_k,
+                need_top_p=need_top_p,
+                need_min_p=need_min_p,
+                max_top_k=64 if need_top_k else vocab,
+            ),
+        )
+
+        # 1. DFLASH dense fallback parity
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(False):
+            dflash_ref = build_speculative_verify_target_probs(
+                next_token_logits=logits,
+                sampling_info=sampling_info,
+                draft_token_num=draft_num,
+                bs=bs,
+                use_sparse_topk=False,
+            )
+        with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True):
+            dflash_got = build_speculative_verify_target_probs(
+                next_token_logits=logits,
+                sampling_info=sampling_info,
+                draft_token_num=draft_num,
+                bs=bs,
+                use_sparse_topk=False,
+            )
+        torch.testing.assert_close(dflash_got, dflash_ref, rtol=1e-3, atol=1e-4)
+
+        # 2. EAGLE dense verify target_probs parity
+        captured = {}
+
+        def _capture_sampling_fn(**kwargs):
+            captured["target_probs"] = kwargs["target_probs"].clone()
+
+        verify_input = SimpleNamespace(
+            draft_token=torch.zeros(bs * draft_num, device="cuda", dtype=torch.int32),
+            draft_token_num=draft_num,
+            max_tree_depth=draft_num,
+            retrieve_index=torch.zeros(
+                (bs, draft_num), device="cuda", dtype=torch.int32
+            ),
+            retrieve_next_token=torch.full(
+                (bs, draft_num), -1, device="cuda", dtype=torch.int32
+            ),
+            retrieve_next_sibling=torch.full(
+                (bs, draft_num), -1, device="cuda", dtype=torch.int32
+            ),
+            tree_topk=1,
+            draft_probs=None,
+        )
+        batch = SimpleNamespace(
+            device=logits.device,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=torch.ones(bs, device="cuda", dtype=torch.int32),
+            return_logprob=False,
+        )
+
+        eagle_probs = {}
+        with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
+            for enabled in (False, True):
+                captured.clear()
+                with (
+                    envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(enabled),
+                    patch.object(
+                        eagle_utils,
+                        "tree_speculative_sampling_target_only",
+                        side_effect=_capture_sampling_fn,
+                    ),
+                ):
+                    eagle_utils.eagle_sample(
+                        verify_input,
+                        batch,
+                        LogitsProcessorOutput(next_token_logits=logits),
+                        logits,
+                        sampling_info,
+                        watermark=False,
+                    )
+                eagle_probs[enabled] = captured["target_probs"]
+        torch.testing.assert_close(
+            eagle_probs[True], eagle_probs[False], rtol=1e-3, atol=1e-4
+        )
+    finally:
+        reset_context()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
