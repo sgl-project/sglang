@@ -250,9 +250,13 @@ if triton is not None:
             token = (row // head_count).to(tl.int64)
             head = (row % head_count).to(tl.int64)
             if NATIVE_LAYOUT:
-                lse_offsets = rank_ids * lse_stride_rank + head * lse_stride_axis1 + token
+                lse_offsets = (
+                    rank_ids * lse_stride_rank + head * lse_stride_axis1 + token
+                )
             else:
-                lse_offsets = rank_ids * lse_stride_rank + token * lse_stride_axis1 + head
+                lse_offsets = (
+                    rank_ids * lse_stride_rank + token * lse_stride_axis1 + head
+                )
             raw_lse = tl.load(lse_ptr + lse_offsets).to(tl.float32)
             finite = (
                 (raw_lse == raw_lse)
@@ -521,7 +525,9 @@ def merge_sfa_dcp_exchange(
             storage_offset=base_offset + tokens * output_words,
         )
 
-    result = torch.empty((tokens, local_heads, head_dim), dtype=out_dtype, device=recv.device)
+    result = torch.empty(
+        (tokens, local_heads, head_dim), dtype=out_dtype, device=recv.device
+    )
     vector_cores = get_npu_vectorcore_num()
     block_d = min(triton.next_power_of_2(head_dim), 512)
     tiles = tokens * local_heads * math.ceil(head_dim / block_d)

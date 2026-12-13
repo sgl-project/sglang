@@ -57,7 +57,9 @@ def _reference_dcp_merge(
         safe_max = torch.where(
             torch.isfinite(max_lse), max_lse, torch.zeros_like(max_lse)
         )
-        weights = torch.where(finite, torch.exp(safe_lse - safe_max), torch.zeros_like(lses))
+        weights = torch.where(
+            finite, torch.exp(safe_lse - safe_max), torch.zeros_like(lses)
+        )
         denom = weights.sum(dim=0, keepdim=True)
         safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
         norm_weights = (weights / safe_denom).unsqueeze(-1)
@@ -95,7 +97,9 @@ class TestNpuDcpA2AKernels(CustomTestCase):
         total_heads = local_heads * dcp_size
         device = torch.device("npu")
         rank_outputs = [
-            torch.randn(tokens, total_heads, head_dim, dtype=torch.bfloat16, device=device)
+            torch.randn(
+                tokens, total_heads, head_dim, dtype=torch.bfloat16, device=device
+            )
             for _ in range(dcp_size)
         ]
         if stats_layout is not None:
@@ -231,22 +235,37 @@ class TestNpuDcpA2AKernels(CustomTestCase):
             ):
                 total_heads = local_heads * dcp_size
                 rank_outputs = [
-                    torch.randn(tokens, total_heads, head_dim, dtype=dtype, device=device)
+                    torch.randn(
+                        tokens, total_heads, head_dim, dtype=dtype, device=device
+                    )
                     for _ in range(dcp_size)
                 ]
                 if from_stats:
                     rank_max = [
-                        torch.randn(total_heads, tokens, 1, dtype=torch.float32, device=device).permute(1, 0, 2)
+                        torch.randn(
+                            total_heads, tokens, 1, dtype=torch.float32, device=device
+                        ).permute(1, 0, 2)
                         for _ in range(dcp_size)
                     ]
                     rank_sum = [
-                        (torch.rand(total_heads, tokens, 1, dtype=torch.float32, device=device) + 0.1).permute(1, 0, 2)
+                        (
+                            torch.rand(
+                                total_heads,
+                                tokens,
+                                1,
+                                dtype=torch.float32,
+                                device=device,
+                            )
+                            + 0.1
+                        ).permute(1, 0, 2)
                         for _ in range(dcp_size)
                     ]
                     rank_lses = [m + torch.log(s) for m, s in zip(rank_max, rank_sum)]
                 else:
                     rank_max = [
-                        torch.randn(tokens, total_heads, 1, dtype=torch.float32, device=device)
+                        torch.randn(
+                            tokens, total_heads, 1, dtype=torch.float32, device=device
+                        )
                         for _ in range(dcp_size)
                     ]
                     rank_sum = [None] * dcp_size
@@ -262,7 +281,9 @@ class TestNpuDcpA2AKernels(CustomTestCase):
                 for rank in range(dcp_size):
                     actual = combine_npu_dcp_lse(recvs[rank], head_dim)
                     self.assertEqual(actual.dtype, dtype)
-                    torch.testing.assert_close(actual, expected[rank], atol=tol, rtol=tol)
+                    torch.testing.assert_close(
+                        actual, expected[rank], atol=tol, rtol=tol
+                    )
 
     def test_empty_shard_and_nan_isolation_both_paths(self):
         # Empty KV shards produce softmax_sum=0 (lse=-inf) and potentially NaN
@@ -278,15 +299,22 @@ class TestNpuDcpA2AKernels(CustomTestCase):
                 tokens, head_dim = 4, 512
                 total_heads = local_heads * dcp_size
                 rank_outputs = [
-                    torch.randn(tokens, total_heads, head_dim, dtype=dtype, device=device)
+                    torch.randn(
+                        tokens, total_heads, head_dim, dtype=dtype, device=device
+                    )
                     for _ in range(dcp_size)
                 ]
                 rank_max = [
-                    torch.randn(tokens, total_heads, 1, dtype=torch.float32, device=device)
+                    torch.randn(
+                        tokens, total_heads, 1, dtype=torch.float32, device=device
+                    )
                     for _ in range(dcp_size)
                 ]
                 rank_sum = [
-                    torch.rand(tokens, total_heads, 1, dtype=torch.float32, device=device) + 0.25
+                    torch.rand(
+                        tokens, total_heads, 1, dtype=torch.float32, device=device
+                    )
+                    + 0.25
                     for _ in range(dcp_size)
                 ]
                 # Row 0: rank 0 empty with NaN partial output.
@@ -310,7 +338,9 @@ class TestNpuDcpA2AKernels(CustomTestCase):
                 if use_fast:
                     sends, token_dim = [], None
                     for out, m, s in zip(rank_outputs, rank_max, rank_sum):
-                        send, token_dim = pack_sfa_dcp_exchange(out, m, dcp_size, softmax_sum=s)
+                        send, token_dim = pack_sfa_dcp_exchange(
+                            out, m, dcp_size, softmax_sum=s
+                        )
                         sends.append(send)
                     recvs = _simulate_all_to_all(sends)
                     actuals = [
@@ -330,12 +360,18 @@ class TestNpuDcpA2AKernels(CustomTestCase):
                         for out, m, s in zip(rank_outputs, rank_max, rank_sum)
                     ]
                     recvs = _simulate_all_to_all(sends)
-                    actuals = [combine_npu_dcp_lse(recvs[r], head_dim) for r in range(dcp_size)]
+                    actuals = [
+                        combine_npu_dcp_lse(recvs[r], head_dim) for r in range(dcp_size)
+                    ]
 
                 for r in range(dcp_size):
                     self.assertFalse(torch.isnan(actuals[r]).any())
-                    self.assertTrue(torch.equal(actuals[r][1], torch.zeros_like(actuals[r][1])))
-                    torch.testing.assert_close(actuals[r], expected[r], atol=1e-2, rtol=1e-2)
+                    self.assertTrue(
+                        torch.equal(actuals[r][1], torch.zeros_like(actuals[r][1]))
+                    )
+                    torch.testing.assert_close(
+                        actuals[r], expected[r], atol=1e-2, rtol=1e-2
+                    )
 
 
 if __name__ == "__main__":

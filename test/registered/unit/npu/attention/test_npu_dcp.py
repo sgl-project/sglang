@@ -633,9 +633,7 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
                 torch.empty(4, 32, 384, dtype=torch.bfloat16), fp32_lse, ranks=4
             )
         )
-        self.assertFalse(
-            can_sfa_dcp_exchange(bf16_out, fp32_lse.squeeze(-1), ranks=4)
-        )
+        self.assertFalse(can_sfa_dcp_exchange(bf16_out, fp32_lse.squeeze(-1), ranks=4))
 
     def test_dcp_a2a_reduce_npu_triton_routes_fast_and_fallback_paths(self):
         group1 = _FakeGroup(world_size=1)
@@ -650,7 +648,9 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         fast_pack = MagicMock(
             return_value=(torch.empty(4, 2 * (8 * 256 + 8), dtype=torch.int32), 1)
         )
-        fast_merge = MagicMock(return_value=torch.zeros(2, 8, 512, dtype=torch.bfloat16))
+        fast_merge = MagicMock(
+            return_value=torch.zeros(2, 8, 512, dtype=torch.bfloat16)
+        )
         with (
             patch.object(_npu_dcp, "pack_sfa_dcp_exchange", fast_pack),
             patch.object(_npu_dcp, "merge_sfa_dcp_exchange", fast_merge),
@@ -669,7 +669,9 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         gen_pack = MagicMock(
             return_value=torch.empty(3, 4, 2, 516, dtype=torch.float16)
         )
-        gen_combine = MagicMock(return_value=torch.zeros(2, 4, 512, dtype=torch.float16))
+        gen_combine = MagicMock(
+            return_value=torch.zeros(2, 4, 512, dtype=torch.float16)
+        )
         with (
             patch.object(_npu_dcp, "pack_npu_dcp_output_lse", gen_pack),
             patch.object(_npu_dcp, "combine_npu_dcp_lse", gen_combine),

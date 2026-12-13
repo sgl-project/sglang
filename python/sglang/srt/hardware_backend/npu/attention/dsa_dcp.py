@@ -39,8 +39,7 @@ def forward_dcp_sparse_attention(
     fp8_attention: Callable | None = None,
     return_raw_lse_stats: bool = False,
 ) -> (
-    tuple[torch.Tensor, torch.Tensor]
-    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
     """Compute one rank's sparse partial attention and LSE (or raw max/sum stats)."""
 

@@ -342,9 +342,9 @@ if triton is not None:
                 weight = get_element(weights, (rank,))
                 finite = get_element(valid, (rank,))
                 offsets = rank * recv_stride_rank + base + features * recv_stride_d
-                values = tl.load(
-                    recv_ptr + offsets, mask=feature_mask, other=0.0
-                ).to(tl.float32)
+                values = tl.load(recv_ptr + offsets, mask=feature_mask, other=0.0).to(
+                    tl.float32
+                )
                 numerator += tl.where(finite, values, 0.0) * weight
 
             scale = tl.where(denominator > 0.0, denominator, 1.0)
@@ -497,7 +497,9 @@ def pack_npu_dcp_output_lse(
         or softmax_sum.dtype != torch.float32
         or softmax_sum.device != partial_output.device
     ):
-        raise ValueError("softmax_sum must match the FP32 softmax_max shape and device.")
+        raise ValueError(
+            "softmax_sum must match the FP32 softmax_max shape and device."
+        )
 
     num_tokens, num_heads, head_dim = partial_output.shape
     if num_tokens <= 0 or num_heads <= 0 or head_dim <= 0:
@@ -528,10 +530,7 @@ def pack_npu_dcp_output_lse(
         partial_output.dtype == torch.bfloat16
         and head_dim <= 2048
         and total_rows >= 8 * vector_cores
-        and (
-            partial_output.stride(-1) == 1
-            or (head_dim == 512 and num_tokens >= 128)
-        )
+        and (partial_output.stride(-1) == 1 or (head_dim == 512 and num_tokens >= 128))
     )
     if batched:
         block_rows = (
