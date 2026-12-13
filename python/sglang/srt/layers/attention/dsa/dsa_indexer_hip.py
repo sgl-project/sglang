@@ -497,8 +497,6 @@ class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
     cand_val: torch.Tensor
     # the gfx950 FP4 scorer's histograms, None where it does not run
     scored_ghist: Optional[torch.Tensor] = None
-    # Recorded after zero-initialization so another stream waits before first use.
-    ready_event: Optional[Any] = None
 
 
 class Fp4TopkLanes(msgspec.Struct):
@@ -525,9 +523,6 @@ class Fp4TopkLanes(msgspec.Struct):
         if workspace is None:
             if self.reserved:
                 workspace = self.reserved.pop(0)
-                ready_event = workspace.ready_event
-                if ready_event is not None and not capturing:
-                    torch.cuda.current_stream(self.device).wait_event(ready_event)
             elif capturing:
                 return None
             elif self.extra_allocated >= _FP4_TOPK_MAX_EXTRA_STREAMS:
@@ -568,17 +563,14 @@ def _new_fp4_topk_workspace(
         if scored
         else None
     )
-    ready_event = None
     if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
-        ready_event = torch.cuda.Event()
-        ready_event.record(torch.cuda.current_stream(device))
+        torch.cuda.synchronize(device)
     return Fp4TopkWorkspace(
         ghist=ghist,
         cursor=cursor,
         cand_idx=cand_idx,
         cand_val=cand_val,
         scored_ghist=scored_ghist,
-        ready_event=ready_event,
     )
 
 
@@ -714,11 +706,8 @@ def fp4_decode_scored_topk(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """metadata.topk_transform's slots for c1/c4 decode (1/2/4 x 1) and verify
-    (1/2/4 x 8) requests of the query geometry the gfx950 FP4 scorer takes, from
-    that scorer and the
-    top-k on its histogram, in place of FlyDSL's logits and fp4_decode_topk; or
-    None where those run."""
+    """Top-k slots for 1/2/4-request decode or 8-row verify batches, from the gfx950
+    FP4 scorer's histogram; None where FlyDSL logits and fp4_decode_topk run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
 
     lanes = indexer._fp4_topk
