@@ -1372,10 +1372,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem=SharedStorage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
-            # The immediately preceding ShearingBias grid releases this
-            # dependent launch before all of its CTAs have retired. Bias
-            # readers synchronize before their first TMA issue below; the
-            # remaining kernel prologue can overlap the tail of the shear.
+            # With a bias, the grid that writes it may release this dependent
+            # launch early: bias readers synchronize before their first TMA
+            # issue below. No caller in this tree passes a bias to this kernel.
             use_pdl=self.has_bias,
         )
 

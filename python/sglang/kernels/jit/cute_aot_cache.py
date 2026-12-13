@@ -218,6 +218,9 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        return self[key] if key in self else None
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions

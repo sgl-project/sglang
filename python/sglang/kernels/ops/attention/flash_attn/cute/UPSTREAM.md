@@ -1,0 +1,51 @@
+# Upstream provenance
+
+This directory is a copy of `flash_attn/cute` (FlashAttention-4, CuTe DSL) from
+https://github.com/Dao-AILab/flash-attention.
+
+| | |
+|---|---|
+| Upstream tag | `fa4-v4.0.0.beta43` |
+| Upstream commit | `c3d14b2d2a112236824c13106848dbfb73d10087` |
+| Previous base | `fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a` (2026-06-10, one commit after `fa4-v4.0.0.beta17`), never synced before |
+
+## What is copied
+
+40 of the 58 upstream `.py` files: the 29 that SGLang already had plus 11 that
+`interface.py` needs for its forward imports to resolve (`config.py`, `compat.py`,
+the decode and 1-CTA MLA kernels, `flash_bwd_preprocess.py` for the `PackGQA`
+enum, ...).
+Not copied because nothing imports them: `autotune.py`, `bench_utils.py`,
+`benchmark.py`, `benchmark_flash_attention_fp8.py`, `blockscaled_utils.py`,
+`compute_block_sparsity.py`, `sm90_config_search.py`, `cache_utils.py`.
+Not copied because SGLang is forward-only (see the lazy import in `interface.py`):
+`flash_bwd.py`, `flash_bwd_sm90.py`, `flash_bwd_sm100.py`, `flash_bwd_sm120.py`,
+`flash_bwd_postprocess.py`, `flash_bwd_mla_sm100.py`,
+`flash_bwd_mla_dq_dqv_sm100.py`, `flash_bwd_mla_dq_dqv_sm100_h64.py`,
+`flash_bwd_mla_dk_sm100.py`, `bwd_accum_tile.py`.
+`sm100_hd256_2cta_fmha_forward.py` is gone because upstream deleted it (hd256 is
+served by the generic SM100 forward).
+
+The copied files are upstream's with the import path rewritten:
+
+```
+sed -E 's/^(\s*)(from|import) flash_attn\.cute\b/\1\2 sglang.kernels.ops.attention.flash_attn.cute/'
+```
+
+Reversing that `sed` gives the upstream bytes, except for the local changes listed
+below; any difference not listed there is a mistake.
+
+## SGLang-only files
+
+`batch_invariance.py`, `flash_fwd_sm100_bias_decode.py`.
+
+Removed with the copy: `shearing_bias.py` and `cu_blocks_kernels.py`, the sheared-bias path of the
+old `interface.py`. Nothing imports them after the copy.
+
+## Local changes to copied files
+
+| File | Change | Why |
+|---|---|---|
+| `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`) |
+| `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
+| `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
