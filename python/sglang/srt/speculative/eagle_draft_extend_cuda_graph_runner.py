@@ -545,6 +545,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             return ret
 
         def run_once():
+            if (canary := self.model_runner.canary_manager) is not None:
+                # Ahead of the in-graph read-done marker below.
+                canary.resolve(forward_batch)
             self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
             if (
                 self._runtime_optimization

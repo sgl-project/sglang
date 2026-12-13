@@ -13,7 +13,12 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -85,6 +90,7 @@ from sglang.srt.disaggregation.transport.base import (
     Status,
 )
 from sglang.srt.disaggregation.utils import (
+    WindowTailRefusal,
     align_window_tails,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -93,6 +99,7 @@ from sglang.srt.disaggregation.utils import (
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
+    window_tail_refusal,
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
@@ -138,6 +145,20 @@ _PREPARED_STATE_TYPES = frozenset(
         StateType.BLOCK_SCALE_SWA,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
+    )
+)
+# Sent page by page on the generic path, each entry paired with its peer's.
+_GENERIC_STATE_TYPES = frozenset(
+    (
+        StateType.SWA,
+        StateType.BLOCK_SCALE,
+        StateType.BLOCK_SCALE_SWA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 # Flat per-entry layout on the generic path even on an MHA backend.
@@ -149,6 +170,7 @@ _FLAT_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 
@@ -747,6 +769,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if state_type in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
             return self.attn_tp_size == decode_tp_size
         if state_type == StateType.DSA:
+            return True
+        if state_type in KV_CANARY_STATE_TYPES:
+            # Across attention TP sizes the decode pairs only labels every rank
+            # writes alike (`_check_prefill_canary_labels`).
             return True
         return self.is_mla_backend or self.attn_tp_size == decode_tp_size
 
@@ -1590,6 +1616,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # touching room status -- the next pop will retry.
                 staging_deferred = False
 
+                if kv_chunk.is_last_chunk and kv_chunk.state_indices:
+                    # Every destination, before any posts anything for the last
+                    # chunk: a short window at one leaves the others without it.
+                    for req in reqs_to_be_processed:
+                        if req.is_dummy:
+                            continue
+                        window_refusal = window_tail_refusal(
+                            self.kv_args, kv_chunk.state_indices, req.dst_state_indices
+                        )
+                        if window_refusal is not None:
+                            raise WindowTailRefusal(window_refusal)
+
                 for req in reqs_to_be_processed:
                     assert room == req.room
                     if req.is_dummy:
@@ -1858,7 +1896,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             except Exception as e:
                 # Catch all exceptions to prevent silently killing this
                 # worker thread, but still propagate via failure_exception().
-                if isinstance(e, _NIXL_TRANSPORT_ERRORS) or isinstance(
+                if isinstance(e, WindowTailRefusal):
+                    logger.warning(f"NIXL refused room {room}: {e}")
+                elif isinstance(e, _NIXL_TRANSPORT_ERRORS) or isinstance(
                     e.__cause__, _NIXL_TRANSPORT_ERRORS
                 ):
                     logger.warning(f"NIXL transport error for room {room}: {e}")
@@ -3408,22 +3448,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
-            elif st in (
-                StateType.SWA,
-                StateType.BLOCK_SCALE,
-                StateType.BLOCK_SCALE_SWA,
-                StateType.QSA_PENDING,
-                StateType.QSA_COMPRESSED,
-                StateType.SWA_RING,
-                StateType.DSV4_REQUEST_STATE,
-            ):
+            elif st in _GENERIC_STATE_TYPES:
                 # QSA state is whole on every rank, so it pairs by state TP.
                 src_tp_size = (
                     self.state_tp_size
                     if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
                     else self.attn_tp_size
                 )
-                if not self.is_mla_backend and src_tp_size != decode_tp_size:
+                if (
+                    not self.is_mla_backend
+                    and st not in KV_CANARY_STATE_TYPES
+                    and src_tp_size != decode_tp_size
+                ):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )
@@ -3444,7 +3480,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     state_type=st,
-                    force_flat=st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+                    force_flat=st in _FLAT_STATE_TYPES,
                     src_layer_ids=src_lids,
                     dst_layer_ids=dst_lids,
                     dst_item_lens=dst_lens,

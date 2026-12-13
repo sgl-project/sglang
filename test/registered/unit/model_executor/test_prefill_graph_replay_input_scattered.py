@@ -83,6 +83,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         self.replays = 0
         self.backend = SimpleNamespace(replay_session=nullcontext)
         self.enable_cp_bcg_capture = False
+        self._is_full_backend = False
         self._rank_barrier_shapes = frozenset()
         self._input_scattered_configured = True
         self.raw_num_tokens = 0
@@ -195,7 +196,9 @@ class TestPrefillGraphReplayInputScattered(CustomTestCase):
                 mr, "_prefill_cuda_graph_allows_context_parallel", lambda *a: True
             ),
             patch.object(
-                pcgr_mod, "maybe_publish_prefill_shared_read_done", lambda *a: None
+                pcgr_mod,
+                "maybe_publish_prefill_shared_read_done",
+                lambda *a, **k: None,
             ),
         ):
             return mr.ModelRunner._forward_raw(

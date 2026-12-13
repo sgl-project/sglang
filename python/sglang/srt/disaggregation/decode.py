@@ -67,6 +67,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
@@ -521,6 +522,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     _defer_publish: bool = False
 
+    # Attempts at a prefill that gives no parallel info, before a request fails.
+    _max_ensure_retries: int = 15  # attempts per request
+    _ensure_retry_interval: float = 1.0  # seconds
+
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
     # them (decode_prefix_reuse), so a test can tell decode prefix reuse happened.
@@ -610,9 +615,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
         ] = {}
-        self._max_ensure_retries: int = 15  # attempts per request
         self._ensure_last_attempt_time: Dict[str, float] = {}
-        self._ensure_retry_interval: float = 1.0  # seconds
         # Retracted requests staged for rebootstrap while generation is paused.
         # Enqueued into ``self.queue`` only on ``continue_generation`` so the
         # prefix KV is recomputed under the post-retract (updated) weights.
@@ -1571,10 +1574,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
     ) -> Dict[str, List[DecodeRequest]]:
-        """Non-blocking ensure parallel info for each addr; return the ready ones."""
+        """Non-blocking ensure parallel info for each addr; return the ready ones.
+
+        A prefill that gives no answer is retried, and each request routed to
+        it fails after its own attempts. The requests of one this decode cannot
+        pair with fail at its first answer, with the reason. The refusal is not
+        kept: a later request to its address asks again, so a compatible
+        replacement there pairs. Each address is asked at most once per retry
+        interval, unless a lookup there has landed."""
         ready: Dict[str, List[DecodeRequest]] = {}
 
         now = time.monotonic()
+        # A last attempt holds its address back for one retry interval only:
+        # drop the expired ones, so an address that never returns leaves none.
+        self._ensure_last_attempt_time = {
+            addr: last_attempt
+            for addr, last_attempt in self._ensure_last_attempt_time.items()
+            if now - last_attempt < self._ensure_retry_interval
+        }
         for bootstrap_addr, reqs in addr_to_reqs.items():
             last_attempt = self._ensure_last_attempt_time.get(bootstrap_addr)
             if (
@@ -1586,7 +1603,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                info_ready = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except IncompatiblePrefillError as refusal:
+                reason = (
+                    f"Prefill server {bootstrap_addr} cannot pair with this "
+                    f"decode server: {refusal}"
+                )
+                logger.error(reason)
+                for decode_req in reqs:
+                    # Its receiver fails with the reason, which the request's
+                    # abort reports, and the request leaves the queue.
+                    decode_req.awaiting_prefill_dp_rank = False
+                    decode_req.kv_receiver.abort(reason)
+                # Not an attempt: the last one stays, so the next request here
+                # asks again once the retry interval has passed.
+                continue
+            if info_ready:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
@@ -2344,6 +2377,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.REQUEST_ROW: _request_row_payload,
             StateType.BLOCK_SCALE: _block_scale_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
+            StateType.KV_CANARY: _block_scale_suffix_payload,
+            StateType.KV_CANARY_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
@@ -3546,6 +3581,46 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _stamp_canary_labels(
+        self, req: Req, *, first_output_id: int, committed_prefix: int
+    ) -> None:
+        """A fake transfer writes no KV and no canary labels; write the labels
+        a prefill forward writes, so the request's rows check clean. A draft's
+        row at a position holds the next token, the last one the first output.
+        Only the rows the handoff gave are stamped: none of the prefix
+        committed to it (``committed_prefix``), rows the decode already held
+        with their labels, and of a window only the tail it keeps (``req.kv``'s
+        cursor)."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None:
+            return
+        prompt_len = len(req.origin_input_ids)
+        slots = self.scheduler.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :prompt_len
+        ]
+        retained_from = req.kv.evicted_seqlens()
+        canary.stamp_prompt_rows(
+            input_ids=req.origin_input_ids,
+            slots=slots,
+            committed_prefix=committed_prefix,
+            retained_from=retained_from,
+        )
+        from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
+
+        spec_worker = self.scheduler.draft_worker
+        if spec_worker is None or not isinstance(
+            spec_worker.draft_worker, EagleDraftWorkerBase
+        ):
+            return
+        for runner in spec_worker.draft_worker.draft_runners:
+            if runner.canary_manager is not None:
+                runner.canary_manager.stamp_prompt_rows(
+                    input_ids=[*req.origin_input_ids[1:], first_output_id],
+                    slots=slots,
+                    committed_prefix=committed_prefix,
+                    retained_from=retained_from,
+                )
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -3632,6 +3707,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if _is_fake_transfer(decode_req.req):
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
+                )
+                self._stamp_canary_labels(
+                    decode_req.req,
+                    first_output_id=committed_output_id,
+                    # The prefix the bootstrap committed: rows the decode held.
+                    committed_prefix=(
+                        0
+                        if decode_req.prefix_match is None
+                        else decode_req.prefix_match.decode_prefix_len
+                    ),
                 )
             else:
                 committed_output_id = output_id[0].item()

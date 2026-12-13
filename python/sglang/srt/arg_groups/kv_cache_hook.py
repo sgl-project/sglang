@@ -845,12 +845,16 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     # facing) loc before every replay, and the read tables are refilled
     # out-of-graph from the live v2p.
     #
-    # The FULL backend is the one exception, and not for a unified reason: its
-    # metadata path (`_init_full_cg_prefill_metadata`) exists only on the
-    # fa3/fa4 family. Any other backend lands in the decode-shaped
-    # `_apply_cuda_graph_metadata`, which has no EXTEND branch at all. Inkling
-    # declares FULL as a MODEL default, indistinguishable here from a flag the
-    # user typed, so warn and fall back rather than refuse to boot.
+    # The FULL backend is the one exception. A backend replays it only if it
+    # builds its own prefill metadata (`_init_full_cg_prefill_metadata`); any
+    # other lands in the decode-shaped `_apply_cuda_graph_metadata`, which has
+    # no EXTEND branch at all. fa3/fa4 build it and are qualified with the
+    # unified pool. trtllm_mha builds it too, but is qualified on static pools
+    # only (SM100, BF16 MHA): its unified branch, which copies the page table
+    # from the translated ids, has never run under a capture, so it stays off
+    # the list below. Inkling declares FULL as a MODEL default,
+    # indistinguishable here from a flag the user typed, so warn and fall back
+    # rather than refuse to boot.
     _cg_cfg = cfg.cuda_graph_config
     if _cg_cfg is not None and _cg_cfg.prefill.backend == Backend.FULL:
         full_cg_backends = {"fa3", "fa4"}
@@ -867,7 +871,9 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             logger.warning(
                 "--enable-unified-memory: disabling the FULL prefill "
                 "cuda-graph backend. It builds its block table in "
-                "_init_full_cg_prefill_metadata, which only %s implement; the "
+                "_init_full_cg_prefill_metadata, which is qualified with the "
+                "unified pool only on %s (trtllm_mha implements it too, but "
+                "is qualified on static pools only: SM100, BF16 MHA); the "
                 "resolved attention backends are %s. Decode capture and the "
                 "other prefill backends are unaffected.",
                 sorted(full_cg_backends),
