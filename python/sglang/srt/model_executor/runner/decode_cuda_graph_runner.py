@@ -1991,7 +1991,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         attention_variant,
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
-        self._stage_verify_checkpoint_ids(forward_batch, bs)
+        if not early_staged:
+            # A prepared record already holds this step's checkpoint ids.
+            self._stage_verify_checkpoint_ids(forward_batch, bs)
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
@@ -2088,13 +2090,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._verify_checkpoint_ids[n:bs].zero_()
 
     def _prepares_verify_metadata_ahead(self) -> bool:
-        """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
-        are shared."""
+        """Target verify metadata prepared ahead (DSpark behind
+        SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, DFlash by default), from facts fixed
+        before the buffers are shared."""
+        spec = self.model_runner.spec_algorithm
         return (
-            envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
-            and self.model_runner.spec_algorithm.is_dspark()
+            and (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+                )
+            )
             and not self.ragged_verify_mode
             and torch.device(self.model_runner.device).type == "cuda"
             and not get_parallel().attn_dp_enabled
@@ -2175,23 +2184,37 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
-        """The DSpark target verify runner, whose verify batches are pre-planned by
-        prepare_for_verify and then replayed from the same tensors."""
+        """A DSpark (behind its switch) or DFlash target verify runner, whose verify
+        batches are pre-planned by prepare_for_verify and then replayed from the same
+        tensors (the skip checks their identity)."""
+        spec = self.model_runner.spec_algorithm
         return (
-            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
-            and not self.model_runner.is_draft_worker
+            not self.model_runner.is_draft_worker
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            and self.model_runner.spec_algorithm.is_dspark()
+            and (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
+                )
+            )
         )
 
     def _glues_target_verify_metadata(self) -> bool:
-        """Whether this DSpark target verify runner's metadata prep runs through the
-        glue graph: switched on, and its backend declares the prep host-free."""
+        """Whether this target verify runner's metadata prep runs through the glue graph:
+        DSpark's behind its switch, DFlash's by default; either way only when the
+        backend declares the prep capturable."""
+        spec = self.model_runner.spec_algorithm
         if (
-            not envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
-            or self.model_runner.is_draft_worker
+            self.model_runner.is_draft_worker
             or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
-            or not self.model_runner.spec_algorithm.is_dspark()
+            or not (
+                spec.is_dflash()
+                or (
+                    spec.is_dspark()
+                    and envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
+                )
+            )
         ):
             return False
         success, fail_reason = (

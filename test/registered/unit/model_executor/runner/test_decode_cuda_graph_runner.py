@@ -455,6 +455,36 @@ class TestSubclassSeams(CustomTestCase):
         self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
 
 
+class TestTargetVerifyGlueGating(CustomTestCase):
+    """DSpark target verify glues behind its switch, DFlash by default; either way
+    only when the backend declares its prep capturable."""
+
+    def _runner(self, *, dflash, dspark=False, draft=False, capturable=(True, "")):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.__dict__.update(
+            model_runner=SimpleNamespace(
+                is_draft_worker=draft,
+                spec_algorithm=SimpleNamespace(
+                    is_dflash=lambda: dflash, is_dspark=lambda: dspark
+                ),
+            ),
+            capture_forward_mode=mod.ForwardMode.TARGET_VERIFY,
+            attn_backend=SimpleNamespace(
+                can_run_metadata_preparation_under_graph=lambda: capturable
+            ),
+        )
+        return r
+
+    def test_dflash_glues_without_a_switch_when_the_backend_declares_it(self):
+        self.assertTrue(self._runner(dflash=True)._glues_target_verify_metadata())
+        for r in (
+            self._runner(dflash=True, draft=True),
+            self._runner(dflash=True, capturable=(False, "tree verify")),
+            self._runner(dflash=False),
+        ):
+            self.assertFalse(r._glues_target_verify_metadata())
+
+
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner

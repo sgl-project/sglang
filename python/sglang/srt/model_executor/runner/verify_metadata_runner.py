@@ -23,7 +23,7 @@ Contract:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 import torch
@@ -56,6 +56,9 @@ class VerifyInputs(msgspec.Struct, frozen=True):
     seq_lens: torch.Tensor
     # The longest request before this step's verify tokens (host), or None.
     max_seq_len: Optional[int] = None
+    # Builds this step's state-track ids; run calls it on the side stream. Required
+    # when the verify runner tracks state (it has checkpoint ids).
+    mamba_track_build: Optional[Callable[[], torch.Tensor]] = None
 
 
 PREPARED_SLOTS = frozenset(
@@ -66,6 +69,7 @@ PREPARED_SLOTS = frozenset(
 class _Prepared(msgspec.Struct, frozen=True):
     key: Any
     inputs: VerifyInputs
+    track: Optional[torch.Tensor] = None  # copied into the verify's checkpoint ids
 
 
 class VerifyMetadataRunner:
@@ -88,7 +92,9 @@ class VerifyMetadataRunner:
         logger.info(
             "Target verify metadata prepared beside the draft graph (attention "
             "variants: %s).",
-            sorted(DSV41_EARLY_VERIFY_VARIANTS),
+            "none"
+            if verify_runner.attention_graph_variants is None
+            else verify_runner.attention_graph_variants.capture_labels,
         )
 
     def glue_key_suffix(self, attention_variant) -> tuple:
@@ -98,17 +104,19 @@ class VerifyMetadataRunner:
             return ("early",)
         return (attention_variant,)
 
-    def _variant_for(self, max_seq_len: Optional[int]) -> Optional[str]:
-        variants = self._verify.attention_graph_variants
-        if not isinstance(variants, Dsv41CandidateGraphVariants):
+    def _variant_for(self, bs: int, max_seq_len: Optional[int]) -> Optional[str]:
+        """The attention variant the replay will resolve at ``bs``; None without
+        variants there or when the host length does not decide it."""
+        if not self._verify._attention_varies_at(bs):
             return None
-        return variants.select_for_max_seq_len(max_seq_len)
+        return self._verify.attention_graph_variants.select_for_max_seq_len(max_seq_len)
 
     def _key(self, inputs: VerifyInputs) -> tuple:
+        bs = inputs.seq_lens.shape[0]
         return self._verify._glue_key(
-            inputs.seq_lens.shape[0],
+            bs,
             str(ForwardMode.TARGET_VERIFY),
-            self._variant_for(inputs.max_seq_len),
+            self._variant_for(bs, inputs.max_seq_len),
         )
 
     def _refusal(self, inputs: VerifyInputs) -> Optional[str]:
@@ -117,15 +125,24 @@ class VerifyMetadataRunner:
         num_tokens = bs * verify.captured_req_width
         if bs not in verify.capture_bs:
             return "a bs without a captured verify graph"
-        variant = self._variant_for(inputs.max_seq_len)
-        if variant not in DSV41_EARLY_VERIFY_VARIANTS:
-            return f"attention variant {variant!r}"
+        variant = self._variant_for(bs, inputs.max_seq_len)
+        if isinstance(verify.attention_graph_variants, Dsv41CandidateGraphVariants):
+            # DSV4 prepares only its early variants.
+            if variant not in DSV41_EARLY_VERIFY_VARIANTS:
+                return f"attention variant {variant!r}"
+        elif variant is None and verify._attention_varies_at(bs):
+            return "an attention variant the host length does not decide"
         if (
             inputs.positions.shape[0] != num_tokens
             or inputs.out_cache_loc is None
             or inputs.out_cache_loc.shape[0] != num_tokens
         ):
             return "the verify inputs' shape"
+        if (
+            verify._verify_checkpoint_ids is not None
+            and inputs.mamba_track_build is None
+        ):
+            return "no state-track ids"
         return None
 
     def can_run(self, inputs: VerifyInputs) -> bool:
@@ -147,17 +164,27 @@ class VerifyMetadataRunner:
     def run(self, inputs: VerifyInputs, *, after: torch.cuda.Event) -> None:
         """Copy ``inputs`` into the verify slots and replay the glue graph on the side
         stream after ``after``; the caller checked ``can_run``."""
-        self._wait()
+        self.discard()
         key = self._key(inputs)
         sources = _slot_sources(inputs)
+        checkpoint_ids = self._verify._verify_checkpoint_ids
+        main = torch.cuda.current_stream()
+        track = None
         self._stream.wait_event(after)
         with torch.cuda.stream(self._stream):
             self._verify.buffer_registry.copy_slots(sources)
+            if checkpoint_ids is not None:
+                # The glue replay reads the checkpoint ids.
+                track = inputs.mamba_track_build()
+                checkpoint_ids[: track.shape[0]].copy_(track, non_blocking=True)
             self._glue.replay(key)
             self._done.record()
         for src in sources.values():
             src.record_stream(self._stream)
-        self._prepared = _Prepared(key=key, inputs=inputs)
+        if track is not None:
+            # Built on the side stream, read on the main stream after the replay takes it.
+            track.record_stream(main)
+        self._prepared = _Prepared(key=key, inputs=inputs, track=track)
         self.runs += 1
 
     def prepared_for(
@@ -172,7 +199,7 @@ class VerifyMetadataRunner:
         """True when this replay's inputs are the prepared ones: the fill skips
         ``PREPARED_SLOTS`` and the glue graph already ran for ``key``."""
         prepared = self._prepared
-        self._wait()
+        self.discard()
         if prepared is None:
             return False
         inputs = prepared.inputs
@@ -190,6 +217,11 @@ class VerifyMetadataRunner:
                     (forward_batch.seq_lens, inputs.seq_lens),
                 )
             )
+            and (
+                self._verify._verify_checkpoint_ids is None
+                or forward_batch.mamba_track_indices is None
+                or same_tensor_view(forward_batch.mamba_track_indices, prepared.track)
+            )
         )
         if matches:
             self.taken += 1
@@ -206,8 +238,9 @@ class VerifyMetadataRunner:
                 )
         return matches
 
-    def _wait(self) -> None:
-        """Order the current stream after the prepared side-stream work."""
+    def discard(self) -> None:
+        """Order the current stream after the prepared side-stream work and drop it;
+        a verify that does not replay the graph calls this before it runs."""
         if self._prepared is not None:
             torch.cuda.current_stream().wait_event(self._done)
             self._prepared = None

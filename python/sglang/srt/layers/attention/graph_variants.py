@@ -24,6 +24,12 @@ class AttentionGraphVariants(Protocol):
         """Select one of capture_labels for the batch."""
         ...
 
+    def select_for_max_seq_len(self, max_seq_len: Optional[int]) -> Optional[str]:
+        """The label ``select`` picks for a target verify batch whose longest request,
+        before this step's verify tokens, is ``max_seq_len``; None when the host length
+        does not decide it (an early verify stage then stages nothing)."""
+        ...
+
 
 @dataclass(frozen=True)
 class DsaGraphVariants:
@@ -43,6 +49,10 @@ class DsaGraphVariants:
             # No length info: be safe and use the correct-for-all sparse graph.
             return DSA_SPARSE
         return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
+
+    def select_for_max_seq_len(self, max_seq_len: Optional[int]) -> Optional[str]:
+        # select may read the device lengths, which the host length does not fix.
+        return None
 
 
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
@@ -66,6 +76,10 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
                 if max_seq_len <= limit:
                     return label
         return self.fallback_label
+
+    def select_for_max_seq_len(self, max_seq_len: Optional[int]) -> Optional[str]:
+        # The buckets are keyed by the replay's lengths, verify tokens included.
+        return None
 
 
 def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:

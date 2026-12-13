@@ -56,6 +56,9 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    # The caller already rebuilt this verify's mamba track indices
+    # (prepare_mamba_track_for_verify) before the draft, to stage them early.
+    mamba_track_prepared: bool = False
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
@@ -101,7 +104,8 @@ class DFlashVerifyInput(SpecInput):
             # by mamba_lazy_spec_prepare) and clear the stale extend-time mask
             # before init_new snapshots them into the verify ForwardBatch.
             # Same hook eagle/ngram/dspark run before TARGET_VERIFY.
-            prepare_mamba_track_for_verify(batch)
+            if not self.mamba_track_prepared:
+                prepare_mamba_track_for_verify(batch)
             # Host upper bound of this batch's final KV lengths: bounds the
             # backend's replay page-table copies in mirrorless mode without a
             # D2H sync (mirrors eagle_utils.eagle_prepare_for_verify). Test
