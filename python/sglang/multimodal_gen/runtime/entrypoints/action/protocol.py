@@ -509,7 +509,8 @@ async def _infer_timed_chunk(payload, server_args, sp, req):
         )
     except TimeoutError as exc:
         raise ActionDeadlineExceeded("Action deadline elapsed") from exc
-    remaining_ms(deadline)
+    # The worker checks the deadline before committing the step. A reply in
+    # transit can cross the deadline, but the controller still needs its outcome.
     if response.error:
         if response.error == "action_deadline_exceeded":
             raise ActionDeadlineExceeded("Action deadline elapsed")

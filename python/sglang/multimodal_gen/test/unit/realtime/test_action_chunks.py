@@ -85,7 +85,10 @@ def test_step_guard_tracks_commits_not_attempts():
     assert item.session.last_action_step == 8
 
 
-def test_timed_action_http(monkeypatch):
+@pytest.mark.parametrize("late_reply", [False, True])
+def test_timed_action_http(monkeypatch, late_reply):
+    now_ms = 1000
+    monkeypatch.setattr(time, "time_ns", lambda: now_ms * 1_000_000)
     app = FastAPI()
     app.include_router(api.router)
     app.state.server_args = SimpleNamespace(
@@ -104,11 +107,14 @@ def test_timed_action_http(monkeypatch):
     calls = []
 
     async def forward(req, timeout_ms):
+        nonlocal now_ms
         assert req.realtime_session_id == "action/robot"
         assert 0 < timeout_ms <= 60000
         calls.append(req)
         if len(calls) > 1:
             return SimpleNamespace(error="action_chunk_conflict")
+        if late_reply:
+            now_ms = tag["deadline_unix_ms"] + 1
         return SimpleNamespace(error=None, output=[{"actions": [[1.0]]}])
 
     monkeypatch.setattr(protocol.async_scheduler_client, "forward", forward)
@@ -116,7 +122,14 @@ def test_timed_action_http(monkeypatch):
     buf = ActionChunkBuffer("robot")
     tag = buf.request(time.time_ns() // 1_000_000 + 60000, 0)
     with TestClient(app) as client:
-        assert buf.accept(client.post(url, json={"realtime": tag}).json())
+        response = client.post(url, json={"realtime": tag})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["realtime"]["start_step"] == tag["start_step"]
+        assert result["data"][0]["action"]["values"] == [[1.0]]
+        assert buf.accept(result) is not late_reply
+        # Retry the committed step with a fresh deadline.
+        tag["deadline_unix_ms"] = now_ms + 60000
         assert client.post(url, json={"realtime": tag}).status_code == 409
         tag["deadline_unix_ms"] = 1
         assert client.post(url, json={"realtime": tag}).status_code == 504
