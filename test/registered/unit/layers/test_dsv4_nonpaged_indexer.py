@@ -136,6 +136,126 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
         with threshold.override(query_rows):
             self.assertIsNone(build_plan())
 
+    def test_chunked_nonpaged_plans_topk_before_scoring(self):
+        num_rows = 5
+        seq_lens = torch.tensor([10, 20, 30, 40, 50], dtype=torch.int32)
+        page_table = torch.zeros((num_rows, 1), dtype=torch.int32)
+        full_plan = torch.tensor([[0, 0]], dtype=torch.int32)
+
+        def run(use_topk_v2: bool):
+            events = []
+
+            def fake_plan(chunk_lens):
+                plan = chunk_lens.clone()
+                events.append(("plan", chunk_lens.tolist()))
+                return plan
+
+            def fake_logits(*, rows, **_kwargs):
+                events.append(("logits", rows))
+                return torch.zeros((rows.stop - rows.start, 64), dtype=torch.float32)
+
+            def fake_topk_v2(_logits, _lens, _pt, _out, _ps, plan, _raw):
+                events.append(("topk_v2", plan.tolist()))
+
+            def fake_topk_v1(_logits, lens, _pt, _out, _ps, _raw):
+                events.append(("topk_v1", lens.tolist()))
+
+            with (
+                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+                envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
+                patch(f"{_METADATA}.is_hip", return_value=False),
+                patch(f"{_METADATA}.is_xpu", return_value=False),
+                patch(
+                    "sglang.kernels.ops.attention.dsv4.plan_topk_v2",
+                    return_value=full_plan,
+                ),
+            ):
+                indexer_metadata = PagedIndexerMetadata(
+                    page_size=256,
+                    compressed_page_size=64,
+                    page_table=page_table,
+                    compressed_seq_lens=seq_lens,
+                    use_topk_v2=use_topk_v2,
+                )
+
+            should_use_topk_v2 = MagicMock(
+                side_effect=AssertionError("should use indexer_metadata.use_topk_v2")
+            )
+            nonpaged_plan = SimpleNamespace(query_rows=num_rows, rows_per_chunk=2)
+            core_metadata = SimpleNamespace(
+                positions=torch.arange(num_rows, dtype=torch.int32),
+                c4_sparse_page_indices=torch.full((num_rows, 4), -1, dtype=torch.int32),
+                c4_sparse_raw_indices=None,
+            )
+            backend = SimpleNamespace(
+                token_to_kv_pool=None,
+                hisparse_coordinator=None,
+                forward_metadata=SimpleNamespace(
+                    indexer_metadata=indexer_metadata, core_metadata=core_metadata
+                ),
+                dsa_topk_backend=SimpleNamespace(
+                    is_torch=lambda: False,
+                    is_flashinfer=lambda: False,
+                    should_use_topk_v2=should_use_topk_v2,
+                ),
+                _forward_prepare_normal=lambda **_: (
+                    torch.zeros((num_rows, 1, 4)),
+                    torch.zeros((num_rows, 1, 1)),
+                ),
+                _get_nonpaged_indexer_plan=lambda **_: nonpaged_plan,
+                _gather_nonpaged_index_k=lambda **_: None,
+                _nonpaged_mqa_logits=fake_logits,
+            )
+            with (
+                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
+                envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
+                patch(f"{_INDEXER}.is_hip", return_value=False),
+                patch(f"{_INDEXER}.is_xpu", return_value=False),
+                patch(
+                    f"{_INDEXER}.get_platform",
+                    return_value=SimpleNamespace(is_sm120=False),
+                ),
+                patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=None),
+                patch(f"{_INDEXER}.plan_topk_v2", side_effect=fake_plan),
+                patch(f"{_INDEXER}.topk_transform_paged_v2", side_effect=fake_topk_v2),
+                patch(f"{_INDEXER}.topk_transform_paged", side_effect=fake_topk_v1),
+            ):
+                C4IndexerBackendMixin.forward_c4_indexer(
+                    backend,
+                    x=torch.zeros((num_rows, 4)),
+                    q_lora=torch.zeros((num_rows, 4)),
+                    c4_indexer=SimpleNamespace(use_fp4_indexer=False),
+                    forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+                )
+            should_use_topk_v2.assert_not_called()
+            return events
+
+        self.assertEqual(
+            run(True),
+            [
+                ("plan", [10, 20]),
+                ("logits", slice(0, 2)),
+                ("topk_v2", [10, 20]),
+                ("plan", [30, 40]),
+                ("logits", slice(2, 4)),
+                ("topk_v2", [30, 40]),
+                ("plan", [50]),
+                ("logits", slice(4, 5)),
+                ("topk_v2", [50]),
+            ],
+        )
+        self.assertEqual(
+            run(False),
+            [
+                ("logits", slice(0, 2)),
+                ("topk_v1", [10, 20]),
+                ("logits", slice(2, 4)),
+                ("topk_v1", [30, 40]),
+                ("logits", slice(4, 5)),
+                ("topk_v1", [50]),
+            ],
+        )
+
 
 class TestMqaLogitsBudgetArithmetic(CustomTestCase):
     def test_rows_per_chunk_keeps_one_chunk_inside_budget(self):
