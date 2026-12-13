@@ -5,13 +5,15 @@ tree without the merged launch serves: _sparse_mla_reduce_kernel, then mla_v_abs
 then for a gated layer the o_proj wrapper's kimi_k3_mla_output_gate. --unmerged times
 the pair this tree keeps past the merged launch's row limit: the reduce, then
 mla_v_absorb with the gate inside. Without either the script times
-mla_reduce_v_absorb, gate included. --past-limit adds 24 and 32 rows, which the
+mla_reduce_v_absorb, gate included. --past-limit adds 16, 24 and 32 rows, which the
 attention dispatch leaves to the unmerged pair. One JSON line per
 case (TP8: 12 heads padded to 16, K=512, N=128), over the split plans the Triton
-sparse MLA makes: 32 splits with 30 live, and 8 splits with 5 or 8 live, which from
-12 rows take the multi-token kernel.
+sparse MLA makes for them: 32 splits, all live, at 1..8 rows, and 16 splits, all live,
+at 9..15 rows (16 rows take the HIP split plan, which serves no value projection).
+--synthetic adds 8-split plans no TP8 verify batch reaches, the only ones that take
+the multi-token kernel.
 
-    PYTHONPATH=python python test/registered/kernels/benchmark/attention/bench_dsa_reduce_v_absorb.py
+    PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_reduce_v_absorb.py
 """
 
 import argparse
@@ -20,15 +22,6 @@ import statistics
 import sys
 
 import torch
-
-from sglang.test.ci.ci_register import register_amd_ci
-
-register_amd_ci(
-    est_time=120,
-    stage="base-a-jit-kernel-benchmark",
-    runner_config="amd",
-    disabled="gfx950-only microbenchmark; the AMD benchmark lane runs on MI300",
-)
 
 CALLS = 50
 REPLAYS = 7
@@ -70,6 +63,7 @@ def main():
     mode.add_argument("--baseline", action="store_true")
     mode.add_argument("--unmerged", action="store_true")
     parser.add_argument("--past-limit", action="store_true")
+    parser.add_argument("--synthetic", action="store_true")
     args = parser.parse_args()
 
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as absorb
@@ -80,11 +74,13 @@ def main():
     from sglang.kernels.ops.elementwise import mla_output_gate
 
     heads, h_padded, k_dim, v_dim = 12, 16, 512, 128
-    row_cases = [1, 2, 8, 12, 16]
+    plans = [(32, 32, [1, 2, 8]), (16, 16, [9, 12, 15])]
     if args.past_limit:
-        row_cases += [24, 32]
+        plans = [(s, a, r + [16, 24, 32]) for s, a, r in plans]
         if not (args.baseline or args.unmerged):
             absorb.REDUCE_MAX_TOKENS = 32
+    if args.synthetic:
+        plans += [(8, 5, [1, 12, 15]), (8, 8, [1, 12, 15])]
 
     def unmerged(case, gated, active):
         rows, splits = case["lse"].shape[:2]
@@ -123,7 +119,7 @@ def main():
 
     variant = "main" if args.baseline else "unmerged" if args.unmerged else "merged"
     run = merged if variant == "merged" else unmerged
-    for splits, active in ((32, 30), (8, 5), (8, 8)):
+    for splits, active, row_cases in plans:
         for rows in row_cases:
 
             def build():

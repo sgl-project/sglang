@@ -525,6 +525,113 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             got = attn._gated_o_proj_forward(x)
             self.assertTrue(torch.equal(got, want), (rows, served))
 
+    def test_request_travels_from_the_attention_core_to_the_kernel_and_back(self):
+        """forward_absorb_rocm_core hands its request to attn_mqa, the DSA backend
+        hands it to triton_sparse_mla_fwd unchanged, and the core finishes only what
+        the kernel did not: o_proj sees the gated absorb exactly once either way."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla as tsm
+        from sglang.srt.layers.attention import dsa_backend
+
+        rows, heads, k, v_dim = self._ROWS, self._HEADS, 512, self._V_DIM
+        torch.manual_seed(1)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        latent = torch.randn(rows, heads, k).bfloat16()
+        gate = torch.randn(rows, heads * v_dim).bfloat16()
+        absorbed = torch.bmm(latent.transpose(0, 1), w_vc).transpose(0, 1)
+        want = absorbed.flatten(1, 2) * torch.sigmoid(gate)
+
+        def project(request):
+            torch.bmm(
+                latent.transpose(0, 1), request.weight, out=request.out.transpose(0, 1)
+            )
+            request.out.mul_(torch.sigmoid(request.gate).view_as(request.out))
+            request.projected = True
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            head_dim=k + 64,
+            v_head_dim=k,
+            scaling=0.1,
+            is_cross_attention=False,
+        )
+        backend = mock.MagicMock()
+        backend.dsa_decode_impl = "triton"
+        backend.use_mha = False
+        backend.attn_dcp_size = 1
+        backend.dsa_shards_index_k = False
+        backend.use_fused_topk = True
+        backend.forward_metadata.dcp_gathered_prefill = False
+        backend.forward_metadata.max_seq_len_k = 100
+        backend._resolve_kpool_tail_backend = lambda topk, impl: impl
+        backend._pad_topk_indices = lambda topk, n: topk
+        backend._get_fused_topk_page_table = lambda topk: topk
+        backend.dsa_index_kpool = 0
+        backend.hisparse_coordinator = None
+        batch = _batch(ForwardMode.TARGET_VERIFY)
+        seen = []
+
+        def cpu_absorb(x, weight, out, gate=None):
+            torch.bmm(x.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            return out
+
+        for kernel_projects in (True, False):
+            seen.clear()
+
+            def kernel(**kwargs):
+                request = kwargs["value_projection"]
+                seen.append(request)
+                if kernel_projects:
+                    project(request)
+                    return request.out.unsqueeze(0)
+                return latent.flatten(1, 2).view(1, rows, heads, k)
+
+            def attn_mqa(q, k_, v_, fb, **kwargs):
+                request = kwargs["value_projection"]
+                result = dsa_backend.DeepseekSparseAttnBackend.forward_extend(
+                    backend,
+                    q,
+                    None,
+                    None,
+                    layer,
+                    fb,
+                    q_rope=kwargs["q_rope"],
+                    topk_indices=kwargs["topk_indices"],
+                    value_projection=request,
+                    save_kv_cache=False,
+                )
+                return result
+
+            attn = self._attn(mono_gate=gate, w_vc=w_vc)
+            attn.attn_mqa = attn_mqa
+            attn._orig_o_proj_forward = lambda x, *args, **kwargs: x
+            attn._return_pre_o_proj = False
+            attn._cached_output_gate = None
+            attn.o_proj = lambda x: (attn._gated_o_proj_forward(x), None)
+            attn.o_proj.weight = torch.empty(1, dtype=torch.bfloat16)
+            attn.next_skip_topk = None
+            attn.save_kv_cache = False
+            attn.rotary_emb = None
+            q_nope_out = torch.zeros(rows, heads, k, dtype=torch.bfloat16)
+            q_pe = torch.zeros(rows, heads, 64, dtype=torch.bfloat16)
+            topk = torch.zeros(rows, 4, dtype=torch.int32)
+            with (
+                mock.patch.object(tsm, "triton_sparse_mla_fwd", kernel),
+                mock.patch.object(_vab, "mla_v_absorb", cpu_absorb),
+                mock.patch.object(dsa_backend, "_IS_GFX95", False),
+                mock.patch.object(attn, "is_dcp_mla_decode_phase", lambda fb: False),
+            ):
+                out = attn.forward_absorb_rocm_core(
+                    q_pe, None, q_nope_out, None, batch, None, None, topk, None
+                )
+            self.assertEqual(len(seen), 1, kernel_projects)
+            self.assertIs(seen[0].gate, gate)
+            self.assertEqual(seen[0].projected, kernel_projects)
+            self.assertTrue(torch.equal(out, want), kernel_projects)
+
     def test_finish_without_the_absorb_runs_the_bmm_and_the_gate_it_took(self):
         """A latent mla_v_absorb does not take (fp32 here) gets the bmm and the
         gate the request took, as rocm_absorb_v_bmm and the o_proj wrapper would
