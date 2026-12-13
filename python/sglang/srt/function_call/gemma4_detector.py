@@ -100,7 +100,8 @@ def _parse_gemma4_array(arr_str: str) -> list:
                 elif arr_str[i] == "}":
                     depth -= 1
                 i += 1
-            items.append(_parse_gemma4_args(arr_str[obj_start : i - 1]))
+            obj_end = i - 1 if depth == 0 else i
+            items.append(_parse_gemma4_args(arr_str[obj_start:obj_end]))
 
         # Nested array
         elif arr_str[i] == "[":
@@ -113,7 +114,8 @@ def _parse_gemma4_array(arr_str: str) -> list:
                 elif arr_str[i] == "]":
                     depth -= 1
                 i += 1
-            items.append(_parse_gemma4_array(arr_str[sub_start : i - 1]))
+            sub_end = i - 1 if depth == 0 else i
+            items.append(_parse_gemma4_array(arr_str[sub_start:sub_end]))
 
         # Bare value
         else:
@@ -190,7 +192,8 @@ def _parse_gemma4_args(args_str: str) -> dict:
                 elif args_str[i] == "}":
                     depth -= 1
                 i += 1
-            result[key] = _parse_gemma4_args(args_str[obj_start : i - 1])
+            obj_end = i - 1 if depth == 0 else i
+            result[key] = _parse_gemma4_args(args_str[obj_start:obj_end])
 
         # Array: [...]
         elif args_str[i] == "[":
@@ -206,8 +209,8 @@ def _parse_gemma4_args(args_str: str) -> dict:
                 elif args_str[i] == "]":
                     depth -= 1
                 i += 1
-            arr_content = args_str[arr_start : i - 1]
-            result[key] = _parse_gemma4_array(arr_content)
+            arr_end = i - 1 if depth == 0 else i
+            result[key] = _parse_gemma4_array(args_str[arr_start:arr_end])
 
         # Bare value (number, boolean, etc.)
         else:

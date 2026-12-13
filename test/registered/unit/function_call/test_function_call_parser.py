@@ -6144,6 +6144,10 @@ class TestGemma4Detector(CustomTestCase):
         for args, expected in (
             ("location:foo{bar,unit:5", {"location": "foo{bar", "unit": 5}),
             ('location:Enter name:<|"|>', {"location": "Enter name:"}),
+            ("location:{b:12", {"location": {"b": 12}}),
+            ("location:[12", {"location": [12]}),
+            ("location:[{b:12", {"location": [{"b": 12}]}),
+            ("location:[[12", {"location": [[12]]}),
         ):
             with self.subTest(args=args):
                 text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|>"
