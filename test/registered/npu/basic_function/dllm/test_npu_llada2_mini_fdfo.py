@@ -2,7 +2,7 @@ import unittest
 
 from sglang.test.ascend.test_ascend_utils import (
     LLaDA2_0_MINI_WEIGHTS_PATH,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -51,9 +51,14 @@ class TestLLaDA2MiniFDFO(CustomTestCase):
         ]
         for common_arg in common_args:
             other_args = common_arg + (
-                ["--attention-backend", "ascend", "--disable-cuda-graph"]
+                [
+                    "--attention-backend",
+                    "ascend",
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                ]
             )
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model=model,
                 num_prompts=32,
                 random_input_len=6144,
