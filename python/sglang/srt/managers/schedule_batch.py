@@ -82,7 +82,10 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    windows_retire_by_forward,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
@@ -2089,7 +2092,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.tree_cache, "release_swa_prefix_lock"
             )
 
-            eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+            eviction_interval = window_retire_interval()
             window_evict_due, window_interval = self._window_eviction_trigger(
                 eviction_interval
             )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 import functools
 import math
-from typing import Callable, Dict, Iterable, Mapping, NamedTuple, Optional
+from typing import Callable, Dict, Iterable, Mapping, Optional
 
 import msgspec
 
@@ -532,7 +532,7 @@ def running_window_pricing(
     )
 
 
-class WindowRetirement(NamedTuple):
+class WindowRetirement(msgspec.Struct, frozen=True):
     """When the scheduler retires a request's window rows, as
     `request_demand` takes it (`window_retirement`)."""
 
@@ -542,6 +542,15 @@ class WindowRetirement(NamedTuple):
     # Whether the cache shares prefixes: its tree then locks a prompt's rows,
     # and retirement keeps the window in whole pages.
     shares_prefixes: bool = True
+
+
+def window_retire_interval() -> int:
+    """How often decode retires a request's window rows: once this many rows
+    fell out of a window past its cursor, or, where windows retire by forward
+    (`windows_retire_by_forward`), every this many forwards."""
+    from sglang.srt.environ import envs
+
+    return max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
 
 
 def windows_retire_by_forward() -> bool:
@@ -564,7 +573,6 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     retires once SGLANG_SWA_EVICTION_INTERVAL rows fell out of the window,
     behind the processed length, while each step allocates ahead of it by the
     decode-ahead (`get_decode_ahead`)."""
-    from sglang.srt.environ import envs
     from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
     from sglang.srt.runtime_context import get_schedule, get_spec
 
@@ -573,7 +581,7 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     overlap = not schedule.disable_overlap_schedule
     prefill_lag = chunk if overlap and not shares_prefixes and chunk > 0 else 0
     decode_lag = get_decode_ahead()
-    interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    interval = window_retire_interval()
     if windows_retire_by_forward():
         # Between two retirements every forward but the retiring one commits
         # its rows past the window, up to all of its draft tokens each.
