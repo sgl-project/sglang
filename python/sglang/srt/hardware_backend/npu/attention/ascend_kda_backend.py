@@ -492,6 +492,7 @@ class AscendKDAHybridLinearAttnBackend:
         # Delay importing AscendHybridLinearAttnBackend to avoid circular deps.
         from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
             AscendHybridLinearAttnBackend as _Base,
+            copy_conv_state_if_tracked,
         )
 
         # Dynamically create a subclass of _Base with our override.
@@ -585,13 +586,12 @@ class AscendKDAHybridLinearAttnBackend:
                             mamba_steps_to_track,
                         )
                     else:
-                        # No-op self-copy for non-tracked entries so we never run
-                        # bool-mask indexing (aten::nonzero) or a host numel check.
-                        track_mask = mamba_steps_to_track >= 0
-                        src_slots = torch.where(
-                            track_mask, dst_indices_tensor, mamba_track_indices
+                        copy_conv_state_if_tracked(
+                            conv_states,
+                            dst_indices_tensor,
+                            mamba_track_indices,
+                            mamba_steps_to_track,
                         )
-                        conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
 
                 if not has_conv_snapshots:
                     if dst_indices_tensor.numel() > 0:

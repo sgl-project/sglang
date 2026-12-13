@@ -567,18 +567,31 @@ class TestAscendKDAHybridLinearAttnBackend(CustomTestCase):
         self.assertEqual(self.mamba_mod.conv_state_rollback.call_args.args[3], 3)
 
     def test_track_without_snapshots_rolls_back_both(self):
+        conv_states = torch.arange(2 * 4 * 8, dtype=torch.bfloat16).reshape(2, 4, 8)
+        expected_working0 = conv_states[:, 0].clone()
+        expected_track3 = conv_states[:, 3].clone()
         backend = self._make_instance(
             supports_conv_snapshots=False,
             working=torch.tensor([0, 1]),
             track=torch.tensor([2, 3]),
         )
+        backend.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers = (
+            lambda: SimpleNamespace(
+                conv=[conv_states],
+                temporal=torch.zeros(2, 4, 2, 4, 4),
+                intermediate_ssm=torch.zeros(2, 2, 3, 2, 4, 4),
+                intermediate_conv_window=[torch.zeros(2, 2, 3, 8)],
+            )
+        )
         backend.update_mamba_state_after_mtp_verify(
             torch.tensor([2, 1]),
             torch.tensor([2, 3]),
-            torch.tensor([1, 0]),
+            torch.tensor([1, -1]),
             model=None,
         )
         self.assertEqual(self.mamba_mod.conv_state_rollback.call_count, 2)
+        torch.testing.assert_close(conv_states[:, 2], expected_working0)
+        torch.testing.assert_close(conv_states[:, 3], expected_track3)
 
     def test_track_with_snapshots_scatters_and_moves(self):
         backend = self._make_instance(

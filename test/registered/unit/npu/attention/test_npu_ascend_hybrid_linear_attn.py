@@ -20,9 +20,12 @@ from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
 )
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (  # noqa: E402
     _ASCEND_UB_BYTES,
+    _CONV_TRACK_BLOCK_SIZE,
     AscendHybridLinearAttnBackend,
     AscendMambaAttnBackendBase,
+    _is_entry_contiguous,
     _mamba_scatter_h_block_size,
+    copy_conv_state_if_tracked,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
@@ -428,6 +431,72 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
             self.assertEqual(rollback_mock.call_count, 2)
             torch.testing.assert_close(conv_states[:, 4], expected_working0)
             torch.testing.assert_close(conv_states[:, 5], expected_track5)
+
+
+class TestCopyConvStateIfTracked(CustomTestCase):
+    def test_empty_and_partial_track_copy_on_cpu(self):
+        conv_states = torch.arange(2 * 6 * 4 * 5, dtype=torch.bfloat16).reshape(
+            2, 6, 4, 5
+        )
+        orig = conv_states.clone()
+        copy_conv_state_if_tracked(
+            conv_states,
+            torch.tensor([], dtype=torch.int32),
+            torch.tensor([], dtype=torch.int32),
+            torch.tensor([], dtype=torch.int32),
+        )
+        torch.testing.assert_close(conv_states, orig)
+
+        copy_conv_state_if_tracked(
+            conv_states,
+            torch.tensor([0, 1, 2], dtype=torch.int32),
+            torch.tensor([3, 4, 5], dtype=torch.int32),
+            torch.tensor([2, -1, 0], dtype=torch.int32),
+        )
+        torch.testing.assert_close(conv_states[:, 3], orig[:, 0])
+        torch.testing.assert_close(conv_states[:, 4], orig[:, 4])
+        torch.testing.assert_close(conv_states[:, 5], orig[:, 2])
+
+    def test_npu_contiguous_dispatches_triton_kernel(self):
+        conv_states = MagicMock()
+        conv_states.numel.return_value = 34 * 127 * 8 * 12288
+        conv_states.device = SimpleNamespace(type="npu")
+        conv_states.ndim = 4
+        conv_states.shape = (34, 127, 8, 12288)
+        conv_states.stride.side_effect = lambda d: (
+            127 * 8 * 12288,
+            8 * 12288,
+            12288,
+            1,
+        )[d]
+        conv_states.element_size.return_value = 2
+        conv_states.__getitem__.return_value = SimpleNamespace(numel=lambda: 8 * 12288)
+
+        src = torch.tensor([0, 1, 2], dtype=torch.int32)
+        dst = torch.tensor([10, 11, 12], dtype=torch.int32)
+        steps = torch.tensor([-1, 3, -1], dtype=torch.int32)
+
+        launcher = MagicMock()
+        kernel_mock = MagicMock()
+        kernel_mock.__getitem__.return_value = launcher
+
+        with patch.object(hla_mod, "_copy_conv_state_if_tracked_kernel", kernel_mock):
+            copy_conv_state_if_tracked(conv_states, src, dst, steps)
+
+        kernel_mock.__getitem__.assert_called_once_with((3, 34))
+        launcher.assert_called_once()
+        args = launcher.call_args.args
+        kwargs = launcher.call_args.kwargs
+        self.assertIs(args[0], conv_states)
+        self.assertEqual(args[4], 127 * 8 * 12288)
+        self.assertEqual(args[5], 8 * 12288)
+        self.assertEqual(args[6], 8 * 12288)
+        self.assertEqual(kwargs["BLOCK_SIZE"], _CONV_TRACK_BLOCK_SIZE)
+
+    def test_is_entry_contiguous(self):
+        t = torch.zeros(2, 4, 8, 16)
+        self.assertTrue(_is_entry_contiguous(t, 2))
+        self.assertFalse(_is_entry_contiguous(t.transpose(2, 3), 2))
 
 
 if __name__ == "__main__":
