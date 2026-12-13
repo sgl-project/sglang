@@ -83,6 +83,7 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     bf16_gemm_backend: str
     flashinfer_cutedsl_swap_ab: Optional[bool]
     enable_fp32_lm_head: bool
+    quantize_lm_head_fp8: bool
 
     # Environment: the process that post-processes the weights.
     device_capability: str

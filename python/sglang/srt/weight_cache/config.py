@@ -255,6 +255,7 @@ def build_load_spec(
         bf16_gemm_backend=get_bf16_gemm_backend().value,
         flashinfer_cutedsl_swap_ab=swap_ab,
         enable_fp32_lm_head=execution.features.enable_fp32_lm_head,
+        quantize_lm_head_fp8=execution.features.quantize_lm_head_fp8,
         # Environment.
         **compute_env_stamp(),
     )

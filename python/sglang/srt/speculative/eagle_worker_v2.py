@@ -452,6 +452,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            # a tensor-shared FP8 head must carry its block scale + quant
+            # method to the draft, else bf16 activations x fp8 weight crash the
+            # first draft step (or produce scale-less garbage logits).
+            from sglang.srt.layers.quantization.lm_head_fp8 import (
+                propagate_lm_head_fp8_state,
+            )
+
+            draft_head = getattr(self.draft_runner.model, "lm_head", None)
+            if draft_head is not None and target_lm_head is not None:
+                propagate_lm_head_fp8_state(
+                    draft_head, target_lm_head, dst_model=self.draft_runner.model
+                )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner

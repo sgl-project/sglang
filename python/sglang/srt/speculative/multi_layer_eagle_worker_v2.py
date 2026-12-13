@@ -364,6 +364,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
 
     def init_lm_head(self):
         target_runner = self.target_worker.model_runner
+        from sglang.srt.layers.quantization.lm_head_fp8 import (
+            propagate_lm_head_fp8_state,
+        )
+        from sglang.srt.lora.layers import unwrap_lora_layer
+
+        target_lm_head = unwrap_lora_layer(
+            getattr(target_runner.model, "lm_head", None)
+        )
         # Share the embedding and lm_head
         for i in range(self.speculative_num_steps):
             embed, head = resolve_draft_embed_and_head(
@@ -374,6 +382,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 load_config=target_runner.load_config,
             )
             self.draft_runner_list[i].model.set_embed_and_head(embed, head)
+            # multi-tier sharing never calls maybe_share_target_lm_head,
+            # so propagate the FP8 head state to every tier explicitly.
+            draft_head = getattr(self.draft_runner_list[i].model, "lm_head", None)
+            if draft_head is not None and target_lm_head is not None:
+                propagate_lm_head_fp8_state(
+                    draft_head,
+                    target_lm_head,
+                    dst_model=self.draft_runner_list[i].model,
+                )
 
     def init_attention_backend(self):
         from sglang.srt.speculative.eagle_worker_v2 import (

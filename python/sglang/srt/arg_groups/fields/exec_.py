@@ -59,6 +59,15 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "If set, the LM head outputs (logits) are in FP32.",
     ] = False
+    quantize_lm_head_fp8: A[
+        bool,
+        "Quantize the LM head weight to block-FP8 [128, 128] at load time. "
+        "Opt-in: the head is read once per draft step plus once per verify step, "
+        "so halving its bytes speeds up decode, but it changes the logits. "
+        "CUDA sm>=89 only; on other devices (CPU/ROCm/XPU/NPU), for tied embeddings, "
+        "and for speculative token-map / EAGLE3 hot-token head slicing, the head stays "
+        "bf16 with a warning.",
+    ] = False
     enable_tf32_matmul: A[
         Optional[bool],
         Arg(
