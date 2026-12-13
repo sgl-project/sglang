@@ -2808,6 +2808,18 @@ class Envs:
     # The sigmoid router masks the padded rows (ids -1, weights 0) itself when the
     # one-warp / Triton router serves it, instead of a separate mask launch after it.
     SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
+    # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
+    # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
+    # only the token's local routes, and with the shared expert's partial sums reduced
+    # in the same all-reduce, the shared down projection and the finalize write straight
+    # into the all-reduce buffer (no pack kernel). Bit-identical.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: launch that finalize with PDL.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_PDL = EnvBool(False)
+    # With SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: split that finalize's hidden columns over this many programs per
+    # token (0/1 = one program per token). Each program still reduces every local route's full row for its rstd
+    # (same bits); at c1 (8 tokens) one program per token leaves most SMs idle.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS = EnvInt(0)
 
     # ===================================================================
     # MiniMax M3

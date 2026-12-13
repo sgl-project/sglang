@@ -19,6 +19,7 @@ from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -36,6 +37,18 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_parallel
+
+# SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: the indexed route finalize reads the dispatcher's
+# expert ids as they are and may write into the all-reduce EP buffer.
+_FUSED_MOE_FINALIZE = envs.SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE.get()
+_FUSED_MOE_FINALIZE_PDL = (
+    _FUSED_MOE_FINALIZE and envs.SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_PDL.get()
+)
+_FUSED_MOE_FINALIZE_COL_SPLITS = (
+    envs.SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS.get()
+    if _FUSED_MOE_FINALIZE
+    else 0
+)
 
 
 class ErgoModel(nn.Module):
@@ -242,6 +255,11 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
+        # takes the local offset); the route finalizer indexes local experts.
+        self.global_topk_ids = (
+            get_moe_runner_backend().is_flashinfer_mxfp4() and p.moe_ep_size > 1
+        )
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -310,13 +328,25 @@ class ErgoMoEFeedForward(nn.Module):
             mode.is_decode_or_idle() or mode.is_target_verify()
         )
         sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False), skip_all_reduce=pack)
-        routed, n = self._run_routed_experts(x), x.shape[0]
+        sh, n = relu2(sh, fast_math=False), x.shape[0]
         grp = get_parallel().attn_tp_group
-        if pack:
+        qm = self.shared_down_proj.quant_method
+        if pack and n and _FUSED_MOE_FINALIZE and hasattr(qm, "apply_into"):
+            # SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: the shared down projection and
+            # the routed finalize write the buffer's halves themselves (no pack);
+            # only quant methods that write into caller-owned storage can.
             with use_symmetric_memory(grp):
-                buf = sh.new_empty((2 * n, sh.shape[-1]))
-            pack_shared_routed(buf, sh, routed, 0)
+                buf = x.new_empty((2 * n, x.shape[-1]))
+            self.shared_down_proj(sh, skip_all_reduce=True, output_tensor=buf[:n])
+            self._run_routed_experts(x, out=buf[n:])
+        else:
+            sh, _ = self.shared_down_proj(sh, skip_all_reduce=pack)
+            routed = self._run_routed_experts(x)
+            if pack:
+                with use_symmetric_memory(grp):
+                    buf = sh.new_empty((2 * n, sh.shape[-1]))
+                pack_shared_routed(buf, sh, routed, 0)
+        if pack:
             buf = grp.all_reduce(buf) if n else buf
             sh, routed = buf[:n], buf[n:]
         elif n:
@@ -328,18 +358,44 @@ class ErgoMoEFeedForward(nn.Module):
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
 
-    def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
+    def _run_routed_experts(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        # out: [num_tokens, hidden] storage for the result, when given.
         topk_out = self.topk_router(x, self.compute_router_logits(x))
         disp = self.experts.dispatcher
         d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
         routes = self.experts.run_moe_core(dispatch_output=d_out)
-        return disp.combine(combine_input=self._finalize_routes(d_out, routes))
+        fin = self._finalize_routes(d_out, routes, out=out)
+        routed = disp.combine(combine_input=fin)
+        if out is not None and routed.data_ptr() != out.data_ptr():
+            return out.copy_(routed)
+        return routed
 
-    def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
+    def _finalize_routes(
+        self, d_out: _td.DispatchOutput, routes: _td.CombineInput, out=None
+    ):
+        # Into `out` where the layout allows (the caller copies otherwise).
         lo, hi = self.first_local_expert_id, self.end_local_expert_id
         sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
         eps = self.rms_norm_eps
         is_std = isinstance(routes, StandardCombineInput)
+        if is_std and routes.route_index is not None and _FUSED_MOE_FINALIZE:
+            # Global ids with this rank's offset (flashinfer_mxfp4) or local ids
+            # with 0; only the token's local routes are read.
+            tk, off = d_out.topk_output, lo if self.global_topk_ids else 0
+            ids, w = tk.topk_ids, tk.topk_weights.float()
+            out = _ep.expert_rmsnorm_weighted_sum_indexed_global(
+                hs,
+                routes.route_index,
+                ids,
+                off,
+                w,
+                sc,
+                eps,
+                out=out,
+                use_pdl=_FUSED_MOE_FINALIZE_PDL,
+                col_splits=_FUSED_MOE_FINALIZE_COL_SPLITS,
+            )
+            return StandardCombineInput(out)
         if is_std and routes.route_index is not None:
             # Expert-sorted rows + each route's row: only local routes are read.
             tk = d_out.topk_output
