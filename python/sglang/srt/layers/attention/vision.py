@@ -456,6 +456,7 @@ class VisionSdpaAttention(nn.Module):
         s: int,
         cu_seqlens: Optional[torch.Tensor],
         flatten_batch: bool = False,
+        cache: bool = True,
     ) -> Optional[torch.Tensor]:
         r"""
         Creates a non-causal 4D mask of shape `(b, 1, s, s)` or `(1, 1, s, s)`.
@@ -470,8 +471,12 @@ class VisionSdpaAttention(nn.Module):
             return None
 
         cu_seqlens_tuple = tuple(cu_seqlens.cpu().tolist())
-
-        return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
+        generate = (
+            self._generate_mask_cache
+            if cache
+            else self._generate_mask_cache.__wrapped__
+        )
+        return generate(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
         self,
@@ -641,7 +646,11 @@ class VisionSdpaAttention(nn.Module):
         # [b, 1, s, s]
         if attention_mask is None:
             attention_mask = self.generate_patch_attention_mask(
-                s, cu_seqlens, flatten_batch=self.flatten_batch
+                s,
+                cu_seqlens,
+                flatten_batch=self.flatten_batch,
+                # vision `auto` probes: their masks would stay on the host
+                cache=kwargs.get("cache_mask", True),
             )
 
         if attention_mask is None:

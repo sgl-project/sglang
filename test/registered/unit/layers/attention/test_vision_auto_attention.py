@@ -298,7 +298,7 @@ def test_a_lead_under_5_percent_at_the_call_is_settled_at_the_extremes(
     steady_tokens = {
         keywords["q"].shape[0] for name, keywords in stubbed if name == "Steady"
     }
-    assert (steady_tokens != {7744}) == steady_timed_at_edges
+    assert (steady_tokens != {8192}) == steady_timed_at_edges
 
 
 def test_a_compiling_candidate_must_repay_its_compile_within_one_forward(
@@ -518,19 +518,16 @@ def test_cached_uniform_tiles_are_measurable(stubbed, tiles):
     )
 
 
-def test_single_image_with_fresh_offsets_probes_physical_batches(stubbed):
-    call = _call([64], bsz=1, seq_len=64)
-    lengths = [64] * 256
-    probe = vision_auto._synthetic_call(call, lengths=lengths, host_offsets=True)
-    assert (probe["bsz"], probe["seq_len"]) == (256, 64)
-    assert not vision_auto._dense_batch(probe)
-    assert probe["cu_seqlens"].tolist() == list(range(0, 16385, 64))
-    assert (
-        vision_auto._sdpa_mask_bytes(
-            call, lengths, flatten_batch=False, maskless_sdpa=True
-        )
-        == 256 * 64**2
+def test_fresh_offsets_time_single_images_only(stubbed, monkeypatch):
+    """A MiniCPM image brings fresh offsets, and an image batch with fresh
+    offsets always runs the default: warmup must not time (or budget the SDPA
+    masks of) batches no call can use."""
+    monkeypatch.setattr(
+        vision_auto, "_WARMUP_LAYOUTS", ((64, 256), (2048, 128), (4096, 1))
     )
+    _auto().forward(**_call([4096], bsz=1, seq_len=4096), max_seqlen=None)
+    probes = [keywords for _, keywords in stubbed]
+    assert probes and all(probe["bsz"] == 1 for probe in probes)
 
 
 def test_packed_video_only_budgets_a_mask_when_sdpa_needs_one(stubbed):
@@ -589,6 +586,76 @@ def test_implicit_offsets_probe_the_segments_kernels_resolve(
         assert int(offsets[-1]) == probe["q"].shape[0]
         assert int(offsets.diff().max()) == probe["max_seqlen"]
     assert any(probe["bsz"] > 1 for probe in probes) == (incumbent == "default")
+
+
+def test_an_edge_out_of_memory_keeps_the_default_and_the_request(stubbed, monkeypatch):
+    """A first forward's own bucket is timed on synthetic inputs inside the
+    out-of-memory guard: an edge probe that cannot be allocated leaves the
+    default in place instead of failing the request, and the forward's own
+    tensors are never timed."""
+    synthetic_call = vision_auto._synthetic_call
+
+    def short_of_memory_at_the_lower_edge(call, *, lengths, **kwargs):
+        if sum(lengths) < 7000:
+            raise torch.OutOfMemoryError("lower edge")
+        return synthetic_call(call, lengths=lengths, **kwargs)
+
+    monkeypatch.setattr(
+        vision_auto, "_synthetic_call", short_of_memory_at_the_lower_edge
+    )
+    layer = _auto()
+    call = _call([1936] * 4)
+    layer.forward(**call)
+    assert _chosen(layer, call).best == "default"
+    assert stubbed and all(keywords["q"] is not call["q"] for _, keywords in stubbed)
+
+
+def test_a_failed_cudnn_probe_releases_its_workspace(monkeypatch):
+    class Raising:
+        workspace_buffer = None
+
+        def forward(self, **kwargs):
+            raise RuntimeError("cuDNN rejected the layout")
+
+    monkeypatch.setattr(vision_auto, "FLASHINFER_WORKSPACE_SIZE_BYTES", 16)
+    monkeypatch.setattr(vision_auto._DenseFlashInferCudnn, "_cached", (None, 0, None))
+    monkeypatch.setattr(
+        vision_auto,
+        "prepare_flashinfer_cudnn_vision_attention_metadata",
+        lambda *args, **kwargs: None,
+    )
+    cudnn = vision_auto._DenseFlashInferCudnn.__new__(vision_auto._DenseFlashInferCudnn)
+    torch.nn.Module.__init__(cudnn)
+    cudnn._inner = Raising()
+    call = _call([64])
+    with pytest.raises(RuntimeError):
+        cudnn.forward(**call)
+    assert cudnn._inner.workspace_buffer is None
+
+
+class _TimedSdpa(vision.VisionSdpaAttention):
+    timing = _Stub.timing
+    first_ms = _Stub.first_ms
+    cost = staticmethod(_Stub.cost)
+    compile_ms = 0.0
+
+
+def test_probe_masks_stay_out_of_the_serving_mask_cache(stubbed, monkeypatch):
+    """InternVL tiles reach SDPA as a batch with cached offsets, so SDPA builds
+    a host mask per layout; the masks of timed layouts must not stay cached."""
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _TimedSdpa)
+    monkeypatch.setattr(vision_auto, "_WARMUP_LAYOUTS", ((64, 4), (32, 8)))
+    vision.VisionSdpaAttention._generate_mask_cache.cache_clear()
+    layer = vision_auto.VisionAutoAttention(
+        incumbent="sdpa", head_dim=HEAD_DIM, num_heads=HEADS, num_kv_heads=HEADS
+    )
+    tiles = vision._get_cu_seqlens_for_shape(2, 64, device=torch.device("cpu"))
+    call = _call([64, 64], bsz=2, seq_len=64, cu_seqlens=tiles, forward_metadata=None)
+    layer.forward(**call, max_seqlen=None)
+    # the call's bucket and both warmup layouts were timed through SDPA
+    assert len(vision_auto._DECISIONS) == 3
+    # the served call's own mask only
+    assert vision.VisionSdpaAttention._generate_mask_cache.cache_info().currsize == 1
 
 
 def test_physical_batches_keep_their_layout(stubbed):

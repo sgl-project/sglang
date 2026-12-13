@@ -4,10 +4,10 @@ this GPU runs, measured while a layer shape serves its first vision forward.
 A bucket is one doubling of the longest segment and one of the total tokens, and
 whether the segments are equal. A kernel replaces the platform default for a
 bucket only when it is at least 5% faster back to back and no slower on the GPU
-at the call that opened the bucket, and no slower in either timing at the
-bucket's two extremes, where rankings flip with the number of waves. Kernels
-within 5% of each other at the call are settled by their worst ratio to the
-default across the call and the extremes. A kernel that pays a compile for each
+at the bucket's largest layout, and no slower in either timing at the bucket's
+two extremes, where rankings flip with the number of waves. Kernels within 5%
+of each other at the largest layout are settled by their worst ratio to the
+default across it and the extremes. A kernel that pays a compile for each
 new exact shape (cuDNN SDPA) must also earn it back within one forward: its
 smallest saving per call, times the calls a forward makes in the bucket, has to
 cover the compile. Until a forward has been counted, the fastest kernel without
@@ -15,10 +15,12 @@ such a cost stands in.
 
 Kernels are timed only during the first forward of a layer shape, which a
 server's warmup request runs: on the buckets that forward meets and on a set of
-image, video and window layouts. A bucket first met later runs the default and
-is recorded, to be timed on the next start. Decisions are kept on disk per GPU
-and software stack (`SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR`), so a later start
-only runs each chosen kernel once to load it.
+image, video and window layouts, always on synthetic inputs, never on the
+forward's own tensors. A bucket that could not be timed then, or is first met
+later, runs the default and is recorded, to be timed on the next start.
+Decisions are kept on disk per GPU and software stack
+(`SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR`), so a later start only runs each
+chosen kernel once to load it.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ import time
 from typing import Any, Callable, Iterable, Optional
 
 import msgspec
+import psutil
 import torch
 import torch.nn as nn
 
@@ -224,18 +227,20 @@ class _DenseFlashInferCudnn(nn.Module):
         self._inner.workspace_buffer = torch.empty(
             FLASHINFER_WORKSPACE_SIZE_BYTES, dtype=torch.uint8, device=q.device
         )
-        output = self._inner.forward(
-            q=q.contiguous(),
-            k=k.contiguous(),
-            v=v.contiguous(),
-            cu_seqlens=None,
-            bsz=bsz,
-            seq_len=seq_len,
-            softmax_scale=softmax_scale,
-            forward_metadata=metadata,
-        )
-        self._inner.workspace_buffer = None
-        return output
+        try:
+            return self._inner.forward(
+                q=q.contiguous(),
+                k=k.contiguous(),
+                v=v.contiguous(),
+                cu_seqlens=None,
+                bsz=bsz,
+                seq_len=seq_len,
+                softmax_scale=softmax_scale,
+                forward_metadata=metadata,
+            )
+        finally:
+            # a candidate that raised is rejected, and must not keep the buffer
+            self._inner.workspace_buffer = None
 
 
 class _CallerOwned(nn.Module):
@@ -381,10 +386,10 @@ class VisionAutoAttention(nn.Module):
             self._warm_up(key, call, state)
         if state.calls_per_forward is None:
             self._count(call, state)
+        if key not in _DECISIONS and state.calls_per_forward is None:
+            self._time_bucket(key, call, state)
         decision = _DECISIONS.get(key)
-        if decision is None and state.calls_per_forward is None:
-            decision = self._decide(key, call, state)
-        elif decision is None:
+        if decision is None:
             decision = _DECISIONS[key] = _Decision(
                 fallback=self._incumbent, best=self._incumbent
             )
@@ -511,47 +516,61 @@ class VisionAutoAttention(nn.Module):
         for bucket in sorted(
             buckets, key=lambda bucket: (bucket[2], bucket[1], bucket[3])
         ):
-            _, length_bucket, token_bucket, equal, bucket_host_offsets = bucket
-            lengths = _layout(
-                1 << length_bucket,
-                1 << (token_bucket - length_bucket),
-                equal=equal,
+            if not self._time_bucket(bucket, call, state):
+                return
+
+    def _time_bucket(self, bucket: tuple, call: dict, state: _LayerShapeState) -> bool:
+        """Times ``bucket`` at its largest layout on synthetic inputs shaped like
+        ``call``, or runs the kernels decided for it once; never on ``call``'s own
+        tensors. False when memory ran out, which leaves the bucket undecided."""
+        _, length_bucket, token_bucket, equal, host_offsets = bucket
+        lengths = _layout(
+            1 << length_bucket,
+            1 << (token_bucket - length_bucket),
+            equal=equal,
+        )
+        if lengths is None or not self._servable(call, lengths=lengths, equal=equal):
+            return True
+        if not _fits(
+            call,
+            lengths=lengths,
+            flatten_batch=self._flatten_batch,
+            maskless_sdpa=self._maskless_sdpa,
+        ):
+            logger.info(
+                "vision attention auto: %s does not fit in free memory; "
+                "skipping this layout",
+                _describe(bucket),
             )
-            if lengths is None or (
-                _physical_batch(call, self._flatten_batch)
-                and not (equal and (len(lengths) == 1 or not self._one_image_per_call))
-            ):
-                continue
-            if not _fits(
+            return True
+        try:
+            synthetic = _synthetic_call(
                 call,
                 lengths=lengths,
+                host_offsets=host_offsets,
                 flatten_batch=self._flatten_batch,
-                maskless_sdpa=self._maskless_sdpa,
-            ):
-                logger.info(
-                    "vision attention auto: %s does not fit in free memory; "
-                    "skipping this layout",
-                    _describe(bucket),
-                )
-                continue
-            try:
-                synthetic = _synthetic_call(
-                    call,
-                    lengths=lengths,
-                    host_offsets=bucket_host_offsets,
-                    flatten_batch=self._flatten_batch,
-                )
-                decision = _DECISIONS.get(bucket)
-                if decision is None:
-                    self._decide(bucket, synthetic, state)
-                    continue
-                for name in {decision.fallback, decision.best} - {self._incumbent}:
-                    self._backends[name].forward(**synthetic)
-            except torch.OutOfMemoryError:
-                logger.warning(
-                    "vision attention auto: out of memory at %s", _describe(bucket)
-                )
-                return
+            )
+            decision = _DECISIONS.get(bucket)
+            if decision is None:
+                self._decide(bucket, synthetic, state)
+                return True
+            for name in {decision.fallback, decision.best} - {self._incumbent}:
+                self._backends[name].forward(**synthetic)
+        except torch.OutOfMemoryError:
+            logger.warning(
+                "vision attention auto: out of memory at %s", _describe(bucket)
+            )
+            return False
+        return True
+
+    def _servable(self, call: dict, *, lengths: list[int], equal: bool) -> bool:
+        """Whether a call this layer serves can have ``lengths``: offsets that
+        come from the batch shape express only equal segments; fresh offsets
+        in a physical batch are never measured; and a flatten_batch SDPA takes
+        one image per call."""
+        if not _physical_batch(call, self._flatten_batch) or len(lengths) == 1:
+            return True
+        return equal and _dense_batch(call) and not self._one_image_per_call
 
     def _decide(self, key: tuple, call: dict, state: _LayerShapeState) -> _Decision:
         """Kernels clearly faster at the call are tried fastest first at the
@@ -821,13 +840,16 @@ def _fits(
 ) -> bool:
     q = call["q"]
     tokens = sum(lengths)
-    needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
-    needed += _sdpa_mask_bytes(
+    mask = _sdpa_mask_bytes(
         call, lengths, flatten_batch=flatten_batch, maskless_sdpa=maskless_sdpa
     )
+    needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
     free, _ = torch.cuda.mem_get_info(q.device)
     idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
-    return needed <= free + idle
+    # SDPA builds the mask on the host, then copies it to the GPU.
+    return needed + mask <= free + idle and (
+        mask == 0 or mask <= psutil.virtual_memory().available
+    )
 
 
 def _describe(key: tuple) -> str:
@@ -939,6 +961,7 @@ def _synthetic_call(
         "max_seqlen": max_seqlen,
         "sequence_lengths": None,
         "output_ws": None,
+        "cache_mask": False,
     }
 
 
