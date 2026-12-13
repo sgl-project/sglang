@@ -461,9 +461,8 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             self.skipTest("gfx950-only DSA decode kernels")
 
     def test_fp4_front_prenorm_matches_unfused_bit_exact(self):
-        """Fused k_norm + FP4 key store + Q/gate pack matches unfused bit-for-bit,
-        including canceling large values, negative and slot-0 skips, k_tokens > q_tokens,
-        and rejecting non-contiguous page buffers."""
+        """The fused front writes the unfused sequence's bytes, and declines
+        non-contiguous page buffers."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
         torch.manual_seed(0)
@@ -758,6 +757,172 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         self.assertTrue(torch.equal(q_cap.payload, q_ref.payload))
         self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
         self.assertTrue(torch.equal(w_cap, w_ref))
+
+    def test_hip_graph_replay_stores_index_and_mla_rows_as_the_unfused_writes(self):
+        """A HIP graph of the production front, MLA rows included, replayed on new
+        rows, new slots and padding, leaves both caches as the unfused writes do:
+        store_fp4_index_k, then quantize_k_cache_separate and the pool's scatter."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.kernels.ops.kvcache.mla_buffer import (
+            Fp8DsMlaRows,
+            set_mla_kv_buffer_dcp_sharded_triton,
+            set_mla_kv_buffer_triton,
+        )
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+            quantize_k_cache_separate,
+        )
+
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
+            device
+        )
+        indexer = SimpleNamespace(
+            k_norm=kn, n_heads=32, head_dim=128, softmax_scale=128**-0.5
+        )
+        for tokens, world, rank, scale_ue8m0 in (
+            (8, 1, 0, True),
+            (96, 8, 3, False),
+        ):
+            slots = 4 * tokens
+            key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+            query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
+            gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
+            rows = Fp8DsMlaRows(
+                k_nope=torch.randn(tokens, 512, dtype=torch.bfloat16, device=device),
+                k_rope=torch.randn(tokens, 64, dtype=torch.bfloat16, device=device),
+            )
+            loc = torch.arange(1, tokens + 1, dtype=torch.int64, device=device)
+            pages = slots // world // 64 + 1
+            k_pay = torch.zeros((pages, 4096), dtype=torch.uint8, device=device)
+            k_scl = torch.zeros((pages, 256), dtype=torch.uint8, device=device)
+            kv = torch.zeros(
+                (slots // world + 1, 1, 656), dtype=torch.uint8, device=device
+            )
+            pool = object.__new__(DSATokenToKVPool)
+            pool.dsa_kv_cache_store_fp8 = True
+            pool.kv_scale_ue8m0 = scale_ue8m0
+            pool.dcp_replicated = False
+            pool.get_key_buffer = lambda layer_id: kv
+            pool.get_index_k_fp4_buffers = lambda layer_id: (k_pay, k_scl)
+
+            def front():
+                return dsa_indexer_hip.fp4_index_front_prenorm(
+                    indexer,
+                    SimpleNamespace(out_cache_loc=loc),
+                    0,
+                    key,
+                    query,
+                    gate,
+                    rows,
+                )
+
+            with (
+                forward_context(
+                    ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+                ),
+                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
+                patch.object(dsa_indexer, "dsa_shards_index_k", return_value=world > 1),
+            ):
+                front()
+                torch.cuda.synchronize()
+                rows.stored = False
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    q_cap, w_cap = front()
+                self.assertTrue(rows.stored, "the pool's own write must be skipped")
+
+                for replay in range(2):
+                    key.normal_(0.0, 2.0)
+                    query.normal_(0.0, 1.5)
+                    gate.normal_()
+                    rows.k_nope.normal_(0.0, 4.0)
+                    rows.k_rope.normal_()
+                    loc.copy_(torch.randperm(slots, device=device)[:tokens])
+                    loc[replay::5] = 0
+                    k_pay.fill_(0x5A)
+                    k_scl.fill_(0x3C)
+                    kv.fill_(0x77)
+                    graph.replay()
+                    torch.cuda.synchronize()
+
+                    pay_ref, scl_ref, kv_ref = (
+                        torch.full_like(k_pay, 0x5A),
+                        torch.full_like(k_scl, 0x3C),
+                        torch.full_like(kv, 0x77),
+                    )
+                    owned = (loc > 0) & (loc % world == rank)
+                    fp4_index_hip.store_fp4_index_k(
+                        kn(key), pay_ref, scl_ref, torch.where(owned, loc // world, -1)
+                    )
+                    q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
+                        query, gate, indexer.softmax_scale
+                    )
+                    nope, rope = quantize_k_cache_separate(
+                        rows.k_nope, rows.k_rope, scale_ue8m0=scale_ue8m0
+                    )
+                    if world == 1:
+                        set_mla_kv_buffer_triton(kv_ref, loc, nope, rope)
+                    else:
+                        set_mla_kv_buffer_dcp_sharded_triton(kv_ref, loc, nope, rope)
+                    case = f"T={tokens}, world={world}, replay={replay}"
+                    self.assertTrue(owned.any() and not owned.all(), msg=case)
+                    self.assertTrue(torch.equal(kv, kv_ref), msg=f"MLA rows, {case}")
+                    self.assertTrue(torch.equal(k_pay, pay_ref), msg=case)
+                    self.assertTrue(torch.equal(k_scl, scl_ref), msg=case)
+                    self.assertTrue(torch.equal(q_cap.payload, q_ref.payload))
+                    self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
+                    self.assertTrue(torch.equal(w_cap, w_ref))
+
+    def test_pool_write_takes_the_one_launch_writer_only_where_it_is_faster(self):
+        """Without DCP the pool hands rows to the one-launch writer up to its row
+        limit and to quantize + scatter above it; a DCP rank always takes the
+        writer. Either way the stored bytes are the same."""
+        from sglang.kernels.ops.kvcache import mla_buffer
+        from sglang.srt.mem_cache import memory_pool
+
+        limit = mla_buffer.FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS
+        device = torch.device("cuda")
+        torch.manual_seed(3)
+        for tokens, world, rank, one_launch in (
+            (limit, 1, 0, True),
+            (limit + 1, 1, 0, False),
+            (limit + 1, 8, 3, True),
+        ):
+            k_nope = torch.randn(tokens, 512, dtype=torch.bfloat16, device=device) * 4
+            k_rope = torch.randn(tokens, 64, dtype=torch.bfloat16, device=device)
+            loc = torch.randperm(tokens + 8, device=device)[:tokens]
+            kv_ref = torch.full(
+                ((tokens + 8) // world + 1, 1, 656), 0x77, dtype=torch.uint8
+            ).to(device)
+            kv_got = kv_ref.clone()
+            mla_buffer.set_mla_kv_buffer_fp8_ds_mla_triton(
+                kv_ref,
+                loc,
+                k_nope,
+                k_rope,
+                scale_ue8m0=True,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
+            pool = object.__new__(DSATokenToKVPool)
+            pool.use_dsa = True
+            pool.dtype = torch.float8_e4m3fn
+            pool.dsa_kv_cache_store_fp8 = True
+            pool.kv_scale_ue8m0 = True
+            pool.dcp_replicated = False
+            pool.write_loc_is_dcp_resolved = False
+            with (
+                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
+                patch.object(
+                    memory_pool,
+                    "set_mla_kv_buffer_fp8_ds_mla_triton",
+                    wraps=mla_buffer.set_mla_kv_buffer_fp8_ds_mla_triton,
+                ) as writer,
+            ):
+                pool._write_mla_kv_buffer(kv_got, loc, k_nope, k_rope)
+            self.assertEqual(writer.call_count, int(one_launch), (tokens, world))
+            self.assertTrue(torch.equal(kv_got, kv_ref), (tokens, world))
 
     def test_fp4_front_dcp_owner_and_unused_q_scales(self):
         """Fused front computes DCP ownership inline and zeros all unused Q-scale tiles."""
