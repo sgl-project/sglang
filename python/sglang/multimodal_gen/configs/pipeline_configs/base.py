@@ -257,6 +257,11 @@ class PipelineConfig:
         del server_args
         return ()
 
+    def checkpoint_subfolder(self, server_args: Any) -> str | None:
+        """Repository subfolder holding the model_index.json this deployment
+        loads, for sizing the checkpoint before the pipeline resolves it."""
+        return server_args.model_subfolder
+
     def get_supported_task_types(self) -> tuple[ModelTaskType, ...]:
         """Return the tasks implemented by this configured pipeline.
 
