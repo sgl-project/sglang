@@ -3,6 +3,7 @@ title: Qwen3-VL
 metatags:
     description: "Deploy Qwen3-VL vision-language models with SGLang - open model for text, 262K context, enhanced visual reasoning and agent capabilities."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
 
 

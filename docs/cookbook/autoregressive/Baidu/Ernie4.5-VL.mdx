@@ -3,6 +3,7 @@ title: Ernie4.5-VL
 metatags:
     description: "Deploy Ernie4.5-VL vision-language model with SGLang - community contribution guide for Baidu's multimodal model."
 modalities: [text]
+capabilities: [vlm, mllm]
 ---
 
 ## 📝 Community Contribution Welcome

@@ -2,10 +2,12 @@
 graph recorded on the shared capture stream and the alt stream carries it."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.early_verify_metadata import (
     EarlyVerifyMetadata,
 )
@@ -55,6 +57,9 @@ class _GlueBackend:
     def __init__(self):
         self.seq_lens = torch.zeros(4, device="cuda")
 
+    def requires_eager_metadata_for(self, forward_mode):
+        return self.requires_eager_metadata
+
     def init_forward_metadata_out_graph(self, fb_view):
         self.seq_lens.add_(1)
 
@@ -88,8 +93,9 @@ class TestGraphStreamPriority(CustomTestCase):
     def test_verify_metadata_streams_carry_it(self):
         glue = MetadataGlueGraph("cuda", strict=True)
         backend = _GlueBackend()
+        fb_view = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
         for _ in range(MetadataGlueGraph.NUM_WARMUP + 1):
-            glue.run(backend, fb_view=None, key="k")
+            glue.run(backend, fb_view=fb_view, key="k")
         torch.cuda.synchronize()
         self.assertTrue(glue.is_captured("k"))
         self.assertEqual(glue._capture_stream.priority, PRIORITY)
