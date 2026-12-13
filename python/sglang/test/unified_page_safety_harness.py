@@ -51,7 +51,6 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.page_usage import VACATED
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.runtime_context import get_parallel
@@ -70,6 +69,8 @@ CHECKS = (
     "ledger_leak",
     "crash",
 )
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 
 class Violation(Exception):
@@ -146,22 +147,22 @@ def build_chain(cfg: StressConfig, device: str):
     floating between them; returns ``(arena, allocator)``."""
     owner_dir = cfg.owner_grows
     state_dir = "up" if owner_dir == "down" else "down"
-    full = MHASubPoolSpec(
-        name="full",
+    full = token_sub_pool(
+        "full",
+        owner_dir,
+        geometry=MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
+        ),
         layer_num=cfg.full_layers,
-        head_num=1,
-        head_dim=4,
-        store_dtype=torch.float16,
-        grow_direction=owner_dir,
     )
     windows = [
-        MHASubPoolSpec(
-            name=WINDOW_NAMES[i],
+        token_sub_pool(
+            WINDOW_NAMES[i],
+            "float",
+            geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
+            ),
             layer_num=cfg.window_layers[i],
-            head_num=1,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="float",
         )
         for i in range(cfg.windows)
     ]
@@ -176,23 +177,23 @@ def build_chain(cfg: StressConfig, device: str):
     )
     ps = cfg.page_size
     sink = max(
-        full.entry_bytes() * ps,
+        full.layout.entry_bytes * ps,
         state.entry_bytes(),
-        *(w.entry_bytes() * ps for w in windows),
+        *(w.layout.entry_bytes * ps for w in windows),
     )
     total = (
         sink
-        + cfg.full_pages * ps * full.entry_bytes()
-        + sum(n * ps * w.entry_bytes() for n, w in zip(cfg.window_pages, windows))
+        + cfg.full_pages * ps * full.layout.entry_bytes
+        + sum(n * ps * w.layout.entry_bytes for n, w in zip(cfg.window_pages, windows))
         + cfg.state_slots * state.entry_bytes()
     )
     # Every band sizes its entries over the whole arena: keep it a multiple
     # of every unit so that no band's last unit is cut.
     lcm = 1
     for unit in (
-        full.entry_bytes() * ps,
+        full.layout.entry_bytes * ps,
         state.entry_bytes(),
-        *(w.entry_bytes() * ps for w in windows),
+        *(w.layout.entry_bytes * ps for w in windows),
     ):
         lcm = np.lcm(lcm, unit)
     total = int(-(-total // lcm) * lcm)

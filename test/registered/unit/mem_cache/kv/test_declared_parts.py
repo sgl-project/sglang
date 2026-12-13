@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
     FullLifetime,
     MHAGeometry,
     StateGeometry,
@@ -33,6 +34,8 @@ from sglang.srt.mem_cache.kv.decl import (
     with_state_ple,
     with_state_replay,
 )
+from sglang.srt.mem_cache.kv.layout.base import layer_rows
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -266,11 +269,14 @@ class TestDeclaredParts(CustomTestCase):
                     patch.object(controller, "_build_unified_plan", return_value=None),
                 ):
                     config = controller._generate_storage_config("ranked-model")
-                page = view.host_layout().get_page_envelope_buffer()[1]
+                page = storage.host_layout("full").get_page_envelope_buffer()[1]
                 page.fill_(23)
-                entry = plan.owner().spec
-                rows = page.view(4, entry.entry_bytes())
-                rows[:, entry.draft_offset_in_entry() :] = 101 + rank
+                layout = plan.owner().layout
+                draft = min(
+                    t.layer_offsets[0] for t in layout.types if t.owner != "target"
+                )
+                rows = page.view(4, layout.entry_bytes)
+                rows[:, draft:] = 101 + rank
                 backend = HiCacheFile(config, file_path=directory)
                 if config.is_storage_writer:
                     self.assertTrue(backend.set("prefix-page", page))
@@ -460,6 +466,7 @@ class TestDeclaredParts(CustomTestCase):
                                 arena=a.arena,
                                 plan=storage._plan,
                                 owner="full",
+                                runner=depth,
                                 page_size=4,
                                 lanes_by_host={"draft_swa": {0: depth}},
                             ),
@@ -760,8 +767,8 @@ class TestDeclaredParts(CustomTestCase):
         )
         self.assertGreaterEqual(
             sized.total_bytes,
-            cap * owner.spec.entry_bytes()
-            + sized.window_tokens * window.spec.entry_bytes(),
+            cap * owner.layout.entry_bytes
+            + sized.window_tokens * window.layout.entry_bytes,
         )
         self.assertGreater(sized.window_tokens, 0)
 
@@ -789,12 +796,13 @@ class TestDeclaredParts(CustomTestCase):
             ),
             page_size=4,
         )
-        spec = plan.owner().spec
+        owner = plan.owner()
         mla = MLAView(
             arena=storage.allocator.arena,
-            spec=spec,
-            kv_cache_dtype=torch.bfloat16,
-            page_size=4,
+            sub_pool=owner.name,
+            layout=owner.layout,
+            geometry=owner.parts[0].geometry,
+            model_layer_ids=owner.layer_ids,
         )
         arena = storage.allocator.arena
         prefix = arena.raw.numel() // 2
@@ -1030,7 +1038,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized.fixed[0].bytes, expected_table)
         self.assertEqual(
             sized.units("mamba"),
-            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").spec.entry_bytes(),
+            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").layout.entry_bytes,
         )
         smaller = size_plan(
             plan, msgspec.structs.replace(inp, budget_bytes=700000), frozen=sized
@@ -1524,7 +1532,7 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_decode_replay_records_and_cursor_move_together(self):
         """The decode ring and its cursor lag the slot's state, so they are the
-        slot's: copied, cleared and backed up with its entry."""
+        slot's: copied and cleared with its entry."""
         storage, plan, _ = _build(
             state=True,
             replay=StateReplay(
@@ -1537,12 +1545,14 @@ class TestDeclaredParts(CustomTestCase):
         for part in view.extra_parts:
             view.extra_views[part.name].select(part.row_axis, 3).fill_(5)
         view.copy_from(torch.tensor([3]), torch.tensor([7]))
-        saved = view.get_cpu_copy(torch.tensor([7]))
-        view.clear_slots(torch.tensor([7]))
-        view.load_cpu_copy(saved, torch.tensor([7]))
         for part in view.extra_parts:
             self.assertTrue(
                 torch.all(view.extra_views[part.name].select(part.row_axis, 7) == 5)
+            )
+        view.clear_slots(torch.tensor([7]))
+        for part in view.extra_parts:
+            self.assertTrue(
+                torch.all(view.extra_views[part.name].select(part.row_axis, 7) == 0)
             )
         self.assertIs(view.replayssm_write_pos, view.extra_views["replayssm_write_pos"])
 
@@ -1687,7 +1697,6 @@ class TestDeclaredParts(CustomTestCase):
             self.assertTrue(
                 torch.all(view.extra_views[p.name].select(p.row_axis, 7) == 23)
             )
-        saved = view.get_cpu_copy(torch.tensor([7]))
         view.clear_slots(torch.tensor([7]))
         for p in parts:
             self.assertTrue(
@@ -1695,18 +1704,13 @@ class TestDeclaredParts(CustomTestCase):
                     view.extra_views[p.name].select(p.row_axis, 7) == p.reset_value
                 )
             )
-        view.load_cpu_copy(saved, torch.tensor([7]))
-        for p in parts:
-            self.assertTrue(
-                torch.all(view.extra_views[p.name].select(p.row_axis, 7) == 23)
-            )
         info = view.get_device_pool_infos()[0].buffer_info
         self.assertEqual(len(info.extra_checkpoint_buffers), len(parts))
         info.validate(layer_ids=tuple(view.mamba_layer_ids))
         for part, tensor in zip(parts, info.extra_checkpoint_buffers):
             self.assertEqual(
                 tensor.stride(0) * tensor.itemsize,
-                plan.sub_pool("mamba").spec.entry_bytes(),
+                plan.sub_pool("mamba").layout.entry_bytes,
             )
 
     def test_draft_windows_allocate_and_retire_independently(self):
@@ -1759,7 +1763,17 @@ class TestDeclaredParts(CustomTestCase):
                     self.assertIsNotNone(ids)
                     draft = allocator.window_allocators[band]
                     physical = draft.ids.translate(ids).long()
-                    k, v = plan.sub_pool(band).spec.draft_views(storage.allocator.arena)
+                    k, v = (
+                        layer_rows(
+                            storage.allocator.arena,
+                            sub_pool=band,
+                            layout=plan.unit_layout(band),
+                            family=family,
+                            layer_ids=(0,),
+                            owner=draft_owner(0),
+                        )
+                        for family in ("k", "v")
+                    )
                     k[0][physical] = 11
                     v[0][physical] = 13
                     allocator.free_swa_segment(ids[:4], start_pos=0)
@@ -2854,14 +2868,16 @@ class TestDeclaredParts(CustomTestCase):
             floors = dict(sized.bs1_floor_terms)
             self.assertEqual(
                 floors["window_16_window_kv"],
-                20 * plan.sub_pool("window_16").spec.entry_bytes(),
+                20 * plan.sub_pool("window_16").layout.entry_bytes,
             )
             self.assertEqual(
                 floors["draft_swa_window_kv"],
-                (window + 4) * plan.sub_pool("draft_swa").spec.entry_bytes(),
+                (window + 4) * plan.sub_pool("draft_swa").layout.entry_bytes,
             )
 
     def test_storage_namespace_distinguishes_draft_weights_and_layout(self):
+        """A fused draft's L3 namespace moves with the version of its weights
+        and with its layout; the PD identity moves with the layout only."""
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
             FusedDraftPlacement,
@@ -2870,19 +2886,84 @@ class TestDeclaredParts(CustomTestCase):
         region = DenseDraftRegion(
             lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
         )
-        tags = []
-        for source, width in (("draft-a", 8), ("draft-b", 8), ("draft-a", 16)):
+        tags, identities = [], []
+        # Another commit, a local directory's files, another geometry.
+        for version, width in (
+            ("a" * 40, 8),
+            ("b" * 40, 8),
+            ("files-" + "c" * 24, 8),
+            ("a" * 40, 16),
+        ):
             # A wider region is another placement: its declared part widens too.
             candidate = msgspec.structs.replace(
                 FusedDraftPlacement.from_counts(
                     counts={"full": [1]},
                     regions={"full": msgspec.structs.replace(region, head_dim=width)},
                 ),
-                source=(source, "revision"),
+                source=version,
             )
             _, plan, _ = _build(fused_draft=candidate)
             tags.append(plan.storage_format_tag())
-        self.assertEqual(len(set(tags)), 3)
+            identities.append(plan.layout_identity())
+        self.assertEqual(len(set(tags)), 4)
+        self.assertEqual(len(set(identities[:3])), 1)
+        self.assertNotEqual(identities[3], identities[0])
+
+    def test_l3_pages_are_shared_by_one_draft_checkpoint_only(self):
+        """Two instances whose fused draft loads one version of a checkpoint
+        file pages under one L3 name, so the second reads what the first
+        stored; another version of the draft misses them."""
+        from tempfile import TemporaryDirectory
+
+        from sglang.srt.managers.cache_controller import storage_model_name
+        from sglang.srt.mem_cache.hicache_storage import (
+            HiCacheFile,
+            HiCacheStorageConfig,
+        )
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            DenseDraftRegion,
+            FusedDraftPlacement,
+        )
+
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]},
+            regions={
+                "full": DenseDraftRegion(
+                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                )
+            },
+        )
+        with TemporaryDirectory() as directory:
+            stores = []
+            for version in ("a" * 40, "a" * 40, "b" * 40):
+                storage, _, _ = _build(
+                    fused_draft=msgspec.structs.replace(placement, source=version)
+                )
+                # The tag the owner's host pool carries (hybrid_pool_assembler).
+                owner = SimpleNamespace(storage_format_tag=storage.storage_format_tag())
+                stores.append(
+                    HiCacheFile(
+                        HiCacheStorageConfig(
+                            tp_rank=0,
+                            tp_size=1,
+                            pp_rank=0,
+                            pp_size=1,
+                            attn_cp_rank=0,
+                            attn_cp_size=1,
+                            is_mla_model=False,
+                            enable_storage_metrics=False,
+                            is_page_first_layout=True,
+                            model_name=storage_model_name(
+                                "org/model", owner, torch.bfloat16
+                            ),
+                            extra_config={"file_storage_path": directory},
+                        )
+                    )
+                )
+            first, restarted, other_version = stores
+            self.assertTrue(first.set("page-0", torch.arange(64, dtype=torch.uint8)))
+            self.assertTrue(restarted.exists("page-0"))
+            self.assertFalse(other_version.exists("page-0"))
 
     def test_file_storage_roundtrip_preserves_fused_page_parts(self):
         from tempfile import TemporaryDirectory
@@ -3001,6 +3082,7 @@ class TestDeclaredParts(CustomTestCase):
                     arena=alloc.arena,
                     plan=plan,
                     owner="full",
+                    runner=0,
                     page_size=4,
                     lanes_by_host={"window_16": {0: 0}},
                 )
@@ -3106,13 +3188,18 @@ class TestDeclaredParts(CustomTestCase):
         host = alloc.views["full"]
         host.k_buffer[0].fill_(17)
         host.v_buffer[0].fill_(19)
+        owner = plan.owner()
         view = DraftMLAView(
             arena=alloc.arena,
-            host_spec=plan.owner().spec,
+            sub_pool=owner.name,
+            layout=owner.layout,
+            part=owner.part(KV_PART, owner=draft_owner(0)),
             layer_lanes={0: 0, 1: 1},
-            page_size=4,
         )
-        self.assertEqual(len(plan.owner().spec.draft_region.parts(0)), 1)
+        self.assertEqual(
+            [t.family for t in owner.layout.types if t.owner == draft_owner(0)],
+            ["kv"],
+        )
         for layer in (0, 1):
             data = torch.arange(64, dtype=torch.bfloat16).reshape(8, 1, 8) + layer
             view.set_kv_buffer(
@@ -3205,9 +3292,10 @@ class TestDeclaredParts(CustomTestCase):
                     )
                     draft_pool = DraftMHAView(
                         arena=alloc.arena,
-                        host_spec=plan.owner().spec,
+                        sub_pool=plan.owner().name,
+                        layout=plan.owner().layout,
+                        part=plan.owner().part(KV_PART, owner=draft_owner(0)),
                         layer_lanes={0: 0},
-                        page_size=4,
                     )
                     draft = RunnerIds(
                         req_to_token=table,
@@ -3366,14 +3454,14 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 captured = size_plan(plan, inp)
                 self.assertEqual(captured.max_running_requests, 10)
-                state_bytes = plan.sub_pool("mamba").spec.entry_bytes()
+                state_bytes = plan.sub_pool("mamba").layout.entry_bytes
                 budget = (
                     captured.fixed_bytes
                     + plan.sink_bytes()
                     + 5 * state_bytes
                     # Each running request's verify scratch entry.
                     + 5 * sum(r.spec.entry_bytes() for r in plan.requests())
-                    + 16 * plan.owner().spec.entry_bytes()
+                    + 16 * plan.owner().layout.entry_bytes
                 )
                 smaller = msgspec.structs.replace(inp, budget_bytes=budget)
                 sized = size_plan(plan, smaller, frozen=captured)
@@ -3525,7 +3613,7 @@ class TestDeclaredParts(CustomTestCase):
                 self.assertEqual(sized.max_running_requests, min(8, 10 // slots))
                 self.assertEqual(
                     dict(sized.bs1_floor_terms)["mamba_bs1_state_slots"],
-                    slots * plan.sub_pool("mamba").spec.entry_bytes(),
+                    slots * plan.sub_pool("mamba").layout.entry_bytes,
                 )
                 storage = build_kv_storage(
                     plan,

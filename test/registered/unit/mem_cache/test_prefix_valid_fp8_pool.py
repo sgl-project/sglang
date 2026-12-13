@@ -7,7 +7,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
@@ -24,7 +26,7 @@ from sglang.test.kernels.prefix_valid import (
     make_kv_cache,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 # Preserve the original GPU lanes; the kernel file retains the other 25 seconds.
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -99,38 +101,34 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     store_dtype=torch.uint8 if dtype == fp8_dtype else dtype,
                     kv_dtype=dtype,
                 )
-                host = MHASubPoolSpec(
-                    name="full",
+                placement = FusedDraftPlacement.from_counts(
+                    counts={"full": [2]}, regions={"full": region}
+                )
+                geometry = MHAGeometry(
+                    head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                )
+                host = token_sub_pool(
+                    "full",
+                    "down",
+                    geometry=geometry,
                     layer_num=2,
-                    head_num=2,
-                    head_dim=8,
-                    store_dtype=torch.bfloat16,
-                    grow_direction="down",
-                    draft_region=region,
+                    fused_draft=placement,
                 )
-                peer = MHASubPoolSpec(
-                    name="swa",
-                    layer_num=1,
-                    head_num=2,
-                    head_dim=8,
-                    store_dtype=torch.bfloat16,
-                    grow_direction="up",
-                )
+                peer = token_sub_pool("swa", "up", geometry=geometry, layer_num=1)
                 arena = arena_of(
                     [host, peer],
-                    total_bytes=16 * (host.entry_bytes() + peer.entry_bytes()),
+                    total_bytes=16
+                    * (host.layout.entry_bytes + peer.layout.entry_bytes),
                     device=DEVICE,
                     page_size=4,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"full": [2]},
-                        regions={"full": region},
-                    ),
+                    fused_draft=placement,
                 )
                 pool = DraftMHAView(
                     arena=arena,
-                    host_spec=host,
+                    sub_pool="full",
+                    layout=arena.unit_layout("full"),
+                    part=host.part(KV_PART, owner=draft_owner(0)),
                     layer_lanes={10: 1, 11: 0},
-                    page_size=4,
                 )
                 arena.raw.fill_(0x5A)
                 before = arena.raw.clone()

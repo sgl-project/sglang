@@ -9,8 +9,10 @@ import unittest
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 register_cuda_ci(est_time=180, stage="base-b", runner_config="1-gpu-large")
 
@@ -52,20 +54,19 @@ class _Arena:
 
     def __init__(self, state_dtype):
         from sglang.srt.mem_cache.kv.decl import TensorPartDecl
-        from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
         from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
         from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
         from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
         from sglang.test.unified_allocator_fixtures import arena_of
 
         self.granule = ADDRESS_GRANULE_BYTES
-        full = MHASubPoolSpec(
-            name="full",
+        full = token_sub_pool(
+            "full",
+            "up",
+            geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+            ),
             layer_num=1,
-            grow_direction="up",
-            head_num=1,
-            head_dim=8,
-            store_dtype=torch.bfloat16,
         )
         mamba = MambaSubPoolSpec(
             name="mamba",
@@ -111,7 +112,9 @@ class _Arena:
             device="cuda",
             enable_memory_saver=False,
         )
-        self.sink_bytes = max(spec.entry_bytes() for spec in (full, mamba, request))
+        self.sink_bytes = max(
+            full.layout.entry_bytes, mamba.entry_bytes(), request.entry_bytes()
+        )
         assert self.slot_base >= self.arena.first_entry("mamba")
         assert self.row_base >= self.arena.first_entry("request")
         _, self.temporal = mamba.views(self.arena)

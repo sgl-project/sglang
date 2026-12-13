@@ -48,7 +48,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
@@ -79,11 +79,13 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=35, stage="weekly", runner_config="cpu")
 maybe_stub_sgl_kernel()
 
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     MultiLayerEagleDraftWorker,
     MultiLayerEagleWorkerV2,
 )
 from sglang.test.tree_slots import tree_slots_of
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 # The window these pools' `swa` sub-pool holds; it names no sub-pool here.
 _SWA_WINDOW = 128
@@ -181,25 +183,6 @@ class TestDraftBindingDispatch(CustomTestCase):
         )
         # A window draft's region rides in the swa sub-pool instead.
         host = "swa" if window_draft else "full"
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=8,
-            store_dtype=store_dtype,
-            grow_direction="down",
-            draft_region=region if host == "full" else None,
-        )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=8,
-            store_dtype=store_dtype,
-            grow_direction="up",
-            draft_region=region if host == "swa" else None,
-        )
-        total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
         placement = (
             FusedDraftPlacement.from_counts(
                 counts={host: [1]},
@@ -210,9 +193,19 @@ class TestDraftBindingDispatch(CustomTestCase):
             if region is not None
             else None
         )
+        geometry = MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=kv_dtype
+        )
+        full = token_sub_pool(
+            "full", "down", geometry=geometry, layer_num=2, fused_draft=placement
+        )
+        swa = token_sub_pool(
+            "swa", "up", geometry=geometry, layer_num=1, fused_draft=placement
+        )
+        total = n_full * full.layout.entry_bytes + n_swa * swa.layout.entry_bytes
         pool = arena_of(
+            [full, swa],
             total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
             device="cpu",
             enable_memory_saver=False,
             page_size=_PS,

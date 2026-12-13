@@ -1,27 +1,17 @@
-"""The spec every unified sub-pool layout implements, and the row checks layouts share."""
+"""The spec a state or request sub-pool's typed slots implement, and the row
+reads the views share."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import KV_PART
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, flat_rows
 from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
-from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
-
-
-def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
-    """Entry parts are laid out in ROW_ALIGN_BYTES units; a model whose
-    per-rank rows are not cannot use the unified pool."""
-    for part, nbytes in row_bytes.items():
-        if nbytes % ROW_ALIGN_BYTES:
-            raise ValueError(
-                f"--enable-unified-memory needs every per-rank KV row to be a "
-                f"multiple of {ROW_ALIGN_BYTES} bytes; sub-pool {sub_pool!r} has a "
-                f"{nbytes}-byte {part} row. Run this model without "
-                "--enable-unified-memory."
-            )
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
 def check_physical_id_bound(*, sub_pool: str, n_rows: int) -> None:
@@ -33,10 +23,40 @@ def check_physical_id_bound(*, sub_pool: str, n_rows: int) -> None:
     )
 
 
-def dense_rows(arena, name: str) -> int:
-    """Token rows a dense view of band ``name`` spans: whole units only."""
-    unit = arena.band(name).unit_entries
-    return arena.extent_entries(name) // unit * unit
+def band_units(arena, *, name: str) -> int:
+    """The whole units of band ``name`` its views span."""
+    return arena.extent_entries(name) // arena.band(name).unit_entries
+
+
+def layer_rows(
+    arena,
+    *,
+    sub_pool: str,
+    layout: UnitLayout,
+    family: str,
+    layer_ids: Sequence[int],
+    owner: str = "target",
+) -> List[torch.Tensor]:
+    """Per layer of ``layer_ids`` (model layers, or a draft runner's lanes),
+    ``owner``'s rows of KV family ``family`` in band ``sub_pool`` of
+    ``arena``, as one run indexed by physical id (`flat_rows`) of their
+    storage dtype (bytes for FP8)."""
+    if not layer_ids:
+        return []
+    rows = layout.rows(part=KV_PART, family=family, owner=owner)
+    pages = band_units(arena, name=sub_pool)
+    check_physical_id_bound(sub_pool=sub_pool, n_rows=pages * rows.rows_per_page)
+    return [
+        flat_rows(
+            raw=arena.raw,
+            layout=layout,
+            rows=rows,
+            layer=layer,
+            pages=pages,
+            dtype=store_dtype_for(rows.dtype),
+        )
+        for layer in layer_ids
+    ]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -53,13 +73,6 @@ class SubPoolSpec(ABC):
     # Grow directions this subclass accepts. Scratch-class specs (e.g. the
     # spec-decode band) narrow this to ("float",).
     _allowed_grow_directions: ClassVar[Tuple[str, ...]] = ("up", "down", "float")
-    # Whether units of this layout are zeroed when handed out: readers that load
-    # whole pages give rows past the sequence a zero weight, so a NaN left there
-    # by another band's bytes would still reach the output.
-    zero_units_on_handout: ClassVar[bool] = False
-    # Whether a unit's bytes are laid out per unit rather than as one entry per
-    # token, so that copying a request's tokens must take their whole units.
-    copies_whole_units: ClassVar[bool] = False
 
     name: str
     layer_num: int
@@ -86,6 +99,13 @@ class SubPoolSpec(ABC):
     @abstractmethod
     def get_dtype(self) -> torch.dtype:
         """Storage dtype (informational). Multi-dtype subclasses return the dominant buffer's."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        """Where a unit's bytes live (`kv/layout/unit.py`), its rows not yet
+        bound to what reads them (`KVStoragePlan.unit_layout` binds them);
+        ``page_size`` is the plan's unit of this sub-pool."""
         raise NotImplementedError
 
 

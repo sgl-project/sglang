@@ -138,6 +138,19 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_a_unified_prefill_states_its_layout_identity(self, mock_put):
+        """A prefill with a unified pool registers its layout identity for its
+        decodes to check; one without registers none, as before."""
+        mock_put.return_value = MagicMock(status_code=200)
+        for identity in ("0123456789abcdef01234567", None):
+            mgr = self._make_manager()
+            mgr.kv_args.layout_identity = identity
+            mgr.register_to_bootstrap()
+            payload = mock_put.call_args.kwargs["json"]
+            self.assertEqual("layout_identity" in payload, identity is not None)
+            self.assertEqual(payload.get("layout_identity"), identity)
+
     def _make_manager(self, dist_init_addr=None):
         """Create a lightweight mock manager that has the attributes needed
         by register_to_bootstrap, without going through CommonKVManager.__init__

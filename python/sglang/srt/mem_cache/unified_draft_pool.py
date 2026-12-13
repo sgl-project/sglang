@@ -11,17 +11,22 @@ from typing import Any, List, Mapping, Optional, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.decl import StateGeometry, WindowLifetime
+from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    MLAGeometry,
+    StateGeometry,
+    WindowLifetime,
+)
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
-    MLADraftRegion,
     draft_state_layer_ids,
     draft_swa_layer_ids,
 )
@@ -169,20 +174,24 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         f"draft runner {ctx.runner}: layers {layers_by_host} vs placed lanes "
         f"{ {host: list(lanes) for host, lanes in lanes_by_host.items()} }"
     )
-    if hosts == (ctx.owner,) and not isinstance(
-        ctx.placement.region(ctx.owner), MLADraftRegion
-    ):
-        pool = DraftMHAView(
-            arena=ctx.arena,
-            host_spec=ctx.plan.sub_pool(ctx.owner).spec,
-            layer_lanes=dict(zip(layers_by_host[ctx.owner], lanes_by_host[ctx.owner])),
-            page_size=ctx.page_size,
-        )
-        return msgspec.structs.replace(binding, token_to_kv_pool=pool)
+    if hosts == (ctx.owner,):
+        part = ctx.plan.sub_pool(ctx.owner).part(KV_PART, owner=draft_owner(ctx.runner))
+        if not isinstance(part.geometry, MLAGeometry):
+            pool = DraftMHAView(
+                arena=ctx.arena,
+                sub_pool=ctx.owner,
+                layout=ctx.plan.unit_layout(ctx.owner),
+                part=part,
+                layer_lanes=dict(
+                    zip(layers_by_host[ctx.owner], lanes_by_host[ctx.owner])
+                ),
+            )
+            return msgspec.structs.replace(binding, token_to_kv_pool=pool)
     pool = routed_draft_pool(
         arena=ctx.arena,
         plan=ctx.plan,
         owner=ctx.owner,
+        runner=ctx.runner,
         page_size=ctx.page_size,
         lanes_by_host={
             host: dict(zip(layers_by_host[host], lanes_by_host[host])) for host in hosts
@@ -196,29 +205,31 @@ def routed_draft_pool(
     arena: KVArena,
     plan: KVStoragePlan,
     owner: str,
+    runner: int,
     page_size: int,
     lanes_by_host: Mapping[str, Mapping[int, int]],
 ) -> RoutedKVCache:
-    """A draft runner's pool over several host sub-pools (or one other than
-    the owner): each host's draft view holds the runner's layers there, and
-    each layer routes to its host's view by its index among them, as the
-    target's pool routes its own layers. ``lanes_by_host`` maps each host, in
-    plan order, to the runner's model layer ids there and their lanes."""
+    """Draft runner ``runner``'s pool over several host sub-pools (or one
+    other than the owner): each host's draft view holds the runner's layers
+    there, and each layer routes to its host's view by its index among them,
+    as the target's pool routes its own layers. ``lanes_by_host`` maps each
+    host, in plan order, to the runner's model layer ids there and their
+    lanes."""
     layer_maps = []
     for host, layer_lanes in lanes_by_host.items():
         layer_ids = sorted(layer_lanes)
+        part = plan.sub_pool(host).part(KV_PART, owner=draft_owner(runner))
         view_type = (
-            DraftMLAView
-            if isinstance(plan.sub_pool(host).spec.draft_region, MLADraftRegion)
-            else DraftMHAView
+            DraftMLAView if isinstance(part.geometry, MLAGeometry) else DraftMHAView
         )
         view = view_type(
             arena=arena,
-            host_spec=plan.sub_pool(host).spec,
+            sub_pool=host,
+            layout=plan.unit_layout(host),
+            part=part,
             layer_lanes={
                 idx: layer_lanes[layer_id] for idx, layer_id in enumerate(layer_ids)
             },
-            page_size=page_size,
         )
         layer_maps.append(
             (host, view, {layer_id: idx for idx, layer_id in enumerate(layer_ids)})

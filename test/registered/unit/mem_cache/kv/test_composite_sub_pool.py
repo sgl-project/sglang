@@ -1,11 +1,11 @@
-"""Composite sub-pools: the parts one lifetime group declares share one paged unit."""
+"""Sub-pools of several parts: a token sub-pool holds its layers' KV and the
+parts they keep beside it, placed by the sub-pool's strategy, each read by a
+view that takes it in that layout."""
 
 import itertools
 import unittest
 from types import SimpleNamespace
-from typing import ClassVar
 
-import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
@@ -20,16 +20,14 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     MLAGeometry,
     MLARowFormat,
+    RowFamily,
+    RowGeometry,
     StateGeometry,
     WindowLifetime,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.layout.composite import (
-    CompositeSubPoolSpec,
-    LayerMajorRows,
-    PageBlobs,
-    TokenRows,
-)
+from sglang.srt.mem_cache.kv.layout.base import band_units
+from sglang.srt.mem_cache.kv.layout.unit import rows_view
 from sglang.srt.mem_cache.kv.memory.arena import KVArena, plan_bands
 from sglang.srt.mem_cache.kv.memory.snapshot import _band_ids
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
@@ -41,73 +39,7 @@ from sglang.test.unified_allocator_fixtures import setup_allocator_context
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _PAGE = 4
-
-
-class _PartView:
-    """What a test part's readers take: its per-layer buffers over the unit."""
-
-    dtype = store_dtype = torch.uint8
-
-    def __init__(self, *, arena, spec, part):
-        self.buffers = spec.part_views(arena, part.name)
-        self.layer_ids = part.layer_ids
-
-
-class _PagedRows(msgspec.Struct, frozen=True, kw_only=True):
-    """A token KV geometry whose rows are laid out layer by layer in a unit."""
-
-    row_bytes: int
-    part_name: ClassVar[str] = KV_PART
-
-    def requires_unit_layout(self) -> bool:
-        return True
-
-    def unit_part(self, *, name, layer_num):
-        return LayerMajorRows(name=name, layer_num=layer_num, row_bytes=self.row_bytes)
-
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
-
-
-class _TokenRows(msgspec.Struct, frozen=True, kw_only=True):
-    """Rows inside every token entry, read by page or, when not
-    ``page_address``, as one run at the token entry stride."""
-
-    row_bytes: int
-    page_address: bool = True
-    part_name: str = KV_PART
-
-    def requires_unit_layout(self) -> bool:
-        return True
-
-    def unit_part(self, *, name, layer_num):
-        return TokenRows(
-            name=name,
-            layer_num=layer_num,
-            row_bytes=self.row_bytes,
-            readers_page_address=self.page_address,
-        )
-
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
-
-
-class _Blobs(msgspec.Struct, frozen=True, kw_only=True):
-    """A per-page part some layers keep beside their KV."""
-
-    bytes_per_token: int
-    part_name: ClassVar[str] = "blobs"
-
-    def requires_unit_layout(self) -> bool:
-        return True
-
-    def unit_part(self, *, name, layer_num):
-        return PageBlobs(
-            name=name, layer_num=layer_num, bytes_per_token=self.bytes_per_token
-        )
-
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
+_MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 
 
 def _state():
@@ -119,16 +51,35 @@ def _state():
     )
 
 
-def _composite_decls():
+def _stored_latents(row_bytes=32):
+    """FP8 latent rows with block scales, read only from layer-major pages."""
+    return MLAGeometry(
+        kv_lora_rank=8,
+        qk_rope_head_dim=8,
+        kv_cache_dtype=torch.float8_e4m3fn,
+        row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=row_bytes, scale_ue8m0=True),
+    )
+
+
+def _blobs(row_bytes=12):
+    """A part of one byte row per token, which no view reads."""
+    return RowGeometry(
+        family=RowFamily(name="blobs", row_shape=(row_bytes,), dtype=torch.uint8)
+    )
+
+
+def _layer_major_decls():
     return kv_layer_decls(
         full_layer_ids=(0, 2, 4),
-        full_geometry=_PagedRows(row_bytes=32),
-        full_layer_parts=(
-            FullLayerParts(layer_ids=(0, 4), geometry=_Blobs(bytes_per_token=12)),
-        ),
+        full_geometry=_stored_latents(),
+        full_layer_parts=(FullLayerParts(layer_ids=(0, 4), geometry=_blobs()),),
         state_layer_ids=(1, 3),
         state_geometry=_state(),
     )
+
+
+def _layer_major_plan():
+    return plan_kv_storage(_layer_major_decls(), page_size=_PAGE, layer_major={"full"})
 
 
 def _build(plan, full_tokens=64):
@@ -155,68 +106,30 @@ def _build(plan, full_tokens=64):
             enable_memory_saver=False,
             need_sort=False,
             max_num_reqs=2,
+            # Stored latents of 8 latent and 8 RoPE values: arithmetic only.
+            layout_only=True,
         ),
     )
 
 
+def _blob_rows(arena, layout, *, pages):
+    """Per layer of the blob part, its rows by page and token."""
+    rows = layout.rows(part="blobs", family="blobs")
+    return [
+        rows_view(raw=arena.raw, layout=layout, rows=rows, layer=layer, pages=pages)
+        for layer in rows.layer_ids
+    ]
+
+
 class TestComposition(CustomTestCase):
-    def test_pages_are_padded_to_every_grid(self):
-        spec = CompositeSubPoolSpec(
-            name="full",
-            layer_num=1,
-            grow_direction="down",
-            page_size=_PAGE,
-            parts=(
-                LayerMajorRows(name=KV_PART, layer_num=1, row_bytes=48),
-                PageBlobs(name="blobs", layer_num=1, bytes_per_token=4),
-            ),
-        )
-        # 192 + 16 = 208 B, padded to lcm(4, 16, 48) = 48: 240 B.
-        self.assertEqual(spec.page_bytes(), 240)
-
-    def test_per_token_parts_ride_in_each_entry(self):
-        """Per-token parts sit side by side in each token entry; per-page parts
-        follow the entries, and only without them is the unit uniform."""
-        token_parts = (
-            TokenRows(
-                name=KV_PART, layer_num=2, row_bytes=16, readers_page_address=True
-            ),
-            TokenRows(
-                name="draft", layer_num=1, row_bytes=32, readers_page_address=True
-            ),
-        )
-
-        def spec(*parts):
-            return CompositeSubPoolSpec(
-                name="full",
-                layer_num=2,
-                grow_direction="down",
-                page_size=_PAGE,
-                parts=parts,
-            )
-
-        paged = spec(
-            *token_parts, PageBlobs(name="blobs", layer_num=1, bytes_per_token=4)
-        )
-        self.assertEqual(paged.token_bytes(), 64)
-        self.assertEqual(paged.offsets(), {KV_PART: 0, "draft": 32, "blobs": 256})
-        self.assertEqual(paged.page_bytes(), 272)
-        self.assertFalse(paged.uniform())
-        self.assertTrue(paged.copies_whole_units)
-
-        uniform = spec(*token_parts)
-        self.assertTrue(uniform.uniform())
-        self.assertEqual(uniform.page_bytes(), _PAGE * uniform.token_bytes())
-        self.assertFalse(uniform.copies_whole_units)
-
     def test_a_part_name_names_one_part_in_the_plan(self):
         """Two sub-pools keeping a part of one name are refused at planning."""
         decls = [
             KVLayerDecl(
                 layer_id=layer_id,
                 parts=(
-                    KVPartDecl(lifetime=lifetime, geometry=_PagedRows(row_bytes=32)),
-                    KVPartDecl(lifetime=lifetime, geometry=_Blobs(bytes_per_token=12)),
+                    KVPartDecl(lifetime=lifetime, geometry=_MHA),
+                    KVPartDecl(lifetime=lifetime, geometry=_blobs()),
                 ),
             )
             for layer_id, lifetime in (
@@ -230,13 +143,77 @@ class TestComposition(CustomTestCase):
     def test_two_kv_layouts_are_refused(self):
         decls = kv_layer_decls(
             full_layer_ids=(0, 1),
-            full_geometry=_PagedRows(row_bytes=32),
+            full_geometry=_MHA,
             full_layer_parts=(
-                FullLayerParts(layer_ids=(1,), geometry=_PagedRows(row_bytes=64)),
+                FullLayerParts(
+                    layer_ids=(1,),
+                    geometry=MHAGeometry(
+                        head_num=2,
+                        head_dim=8,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
+                    ),
+                ),
             ),
         )
         with self.assertRaisesRegex(ValueError, "more than one geometry"):
             plan_kv_storage(decls, page_size=_PAGE)
+
+    def test_parts_beside_no_kv_are_refused(self):
+        """A sub-pool's layers keep their other parts beside their KV: a
+        window whose layers keep only byte rows, or a layer keeping them in
+        a sub-pool where it keeps no KV, is refused at planning."""
+        window = WindowLifetime(window=64)
+
+        def decl(layer_id, *geometries):
+            return KVLayerDecl(
+                layer_id=layer_id,
+                parts=tuple(
+                    KVPartDecl(
+                        lifetime=FullLifetime() if layer_id == 0 else window,
+                        geometry=g,
+                    )
+                    for g in geometries
+                ),
+            )
+
+        for decls, refused in (
+            ([decl(0, _MHA), decl(1, _blobs())], "without the KV"),
+            (
+                [decl(0, _MHA), decl(1, _MHA, _blobs()), decl(3, _blobs())],
+                r"layers \[3\] keep a 'blobs' part without KV",
+            ),
+        ):
+            with self.subTest(refused=refused):
+                with self.assertRaisesRegex(ValueError, refused):
+                    plan_kv_storage(decls, page_size=_PAGE)
+
+    def test_layer_major_names_token_sub_pools(self):
+        with self.assertRaisesRegex(ValueError, "no token sub-pools"):
+            plan_kv_storage(
+                _layer_major_decls(), page_size=_PAGE, layer_major={"full", "mamba"}
+            )
+
+    def test_a_region_its_readers_cannot_start_is_refused(self):
+        """A layer-major page packs its regions back to back, so each starts
+        where the one before it ends: index keys after a page of 2 B byte
+        rows would start 8 B off the 16 B their kernels load from. The
+        layout checks itself as the strategy places it, so planning refuses
+        the page rather than hand out the layout."""
+        decls = kv_layer_decls(
+            full_layer_ids=(0, 2),
+            full_geometry=_stored_latents(),
+            full_layer_parts=(
+                FullLayerParts(layer_ids=(2,), geometry=_blobs(row_bytes=2)),
+                FullLayerParts(
+                    layer_ids=(2,), geometry=IndexKeyGeometry(index_head_dim=128)
+                ),
+            ),
+            state_layer_ids=(1,),
+            state_geometry=_state(),
+        )
+        with self.assertRaisesRegex(ValueError, "cannot start a region at byte 264"):
+            plan_kv_storage(decls, page_size=_PAGE, layer_major={"full"})
 
 
 def _arena(plan, pages=4):
@@ -245,8 +222,8 @@ def _arena(plan, pages=4):
     return KVArena(
         bands=plan_bands(plan),
         total_bytes=plan.sink_bytes()
-        + pages * owner.unit * owner.spec.entry_bytes()
-        + 4 * state.spec.entry_bytes(),
+        + pages * owner.layout.page_bytes
+        + 4 * state.layout.entry_bytes,
         sink_bytes=plan.sink_bytes(),
         device="cpu",
     )
@@ -254,22 +231,32 @@ def _arena(plan, pages=4):
 
 class TestViewsOverTheArena(CustomTestCase):
     def test_parts_land_in_disjoint_page_regions(self):
-        """3 layers x 4 tokens x 32 B of rows, then 2 layers x 4 tokens x 12 B
-        of blobs: a 480 B unit with the blobs at 384. Every layer's rows of a
-        page and every blob of it sit there, and no two share a byte."""
-        plan = plan_kv_storage(_composite_decls(), page_size=_PAGE)
-        spec = plan.owner().spec
-        self.assertEqual(spec.entry_bytes(), 120)
-        self.assertTrue(spec.zero_units_on_handout)
+        """3 layers x 4 tokens x 32 B of latent rows, then 2 layers x 4 tokens
+        x 12 B of blobs: a 480 B unit with the blobs at 384. Every layer's rows
+        of a page and every blob of it sit there, and no two share a byte."""
+        plan = _layer_major_plan()
+        owner = plan.owner()
+        self.assertEqual(owner.layout.entry_bytes, 120)
         arena = _arena(plan)
-        rows = spec.part_views(arena, KV_PART)
-        blobs = spec.part_views(arena, "blobs")
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(len(blobs), 2)
+        self.assertTrue(arena.band(owner.name).zero_on_handout)
+        pages = band_units(arena, name=owner.name)
+        latents = owner.layout.rows(part=KV_PART, family="kv")
+        rows = [
+            rows_view(
+                raw=arena.raw,
+                layout=owner.layout,
+                rows=latents,
+                layer=layer,
+                pages=pages,
+                dtype=torch.uint8,
+            )
+            for layer in latents.layer_ids
+        ]
+        blobs = _blob_rows(arena, owner.layout, pages=pages)
+        self.assertEqual((len(rows), len(blobs)), (3, 2))
         arena.raw.zero_()
         stamp, spans = 1, {}
-        pages = range(rows[0].shape[0] - 3, rows[0].shape[0])
-        for page in pages:
+        for page in range(pages - 3, pages):
             for layer, view in enumerate(rows):
                 for slot in range(_PAGE):
                     view[page, slot] = stamp
@@ -311,67 +298,49 @@ class TestRetractionCopiesWholeUnits(CustomTestCase):
 
 
 _KV_GEOMETRIES = {
-    "mha": MHAGeometry(
-        head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
-    ),
+    "mha": _MHA,
     "mla": MLAGeometry(
         kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
     ),
-    "layer_major_rows": _PagedRows(row_bytes=32),
-    "rows_read_by_page": _TokenRows(row_bytes=32),
-    "rows_read_flat": _TokenRows(row_bytes=32, page_address=False),
-    "layer_major_latent": MLAGeometry(
-        kv_lora_rank=8,
-        qk_rope_head_dim=8,
-        kv_cache_dtype=torch.float8_e4m3fn,
-        row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=32, scale_ue8m0=True),
-        layer_major=True,
-    ),
-    "layer_major_plain_latent": MLAGeometry(
-        kv_lora_rank=8,
-        qk_rope_head_dim=8,
-        kv_cache_dtype=torch.bfloat16,
-        layer_major=True,
-    ),
+    "stored_latents": _stored_latents(),
 }
 _EXTRA_PARTS = {
-    "rows_read_by_page": _TokenRows(row_bytes=16, part_name="paged"),
-    "rows_read_flat": _TokenRows(row_bytes=16, page_address=False, part_name="flat"),
-    "blobs": _Blobs(bytes_per_token=12),
+    "blobs": _blobs(),
     "index_keys": IndexKeyGeometry(index_head_dim=128),
     "state": _state(),
 }
 
 
-def _accepted(kv: str, extras) -> bool:
-    """The compositions the builder can construct."""
-    if kv in ("mha", "mla"):
-        # Token-major KV: its own layout, alone.
-        return not extras
-    if kv == "layer_major_plain_latent" or "state" in extras:
+def _accepted(kv: str, extras, *, layer_major: bool) -> bool:
+    """The compositions a view reads every part of: K/V and plain latent rows
+    from token entries only; stored latent rows and index keys from
+    layer-major pages only; byte rows in either; state in a token unit
+    never."""
+    if "state" in extras:
         return False
-    flat = kv == "rows_read_flat" or "rows_read_flat" in extras
-    # Rows read at one token stride need pages of plain token entries.
-    by_page = {"layer_major_rows", "layer_major_latent", "blobs", "index_keys"}
-    return not (flat and by_page & {kv, *extras})
+    if layer_major:
+        return kv == "stored_latents"
+    return kv != "stored_latents" and "index_keys" not in extras
 
 
 class TestPlannedIsBuildable(CustomTestCase):
-    """The planner accepts exactly the compositions the builder constructs:
-    every accepted one builds, and every part of it is routed to a view over
-    its layers."""
+    """The planner accepts exactly the compositions a view reads every part
+    of in the sub-pool's layout: every accepted one builds, and every part a
+    view reads is routed to it over its layers."""
 
     @classmethod
     def setUpClass(cls):
         setup_allocator_context()
 
     def test_every_composition(self):
-        for kv, n in itertools.product(_KV_GEOMETRIES, range(len(_EXTRA_PARTS) + 1)):
+        for kv, layer_major, n in itertools.product(
+            _KV_GEOMETRIES, (False, True), range(len(_EXTRA_PARTS) + 1)
+        ):
             for extras in itertools.combinations(_EXTRA_PARTS, n):
-                with self.subTest(kv=kv, extras=extras):
-                    self._check(kv, extras)
+                with self.subTest(kv=kv, layer_major=layer_major, extras=extras):
+                    self._check(kv, extras, layer_major=layer_major)
 
-    def _check(self, kv, extras):
+    def _check(self, kv, extras, *, layer_major):
         decls = kv_layer_decls(
             full_layer_ids=(0, 2),
             full_geometry=_KV_GEOMETRIES[kv],
@@ -382,26 +351,30 @@ class TestPlannedIsBuildable(CustomTestCase):
             state_geometry=_state(),
         )
         try:
-            plan = plan_kv_storage(decls, page_size=_PAGE)
+            plan = plan_kv_storage(
+                decls,
+                page_size=_PAGE,
+                layer_major={"full"} if layer_major else frozenset(),
+            )
         except ValueError:
-            self.assertFalse(_accepted(kv, extras), "refused")
+            self.assertFalse(_accepted(kv, extras, layer_major=layer_major), "refused")
             return
-        self.assertTrue(_accepted(kv, extras), "accepted")
+        self.assertTrue(_accepted(kv, extras, layer_major=layer_major), "accepted")
         router = _build(plan).allocator.get_kvcache().layer_router
         owner = plan.owner()
-        for part in owner.parts or (SimpleNamespace(name=KV_PART, layer_ids=(0, 2)),):
+        for part in owner.parts:
+            if isinstance(part.geometry, RowGeometry):
+                continue
             for i, layer_id in enumerate(part.layer_ids):
                 layer = router.layer(layer_id, part.name)
                 self.assertEqual(layer.route.sub_pool, owner.name)
                 self.assertEqual(layer.view_layer_id, i)
-                if isinstance(layer.view, _PartView):
-                    self.assertEqual(len(layer.view.buffers), len(part.layer_ids))
 
 
 class TestRetractionRoundTrip(CustomTestCase):
-    """A request's composite pages survive retraction: copied out whole, then
-    restored into other virtual and physical pages, every KV row and every
-    per-page blob of its pages reads back as written, and no other byte of the
+    """A request's layer-major pages survive retraction: copied out whole,
+    then restored into other virtual and physical pages, every latent row and
+    every blob of its pages reads back as written, and no other byte of the
     buffer changes."""
 
     @classmethod
@@ -409,14 +382,19 @@ class TestRetractionRoundTrip(CustomTestCase):
         setup_allocator_context()
 
     def test_restore_into_other_pages(self):
-        plan = plan_kv_storage(_composite_decls(), page_size=_PAGE)
+        plan = _layer_major_plan()
         storage = _build(plan)
         allocator = storage.allocator
         router = allocator.get_kvcache().layer_router
         ids = allocator.full_attn_allocator.ids
-        rows = router.layer(0, KV_PART).view.buffers
-        blobs = router.layer(0, "blobs").view.buffers
-        unit = plan.owner().spec.page_bytes()
+        rows = router.layer(0).view.kv_buffer
+        layout = plan.owner().layout
+        blobs = _blob_rows(
+            allocator.arena,
+            layout,
+            pages=band_units(allocator.arena, name=plan.owner().name),
+        )
+        unit = layout.page_bytes
         raw = allocator.arena.raw
         generator = torch.Generator().manual_seed(0)
 

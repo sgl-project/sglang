@@ -3,9 +3,10 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import uuid
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import msgspec
 import torch
@@ -477,6 +478,10 @@ class KVCacheConfigurator:
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
+    # The version of the weights the draft's loader selected
+    # (`BaseModelLoader.weights_version`): a fused draft's L3 producer.
+    draft_weights_version: Optional[str] = None
+    _draft_load_producer: Optional[str] = field(init=False, default=None)
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
     draft_model_idx: Optional[int] = None
@@ -1247,20 +1252,15 @@ class KVCacheConfigurator:
         full_layer_parts = ()
         if self.use_mla_backend:
             sparse = self._unified_sparse_attention(full_layer_ids)
+            row_format, index_keys = (None, None) if sparse is None else sparse
+            # The rows as the layers store them, in their format if any.
             full_geometry = MLAGeometry(
                 kv_lora_rank=self.model_config.kv_lora_rank,
                 qk_rope_head_dim=self.model_config.qk_rope_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
+                row_format=row_format,
             )
-            if sparse is not None:
-                row_format, index_keys = sparse
-                full_geometry = MLAGeometry(
-                    kv_lora_rank=self.model_config.kv_lora_rank,
-                    qk_rope_head_dim=self.model_config.qk_rope_head_dim,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    row_format=row_format,
-                    layer_major=True,
-                )
+            if index_keys is not None:
                 full_layer_parts = (index_keys,)
         elif has_window:
             geometry = self._unified_swa_head_geometry()
@@ -1360,6 +1360,29 @@ class KVCacheConfigurator:
             full_layer_parts=full_layer_parts,
             **window,
             **state,
+        )
+
+    def _plan_unified(self, placement, *, speculative_num_draft_tokens=None):
+        """The unified plan of this runner's layers with the fused draft
+        ``placement``. A sub-pool whose latent rows are stored in a row format
+        (a sparse-attention model's, beside its indexer's keys) is laid out
+        layer by layer, the only layout their readers take."""
+        from sglang.srt.mem_cache.kv.decl import MLAGeometry, sub_pool_name
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+
+        decls = self._kv_layer_decls()
+        return plan_kv_storage(
+            decls,
+            page_size=self.page_size,
+            fused_draft=placement,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+            layer_major=frozenset(
+                sub_pool_name(part.lifetime)
+                for decl in decls
+                for part in decl.parts
+                if isinstance(part.geometry, MLAGeometry)
+                and part.geometry.row_format is not None
+            ),
         )
 
     def _init_unified_pools(self, *, sizes: _PoolSizes) -> KVStorage:
@@ -1749,14 +1772,26 @@ class KVCacheConfigurator:
                     f"sliding-window sub-pools; {refusal}"
                 )
             )
-        draft = aux.draft_model_config
         return msgspec.structs.replace(
             decision,
             placement=msgspec.structs.replace(
-                decision.placement,
-                source=(draft.model_path, draft.revision),
+                decision.placement, source=self._draft_producer()
             ),
         )
+
+    def _draft_producer(self) -> str:
+        """A fused draft's L3 producer: the version of the weights its loader
+        selected or, when the loader could not name them, a name of this load
+        alone, so nothing it persists is reused by another load."""
+        if self.draft_weights_version is not None:
+            return self.draft_weights_version
+        if self._draft_load_producer is None:
+            logger.warning(
+                "The draft's loader names no immutable version of its weights: "
+                "the fused draft's L3 pages are reused by this load only."
+            )
+            self._draft_load_producer = f"load-{uuid.uuid4().hex}"
+        return self._draft_load_producer
 
     def _replayssm_spec_model(self) -> bool:
         if not get_exec().mamba.enable_linear_replayssm_spec:
@@ -1774,23 +1809,22 @@ class KVCacheConfigurator:
             and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
         )
 
-    def fused_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
-        """Per-token bytes of ``sub_pool_name``'s fused entry (host + draft +
-        pad), from the same plan the pool is built from, so the priced and
-        allocated entries agree; None when the draft does not fuse into that
-        sub-pool."""
-        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
-
+    def planned_entry_bytes(self) -> Dict[str, int]:
+        """Per-token bytes of the planned entry (the target's rows, a fused
+        draft's and the pad) of each sub-pool whose units hold rows the target
+        does not write, by name, from one plan of the placement the pool is
+        built from, so the priced and the allocated entry agree. A sub-pool
+        whose rows the target writes all (MXFP8 scale rows included) has none:
+        the sizing prices those rows itself."""
         placement = self._fused_draft_decision().placement
         if placement is None:
-            return None
-        region = placement.region(sub_pool_name)
-        if region is None:
-            return None
-        plan = plan_kv_storage(
-            self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
-        )
-        return plan.sub_pool(sub_pool_name).spec.entry_bytes()
+            return {}
+        plan = self._plan_unified(placement)
+        return {
+            s.name: s.layout.entry_bytes
+            for s in plan.sub_pools
+            if any(rows.owner != "target" for rows in s.layout.types)
+        }
 
     def target_window_sub_pool(self) -> Optional[str]:
         """The sub-pool of the longest window the target's layers declare: the
@@ -4041,7 +4075,6 @@ class KVCacheConfigurator:
         return int(per_req * pp_layer_scale) * n_slots
 
     def _unified_config_from_budget(self, budget_bytes, *, cap_tokens=None):
-        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
         from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
         from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
@@ -4059,10 +4092,8 @@ class KVCacheConfigurator:
                     "Unified KV sizing requires the draft payload in the storage "
                     "plan; a separate private draft pool is not budgeted."
                 )
-            self._unified_plan = plan_kv_storage(
-                self._kv_layer_decls(),
-                page_size=self.page_size,
-                fused_draft=placement,
+            self._unified_plan = self._plan_unified(
+                placement,
                 speculative_num_draft_tokens=None
                 if _pd_prefill_skips_mamba_spec_state()
                 else max_speculative_num_draft_tokens(),
@@ -4205,7 +4236,7 @@ class KVCacheConfigurator:
         pp_layer_scale = max_stage_mamba_layers / max(len(all_mamba_layers), 1)
         # A fused draft state block widens every state slot: price the entry
         # the unified factory carves out (host + draft + pad), not the host's.
-        fused_state_entry = self.fused_entry_bytes("mamba")
+        fused_state_entry = self.planned_entry_bytes().get("mamba")
         per_req = (
             config.mamba2_cache_params.mamba_cache_per_req
             if fused_state_entry is None

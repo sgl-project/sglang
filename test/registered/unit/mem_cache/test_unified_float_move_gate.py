@@ -18,24 +18,26 @@ from sglang.test.unified_allocator_fixtures import (
     release_band,
     setup_allocator_context,
     stand_in_views,
-    tri_sub_pool_specs,
+    tri_sub_pools,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def build_geometry(ps, ratio, lazy, pattern, gate):
-    fs, ss, ms = tri_sub_pool_specs(
+    fs, ss, ms = tri_sub_pools(
         full_layer_num=ratio[0],
         swa_layer_num=ratio[1],
         state_layer_num=1,
         head_num=1,
         head_dim=8,
     )
-    total = (fs.entry_bytes() + ss.entry_bytes()) * ps * 32 + ms.entry_bytes() * 9
+    total = (
+        fs.layout.entry_bytes + ss.layout.entry_bytes
+    ) * ps * 32 + ms.entry_bytes() * 9
     pool = arena_of(
+        [fs, ss, ms],
         total_bytes=total,
-        sub_pool_specs=[fs, ss, ms],
         device="cpu",
         enable_memory_saver=False,
         page_size=ps,
