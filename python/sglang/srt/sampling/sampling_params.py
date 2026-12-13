@@ -420,6 +420,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             raise ValueError(
                 "Only one of json_schema, regex, ebnf, or structural_tag can be set."
             )
+        if self.min_new_tokens > 0 and any(x is not None for x in grammars):
+            # A completed grammar may allow only the stop tokens masked by the minimum.
+            raise ValueError(
+                "min_new_tokens (min_tokens) must be 0 when using structured output "
+                "(json_schema, regex, ebnf, or structural_tag)."
+            )
 
     def normalize(self, tokenizer):
         # Process stop strings
