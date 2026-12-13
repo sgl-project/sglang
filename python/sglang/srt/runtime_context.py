@@ -660,6 +660,10 @@ class StorageFlags(_FlagGroupBase):
 
     # None keeps the original page keys until the first weight update.
     weight_epoch: Optional[str] = None
+    # Resident prefixes may still carry a previous epoch's rolling hash.
+    needs_flush: bool = False
+    # A reset cannot make partially updated weights agree across ranks.
+    needs_weight_retry: bool = False
 
 
 class Flags(_FlagGroupBase):

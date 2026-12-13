@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     TreeComponent,
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
@@ -574,6 +575,8 @@ class UnifiedCacheLinkerWrapper:
                 req.external_cache_hit_length or 0, device_hit_len
             )
         self.hit_markers.pop(req.rid, None)
+        if get_flags().storage.needs_flush:
+            return result
         if self.load_mode == "prefetch":
             # Prefetch is issued on enqueue; only completed GPU KV is matchable.
             return result
@@ -764,7 +767,7 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
-        if self.load_mode != "prefetch":
+        if self.load_mode != "prefetch" or get_flags().storage.needs_flush:
             return
         request = req.cache_request_handle
         for previous in self.prefetches:
@@ -1249,7 +1252,7 @@ class UnifiedCacheLinkerWrapper:
         """
         cache = self.cache
         hit = self.hit_markers.pop(req.rid, None)
-        if hit is None:
+        if hit is None or get_flags().storage.needs_flush:
             return 0, req.last_node
 
         device_hit_len = hit.device_hit_len
@@ -1409,7 +1412,11 @@ class UnifiedCacheLinkerWrapper:
 
     def publish_inserted_kv(self, node_id: NodeId | None) -> None:
         """Publish newly inserted resident KV rows to a peer-sharing linker."""
-        if not self.cache_linker.publishes_inserted_kv or node_id is None:
+        if (
+            not self.cache_linker.publishes_inserted_kv
+            or node_id is None
+            or get_flags().storage.needs_flush
+        ):
             return
         transfers = self._build_publish_transfers(node_id)
         if not transfers:
@@ -1471,6 +1478,8 @@ class UnifiedCacheLinkerWrapper:
 
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
+        if get_flags().storage.needs_flush:
+            return
         for node_id in node_ids:
             transfers = self.cache.tree_core.build_external_linker_offload_transfers(
                 node_id

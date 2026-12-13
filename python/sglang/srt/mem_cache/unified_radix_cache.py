@@ -563,7 +563,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.linker.reset()
         self._reset_full()
         if self.storage_kv_events_enabled:
-            self.cache_controller.storage_backend.set_kv_event_publication(True)
+            self.cache_controller.storage_backend.set_kv_event_publication(
+                not get_flags().storage.needs_weight_retry
+            )
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
@@ -2652,6 +2654,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[int]:
         """Full-KV tokens queued (0 is success); None if no host copy was queued."""
         if self.buffer_pipeline is not None:
+            if get_flags().storage.needs_flush:
+                return None
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
             # FIFO ordering instead (BackupKV chains are parent-before-child
@@ -2993,7 +2997,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus
     def write_backup_storage(self, node_id: NodeId) -> None:
-        if not self.enable_storage or self.cache_controller is None:
+        if (
+            not self.enable_storage
+            or self.cache_controller is None
+            or get_flags().storage.needs_flush
+        ):
             return
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
@@ -3116,6 +3124,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             not self.enable_storage
             or self.cache_controller is None
+            or get_flags().storage.needs_flush
             or self.cache_controller.prefetch_rate_limited()
         ):
             return 0
@@ -3168,7 +3177,11 @@ class UnifiedRadixCache(BasePrefixCache):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> Optional[bool]:
-        if not self.enable_storage or self.cache_controller is None:
+        if (
+            not self.enable_storage
+            or self.cache_controller is None
+            or get_flags().storage.needs_flush
+        ):
             return
 
         req_id = request.rid

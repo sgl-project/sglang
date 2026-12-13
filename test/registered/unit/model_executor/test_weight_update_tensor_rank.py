@@ -16,10 +16,10 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.models.gemma import GemmaForCausalLM
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import MultiprocessingSerializer
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -42,7 +42,7 @@ def _copies_tagged_by_rank(count):
     return [torch.full((2, 2), float(rank)) for rank in range(count)]
 
 
-def _update(updater, payload, **ranks):
+def _update(updater, payload, *, tp_size, pp_size, tp_rank, pp_rank):
     with (
         patch(
             "sglang.srt.weight_cache.utils.get_model",
@@ -53,7 +53,11 @@ def _update(updater, payload, **ranks):
         patch(
             "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
         ),
-        get_parallel().override(**ranks),
+        published_topology(
+            tp_size=tp_size,
+            pp_size=pp_size,
+            ranks={"world_rank": pp_rank * tp_size + tp_rank},
+        ),
     ):
         return updater.update_weights_from_tensor(
             [("weight", payload)], load_format="direct"
@@ -152,6 +156,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                 flush_cache=flush_cache or (lambda **kwargs: True),
                 is_fully_idle=lambda **kwargs: True,
                 scheduler=SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
                     record_weight_version_change=lambda new_version: None,
                     wait_for_launched_forward=lambda: None,
                     tree_cache=None,
@@ -168,8 +173,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             torch_empty_cache=flush_cache is not None,
         )
         with (
-            get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
-            get_flags().storage.override(weight_epoch=None),
+            published_topology(tp_size=2, ranks={"world_rank": 1}),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
             ),

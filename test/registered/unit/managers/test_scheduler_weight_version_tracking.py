@@ -309,7 +309,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         override = get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
-        epoch = get_flags().storage.override(weight_epoch=None)
+        epoch = get_flags().storage.override(
+            weight_epoch=None, needs_flush=False, needs_weight_retry=False
+        )
         epoch.__enter__()
         self.addCleanup(epoch.__exit__, None, None, None)
         cache_patcher = patch(
@@ -342,6 +344,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             flush_cache=lambda **kwargs: True,
             is_fully_idle=lambda **kwargs: True,
             scheduler=SimpleNamespace(
+                pause_state=SimpleNamespace(paused=False),
                 record_weight_version_change=lambda new_version: self.recorded.append(
                     new_version
                 ),
@@ -450,6 +453,63 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertIn("another rank", output.message)
 
+    def test_tp_partial_load_invalidates_every_rank_before_reporting_failure(self):
+        for path in ("disk", "ipc", "distributed", "tensor"):
+            for local_ok in (False, True):
+                with (
+                    self.subTest(path=path, local_ok=local_ok),
+                    get_parallel().override(tp_size=2),
+                    get_flags().storage.override(weight_epoch="old", needs_flush=False),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=lambda local: (
+                            [local, (not local_ok, not local_ok)]
+                            if isinstance(local, tuple)
+                            else [local, True]
+                        ),
+                    ),
+                ):
+                    manager = self._manager(_runner((local_ok, "rank result")))
+                    manager.flush_cache = Mock(return_value=True)
+                    update = {
+                        "disk": manager.update_weights_from_disk,
+                        "ipc": manager.update_weights_from_ipc,
+                        "distributed": manager.update_weights_from_distributed,
+                        "tensor": manager.update_weights_from_tensor,
+                    }[path]
+                    self.recorded.clear()
+                    result = update(_request())
+                    self.assertFalse(result.success)
+                    manager.flush_cache.assert_called_once()
+                    self.assertNotEqual(get_flags().storage.weight_epoch, "old")
+                    self.assertEqual(
+                        manager._session.loaded_weights,
+                        local_ok and path in ("distributed", "tensor"),
+                    )
+                    self.assertEqual(self.recorded, [])
+
+    def test_tp_busy_peer_defers_flush_before_the_local_tree_is_reset(self):
+        manager = self._manager(_runner(), session=False)
+        manager.scheduler.pause_state.paused = True
+        manager.is_fully_idle = Mock(return_value=True)
+        manager.flush_cache = Mock(return_value=True)
+        with (
+            get_parallel().override(tp_size=2),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda local: [
+                    local,
+                    local if isinstance(local, tuple) else False,
+                ],
+            ),
+        ):
+            result = manager.update_weights_from_disk(_request())
+        self.assertFalse(result.success)
+        self.assertIn("/flush_cache", result.message)
+        manager.flush_cache.assert_not_called()
+        manager.is_fully_idle.assert_called_once_with(ignore_waiting=True)
+        self.assertTrue(get_flags().storage.needs_flush)
+
     def test_partial_update_preserves_the_other_runners_identity(self):
         """A shared draft version must not merge KV from different targets."""
 
@@ -477,10 +537,12 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
     def test_target_update_with_failed_draft_moves_the_storage_epoch(self):
         """A target weight update must move the storage keys even if the draft update fails."""
-        manager = self._manager(_runner(), _runner((False, "boom")), session=False)
+        manager = self._manager(_runner(), _runner((False, "boom")))
         for update in (
             manager.update_weights_from_disk,
             manager.update_weights_from_ipc,
+            manager.update_weights_from_distributed,
+            manager.update_weights_from_tensor,
         ):
             with (
                 self.subTest(update=update.__name__),
@@ -533,9 +595,13 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         for direct, idle, local_ok, peer_ok, flush in (
             (True, False, True, True, True),
             (True, True, True, True, True),
+            (True, True, True, False, False),
+            (True, True, False, True, False),
             (False, False, True, True, True),
             (False, True, True, True, True),
             (False, False, False, True, True),
+            (False, True, False, True, True),
+            (False, True, False, True, False),
             (False, True, True, False, True),
             (False, False, True, False, False),
             (False, False, True, True, False),
@@ -545,23 +611,39 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
                     direct=direct, idle=idle, local=local_ok, peer=peer_ok, flush=flush
                 ),
                 get_parallel().override(pp_size=2, attn_tp_rank=0, attn_cp_rank=0),
+                get_flags().storage.override(
+                    weight_epoch=None, needs_flush=False, needs_weight_retry=False
+                ),
             ):
                 runner = (
                     _runner() if local_ok else _runner((False, "missing checkpoint"))
                 )
                 manager = self._manager(runner, session=direct)
+                if direct and not local_ok:
+                    runner.weight_updater.end_weight_update.return_value = (
+                        "missing checkpoint"
+                    )
                 scheduler = manager.scheduler
                 scheduler.pp_group = SimpleNamespace(is_first_rank=True)
                 scheduler.send_control_output = Mock()
-                scheduler.flush_cache = manager.flush_cache = Mock(return_value=True)
+
+                def reset(**kwargs):
+                    self.assertTrue(get_flags().storage.needs_flush)
+                    get_flags().storage.needs_flush = False
+                    return True
+
+                scheduler.flush_cache = manager.flush_cache = Mock(side_effect=reset)
                 scheduler.pause_state = SimpleNamespace(paused=flush)
                 scheduler._pp_flush_idle = lambda: False
 
                 def vote(values, *, across_stages=False):
                     if not across_stages:
                         return values
-                    peer = (idle, peer_ok, not peer_ok) if flush else (peer_ok,)
-                    return [a and b for a, b in zip(values, peer)]
+                    if len(values) == 1:
+                        return [values[0] and idle]
+                    peer_unchanged = peer_ok if direct and not flush else not peer_ok
+                    peer = (not flush or idle, peer_ok, peer_unchanged)
+                    return [a and b for a, b in zip(values, peer, strict=True)]
 
                 scheduler._pp_flush_vote = vote
                 scheduler._pp_deferred_controls = ()
@@ -569,6 +651,9 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
                     scheduler
                 )
                 if direct:
+                    if not flush:
+                        # A bucket was already loaded. Only post-load work remains.
+                        manager._update_attempts += 1
                     req = EndWeightUpdateReqInput(rid="end")
                     self.assertIsNone(manager.end_weight_update(req))
                 else:
@@ -586,6 +671,11 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
                     )
                 else:
                     scheduler.flush_cache.assert_not_called()
+                    if not direct and (local_ok or peer_ok):
+                        self.assertTrue(get_flags().storage.needs_flush)
+                    if direct and not flush and not (local_ok and peer_ok):
+                        self.assertTrue(get_flags().storage.needs_weight_retry)
+                        self.assertTrue(get_flags().storage.needs_flush)
                 reply, answered = scheduler.send_control_output.call_args.args
                 self.assertIs(answered, req)
                 self.assertEqual(
@@ -716,6 +806,16 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_called_once()
         self.assertIsNone(manager._session)
 
+    def test_incomplete_end_keeps_storage_blocked_after_a_successful_bucket(self):
+        target = _runner()
+        manager = self._manager(target)
+        self.assertTrue(manager.update_weights_from_distributed(_request()).success)
+        get_flags().storage.needs_flush = False
+        target.weight_updater.end_weight_update.return_value = "only one half"
+        self.assertFalse(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertTrue(get_flags().storage.needs_weight_retry)
+        self.assertTrue(get_flags().storage.needs_flush)
+
     def test_end_reports_other_ranks_incomplete_update_once(self):
         """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once."""
         manager = self._manager(_runner())
@@ -807,6 +907,21 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, ["3"])
         self.assertEqual(len(self.flushes), 1)
 
+    def test_failed_draft_after_plugin_target_load_invalidates_kv(self):
+        """A transport can update the target before its draft rejects the bucket."""
+        manager = self._manager_serving(
+            {"ici": lambda *, context, payload: [("w", object())]},
+            draft=_runner((False, "bad draft")),
+        )
+        output = manager.plugin_weight_update(
+            PluginWeightUpdateReqInput(handler="ici", weight_version="3")
+        )
+        self.assertFalse(output.success)
+        self.assertIn("bad draft", output.message)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+        self.assertEqual(len(self.flushes), 1)
+        self.assertEqual(self.recorded, [])
+
     def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
         """A transport that writes parameters itself returns no tensors, like p2p peer writes."""
         for received, run_post_load in (([("w", object())], False), ([], True)):
@@ -850,7 +965,7 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
 
     def test_rank_0_reports_another_ranks_failure_from_the_gather(self):
         """Only rank 0 replies: a failure gathered from rank 1 fails the request after rank 0 loaded."""
-        gathered = [(1, None), (0, "TP rank 1: no receive buffers")]
+        gathered = [(1, None, True), (0, "TP rank 1: no receive buffers", False)]
         target = _runner()
         manager = self._manager_serving(
             {"ici": lambda *, context, payload: [("w", object())]}, target=target
@@ -874,7 +989,32 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.assertIn("other TP ranks have loaded", output.message)
         self.assertEqual(output.received_tensor_counts, [])
         target.weight_updater.load_weights_from_distributed.assert_called_once()
-        self.assertEqual((self.flushes, self.recorded), ([], []))
+        self.assertEqual(len(self.flushes), 1)
+        self.assertEqual(self.recorded, [])
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+
+    def test_plugin_partial_draft_write_invalidates_the_draft_epoch(self):
+        manager = self._manager_serving(
+            {"ici": lambda *, context, payload: [("w", object())]}, draft=_runner()
+        )
+        with (
+            patch(
+                "torch.distributed.all_gather_object",
+                side_effect=lambda outputs, obj, group: outputs.__setitem__(
+                    slice(None), [obj, (0, "peer failed", False)]
+                ),
+            ),
+            get_parallel().override(tp_size=2),
+        ):
+            result = manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(
+                    handler="ici", weight_version="3", selector="draft"
+                )
+            )
+        self.assertFalse(result.success)
+        self.assertEqual(len(self.flushes), 1)
+        self.assertEqual(set(manager._runner_epochs), {"draft"})
+        self.assertEqual(self.recorded, [])
 
     def test_a_runner_that_rejects_loads_fails_the_request_before_the_transport_runs(
         self,

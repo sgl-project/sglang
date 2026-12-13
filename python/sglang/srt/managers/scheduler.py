@@ -7058,6 +7058,10 @@ class Scheduler(
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
             return True
+        # During a control drain another slot's result may still own live rows
+        # in last_mbs, even after the send slots have been cleared.
+        if self.prefill_launched_reqs or self.running_reqs:
+            return False
         return all(x.is_empty() for x in self.running_mbs) and all(
             mb is None or mb.is_empty() for mb in self.mbs
         )
@@ -7181,7 +7185,7 @@ class Scheduler(
         self, empty_cache: bool = True, *, pp_all_idle: bool = False
     ) -> bool:
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-        # After the PP vote, every stage must enter reset on the same iteration.
+        # After the idle vote, every participating rank must enter reset together.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
             self.cur_batch_for_debug = None
             self.last_batch = None
@@ -7217,6 +7221,15 @@ class Scheduler(
                 logger.info("Cache flushed successfully!")
             self.invariant_checker.run(CheckPhase.FLUSH)
             self.gc_controller.on_cache_reset()
+            if get_flags().storage.needs_flush and self._uses_pp_linker_boundary():
+                # PP0 already published the old hit to every stage. Keep the
+                # boundary frozen at a miss until the paused request resumes.
+                for req in self.waiting_queue:
+                    req.external_cache_hit_length = 0
+                    req.external_cache_store_start = None
+                    req.pp_linker_verdict_end = 0
+            storage = get_flags().storage
+            storage.needs_flush = storage.needs_weight_retry
             success = True
         else:
             logging.warning(
@@ -7233,7 +7246,8 @@ class Scheduler(
     def _hicache_l3_layout(self) -> dict:
         from sglang.srt.mem_cache.hicache_storage import disabled_l3_layout
 
-        if get_flags().storage.weight_epoch is not None:
+        storage = get_flags().storage
+        if storage.weight_epoch is not None or storage.needs_flush:
             return disabled_l3_layout(
                 "External L3 lookup cannot reproduce weight-versioned storage keys",
                 page_size=self.page_size,
@@ -7569,6 +7583,9 @@ class Scheduler(
             # Pending offload copies may still read the device KV that retraction frees,
             # and the paused decode loop never drains them.
             self.decode_offload_manager.drain_before_retraction()
+            # Rebootstrap reuses the request object but rebuilds its entire KV.
+            for req in retract_reqs:
+                self.decode_offload_manager.offloaded_state.pop(req, None)
         reqs_to_abort = []
         if retract_reqs:
             reqs_to_abort = retract_all(

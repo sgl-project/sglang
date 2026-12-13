@@ -47,7 +47,8 @@ class SchedulerInternalStateController:
         # Every reader reports it (`internal_states` in `/server_info` and
         # `Engine.get_server_info`), so the credentials stay out.
         state = redact_server_args_secrets(get_context().resolved_server_args_dict())
-        if get_flags().storage.weight_epoch is not None:
+        storage = get_flags().storage
+        if storage.weight_epoch is not None or storage.needs_flush:
             # Override the layout captured in every frontend's startup handshake.
             state["hicache_object_layout"] = self.scheduler._hicache_l3_layout()
         for contribute in (

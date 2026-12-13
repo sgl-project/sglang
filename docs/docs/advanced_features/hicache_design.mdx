@@ -186,7 +186,7 @@ When hot-updating weights, discard any cached external layout before the update 
 
 After direct P2P or RDMA writes, `end_weight_update` flushes the old prefixes. If any rank failed to load, retry the full weight update before resuming. If all ranks loaded successfully but the flush was refused, drain or retract pending work and retry `/flush_cache` before serving requests that require fresh KV.
 
-With `flush_cache=False`, existing requests can continue using their cached state. KVCR withdraws old residency announcements on a weight change and resumes publishing new I/O after the next successful flush.
+With `flush_cache=False`, existing requests can continue using their cached state. HiCache and the direct linker suspend new storage reads and writes so that a new suffix cannot extend an old prefix's storage key. KVCR withdraws old residency announcements on a weight change. Storage access and publication resume after a successful update and flush. If only some ranks loaded the weights, flushing alone cannot restore storage access.
 
 ## Related Parameters
 
