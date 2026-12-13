@@ -269,6 +269,13 @@ class DatasetArgs(OptionGroup):
         "mooncake",
         "longbench_v2",
         "speed-bench",
+        "gsm8k",
+        "gpqa",
+        "gpqa_diamond",
+        "aime",
+        "aime24",
+        "aime25",
+        "aime26",
     )
     DATASET_NAME_HELP: ClassVar[str] = "Name of the dataset to benchmark on."
 
@@ -287,7 +294,7 @@ class DatasetArgs(OptionGroup):
             "--dataset-path",
             type=str,
             default=cls.dataset_path,
-            help="Path to the dataset.",
+            help="Path to the dataset. For --eval-accuracy, also the optional local corpus file (gsm8k/gpqa/aime/mmmu).",
         )
         parser.add_argument(
             "--seed", type=int, default=cls.seed, help="The random seed."
