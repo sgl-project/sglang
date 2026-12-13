@@ -205,6 +205,18 @@ class SGLDiffusionExecutor(torch.nn.Module):
             f"with SGLDLoraLoader, or convert the workflow: {CONVERT_COMMAND}"
         )
 
+    @property
+    def transformer_blocks(self):
+        # Fun ControlNet-style nodes read diffusion_model.transformer_blocks to
+        # size their block patches before sampling, so _reject_model_patches
+        # in forward() never runs. The DiT blocks live in the SGLD worker;
+        # fail with that guidance instead of a bare AttributeError.
+        raise ValueError(
+            "SGLD integrated mode runs the diffusion model in its worker and "
+            "cannot apply ComfyUI model patches (transformer_blocks); for "
+            "ControlNet or block patches, use the native ComfyUI loader"
+        )
+
     @staticmethod
     def should_suppress_logs(timestep):
         """Determine if logs should be suppressed based on timestep value."""
