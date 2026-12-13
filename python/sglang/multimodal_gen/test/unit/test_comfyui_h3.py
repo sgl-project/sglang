@@ -529,8 +529,6 @@ def test_gap_sgld_pads_seq_len_to_64():
 
 # --- adapter ---
 
-import torch
-
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.executors.adapter import (
     get_adapter_class,
 )
@@ -667,9 +665,6 @@ def test_h3_audio_scale_is_undone_on_pack_and_restored_on_unpack() -> None:
 
 # --- step kwargs ---
 
-import pytest
-import torch
-
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _FORWARD_SUPPORTED_KWARGS,
 )
@@ -679,7 +674,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     pack_audio,
     pack_comfy_output,
     patchify_video,
-    serialize_comfyui_layout,
     unpack_audio,
     unpatchify_video,
 )
@@ -1129,8 +1123,6 @@ def test_comfyui_transformer_load_uses_gguf_override(monkeypatch):
 # --- qkv load ---
 
 from types import SimpleNamespace
-
-import torch
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArchConfig
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (

@@ -14,8 +14,8 @@ import { config } from '/src/snippets/configs/inclusionAI/ming-image.jsx';
 
 Use a nightly Docker image containing this integration, or install from source, following the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation). Run the commands below inside that environment.
 
-Choose **Design** for generation or editing and **Design-Layer** for decomposition.
-The two checkpoints require separate servers. Start with one H200 on Linux/CUDA;
+Choose **Design** for generation or editing and **Design-Layer** (0.2 or 0.1)
+for decomposition. The checkpoints require separate servers. Start with one H200 on Linux/CUDA;
 the picker marks unverified hardware and feature combinations explicitly.
 
 <Deployment config={config} />
@@ -34,15 +34,27 @@ assets, layouts, and transparent RGBA output. Use the prompt prefix
 `RGBA, 4-channel, transparent background` to request transparency; RGBA output
 alone does not guarantee a transparent background.
 
-[Design-Layer](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design-Layer)
-decomposes one reference into ordered transparent layers. Supply `num_layers`
+[Design-Layer 0.2](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design-Layer)
+and [Design-Layer 0.1](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design-Layer)
+decompose one reference into ordered transparent layers. Supply `num_layers`
 in an HTTP request, or specify a count with `into N layers` or
 `Number of layers: N` in the prompt; the prompt count takes precedence.
+Version 0.2 keeps the 0.1 architecture and defaults and adds two prompt formats:
+
+| Format | Prompt lines after `Number of layers: N` |
+| --- | --- |
+| General design | `Layer 1: The centered typography stack ...`, one description per layer |
+| Character rigging (0.2) | `Layer 1: Front Hair. ...`, body and garment parts in front-to-back order |
+| Box-guided (0.2) | `Layer 1: The foreground element at bbox [491, 546, 624, 813] (normalized 0-999 coordinates on a 1000x1000 scale, xyxy); target: The cat figurine.`, ending with `Layer N: The remaining background.` |
+
+The [official repository](https://github.com/inclusionAI/Ming-Image) has complete
+sample prompts and the optional prompt rewriters.
+
 Defaults are 12 steps with guidance 1 for Design and guidance 2 for
 Design-Layer. The model uses zero unconditional embeddings and does not
 support custom negative prompts.
 
-Both checkpoints use the native Bailing multimodal MoE encoder, query connector,
+All checkpoints use the native Bailing multimodal MoE encoder, query connector,
 joint DiT, and four-channel Qwen-style VAE. No remote modeling code is executed.
 The original checkpoint directory layout is accepted without conversion.
 
@@ -55,7 +67,7 @@ sglang generate --model-path inclusionAI/Ming-Image-0.1-Design \
 ```
 
 ```bash Layer decomposition
-sglang generate --model-path inclusionAI/Ming-Image-0.1-Design-Layer \
+sglang generate --model-path inclusionAI/Ming-Image-0.2-Design-Layer \
   --image-path /path/to/input.png \
   --prompt "Decompose this image into 4 layers." --save-output
 ```
@@ -70,11 +82,15 @@ use `--height 512 --width 512` for the 512 buckets. Reference-image requests
 select the closest official bucket and restore the input aspect ratio in the
 returned PNGs. Multiple reference images are not supported.
 
-For a local checkpoint, keep `Ming-Image-0.1-Design` (or
-`Ming-Image-0.1-Design-Layer`) in the directory name. If you rename it, pass
-`--pipeline-class-name MingImagePipeline --model-id Ming-Image-0.1-Design` (or
-`Ming-Image-0.1-Design-Layer`), using the repo name without the `inclusionAI/`
-prefix.
+Ming checkpoints have no `model_index.json`, so a local checkpoint is recognized
+by its directory name. Keep the repo name in the path (for example
+`Ming-Image-0.2-Design-Layer`), or point a symlink with that name at a renamed
+directory:
+
+```bash
+ln -s /models/layer-v2 /models/Ming-Image-0.2-Design-Layer
+sglang serve --model-path /models/Ming-Image-0.2-Design-Layer
+```
 
 ## 4. Runtime features
 
@@ -113,6 +129,9 @@ The validated runtime scope is:
   with a synthetic adapter.
 - Two H200s: DiT TP2, Ulysses2, Ring2 with FlashAttention, CFG parallelism for
   Design-Layer, encoder folding, and spatial VAE decoding.
+- One H200, Design-Layer 0.2: general, character-rigging, and box-guided
+  decomposition at 512 through offline generation and HTTP. Two H200s:
+  Ulysses2, CFG parallelism, and TP2.
 - One B300: Design text-to-image at 1024 by 1024, 12 steps, BF16 lossless,
   including eager norm fusion, existing BCG replay with changed seeds, and
   fallback for uncaptured prompt shapes.

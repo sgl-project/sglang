@@ -408,7 +408,7 @@ Output throughput: 1788.375 token/s
 
 #### Command
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --port 30000 \
   --model zai-org/GLM-4.6V \

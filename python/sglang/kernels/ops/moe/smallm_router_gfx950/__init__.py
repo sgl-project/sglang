@@ -175,7 +175,6 @@ def glm_moe_topk_output(moe, hidden_states):
     from sglang.srt.eplb.expert_distribution import (
         get_global_expert_distribution_recorder,
     )
-    from sglang.srt.layers.moe import get_moe_runner_backend
     from sglang.srt.layers.moe.topk import (
         StandardTopKOutput,
         capture_routed_experts_if_allowed,
@@ -194,7 +193,7 @@ def glm_moe_topk_output(moe, hidden_states):
         gw, bias, backend = (
             moe.gate.weight,
             cfg.correction_bias,
-            get_moe_runner_backend(),
+            moe.moe_runner_backend,
         )
         ok = moe._smallm_router_glm_ok = (
             moe.num_fused_shared_experts == 1

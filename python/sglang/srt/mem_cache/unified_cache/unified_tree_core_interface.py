@@ -220,6 +220,21 @@ class UnifiedTreeCoreInterface(ABC):
         """Hand the queued KV placement events to the Controller."""
         return self.kv_events.take()
 
+    def storage_event_metadata(self, node_id: NodeId) -> dict:
+        """Map the node's storage pages to their BlockStored identities.
+
+        A snapshot for a publishing storage backend; publishes nothing.
+        """
+        return self.kv_events.storage_metadata(self.node_by_id(node_id))
+
+    def keep_request_cache_salt(self) -> None:
+        """Keep the caller's salt on new nodes, events or not.
+
+        Set at launch for a publishing storage backend: a non-publishing shard
+        must describe its pages as the publisher does. A tree that keeps the
+        whole RadixKey already has it.
+        """
+
     @abstractmethod
     def reset(self) -> None:
         """Drop the entire tree and reinitialize empty state."""
