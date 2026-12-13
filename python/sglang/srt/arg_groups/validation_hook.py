@@ -314,6 +314,43 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def _validate_shortest_prefill_tiers(cfg: Any) -> None:
+    small = cfg.shortest_prefill_small_bypass_tokens
+    soft = cfg.shortest_prefill_age_cap_s
+    hard = cfg.shortest_prefill_hard_age_cap_s
+    if small < 0 or not math.isfinite(soft) or soft < 0:
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "must be >= 0"
+        )
+    if hard is not None and (not soft or not math.isfinite(hard) or hard < soft):
+        raise ValueError(
+            "--shortest-prefill-hard-age-cap-s requires --shortest-prefill-age-cap-s "
+            "and must be at least it"
+        )
+    if not (small or soft):
+        return
+    if cfg.schedule_policy != "shortest-prefill-first":
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "require --schedule-policy shortest-prefill-first"
+        )
+    if (
+        cfg.shortest_prefill_aging_factor
+        or cfg.shortest_prefill_boundary_halving_chunks
+    ):
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "cannot be combined with --shortest-prefill-aging-factor or "
+            "--shortest-prefill-boundary-halving-chunks"
+        )
+    if cfg.pp_size > 1 or cfg.dllm_algorithm is not None:
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "do not support pipeline parallelism or --dllm-algorithm"
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -484,6 +521,24 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
+    share_min_tokens = cfg.prefill_chunk_share_min_tokens
+    if share_min_tokens < 0:
+        raise ValueError(
+            f"--prefill-chunk-share-min-tokens must be >= 0, got {share_min_tokens}"
+        )
+    spf_tiers = (
+        cfg.shortest_prefill_small_bypass_tokens or cfg.shortest_prefill_age_cap_s
+    )
+    if share_min_tokens and (
+        cfg.schedule_policy == "uniboost"
+        or (cfg.schedule_policy == "shortest-prefill-first" and not spf_tiers)
+    ):
+        raise ValueError(
+            "--prefill-chunk-share-min-tokens does not apply to --schedule-policy "
+            f"{cfg.schedule_policy}, which reserves room for shorter prefills itself; "
+            "with the shortest-prefill-first small class or age caps it sets the "
+            "chunked prompt's floor"
+        )
     halving_chunks = cfg.shortest_prefill_boundary_halving_chunks
     budget_min_ratio = cfg.shortest_prefill_budget_min_ratio
     doubling_chunks = cfg.shortest_prefill_budget_doubling_chunks
@@ -537,6 +592,7 @@ def check_server_args(server_args: Any):
                 "--shortest-prefill-boundary-halving-chunks is not supported with "
                 "--dllm-algorithm"
             )
+    _validate_shortest_prefill_tiers(cfg)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

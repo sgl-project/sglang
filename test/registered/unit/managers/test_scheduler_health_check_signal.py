@@ -206,7 +206,9 @@ class TestWaitingHealthCheckAck(CustomTestCase):
             raise _PriorityPassReached
 
         s.policy = SimpleNamespace(
-            poll_storage_prefetches=lambda waiting: None, calc_priority=calc_priority
+            poll_storage_prefetches=lambda waiting: None,
+            calc_priority=calc_priority,
+            needs_consensus_clock=False,
         )
         return s, ranked
 

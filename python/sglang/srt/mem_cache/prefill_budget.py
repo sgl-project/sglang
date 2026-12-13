@@ -204,10 +204,13 @@ class PrefillBudget:
         chunk_align: int | None = None,
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         """Return admission feasibility and a memory bound on the requested
         chunk. ``host_hit_tokens`` are the prompt tokens a host hit restores,
-        which ``total_tokens`` charges and ``extend_input_len`` leaves out."""
+        which ``total_tokens`` charges and ``extend_input_len`` leaves out.
+        Without ``allow_smaller_chunk``, a request that does not fit now at
+        ``chunk_limit`` is refused, not admitted at a smaller one."""
         return (
             (True, chunk_limit)
             if total_tokens + state_slots * self.state_slot_cost < self.remaining_total
@@ -417,6 +420,7 @@ class SWAPrefillBudget(PrefillBudget):
         chunk_align: int | None = None,
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         if total_tokens + state_slots * self.state_slot_cost >= self.remaining_total:
             return False, None
@@ -439,6 +443,8 @@ class SWAPrefillBudget(PrefillBudget):
         )
         if fits:
             return True, chunk_limit
+        if not allow_smaller_chunk:
+            return False, None
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
         # so a new prefill does not consume running decodes' window headroom.
         cap = 0
@@ -950,6 +956,7 @@ class ChainPrefillBudget(PrefillBudget):
         chunk_align: int | None = None,
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         """Admit the whole request if it fits; otherwise, with chunking, at the
         largest chunk limit at which all of it fits an empty pool, if it fits now.
@@ -1005,6 +1012,8 @@ class ChainPrefillBudget(PrefillBudget):
         demand = demand_at(chunk_limit)
         if self._admits(demand):
             return True, chunk_limit
+        if not allow_smaller_chunk:
+            return False, None
         if chunk_limit is None:
             return self._refuse()
         ceiling = (

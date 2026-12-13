@@ -123,6 +123,22 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.1 + 2.0)
 
+    def test_retracted_request_restarts_its_prefill_queue_clock(self):
+        """The shortest-prefill-first age caps count a retracted request's wait
+        from its return; kept, its decode time would count and it could jump
+        every fresh request as hard-aged."""
+        scheduler = self._new_scheduler(DisaggregationMode.NULL)
+        scheduler.uocr_runtime = None
+        req = self._new_req(priority=0)
+        req.prefill_queue_clock = 5.0
+        with patch(
+            "sglang.srt.managers.utils.get_serving",
+            return_value=SimpleNamespace(weight_version="v0"),
+        ):
+            scheduler._add_request_to_queue(req, is_retracted=True)
+        self.assertEqual(list(scheduler.waiting_queue), [req])
+        self.assertIsNone(req.prefill_queue_clock)
+
     def test_priority_rejection_releases_early_prefetch(self):
         for mode in DisaggregationMode:
             with self.subTest(mode=mode):
