@@ -33,6 +33,14 @@ BACKENDS = [
             torch.cuda.get_device_capability()[0] != 9, reason="FA3 requires sm_90"
         ),
     ),
+    pytest.param(
+        vision.VisionFlash4Attention,
+        id="fa4",
+        marks=pytest.mark.skipif(
+            torch.cuda.get_device_capability()[0] != 10,
+            reason="FA4 requires sm_100/sm_103",
+        ),
+    ),
 ]
 
 
