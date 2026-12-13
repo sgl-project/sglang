@@ -119,6 +119,7 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     controller.prefetch_sync_thread = controller.backup_thread = None
     controller.storage_host_pool = storage_host_pool
     controller.mem_pool_host = mem_pool_host
+    controller.kv_storage = None
     controller.page_size = PAGE
     controller.host_memory_mode = "cache"
     controller.tp_group = None

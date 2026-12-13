@@ -16,7 +16,7 @@ This page covers when and how to enable it. The [design page](/docs/advanced_fea
 | Device memory | One buffer per pool, split by ratios at startup | One arena; every sub-pool takes pages from it at run time |
 | Capacity | Fixed per kind; one kind can be full while another is idle | Shared; every capacity decision asks whether one layout of the arena serves a concrete demand. Per-sub-pool availability figures are estimates for observers |
 | Token ids | `req_to_token` holds the ids the kernels index | `req_to_token` holds virtual ids; each sub-pool maps them to physical pages, so pages can move without rewriting request tables |
-| KV layout | One buffer per layer | Page-major entries: one entry per token slot (or state slot) holds every layer's rows, so `--enable-page-major-kv-layout` is implied |
+| KV layout | One buffer per layer | Page-major: by default one entry per token slot (or state slot) holds every layer's rows, so `--enable-page-major-kv-layout` is implied; a page can instead hold its rows layer by layer (see [Page layout](#page-layout)) |
 | Compaction | None | Pages move lazily to close holes and make room, ordered behind the forwards and transfers that may still touch them |
 
 ### Sub-pools and bands
@@ -41,6 +41,36 @@ low byte                                                                  high b
 
 The low bytes are a padding sink that every sub-pool's dummy writes land in.
 
+### Page layout
+
+`--unified-memory-page-layout` chooses how each page of the full and window sub-pools holds its rows:
+
+| Choice | A page holds | Readers |
+|---|---|---|
+| `token-major` | One entry per token, each holding every layer's K and V (or latent) rows | Every backend in the allow-list below |
+| `layer-major` | Per layer, a region of the page's K rows, then one of its V rows (or one of its latent rows); each region starts where the one before it ends | `triton`, for MHA, sliding-window and MLA rows. For DSA sparse attention's rows, which only these pages hold: `triton`, `fa3`, `trtllm_mla`, `flashinfer`, `cutedsl_mla`, `flashmla` and `dsa`, as the allow-list below admits them for MLA; only `dsa`'s `flashmla_kv` kernels read their row format |
+| `auto` (default) | `token-major`, except DSA sparse attention, whose latent rows only layer-major readers take | |
+
+Layer-major pages keep each layer's rows of a page together, and the attention kernels address them by page stride and row stride. They are opt-in, and need:
+
+- `--attention-backend triton` (rows of different K and V widths have no layer-major reader yet);
+- `--page-size` above 1.
+
+Served from layer-major pages, MHA, sliding-window and MLA models have matched token-major pages exactly, tokens and logprobs: under deterministic inference with BF16 and with FP8 (`fp8_e4m3`) K/V, with `--tp 2` for MHA and MLA, and for single requests without deterministic inference. With `--enable-mixed-chunk`, which puts prefill chunks in one batch with running decodes, MHA and MLA models' tokens and final hidden states have matched bit for bit too. No layer-major server has run on AMD GPUs yet.
+
+Layer-major pages are not yet served with PD disaggregation, on either the prefill or the decode: a decode checks the layout its prefill states, but a prefill cannot check its decode's until a later transport version, so each role refuses layer-major pages itself. Nor with speculative decoding, `--kv-cache-dtype mxfp8`, `--dcp-size` above 1, `--pp-size` above 1 or DP attention: no layout parity run has covered the last two yet.
+
+Hierarchical cache on layer-major pages, as far as it has been shown:
+
+- **Supported:** a model with sliding-window and full attention, with host memory alone or the `file` storage backend. Its full and window sub-pools back their pages up as whole page envelopes into one host backing. `test/registered/e2e/hicache/test_hicache_unified_layer_major.py` restores such pages from L2 and then, in a new process, from L3, and checks that the server paired the two sub-pools' envelopes.
+- **Covered by a CPU regression:** the `file` backend's writer and keys for two TP ranks. `test/registered/unit/mem_cache/test_layer_major_latent_l3_ranks.py` stamps different bytes on each rank beside the latents both share, rebuilds both ranks' host and device pools in one process, and checks that each rank restores its own bytes. It does not run TP collectives.
+- **Refused at startup:**
+  - every storage backend but `file`, `mori` included: none other has been qualified for these pages. A backend attached at runtime (`PUT /hicache/storage-backend`) meets the same rule, read from the server's pages, before any storage worker starts;
+  - a model that keeps recurrent state (Mamba, GDN, KDA) beside them: a cold L3 prefetch fails with `Host pools do not share one allocation domain`, because the prefetch takes the shared-allocation path whenever the anchor's host pool has a domain, and the state's pool is not part of it;
+  - MLA rows: the unified pool runs no MLA model without recurrent state, so no model run has restored them.
+
+  The last two are refused with host memory alone too: such a server could attach L3 storage at runtime, and the attach boundary qualifies a backend for layer-major pages by its name, not by the rows those pages hold. They stay refused until a model run passes a forced L2 restore and a cold L3 restore across a page boundary.
+
 ## Supported models
 
 Unified memory replaces the pools of hybrid models only. At startup, `KVCacheConfigurator._kv_layer_decls` declares the model's layers and refuses anything else.
@@ -53,7 +83,7 @@ Unified memory replaces the pools of hybrid models only. At startup, `KVCacheCon
 | Full attention only (plain MHA or MLA) | No: refused at startup |
 | MLA full attention with sliding-window layers | No |
 | DeepSeek-V4 (compressed-KV attention) | No |
-| MLA with DSA sparse attention and recurrent state (Kimi-K3.1) | Yes, with the `flashmla_kv` DSA backends; not yet with speculative decoding, `--dcp-size`, PD disaggregation, hierarchical cache or `--enable-return-indexer-topk` |
+| MLA with DSA sparse attention and recurrent state (Kimi-K3.1) | Yes, on layer-major pages, with the `flashmla_kv` DSA backends; not yet with speculative decoding, `--dcp-size`, PD disaggregation, hierarchical cache or `--enable-return-indexer-topk` |
 | Qwen4-Exp, Unlimited-OCR v2, MiniCPM with its sparse attention backends | No: refused by their model overrides |
 
 The target model's sliding-window layers form one window sub-pool. A fused draft model whose window has a different length adds a second one. Only the Triton attention backend serves several window sub-pools per runner; another backend bound to more windows than it supports raises at startup, naming itself.
@@ -93,6 +123,7 @@ python3 -m sglang.launch_server \
 | Flag or variable | Effect under unified memory |
 |---|---|
 | `--enable-unified-memory` | Builds the arena, the per-sub-pool views and one allocator over all of them. Implies `--enable-page-major-kv-layout`. |
+| `--unified-memory-page-layout` | Lays each page of the full and window sub-pools out token by token or layer by layer; see [Page layout](#page-layout). The layout is part of the layout identity PD peers compare and of the L3 namespace. |
 | `--mem-fraction-static` | The arena's byte budget comes from the static memory fraction, as for separate pools. If the arena cannot hold the floor of one request at batch size 1 (its window rows, its state slots and the sink), startup fails and names the terms (`kv/sizing.py::check_bs1_floor`). Whether a whole request fits, its full-attention tokens included, is checked at the memory clip and at admission. |
 | `--max-total-tokens` | Sizes the arena: its bytes are the smallest budget, within the measured one, whose sizing gives at least that many full-attention tokens, with windows and state sized by the same rules. It sizes the full-attention target; it does not cap how far full attention can grow into the arena at run time. |
 | `--max-running-requests` | Bounds the concurrency the sizing solves for. The result is also capped at half the full-attention tokens. |
@@ -113,9 +144,9 @@ A prompt that cannot fit even an otherwise empty arena is aborted at admission w
 |---|---|
 | Overlap scheduler | Supported (the default). Freed pages stay pending until the forwards that may still touch them are processed. |
 | Radix cache | Supported, with one prefix-tree slot per sub-pool. On a model with sliding-window and Mamba layers whose cache keeps state checkpoints (`--mamba-radix-cache-strategy extra_buffer`), a prefill frees window rows only behind its latest checkpoint, so every prefill chunk but a prompt's last is cut on the checkpoint grid, and a `--chunked-prefill-size` below that grid is refused at startup. |
-| HiCache (`--enable-hierarchical-cache`) | Supported, with one host pool per sub-pool (the two end sub-pools may share one host backing when both hold MHA pages). `--hicache-mem-layout page_first_direct` is switched to `page_first` with the `kernel` I/O backend, because the direct copies assume packed rows. Not supported together with EAGLE/EAGLE3. With `--pp-size` above 1, `--hicache-host-memory-mode buffer_only` is refused: each stage drains its own backup completions, so the stages' eviction credit, and with it their capacity decisions, could differ. With a `DFLASH` or `DSPARK` draft, see [draft pages in HiCache storage](#known-limitations). |
-| PD disaggregation | Supported with `--disaggregation-transfer-backend mooncake` or `nixl`. NIXL currently requires CUDA and the UCX backend; use this version on both peers. Speculative decoding is supported only with `DFLASH` on CUDA over Mooncake, with `--speculative-draft-attention-backend trtllm_mha` or `fa4`, and only when every draft layer shares the target's sliding-window sub-pools (an all-sliding-window draft whose window matches the target's, without `--speculative-draft-window-size`). Refused with: `--pp-size` above 1, other speculative decoding, `SGLANG_DISAGG_STAGING_BUFFER` (heterogeneous-TP staging), `--enable-hisparse`, and `--dcp-size` above 1. Prefill and decode must both enable unified memory, with the same attention TP size (with or without the staging buffer), page size and model. At bootstrap the decode compares the prefill's layout identity, which each server logs at startup, with its own, and refuses a prefill that lays its unified pages out otherwise: only the requests routed to that prefill fail. To replace a prefill at the same address, see [Known limitations](#known-limitations). Decode KV offload needs `--hicache-storage-backend file` and does not support MLA, Mamba or sliding-window models. `--disaggregation-decode-retraction-backup host_pool` does not support Mamba models. |
-| Speculative decoding | `EAGLE`, `EAGLE3` (`NEXTN` resolves to `EAGLE`), `DFLASH` and `DSPARK`, with `--speculative-eagle-topk` unset or 1. EAGLE/EAGLE3 needs a hybrid target: the draft's KV lives inside the target's sub-pool entries. Other algorithms, including the Gemma 4 assistant draft's frozen-KV MTP, are refused. |
+| HiCache (`--enable-hierarchical-cache`) | Supported, with one host pool per sub-pool (the two end sub-pools may share one host backing when both hold MHA pages). `--hicache-mem-layout page_first_direct` is switched to `page_first` with the `kernel` I/O backend, because the direct copies assume packed rows. Not supported together with EAGLE/EAGLE3. With `--pp-size` above 1, `--hicache-host-memory-mode buffer_only` is refused: each stage drains its own backup completions, so the stages' eviction credit, and with it their capacity decisions, could differ. With a `DFLASH` or `DSPARK` draft, see [draft pages in HiCache storage](#known-limitations). Layer-major pages are backed up as whole page envelopes, for models with sliding-window and full attention only and with no storage backend but `file`; see [Page layout](#page-layout). |
+| PD disaggregation | Supported with `--disaggregation-transfer-backend mooncake` or `nixl`. NIXL currently requires CUDA and the UCX backend; use this version on both peers. Speculative decoding is supported only with `DFLASH` on CUDA over Mooncake, with `--speculative-draft-attention-backend trtllm_mha` or `fa4`, and only when every draft layer shares the target's sliding-window sub-pools (an all-sliding-window draft whose window matches the target's, without `--speculative-draft-window-size`). Refused with: `--pp-size` above 1, other speculative decoding, `SGLANG_DISAGG_STAGING_BUFFER` (heterogeneous-TP staging), `--enable-hisparse`, and `--dcp-size` above 1. Prefill and decode must both enable unified memory, with the same attention TP size (with or without the staging buffer), page size and model. At bootstrap the decode compares the prefill's layout identity, which each server logs at startup, with its own, and refuses a prefill that lays its unified pages out otherwise: only the requests routed to that prefill fail. To replace a prefill at the same address, see [Known limitations](#known-limitations). Decode KV offload needs `--hicache-storage-backend file` and does not support MLA, Mamba or sliding-window models. `--disaggregation-decode-retraction-backup host_pool` does not support Mamba models. Layer-major pages are refused on both roles (see [Page layout](#page-layout)). |
+| Speculative decoding | `EAGLE`, `EAGLE3` (`NEXTN` resolves to `EAGLE`), `DFLASH` and `DSPARK`, with `--speculative-eagle-topk` unset or 1. EAGLE/EAGLE3 needs a hybrid target: the draft's KV lives inside the target's sub-pool entries. Other algorithms, including the Gemma 4 assistant draft's frozen-KV MTP, are refused, and so is speculative decoding on layer-major pages. |
 | Pipeline parallelism | Runs without PD disaggregation. Each stage sizes its own arena, and the stages agree on the minimum of their concurrency limits. At startup they exchange their arena geometry; each stage then answers every capacity question from every stage's geometry and the request state they share, so all stages make the same decisions. Every stage needs a full-attention layer, which owns the virtual ids, and all stages must plan the same sub-pools on the same page size: a layer partition that leaves a stage without full-attention layers, or with a layer kind or window length another stage lacks, is refused. `--enable-streaming-session` and `--enable-session-radix-cache` are refused too: each stage closes timed-out sessions on its own clock, so the memory the stages hold could differ. See [Known limitations](#known-limitations). |
 | Decode context parallelism (`--dcp-size` above 1) | MLA models only (for example Kimi Linear), no sliding-window layers, no PD disaggregation, and attention backends `flashinfer`, `trtllm_mla` or `cutedsl_mla`. With speculative decoding, the backend that runs target verification must be `cutedsl_mla`: the decode backend with `--speculative-attention-mode decode`, otherwise the prefill backend. With `DSPARK` or `DFLASH`, `flashinfer` is refused. |
 | Data-parallel attention | Each attention-DP rank has its own arena. |

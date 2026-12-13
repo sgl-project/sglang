@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     checked,
     draft_owner,
     identity,
+    l3_backend_refusal,
     place,
     start_aligns,
     token_replicas,
@@ -299,6 +300,18 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             self._cached_layouts(), producer=producer
         )
 
+    def l3_backend_refusal(self, backend: str) -> Optional[str]:
+        """Why L3 storage ``backend`` may not keep this plan's pages, or None:
+        a cached sub-pool laid out layer by layer narrows the backends to the
+        ones qualified for such pages (`l3_backend_refusal`)."""
+        return l3_backend_refusal(backend, layer_major=self.has_layer_major_pages())
+
+    def has_layer_major_pages(self) -> bool:
+        """Whether a cached sub-pool is laid out layer by layer."""
+        return any(
+            layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
+        )
+
     def unit_layout(self, name: str) -> UnitLayout:
         """Where sub-pool ``name``'s bytes live (`kv/layout/unit.py`), each row
         type bound to what reads it: the model layers the target's rows serve,
@@ -314,9 +327,7 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         misread these pages, so only one that states this plan's identity may
         share them: the plan keeps parts beyond the target's layers and its
         fused draft, or lays a cached sub-pool out layer by layer."""
-        return bool(self.extra_parts) or any(
-            layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
-        )
+        return bool(self.extra_parts) or self.has_layer_major_pages()
 
     def requires_peer_layout_identity(self) -> bool:
         """Whether a PD peer that predates layout identities could misread these

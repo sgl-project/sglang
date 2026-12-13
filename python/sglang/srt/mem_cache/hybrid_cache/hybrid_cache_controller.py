@@ -541,6 +541,15 @@ class HybridCacheController(BaseHiCacheController):
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
     ):
+        if self.kv_storage is not None:
+            # The startup attach and a runtime one both pass here, before any
+            # storage worker starts.
+            refusal = self.kv_storage.l3_backend_refusal(storage_backend)
+            if refusal is not None:
+                raise ValueError(
+                    f"Storage backend {storage_backend!r} cannot keep these "
+                    f"pages: {refusal}."
+                )
         if any(
             isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
             for entry in self.mem_pool_host.entry_map.values()

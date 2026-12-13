@@ -859,6 +859,10 @@ class KVStorage:
         """The tag a persisted host copy of this storage's layout carries."""
         return self._plan.storage_format_tag()
 
+    def l3_backend_refusal(self, backend: str) -> Optional[str]:
+        """Why L3 storage ``backend`` may not keep these pages, or None."""
+        return self._plan.l3_backend_refusal(backend)
+
     def layout_identity(self) -> str:
         """What a PD peer's unified pages must be laid out as
         (`KVStoragePlan.layout_identity`)."""

@@ -33,6 +33,24 @@ REPLICATED = "replicated"
 LAYER_MAJOR = "layer_major"
 SLOTS = "slots"
 
+# The L3 storage backends that have restored pages laid out layer by layer in
+# a model run; no other one keeps such pages.
+LAYER_MAJOR_L3_BACKENDS = frozenset({"file"})
+
+
+def l3_backend_refusal(backend: str, *, layer_major: bool) -> Optional[str]:
+    """Why L3 storage ``backend`` may not keep pages laid out layer by layer
+    (``layer_major``), or None. The startup gate asks it of the layout the flag
+    resolves; the attach boundary, at startup and at runtime alike, asks it of
+    the plan's pages (`KVStoragePlan.l3_backend_refusal`)."""
+    if not layer_major or backend in LAYER_MAJOR_L3_BACKENDS:
+        return None
+    return (
+        f"only {', '.join(sorted(LAYER_MAJOR_L3_BACKENDS))} is qualified for "
+        "layer-major pages"
+    )
+
+
 # The identity encoding's version; persisted namespaces name it (`ul1-`).
 IDENTITY_VERSION = 1
 

@@ -17,7 +17,11 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    TOKEN_MAJOR,
+    l3_backend_refusal,
+)
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -941,24 +945,36 @@ DSA_ROWS = "dsa"  # latent rows in a row format, beside an indexer's keys
 
 _TOKEN_MAJOR_ONLY = frozenset({TOKEN_MAJOR})
 _LAYER_MAJOR_ONLY = frozenset({LAYER_MAJOR})
+_EITHER_LAYOUT = frozenset({TOKEN_MAJOR, LAYER_MAJOR})
 _MHA_READERS = ("triton", "fa3", "fa4", "flashinfer", "trtllm_mha")
 
 # The page layouts (`kv/layout/unit.py`) whose rows of each kind an attention
 # backend reads, by resolved backend id. A layout is admitted for a backend only
-# once every reader and writer it runs on such pages passes.
+# once every reader and writer it runs on such pages passes. Triton's decode,
+# extend and extend-unified readers and its stores take a page stride and a row
+# stride from the views (`KVLayer.kv_rows`).
 PAGE_LAYOUT_READERS: Dict[str, Dict[str, FrozenSet[str]]] = {
-    MHA_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    MHA_ROWS: {
+        **dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+        "triton": _EITHER_LAYOUT,
+    },
     # Every sliding-window model holds MHA rows too, so this entry only narrows
     # them: it refuses a backend whose sliding-window readers do not take a
     # layout its full-attention readers do.
-    WINDOW_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    WINDOW_ROWS: {
+        **dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+        "triton": _EITHER_LAYOUT,
+    },
     # Only these carry v_head_dim through to the kernel: FlashInfer's paged_kv_t
     # compiles one head_dim for K and V, and trtllm_mha refuses unequal dims.
     ASYMMETRIC_ROWS: dict.fromkeys(("triton", "fa3", "fa4"), _TOKEN_MAJOR_ONLY),
-    MLA_ROWS: dict.fromkeys(
-        ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"),
-        _TOKEN_MAJOR_ONLY,
-    ),
+    MLA_ROWS: {
+        **dict.fromkeys(
+            ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"),
+            _TOKEN_MAJOR_ONLY,
+        ),
+        "triton": _EITHER_LAYOUT,
+    },
     # Only dsa's flashmla_kv kernels read the row format; the dense MLA backends
     # a DSA model may select are admitted as the MLA ones are.
     DSA_ROWS: dict.fromkeys(
@@ -1057,9 +1073,17 @@ def _validate_unified_sparse_attention(cfg) -> None:
         )
 
 
-def _validate_layer_major_pages(cfg) -> None:
-    """Refuses what no reader or writer of K/V and latent rows on layer-major
-    pages serves yet."""
+def _validate_layer_major_pages(
+    cfg, kinds: Iterable[str], *, recurrent_state: bool
+) -> None:
+    """Refuses what no reader or writer of ``kinds`` rows on layer-major pages
+    serves yet; ``recurrent_state`` says the model keeps Mamba-style state
+    beside them."""
+    storage = cfg.hicache_storage_backend if cfg.enable_hierarchical_cache else None
+    # The attach boundary refuses it again, from the plan's pages.
+    storage_refusal = (
+        None if storage is None else l3_backend_refusal(storage, layer_major=True)
+    )
     refused = [
         reason
         for reason, on in (
@@ -1073,6 +1097,34 @@ def _validate_layer_major_pages(cfg) -> None:
                 cfg.speculative_algorithm is not None,
             ),
             ("--dcp-size above 1", cfg.dcp_size > 1),
+            # No layout parity run has passed with either yet.
+            ("--pp-size above 1", cfg.pp_size > 1),
+            ("DP attention", attn_dp_enabled_of(cfg)),
+            # A decode checks the layout its prefill states, but a prefill
+            # cannot check its decode's until transport version 2, so neither
+            # role takes these pages.
+            (
+                "PD disaggregation, on the prefill or the decode",
+                cfg.disaggregation_mode != "null",
+            ),
+            # Both refused with host memory alone too: such a server could
+            # attach L3 storage at runtime, and the attach boundary qualifies a
+            # backend by name only.
+            (
+                "--enable-hierarchical-cache with latent rows",
+                cfg.enable_hierarchical_cache and MLA_ROWS in kinds,
+            ),
+            # A prefetch from L3 storage allocates every host pool's pages as
+            # one allocation from the page envelopes' domain, which the state's
+            # host pool is not part of.
+            (
+                "--enable-hierarchical-cache with recurrent state",
+                cfg.enable_hierarchical_cache and recurrent_state,
+            ),
+            (
+                f"--hicache-storage-backend {storage} ({storage_refusal})",
+                storage_refusal is not None,
+            ),
         )
         if on
     ]
@@ -1117,15 +1169,16 @@ def handle_page_major_kv_layout(server_args: Any):
         "reimplementation. Run with --enable-unified-memory, or drop "
         "--enable-page-major-kv-layout."
     )
-    kinds = unified_kv_kinds(
-        model_config_of(server_args), uses_mla=use_mla_backend(server_args)
-    )
+    model_config = model_config_of(server_args)
+    kinds = unified_kv_kinds(model_config, uses_mla=use_mla_backend(server_args))
     if DSA_ROWS in kinds:
         _validate_unified_sparse_attention(cfg)
     layout = unified_page_layout(cfg.unified_memory_page_layout, kinds)
     # DSA's pages are checked with its sparse attention.
     if layout == LAYER_MAJOR and DSA_ROWS not in kinds:
-        _validate_layer_major_pages(cfg)
+        _validate_layer_major_pages(
+            cfg, kinds, recurrent_state=mambaish_config(model_config) is not None
+        )
     # Every resolved backend reads through the `RunnerIds`, so what admits one
     # is whether its kernels address each sub-pool's rows by their strides.
     backends = set(attention_backends_of(resolved_view(server_args)))

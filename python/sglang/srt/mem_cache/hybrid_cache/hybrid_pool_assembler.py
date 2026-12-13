@@ -1802,6 +1802,11 @@ def build_unified_host_stack(
             allocator_type=_get_allocator_type(),
         )
         host_pools.update(zip(envelope, pair))
+        logger.info(
+            "Unified HiCache: sub-pools %s and %s share one host backing of "
+            "page envelopes.",
+            *envelope,
+        )
 
     def evict_host(component):
         return None if cache is None else (lambda n: cache.evict_host(n, component))

@@ -41,6 +41,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     DSA_ROWS,
     MHA_ROWS,
     MLA_ROWS,
+    PAGE_LAYOUT_READERS,
     WINDOW_ROWS,
     draft_rows_refusal,
     handle_page_major_kv_layout,
@@ -68,7 +69,9 @@ ACCEPTED = {
 }
 
 
-def _model_config(kind: str) -> SimpleNamespace:
+def _model_config(kind: str, *, recurrent_state: bool = False) -> SimpleNamespace:
+    """A model of ``kind``'s rows, keeping Mamba-style state beside them when
+    ``recurrent_state`` (as the linear-attention registry reports it)."""
     mla = kind in ("mla", "dsa")
     asymmetric = kind.startswith("mha_asymmetric")
     hf_config = (
@@ -76,7 +79,11 @@ def _model_config(kind: str) -> SimpleNamespace:
         if kind == "dsa"
         else SimpleNamespace(architectures=["DeepseekV2ForCausalLM"])
     )
+    hf_config.get_text_config = lambda: hf_config
     return SimpleNamespace(
+        linear_attn_registry_result=(
+            (None, SimpleNamespace()) if recurrent_state else None
+        ),
         attention_arch=AttentionArch.MLA if mla else AttentionArch.MHA,
         has_asymmetric_kv=asymmetric,
         is_hybrid_swa=kind.endswith("window"),
@@ -93,6 +100,7 @@ def _accepts(
     *,
     kind: str,
     unified: bool = True,
+    recurrent_state: bool = False,
     **overrides,
 ) -> bool:
     """Run just `handle_page_major_kv_layout` against a minimal stand-in, since
@@ -114,7 +122,7 @@ def _accepts(
         **overrides,
     }.items():
         msgspec.Struct.__setattr__(sa, name, value)
-    setattr(sa, "_model_config", _model_config(kind))
+    setattr(sa, "_model_config", _model_config(kind, recurrent_state=recurrent_state))
     try:
         handle_page_major_kv_layout(sa)
         return True
@@ -248,10 +256,18 @@ class TestPageLayoutSelection(unittest.TestCase):
                         kind != "dsa" and backend in accepted,
                     )
 
-    def test_layer_major_pages_have_no_reader_but_dsa_s(self):
-        """No backend reads MHA, window or plain MLA rows from layer-major
-        pages yet; a Triton entry for them turns its cells green."""
-        for kind, accepted in ACCEPTED.items():
+    def test_triton_reads_layer_major_k_v_and_latent_rows(self):
+        """Triton reads MHA, window and plain MLA rows from layer-major pages,
+        and is the one backend that does; asymmetric rows have no
+        layer-major reader yet, and DSA's keep theirs. Another backend's
+        entry, or Triton's dropped for one kind, flips a cell."""
+        layer_major = {
+            "mha": {"triton"},
+            "mha_window": {"triton"},
+            "mla": {"triton"},
+            "dsa": ACCEPTED["dsa"],
+        }
+        for kind in ACCEPTED:
             for backend in ATTENTION_BACKEND_CHOICES:
                 with self.subTest(kind=kind, backend=backend):
                     self.assertEqual(
@@ -260,8 +276,20 @@ class TestPageLayoutSelection(unittest.TestCase):
                             kind=kind,
                             unified_memory_page_layout="layer-major",
                         ),
-                        kind == "dsa" and backend in accepted,
+                        backend in layer_major.get(kind, ()),
                     )
+        # Every sliding-window model keeps full rows too, so the gate cannot
+        # tell the window entry from the full one; the table does.
+        for kind in (MHA_ROWS, WINDOW_ROWS, MLA_ROWS):
+            with self.subTest(rows=kind):
+                self.assertEqual(
+                    {
+                        backend
+                        for backend, layouts in PAGE_LAYOUT_READERS[kind].items()
+                        if LAYER_MAJOR in layouts
+                    },
+                    {"triton"},
+                )
 
     def test_the_layout_flag_needs_unified_memory(self):
         """Without the unified pool there are no pages to lay out, so a named
@@ -308,6 +336,153 @@ class TestPageLayoutSelection(unittest.TestCase):
                 kind="mha",
                 page_size=16,
                 unified_memory_page_layout="layer-major",
+            )
+        )
+
+    def test_layer_major_pages_take_tensor_parallelism_alone(self):
+        """Tensor parallelism serves layer-major pages; pipeline parallelism
+        and DP attention, which no layout parity run has covered, are each
+        refused by name."""
+        args = dict(page_size=16, unified_memory_page_layout="layer-major")
+        for kind in ("mha", "mha_window", "mla"):
+            with self.subTest(kind=kind, tp_size=2):
+                self.assertTrue(_accepts("triton", kind=kind, tp_size=2, **args))
+            for overrides, refused in (
+                (dict(pp_size=2), "--pp-size above 1"),
+                (dict(attn_dp_size=2), "DP attention"),
+            ):
+                with (
+                    self.subTest(kind=kind, **overrides),
+                    self.assertRaisesRegex(ValueError, refused),
+                ):
+                    _accepts("triton", kind=kind, **args, **overrides)
+                # Token-major pages keep them.
+                self.assertTrue(
+                    _accepts("triton", kind=kind, page_size=16, **overrides)
+                )
+
+    def test_a_pd_prefill_refuses_layer_major_pages(self):
+        """A prefill states its layout to the decode but cannot check the
+        decode's before transport version 2, so it refuses layer-major pages
+        itself rather than leave the first check to an older decode."""
+        self._assert_pd_refuses_layer_major_pages("prefill")
+
+    def test_a_pd_decode_refuses_layer_major_pages(self):
+        """A decode refuses layer-major pages itself, whatever its prefill
+        states."""
+        self._assert_pd_refuses_layer_major_pages("decode")
+
+    def _assert_pd_refuses_layer_major_pages(self, role):
+        for kind in ("mha", "mha_window", "mla"):
+            with (
+                self.subTest(kind=kind),
+                self.assertRaisesRegex(ValueError, "PD disaggregation"),
+            ):
+                _accepts(
+                    "triton",
+                    kind=kind,
+                    page_size=16,
+                    unified_memory_page_layout="layer-major",
+                    disaggregation_mode=role,
+                )
+        # Token-major pages go on to the pool's PD checks.
+        self.assertTrue(
+            _accepts("triton", kind="mha", page_size=16, disaggregation_mode=role)
+        )
+
+    def test_hierarchical_cache_takes_layer_major_k_v_pages(self):
+        """HiCache backs layer-major K/V pages up by page envelope, the full
+        and window ones paired into one host backing. A prefetch from L3
+        storage takes every host pool's pages from the envelopes' domain, so
+        HiCache is refused beside recurrent state, whose host pool is not
+        part of it; latent rows stay refused until an MLA restore from L2 and
+        from L3 is proven."""
+        args = dict(
+            page_size=16,
+            unified_memory_page_layout="layer-major",
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="file",
+        )
+        for kind in ("mha", "mha_window"):
+            with self.subTest(kind=kind):
+                self.assertTrue(_accepts("triton", kind=kind, **args))
+                with self.assertRaisesRegex(ValueError, "cache with recurrent state"):
+                    _accepts("triton", kind=kind, recurrent_state=True, **args)
+        with self.assertRaisesRegex(ValueError, "cache with latent rows"):
+            _accepts("triton", kind="mla", **args)
+        # With host memory alone too: such a server could attach L3 storage
+        # at runtime, and the attach boundary qualifies a backend by name only.
+        host_only = {**args, "hicache_storage_backend": None}
+        for kind, overrides, refused in (
+            ("mha", dict(recurrent_state=True), "cache with recurrent state"),
+            ("mha_window", dict(recurrent_state=True), "cache with recurrent state"),
+            ("mla", {}, "cache with latent rows"),
+            ("mla", dict(recurrent_state=True), "cache with latent rows"),
+        ):
+            with (
+                self.subTest(kind=kind, storage=None, **overrides),
+                self.assertRaisesRegex(ValueError, refused),
+            ):
+                _accepts("triton", kind=kind, **host_only, **overrides)
+        # Without HiCache, or on token-major pages, none of them is a bar.
+        for kind in ("mha", "mha_window", "mla"):
+            with self.subTest(kind=kind, hicache=False):
+                self.assertTrue(
+                    _accepts(
+                        "triton",
+                        kind=kind,
+                        recurrent_state=True,
+                        page_size=16,
+                        unified_memory_page_layout="layer-major",
+                    )
+                )
+            with self.subTest(kind=kind, layout="token-major"):
+                self.assertTrue(
+                    _accepts(
+                        "triton",
+                        kind=kind,
+                        recurrent_state=True,
+                        **{**args, "unified_memory_page_layout": "auto"},
+                    )
+                )
+
+    def test_hierarchical_cache_stores_layer_major_pages_in_file_only(self):
+        """Of the storage backends, only file has restored layer-major pages
+        from L3, so any other, mori included, is refused by name; host memory
+        alone, without a storage backend, takes them. Token-major pages keep
+        every backend."""
+        args = dict(
+            page_size=16,
+            unified_memory_page_layout="layer-major",
+            enable_hierarchical_cache=True,
+        )
+        for storage in (None, "file"):
+            with self.subTest(storage=storage):
+                self.assertTrue(
+                    _accepts(
+                        "triton",
+                        kind="mha_window",
+                        hicache_storage_backend=storage,
+                        **args,
+                    )
+                )
+        for storage in ("mori", "mooncake"):
+            with (
+                self.subTest(storage=storage),
+                self.assertRaisesRegex(
+                    ValueError,
+                    f"--hicache-storage-backend {storage} \\(only file is qualified",
+                ),
+            ):
+                _accepts(
+                    "triton", kind="mha_window", hicache_storage_backend=storage, **args
+                )
+        self.assertTrue(
+            _accepts(
+                "triton",
+                kind="mha_window",
+                hicache_storage_backend="mori",
+                **{**args, "unified_memory_page_layout": "auto"},
             )
         )
 
