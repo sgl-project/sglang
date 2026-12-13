@@ -334,7 +334,7 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         self._stream_scalar_text(self._buffer[:end], calls)
-        if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
+        if self._stream_as_string():
             if not self._current_string_started:
                 self._append_stream_call(calls, '"')
             self._append_stream_call(calls, '"')
@@ -348,11 +348,17 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._clear_current_param()
         return True
 
+    def _stream_as_string(self) -> bool:
+        # A nullable string must be buffered until its end tag: only then can
+        # ``null`` be distinguished from a string that should stay quoted.
+        schema_types = set(self._schema_types(self._current_param_schema))
+        return bool(schema_types & STRING_TYPES) and "null" not in schema_types
+
     def _stream_scalar_text(self, text: str, calls: List[ToolCallItem]) -> None:
         if not text:
             return
 
-        if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
+        if self._stream_as_string():
             escaped = json.dumps(text, ensure_ascii=False)[1:-1]
             if self._current_string_started:
                 self._append_stream_call(calls, escaped)

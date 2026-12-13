@@ -339,6 +339,13 @@ class TestMinimaxM3NoneNullRegression(CustomTestCase):
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(calls[0]["args"], {"optional": "none"})
 
+    def test_streaming_nullable_string_param(self):
+        for value, expected in (("null", None), ("hello", "hello")):
+            with self.subTest(value=value):
+                segments = self._configure_segments("optional", value)
+                calls = _stream_segments(segments, self.tools)
+                self.assertEqual(calls[0]["args"], {"optional": expected})
+
 
 class TestMinimaxM3Streaming(CustomTestCase):
     def setUp(self):
