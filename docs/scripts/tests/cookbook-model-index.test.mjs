@@ -107,7 +107,7 @@ test("a fixture with valid tags builds in sidebar order", () => {
   assert.deepEqual(
     failures.filter(
       (f) =>
-        !/(vocabulary (?:modalities|use_cases) tag|missing static anchor id=\x22(?:text|image|audio|3d|ocr|embeddings|reranking|image-generation|video-generation)\x22)/.test(
+        !/(vocabulary (?:modalities|use_cases) tag|missing static anchor id=\x22(?:text|image|audio|3d|dllm|ocr|embeddings|reranking|image-generation|video-generation)\x22)/.test(
           f,
         ),
     ),
@@ -122,7 +122,7 @@ test("a fixture with valid tags builds in sidebar order", () => {
 test("unknown, missing and stray tags fail", () => {
   const { failures } = fixture(
     {
-      policy: "modalities: [actions]\nuse_cases: [vlm-mllm]\n",
+      policy: "modalities: [actions]\nuse_cases: [vlm-mllm, dllm]\n",
       world: "use_cases: [robotics]\n",
       intro: "---\ntitle: Overview\nmodalities: [text]\n---\n",
     },
@@ -131,6 +131,7 @@ test("unknown, missing and stray tags fail", () => {
   const has = (pattern) => assert.ok(failures.some((f) => pattern.test(f)), `${pattern} not in\n${failures.join("\n")}`);
   has(/Policy\.mdx: unknown modalities tag "actions"/);
   has(/Policy\.mdx: use_cases tag "vlm-mllm" is derived from capabilities/);
+  has(/Policy\.mdx: use_cases tag "dllm" is derived from capabilities/);
   has(/World\.mdx: missing `modalities`/);
   has(/intro\.mdx: declares `modalities` but is not a model page/);
   const malformedBadge = fixture(
@@ -164,7 +165,11 @@ test("language model families, visual tasks and generation routes stay distinct"
   assert.deepEqual(page("Chroma-1.0").capabilities, ["mllm"]);
   for (const m of models) {
     assert.equal(m.use_cases.includes("vlm-mllm"), (m.capabilities || []).some((c) => c === "vlm" || c === "mllm"));
+    assert.equal(m.use_cases.includes("dllm"), (m.capabilities || []).includes("dllm"));
   }
+  assert.deepEqual(page("DiffusionGemma").capabilities, ["vlm", "mllm", "vqa", "dllm"]);
+  assert.deepEqual(page("LLaDA 2.1").capabilities, ["dllm"]);
+  assert.deepEqual(page("LLaDA 2.1").use_cases, ["dllm"]);
   assert.deepEqual(new Set(page("FLUX.3").capabilities), new Set(["t2i", "i2i", "image-editing"]));
   assert.deepEqual(new Set(page("Wan2.1").capabilities), new Set(["t2v", "i2v"]));
   for (const m of models.filter((m) => (m.capabilities || []).includes("image-editing"))) {

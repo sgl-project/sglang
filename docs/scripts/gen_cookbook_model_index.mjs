@@ -40,6 +40,7 @@ export const VOCABULARY = {
   },
   use_cases: {
     "vlm-mllm": "VLM / MLLM",
+    dllm: "dLLM",
     robotics: "Robotics & Physical AI",
     ocr: "OCR & Document Parsing",
     embeddings: "Embeddings",
@@ -56,6 +57,7 @@ const CAPABILITIES = {
   mllm: ["MLLM", "multimodal LLM", "multimodal LLMs", "multimodal large language model", "multimodal large language models"],
   vqa: ["VQA", "visual question answering"],
   "video-understanding": ["Video Understanding"],
+  dllm: ["dLLM", "diffusion language model", "diffusion language models", "diffusion LLM", "diffusion LLMs"],
   t2i: ["T2I", "text-to-image"],
   i2i: ["I2I", "image-to-image"],
   "image-editing": ["Image Editing", "reference-image editing"],
@@ -69,7 +71,7 @@ const CAPABILITIES = {
   "document-parsing": ["Document Parsing", "document parser"],
 };
 const BADGE_CAPABILITIES = { dVLA: "vla", WAM: "wam" };
-const DERIVED_USE_CASES = { "vlm-mllm": ["vlm", "mllm"] };
+const DERIVED_USE_CASES = { "vlm-mllm": ["vlm", "mllm"], dllm: ["dllm"] };
 // <ModelDirectory> mode prop -> frontmatter field.
 const DIRECTORY_MODES = { modalities: "modalities", "use-cases": "use_cases" };
 const ROLE_SECTIONS = {

@@ -106,8 +106,12 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const hasFilters = Boolean(selected || roleModality || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
   const tags = [
-    ...Object.entries(capabilities).map(([id, terms]) => ({ id, terms, field: "capabilities" })),
-    ...useCaseKeys.map((id) => ({
+    ...Object.entries(capabilities).map(([id, terms]) => ({
+      id,
+      terms: hasOwn(useCaseLabels, id) ? [...new Set([useCaseLabels[id], ...terms])] : terms,
+      field: hasOwn(useCaseLabels, id) && isUseCases ? "use_cases" : "capabilities",
+    })),
+    ...useCaseKeys.filter((id) => !hasOwn(capabilities, id)).map((id) => ({
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
   ];
@@ -116,7 +120,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   // In a mixed query ("vlm Chroma"), the umbrella preset's label isn't
   // evidence of visual input. Exact capability tokens must match the recipe.
   const parts = trimmedQuery.split(/\s+/).map((term) => ({
-    term, tag: tags.find((t) => t.field === "capabilities" && t.terms.some((s) => normalize(s) === term)),
+    term, tag: tags.find((t) => hasOwn(capabilities, t.id) && t.terms.some((s) => normalize(s) === term)),
   }));
 
   const matchesQuery = (m) => {
@@ -150,7 +154,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     for (const t of [...new Set([exactTag, ...matchingTags])]) {
       if (!t || (t.field === facetField && selected) || filters.some((f) => f.id === t.id)) continue;
       const count = scope.filter((m) => hasTag(m, t)).length;
-      if (count) suggestions.push({ tag: t, label: t.terms[0], detail: t.field === "capabilities" && t.terms[1], count });
+      if (count) suggestions.push({ tag: t, label: t.terms[0], detail: hasOwn(capabilities, t.id) && t.terms[1], count });
     }
     for (const m of filtered.filter((m) => normalize(m.title).includes(trimmedQuery)).slice(0, 5)) {
       suggestions.push({ href: m.href, label: m.title });
@@ -295,6 +299,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
 
   const useCaseBlurbs = {
     "vlm-mllm": "Language models with visual or other non-text inputs. Supported inputs can vary by checkpoint and serving configuration.",
+    dllm: "Diffusion language models that generate text through parallel block or canvas denoising.",
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
     embeddings: "Encode each input as a vector for similarity search or retrieval.",
     reranking: "Score candidate documents against a query to reorder search results.",
