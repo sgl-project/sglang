@@ -33,6 +33,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     DecodingStage,
     _to_unit_range,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+    EncodeWhileDecoding,
+    streamed_video_output_path,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
@@ -232,7 +236,7 @@ class NomasDenoisingStage(PipelineStage):
         self.transformer.release_cuda_graphs()
 
     @staticmethod
-    def _offline_graph_predict(batch, server_args, model, capacity, camera):
+    def _offline_graph_predict(batch, server_args, model, cache):
         if not (
             server_args.enable_breakable_cuda_graph
             and server_args.warmup_mode == "server"
@@ -247,14 +251,17 @@ class NomasDenoisingStage(PipelineStage):
             and batch.latents.is_cuda
             and torch.version.hip is None
             and batch.latents.dtype == torch.bfloat16
-            and camera is None
-            and capacity == 0
+            and (cache.capacity == 0 or batch.norm_extrinsics is None)
             and model.quant_config is None
             and model.attention_backend == "flex"
         ):
             return None
         runner = model.offline_graph(batch.is_warmup)
-        return partial(runner.predict, warmup=batch.is_warmup) if runner else None
+        return (
+            partial(runner.predict, warmup=batch.is_warmup, cache=cache)
+            if runner
+            else None
+        )
 
     @property
     def role_affinity(self):
@@ -301,7 +308,7 @@ class NomasDenoisingStage(PipelineStage):
             )
             session = self._new_session(model, batch, config, capacity, generator)
             graph_predict = self._offline_graph_predict(
-                batch, server_args, model, capacity, camera
+                batch, server_args, model, session.cache
             )
             segments = []
             for index, (condition, segment) in enumerate(
@@ -497,8 +504,35 @@ class NomasDecodingStage(DecodingStage):
         if batch.session is not None:
             return self._forward_session(batch, server_args)
         output = super().forward(batch, server_args)
-        output.output = output.output[:, :, : batch.num_frames]
+        if output.output is not None:
+            output.output = output.output[:, :, : batch.num_frames]
         return output
+
+    def _encode_while_decoding(self, batch, server_args):
+        latents = batch.latents
+        arch = self.vae.config.arch_config
+        if (
+            server_args.num_gpus != 1
+            or batch.return_trajectory_decoded
+            or not isinstance(latents, torch.Tensor)
+            or not latents.is_cuda
+            or not batch.num_frames
+            or arch.num_steps != 1
+            or latents.shape[2] <= arch.temporal_window_latents
+        ):
+            return None
+        path = streamed_video_output_path(batch, server_args, latents.shape[0])
+        if path is None:
+            return None
+        remaining = batch.num_frames
+
+        def crop(frames):
+            nonlocal remaining
+            frames = frames[:, :, :remaining]
+            remaining -= frames.shape[2]
+            return frames
+
+        return EncodeWhileDecoding(path, batch, finish_frames=crop)
 
     def _decode_raw(self, latents, frame_offset, batch, server_args):
         """Merged, unnormalized pixels of a timeline slice starting at ``frame_offset``."""
