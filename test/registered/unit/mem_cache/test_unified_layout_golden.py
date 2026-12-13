@@ -2,8 +2,9 @@
 
 PD prefill and decode peers address each other's page envelopes by physical
 page id, and HiCache copies whole envelopes and state entries, so the values
-pinned here include the wire format (chain order, entry bytes, part offsets,
-view strides and the slot-0 sink) and capacity results (slot bounds and empty
+pinned here include the wire format (chain order, bands, entry bytes, view
+offsets and strides, the slot-0 sink, the regions PD registers, each host
+layout and the L3 format tags) and capacity results (slot bounds and empty
 pool capacity). Total-budget sizing charges the sink once and fixed request
 storage outside the arena; capacity literals include that accounting. Nothing is recomputed from the implementation at test time:
 the literals were produced once and are compared as data.
@@ -27,11 +28,13 @@ from sglang.srt.mem_cache.kv.decl import (
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
+    StateReplay,
     WindowLayers,
     WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     with_state_ple,
+    with_state_replay,
 )
 from sglang.srt.mem_cache.kv.layout.base import check_physical_id_bound
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -330,6 +333,8 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
     # its own beside the one above.
     more_windows: Tuple[WindowLayers, ...] = ()
     page_size: int = 16
+    # A speculative target's draft tokens per verify: its state's verify scratch.
+    speculative_num_draft_tokens: Optional[int] = None
 
     def windows(self) -> Tuple[int, ...]:
         """Every window length the target's layers attend through."""
@@ -373,15 +378,13 @@ _MLA_KDA = _Target(
 # One 48 B latent row per token: the host block ends off the 32 B grid.
 _MLA_ONE = _Target(full=(1,), full_geometry=_mla(), state=(0,), state_geometry=_state())
 # A GDN trunk whose state also keeps a short-conv part.
+_GDN_STATE = _state(conv=((3, 24),), temporal=(2, 8, 8))
+_GDN_SHORT_CONV = dict(short_conv_layer_ids=(0, 2), short_conv_state_shape=(2, 16))
 _GDN = _Target(
     full=(3,),
     full_geometry=_mha(2, 16),
     state=(0, 1, 2),
-    state_geometry=with_state_ple(
-        _state(conv=((3, 24),), temporal=(2, 8, 8)),
-        short_conv_layer_ids=(0, 2),
-        short_conv_state_shape=(2, 16),
-    ),
+    state_geometry=with_state_ple(_GDN_STATE, **_GDN_SHORT_CONV),
 )
 _TRI = _Target(
     full=(0,),
@@ -431,6 +434,61 @@ _SCONV = _Target(
         conv=((3, 32), (3, 32), (3, 16), (3, 16), (3, 4), (3, 4)),
         temporal=(0, 0, 0),
     ),
+)
+
+
+def _mxfp8(heads):
+    return MHAGeometry(
+        head_num=heads,
+        head_dim=128,
+        v_head_dim=128,
+        kv_cache_dtype=_FP8,
+        is_mxfp8=True,
+    )
+
+
+# MXFP8 K/V rows with their block scales, in the owner and the window sub-pool.
+_MXFP8 = _Target(
+    full=(0, 1),
+    full_geometry=_mxfp8(1),
+    window=(2, 3),
+    window_geometry=_mxfp8(2),
+    window_len=32,
+)
+
+
+def _gdn_rings(*, draft_tokens: Optional[int] = None, **replay) -> _Target:
+    """The GDN trunk with ReplaySSM rings, declared as the configurator does:
+    the rings (a decode ring in the slot, a speculative one in the request
+    sub-pool), then the short-conv part. Unified memory keeps verify scratch
+    per request and refuses per-layer-embedding side states that keep theirs
+    per batch position, so a speculative trunk declares no short-conv part."""
+    state = with_state_replay(
+        _GDN_STATE,
+        StateReplay(is_kda=False, cache_len=16, key_heads=1, **replay),
+        layer_ids=_GDN.state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+    if draft_tokens is None:
+        state = with_state_ple(state, **_GDN_SHORT_CONV)
+    return msgspec.structs.replace(
+        _GDN,
+        state_geometry=state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+
+
+_KDA_SPEC_RING = msgspec.structs.replace(
+    _MLA_KDA,
+    state_geometry=with_state_replay(
+        _MLA_KDA.state_geometry,
+        StateReplay(
+            decode=False, speculative=True, is_kda=True, cache_len=16, key_heads=2
+        ),
+        layer_ids=_MLA_KDA.state,
+        speculative_num_draft_tokens=4,
+    ),
+    speculative_num_draft_tokens=4,
 )
 
 
@@ -500,6 +558,13 @@ _FUSED = {
     "plain_mla_kda": (_MLA_KDA, None),
     "plain_gdn": (_GDN, None),
     "plain_dsa": (_DSA, None),
+    "plain_mxfp8": (_MXFP8, None),
+    "gdn_decode_ring": (_gdn_rings(decode=True, speculative=False), None),
+    "gdn_spec_ring": (
+        _gdn_rings(decode=False, speculative=True, draft_tokens=4),
+        None,
+    ),
+    "kda_spec_ring": (_KDA_SPEC_RING, None),
     # MHA drafts: an asymmetric V, then rows whose 3 x 8 x 2 = 48 B K row and
     # 3 x 4 x 2 = 24 B V row pad to the 16 B row grid.
     "mha_asym_v_in_mha": (
@@ -719,10 +784,13 @@ def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
     return decision.placement
 
 
-def build_fused_case(name: str):
-    """The built target pool of a case, its placement and its runners' bindings."""
+def build_fused_case(name: str, *, source=None):
+    """The built target pool of a case, its placement (whose draft checkpoint
+    is ``source``) and its runners' bindings."""
     target, draft = _FUSED[name]
-    placement = None if draft is None else _place(target, draft)
+    placement = None
+    if draft is not None:
+        placement = msgspec.structs.replace(_place(target, draft), source=source)
     bundle = build_declared_bundle(
         target.decls(),
         page_size=target.page_size,
@@ -731,6 +799,7 @@ def build_fused_case(name: str):
         state_slots=4 if target.state else 0,
         state_cache_params=_state_params(target.state) if target.state else None,
         fused_draft=placement,
+        speculative_num_draft_tokens=target.speculative_num_draft_tokens,
     )
     bindings = []
     if draft is not None:
@@ -752,6 +821,28 @@ def build_fused_case(name: str):
 def fused_case_summary(name: str) -> dict:
     bundle, placement, bindings = build_fused_case(name)
     return fused_draft_layout_summary(bundle, placement, bindings)
+
+
+# The storages whose L3 namespace tag is pinned, with their draft checkpoint:
+# targets without a draft, a dense, an MLA and a state draft, and one draft at
+# two revisions.
+_TAGGED = (
+    ("plain_swa", None),
+    ("plain_dsa", None),
+    ("mha_asym_v_in_mha", ("org/draft", "rev-a")),
+    ("mha_asym_v_in_mha", ("org/draft", "rev-b")),
+    ("mla_in_mla", ("org/draft", "rev-a")),
+    ("state_per_depth", ("org/draft", "rev-a")),
+)
+
+
+def storage_format_tags() -> list:
+    """[case, draft source, the storage's format tag] per `_TAGGED` entry."""
+    tags = []
+    for name, source in _TAGGED:
+        bundle, _, _ = build_fused_case(name, source=source)
+        tags.append([name, source, bundle.storage.storage_format_tag()])
+    return tags
 
 
 _GOLDEN_PATH = Path(__file__).with_name("unified_layout_golden.json")
@@ -809,6 +900,15 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             with self.subTest(case=name):
                 summary = fused_case_summary(name)
                 self.assertEqual(json.loads(json.dumps(summary)), layouts[name])
+
+    def test_storage_format_tags_match(self):
+        """The L3 namespace each storage files its pages under: a fused
+        draft's tag moves only with the layout or the draft checkpoint, and a
+        target without one keeps its host pools' own tags."""
+        self.assertEqual(
+            json.loads(json.dumps(storage_format_tags())),
+            self.golden["storage_format_tags"],
+        )
 
     def test_draft_bands_are_windows_only(self):
         """Full layers always ride in the target's full sub-pool and state in
