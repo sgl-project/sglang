@@ -629,10 +629,11 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
     } else if (problem.seq_len <= cluster_threshold) {
       Streaming::forward<kPDLEarly>(problem, &smem);
     } else [[unlikely]] {
-      // Cluster path: the pool already selected into our output row; the only
-      // work left is the epilogue, so this is the one path that waits for it.
+      // Cluster path: the pool selects into our output row; wait for it even
+      // in INDICES mode (no epilogue) so this kernel does not retire ahead of
+      // the pool and release downstream consumers on the stream prematurely.
+      device::PDLWaitPrimary<kPDLFinal>();
       if constexpr (kNeedStaging) {
-        device::PDLWaitPrimary<kPDLFinal>();
         problem.out = params.get_output_ptr(bx);  // in-place transform
         device::PDLTriggerSecondary<kPDL>();
         if constexpr (kMode == TopKMode::KPOOL) {

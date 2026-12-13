@@ -913,7 +913,7 @@ class C4IndexerBackendMixin:
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
-            elif self.dsa_topk_backend.should_use_topk_v2():
+            elif indexer_metadata.use_topk_v2:
                 if topk_plan is None:
                     # The cached plan routes rows by their index in the full
                     # range, so a chunk needs one built over its own rows.
@@ -955,6 +955,15 @@ class C4IndexerBackendMixin:
                 num_rows=nonpaged_plan.query_rows,
                 rows_per_chunk=nonpaged_plan.rows_per_chunk,
             ):
+                topk_plan = None
+                if indexer_metadata.use_topk_v2:
+                    # Plan before scoring so topk_transform_paged_v2 never runs
+                    # back-to-back with plan_topk_v2 on the same stream.
+                    topk_plan = (
+                        indexer_metadata.topk_metadata
+                        if rows == all_rows
+                        else plan_topk_v2(c4_seq_lens[rows])
+                    )
                 logits = self._nonpaged_mqa_logits(
                     q_indexer=q_indexer,
                     weights=weights,
@@ -962,7 +971,7 @@ class C4IndexerBackendMixin:
                     plan=nonpaged_plan,
                     rows=rows,
                 )
-                run_topk_transform(rows, logits)
+                run_topk_transform(rows, logits, topk_plan)
                 del logits
         elif use_aiter_fp4:
             q_fp4, q_scale = q
