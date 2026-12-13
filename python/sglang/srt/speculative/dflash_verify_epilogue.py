@@ -1,5 +1,5 @@
 """The greedy accept and the KDA verify commit of a DFLASH decode round, recorded
-at the tail of the target verify CUDA graph (SGLANG_OPT_DFLASH_VERIFY_EPILOGUE).
+at the tail of the target verify CUDA graph.
 
 The target decode graph runner calls ``capture_hook`` after the verify forward of
 each captured batch size, so the round's argmax, chain accept and KDA / ReplaySSM

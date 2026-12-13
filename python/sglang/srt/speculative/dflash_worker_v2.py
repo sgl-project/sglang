@@ -973,8 +973,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_runner = self.target_worker.model_runner
         decode_graph = get_exec().graph.cuda_graph_config.decode
         if not (
-            envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE.get()
-            and is_cuda()
+            is_cuda()
             and decode_graph.backend != Backend.DISABLED
             and self._use_triton_accept_bonus
             and self._megakernel_dflash_runtime is None

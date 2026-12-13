@@ -2071,8 +2071,6 @@ class Envs:
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
-    # Record the DFLASH greedy accept and KDA verify commit in the target verify graph.
-    SGLANG_OPT_DFLASH_VERIFY_EPILOGUE = EnvBool(False)
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
