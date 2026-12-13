@@ -503,6 +503,7 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             auto_create_handle_loop=MagicMock(),
             pd_role_switch_communicator=AsyncMock(side_effect=fanout),
             record_config_updates=MagicMock(),
+            unhealthy_dp_ranks={0: "KV transfer worker 1 is dead"},
             disaggregation_mode=DisaggregationMode.PREFILL,
         )
         req = PdRoleSwitchReqInput(
@@ -537,6 +538,10 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
                 scheduler.init_disaggregation.assert_not_called()
                 scheduler.teardown_disaggregation.assert_not_called()
             self.assertEqual(roles, ["prefill"] * len(schedulers))
+            # A refused switch keeps the old role's workers, and their failure.
+            self.assertEqual(
+                manager.unhealthy_dp_ranks, {0: "KV transfer worker 1 is dead"}
+            )
 
             available_memory[1] = 2.0
             schedulers[1].is_fully_idle.return_value = True
@@ -546,6 +551,8 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             for scheduler in schedulers:
                 scheduler.init_disaggregation.assert_called_once()
             self.assertEqual(roles, ["decode"] * len(schedulers))
+            # The new role's KV manager starts with live workers.
+            self.assertEqual(manager.unhealthy_dp_ranks, {})
 
 
 class TestStartupDecodeGraphReuse(unittest.TestCase):

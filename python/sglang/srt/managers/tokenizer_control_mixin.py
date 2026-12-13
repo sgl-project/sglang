@@ -1076,6 +1076,8 @@ class TokenizerControlMixin:
                 "tokenizer.pd_role_switch", disaggregation_mode=obj.new_role
             )
             self.disaggregation_mode = DisaggregationMode(obj.new_role)
+            # The old role's KV manager and its transfer workers are gone.
+            self.unhealthy_dp_ranks.clear()
             msg = "ok"
         elif all_success:
             msg = "ready"

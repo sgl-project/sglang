@@ -183,6 +183,11 @@ class BaseKVManager(ABC):
         each decode rank receives only a slice of what the sender digested."""
         return True
 
+    def transfer_worker_unhealthy_reason(self) -> Optional[str]:
+        """Why this rank's transfer workers cannot serve every request (a worker
+        died or is stuck), or None. A non-None answer fails the health check."""
+        return None
+
     def has_parallel_info(self, bootstrap_addr: str) -> bool:
         """Whether a lookup that try_ensure_parallel_info left running has landed,
         so the next call answers at once. A backend whose call waits has none."""
