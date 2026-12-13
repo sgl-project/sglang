@@ -23,10 +23,17 @@ def prepare_capture_state(
 ) -> None:
     """Build the MoE dispatchers' buffers / expert maps and the logits all-gather state;
     without persistence the first warmup forward builds the same objects."""
-    from sglang.srt.layers.logits_processor import prebuild_lm_head_vp_gathers
+    from sglang.srt.layers.logits_processor import (
+        enable_nvlink_logits_gathers,
+        prebuild_lm_head_vp_gathers,
+    )
 
     # Their workspaces are finalized next, with or without persistence.
     prebuild_lm_head_vp_gathers(model, dtype=dtype)
+    # SGLANG_OPT_LOGITS_NVLINK_GATHER: the target's logits gather; the draft's
+    # lm_head logits go through its own gathers.
+    if not is_draft_worker and enable_nvlink_logits_gathers(model, dtype=dtype):
+        log_info_on_rank0(logger, "Target logits gather on the NVLink push gather.")
     if not get_foundry_adapter().enabled:
         return
     # Lazy imports keep the runner package free of a layers import cycle.
