@@ -160,6 +160,24 @@ def _apply_gemma4_attention_overrides(config):
         config.eoa_token_id = config.eoa_token_index
 
 
+def _modernbert_rope_override(current: dict, override: dict) -> dict:
+    """Merge a ModernBERT rope override into the checkpoint's per-kind dicts.
+
+    Both `rope_parameters` and the legacy `rope_scaling` name a dict per layer
+    kind, and the flat merge would replace a kind's whole dict and drop the
+    rope_type the checkpoint carries. A flat override names no kind, so it keeps
+    the flat merge, which transformers' own field check refuses.
+    """
+    if not set(override) <= {"full_attention", "sliding_attention"} or not all(
+        isinstance(params, dict) for params in override.values()
+    ):
+        return override
+    merged = dict(current)
+    for kind, params in override.items():
+        merged[kind] = {**current.get(kind, {}), **params}
+    return merged
+
+
 def _modernbert_kind(period: int, index: int) -> str:
     """The kind main gave layer `index`; 0 or less means every layer is global."""
     return (
@@ -594,6 +612,8 @@ def get_config(
             ):
                 # v5's rope_scaling setter replaces rope_parameters wholesale;
                 # merge so partial overrides keep rope_theta (#41227).
+                if isinstance(config, ModernBertConfig):
+                    value = _modernbert_rope_override(current, value)
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)

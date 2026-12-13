@@ -472,6 +472,12 @@ class ModernBertModel(nn.Module):
         )
 
         for name, loaded_weight in weights:
+            # A checkpoint saved from the bare encoder names its modules at the
+            # top level (`layers.N...`, `final_norm`); a masked-LM one keeps them
+            # under `model.`. Give the bare form that prefix so both read the
+            # rules below instead of skipping every encoder weight.
+            if name.startswith(("layers.", "final_norm.")):
+                name = f"model.{name}"
             for src, dst in replace_rules:
                 if src in name:
                     name = name.replace(src, dst)

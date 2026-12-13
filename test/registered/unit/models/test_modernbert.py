@@ -18,6 +18,9 @@ from transformers.models.modernbert.modeling_modernbert import (
     ModernBertEncoderLayer as HFModernBertEncoderLayer,
 )
 from transformers.models.modernbert.modeling_modernbert import (
+    ModernBertModel as HFModernBertModel,
+)
+from transformers.models.modernbert.modeling_modernbert import (
     ModernBertRotaryEmbedding,
 )
 
@@ -384,6 +387,13 @@ class TestModernBertRopeType(_LayerParityCase):
                 with self.assertRaisesRegex(ValueError, f"{layer_type}.*'yarn'"):
                     ModernBertModel(_config(rope_parameters=rope_parameters))
 
+    def test_a_kind_without_a_rope_type_names_the_kind(self):
+        """A kind dict that names no rope_type raises and says which kind."""
+        config = _config()
+        config.rope_parameters["full_attention"].pop("rope_type")
+        with self.assertRaisesRegex(ValueError, "full_attention.*rope_type"):
+            ModernBertModel(config)
+
 
 class TestModernBertRopeOverride(_LayerParityCase):
     """Each layer kind gets the theta its override names, and nothing else."""
@@ -453,13 +463,13 @@ class TestModernBertRopeOverride(_LayerParityCase):
             with self.subTest(name):
                 self.assertEqual(self._bases(override), expected)
 
-    def test_a_theta_only_override_is_refused_with_instructions(self):
-        """A per-kind dict without a rope_type raises and says to add one."""
-        for layer_type in ("full_attention", "sliding_attention"):
-            override = {"rope_parameters": {layer_type: {"rope_theta": 200000}}}
-            with self.subTest(layer_type=layer_type):
-                with self.assertRaisesRegex(ValueError, f"{layer_type}.*rope_type"):
-                    self._bases(override)
+    def test_a_theta_only_override_keeps_the_checkpoints_rope_type(self):
+        """A per-kind theta override sets the theta and keeps the checkpoint's type."""
+        override = {"rope_parameters": {"full_attention": {"rope_theta": 200000}}}
+        self.assertEqual(
+            self._bases(override),
+            {"full_attention": [200000.0], "sliding_attention": [10000.0]},
+        )
 
     def test_a_scalar_theta_overrides_the_per_kind_dict(self):
         """A legacy scalar key in the override sets its own kind's theta."""
@@ -478,10 +488,12 @@ class TestModernBertRopeOverride(_LayerParityCase):
                 self.assertEqual(self._bases(override), expected)
 
     def test_a_kind_without_a_theta_names_itself(self):
-        """An override that drops a kind's rope_theta fails with a readable error."""
-        override = {"rope_parameters": {"full_attention": {"rope_type": "default"}}}
+        """A kind with no theta left raises an error that names the kind."""
+        config = _config()
+        config.rope_parameters["full_attention"].pop("rope_theta")
+        config.global_rope_theta = None
         with self.assertRaisesRegex(ValueError, "full_attention.*rope_theta"):
-            self._bases(override)
+            ModernBertModel(config)
 
     def test_a_scaled_rope_under_the_legacy_key_is_refused(self):
         """An override that spells YaRN as `type` is refused, not ignored."""
@@ -576,6 +588,29 @@ class TestModernBertContextLength(_LayerParityCase):
         for layer_id in (0, LOCAL_LAYER):
             with self.subTest(layer_id=layer_id):
                 self._assert_layer_matches_hf(config, layer_id, 96)
+
+
+class TestModernBertBareEncoderCheckpoint(CustomTestCase):
+    """A checkpoint saved from the bare encoder loads every encoder weight."""
+
+    def setUp(self):
+        _publish(tp_size=1)
+        self.addCleanup(reset_context)
+        _use_native_rope(self)
+
+    def test_every_encoder_weight_lands(self):
+        """`layers.N...` and `final_norm` are renamed, not skipped."""
+        config = _config(pad_token_id=0)
+        config.architectures = ["ModernBertModel"]
+        checkpoint = {
+            name: torch.full_like(tensor, 0.5)
+            for name, tensor in HFModernBertModel(config).state_dict().items()
+        }
+        model = ModernBertModel(config)
+        model.load_weights(list(checkpoint.items()))
+        for name, param in model.encoder.named_parameters():
+            with self.subTest(name=name):
+                torch.testing.assert_close(param, torch.full_like(param, 0.5))
 
 
 class TestModernBertGatedMlpShard(CustomTestCase):
