@@ -47,6 +47,8 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     ToolDefinition,
     ToolReferenceBlock,
     ToolUseBlock,
+    as_custom_tool,
+    is_client_tool,
     is_server_tool,
 )
 from sglang.srt.entrypoints.openai.protocol import (
@@ -224,6 +226,19 @@ def _check_turn_scoped(index: int, messages: list[AnthropicMessage]) -> None:
             f"messages.{index}: {scope} must follow a user message and either end "
             "messages or precede an assistant message"
         )
+
+
+def _define_client_tools(request: AnthropicMessagesRequest) -> AnthropicMessagesRequest:
+    """`request` with each Anthropic-defined client tool given its input schema.
+    A custom tool of the same name is the caller's own definition and wins."""
+    tools = request.tools or []
+    custom = {tool.name for tool in tools if isinstance(tool, AnthropicCustomTool)}
+    defined = [
+        as_custom_tool(tool)
+        for tool in tools
+        if not (is_client_tool(tool) and tool.name in custom)
+    ]
+    return request.model_copy(update={"tools": defined}) if tools else request
 
 
 def _declare_inline_tools(
@@ -458,6 +473,7 @@ class AnthropicServing:
         self, anthropic_request: AnthropicMessagesRequest
     ) -> ChatCompletionRequest:
         """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
+        anthropic_request = _define_client_tools(anthropic_request)
         anthropic_request = _declare_inline_tools(
             _without_cleared_messages(anthropic_request)
         )
@@ -930,11 +946,10 @@ class AnthropicServing:
             converted_tools = []
             for tool in anthropic_request.tools:
                 if is_server_tool(tool):
-                    # Anthropic server-side tools (web_search_*, computer_*,
-                    # bash_*, text_editor_*) have no client-side input_schema
-                    # because Anthropic provides the implementation. We can't
-                    # forward them to the OpenAI tools array (which requires a
-                    # schema), so skip with a visible log.
+                    # web_search_* runs on Anthropic's servers and computer_*
+                    # is not modeled here. We can't forward them to the OpenAI
+                    # tools array (which requires a schema), so skip with a
+                    # visible log.
                     logger.info(
                         "Skipping built-in Anthropic server tool %r (type=%r): "
                         "no native support in the OpenAI-compatible backend",

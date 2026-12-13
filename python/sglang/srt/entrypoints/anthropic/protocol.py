@@ -231,21 +231,47 @@ class AnthropicComputerTool(BaseModel):
 
 
 class AnthropicBashTool(BaseModel):
-    """Anthropic ``bash_*`` server tool family."""
+    """Anthropic ``bash_*`` tool family, run by the client."""
 
     type: str = Field(pattern=r"^bash_\d{8}$")
     name: Literal["bash"] = "bash"
     description: Optional[str] = None
     defer_loading: Optional[bool] = None
+    strict: bool = False
 
 
 class AnthropicTextEditorTool(BaseModel):
-    """Anthropic ``text_editor_*`` server tool family."""
+    """Anthropic ``text_editor_*`` tool family, run by the client."""
 
     type: str = Field(pattern=r"^text_editor_\d{8}$")
     name: Literal["str_replace_editor", "str_replace_based_edit_tool"]
     description: Optional[str] = None
     defer_loading: Optional[bool] = None
+    strict: bool = False
+
+    @property
+    def is_legacy(self) -> bool:
+        """Before text_editor_20250429: undo_edit exists, insert reads new_str."""
+        return self.type < "text_editor_20250429"
+
+    @model_validator(mode="after")
+    def _check_name_matches_version(self):
+        expected = (
+            "str_replace_editor" if self.is_legacy else "str_replace_based_edit_tool"
+        )
+        if self.name != expected:
+            raise ValueError(f"{self.type} requires the name {expected!r}")
+        return self
+
+
+class AnthropicMemoryTool(BaseModel):
+    """Anthropic ``memory_*`` tool family, run by the client."""
+
+    type: str = Field(pattern=r"^memory_\d{8}$")
+    name: Literal["memory"] = "memory"
+    description: Optional[str] = None
+    defer_loading: Optional[bool] = None
+    strict: bool = False
 
 
 def _tool_discriminator(v) -> str:
@@ -269,6 +295,8 @@ def _tool_discriminator(v) -> str:
         return "bash"
     if t.startswith("text_editor_"):
         return "text_editor"
+    if t.startswith("memory_"):
+        return "memory"
     return "custom"
 
 
@@ -279,21 +307,131 @@ AnthropicTool = Annotated[
         Annotated[AnthropicComputerTool, Tag("computer")],
         Annotated[AnthropicBashTool, Tag("bash")],
         Annotated[AnthropicTextEditorTool, Tag("text_editor")],
+        Annotated[AnthropicMemoryTool, Tag("memory")],
     ],
     Discriminator(_tool_discriminator),
 ]
 
 
 def is_server_tool(tool) -> bool:
-    """Return True for Anthropic built-in server-side tools."""
-    return isinstance(
-        tool,
-        (
-            AnthropicWebSearchTool,
-            AnthropicComputerTool,
-            AnthropicBashTool,
-            AnthropicTextEditorTool,
-        ),
+    """Return True for Anthropic built-in tools this server cannot offer."""
+    return isinstance(tool, (AnthropicWebSearchTool, AnthropicComputerTool))
+
+
+def _string(description: str) -> dict[str, Any]:
+    return {"type": "string", "description": description}
+
+
+def _view_range() -> dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": 2,
+        "maxItems": 2,
+        "description": "view: [start_line, end_line] of a file; -1 ends at the last line",
+    }
+
+
+def _insert_line() -> dict[str, Any]:
+    return {
+        "type": "integer",
+        "description": "insert: line after which to insert; 0 is the start of the file",
+    }
+
+
+def _file_command_schema(
+    commands: list[str], properties: dict[str, Any], required: list[str]
+) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"command": {"type": "string", "enum": commands}, **properties},
+        "required": required,
+    }
+
+
+def _bash_schema(tool: AnthropicBashTool) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "command": _string("The bash command to run; required unless restarting"),
+            "restart": {
+                "type": "boolean",
+                "description": "Set to true to restart the bash session",
+            },
+        },
+    }
+
+
+def _text_editor_schema(tool: AnthropicTextEditorTool) -> dict[str, Any]:
+    commands = ["view", "create", "str_replace", "insert"]
+    properties = {
+        "path": _string("Path of the file or directory"),
+        "view_range": _view_range(),
+        "file_text": _string("create: content of the new file"),
+        "old_str": _string("str_replace: text to replace; must match exactly once"),
+        "new_str": _string("str_replace: replacement text"),
+        "insert_line": _insert_line(),
+    }
+    if tool.is_legacy:
+        commands.append("undo_edit")
+        properties["new_str"] = _string(
+            "str_replace: replacement text; insert: text to insert"
+        )
+    else:
+        properties["insert_text"] = _string("insert: text to insert")
+    return _file_command_schema(commands, properties, ["command", "path"])
+
+
+def _memory_schema(tool: AnthropicMemoryTool) -> dict[str, Any]:
+    return _file_command_schema(
+        ["view", "create", "str_replace", "insert", "delete", "rename"],
+        {
+            "path": _string("Path under /memories; every command but rename"),
+            "view_range": _view_range(),
+            "file_text": _string("create: content of the new file"),
+            "old_str": _string("str_replace: text to replace"),
+            "new_str": _string("str_replace: replacement text; omit to delete"),
+            "insert_line": _insert_line(),
+            "insert_text": _string("insert: text to insert"),
+            "old_path": _string("rename: current path"),
+            "new_path": _string("rename: new path"),
+        },
+        ["command"],
+    )
+
+
+# Anthropic-defined tools the client executes: (default description, input schema).
+_CLIENT_TOOLS = {
+    AnthropicBashTool: ("Run a command in a persistent bash session.", _bash_schema),
+    AnthropicTextEditorTool: (
+        "View, create and edit text files.",
+        _text_editor_schema,
+    ),
+    AnthropicMemoryTool: (
+        "Store and retrieve information in the /memories directory.",
+        _memory_schema,
+    ),
+}
+
+
+def is_client_tool(tool) -> bool:
+    """Return True for Anthropic-defined tools the client executes."""
+    return type(tool) in _CLIENT_TOOLS
+
+
+def as_custom_tool(tool) -> "AnthropicTool":
+    """`tool` with an Anthropic-defined client tool spelled as the custom tool
+    Anthropic expands it to; any other tool is returned unchanged."""
+    client_tool = _CLIENT_TOOLS.get(type(tool))
+    if client_tool is None:
+        return tool
+    description, schema = client_tool
+    return AnthropicCustomTool(
+        name=tool.name,
+        description=tool.description or description,
+        input_schema=schema(tool),
+        strict=tool.strict,
+        defer_loading=tool.defer_loading,
     )
 
 
