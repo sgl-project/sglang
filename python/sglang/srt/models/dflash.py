@@ -51,7 +51,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -99,6 +99,10 @@ if muse_gfx95_like:
 _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
+# Each draft layer's TP all-reduces fused with the residual add + RMSNorm after them
+# (one push kernel per boundary), for decode-sized blocks.
+_AR_NORM_FUSION = envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get()
+_AR_NORM_FUSION_MAX_TOKENS = 64
 logger = logging.getLogger(__name__)
 
 
@@ -167,6 +171,9 @@ _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
 
 
 class DFlashAttention(nn.Module):
+    # Leave o_proj's TP sum to the caller (SGLANG_OPT_DFLASH_AR_NORM_FUSION).
+    skip_o_proj_all_reduce = False
+
     def __init__(
         self, config, layer_id: int, quant_config=None, prefix: str = ""
     ) -> None:
@@ -412,7 +419,13 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        return self._project_output(attn_output)
+
+    def _project_output(self, attn_output: torch.Tensor) -> torch.Tensor:
+        if self.skip_o_proj_all_reduce:
+            output, _ = self.o_proj(attn_output, skip_all_reduce=True)
+        else:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -646,6 +659,9 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
 
 
 class DFlashMLP(nn.Module):
+    # Leave down_proj's TP sum to the caller (SGLANG_OPT_DFLASH_AR_NORM_FUSION).
+    skip_down_all_reduce = False
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
         hidden_size = int(config.hidden_size)
@@ -702,7 +718,10 @@ class DFlashMLP(nn.Module):
         else:
             gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        if self.skip_down_all_reduce:
+            x, _ = self.down_proj(x, skip_all_reduce=True)
+        else:
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -1056,6 +1075,9 @@ class DFlashDraftModel(nn.Module):
             ]
         )
         self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        # SGLANG_OPT_DFLASH_AR_NORM_FUSION: the TP group's push workspace lease, or
+        # None when the layers keep their unfused all-reduces.
+        self._ar_norm_lease = self._request_ar_norm_lease(hidden_size)
 
         # Project per-token target context features:
         # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
@@ -1316,6 +1338,15 @@ class DFlashDraftModel(nn.Module):
                 device=hidden_states.device,
             )
 
+        comm = self._ar_norm_comm(hidden_states)
+        if comm is not None:
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=self._forward_ar_norm_fused(
+                    comm, positions, hidden_states, forward_batch
+                ),
+            )
+
         output_conv = None
         for layer in self.layers:
             hidden_states, residual, output_conv = layer(
@@ -1342,6 +1373,139 @@ class DFlashDraftModel(nn.Module):
             next_token_logits=None,
             hidden_states=hidden_states,
         )
+
+    def _request_ar_norm_lease(self, hidden_size: int):
+        """The fused draft boundaries' lease on the TP group's symmetric workspace,
+        or None where they cannot run (SGLANG_OPT_DFLASH_AR_NORM_FUSION)."""
+        if not _AR_NORM_FUSION or not torch.cuda.is_available() or is_hip():
+            return None
+        parallel = get_parallel()
+        if (
+            parallel.tp_size not in (2, 4, 8)
+            or parallel.attn_tp_size != parallel.tp_size
+            or self.draft_config.is_mla
+            or hidden_size % 1024 != 0
+            or hidden_size > 8192
+        ):
+            return None
+        for layer in self.layers:
+            attn = getattr(layer, "self_attn", None)
+            mlp = getattr(layer, "mlp", None)
+            if not (
+                type(layer) is DFlashDecoderLayer
+                and isinstance(attn, DFlashAttention)
+                and isinstance(attn.o_proj, RowParallelLinear)
+                and isinstance(mlp, DFlashMLP)
+                and isinstance(mlp.down_proj, RowParallelLinear)
+                and all(
+                    linear.tp_group is not None
+                    and linear.tp_group.ranks == parallel.tp_group.ranks
+                    and not getattr(linear, "use_dp_attention_reduce", False)
+                    for linear in (attn.o_proj, mlp.down_proj)
+                )
+                and layer.attention_conv is None
+                and layer.mlp_conv is None
+                and layer.post_self_attn_layernorm is None
+                and layer.post_feedforward_layernorm is None
+                and _is_plain_rmsnorm(layer.input_layernorm)
+                and _is_plain_rmsnorm(layer.post_attention_layernorm)
+            ):
+                return None
+        if not self.layers or not _is_plain_rmsnorm(self.norm):
+            return None
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            V2_PUSH_SLOT,
+            WorkspaceRequest,
+            request_group_workspace,
+        )
+
+        lease = request_group_workspace(
+            parallel.tp_group,
+            WorkspaceRequest(owner="dflash_ar_norm", push_slot_bytes=V2_PUSH_SLOT),
+        )
+        if lease is None:
+            logger.warning(
+                "SGLANG_OPT_DFLASH_AR_NORM_FUSION: the TP group cannot host a "
+                "symmetric workspace; keeping the unfused draft all-reduces"
+            )
+            return None
+        logger.info(
+            "DFlash draft all-reduce + norm fusion on: tp=%d, %d layers",
+            lease.world_size,
+            len(self.layers),
+        )
+        return lease
+
+    def _ar_norm_comm(self, hidden_states: torch.Tensor):
+        lease = self._ar_norm_lease
+        if lease is None or hidden_states.dtype != torch.bfloat16:
+            return None
+        num_tokens, hidden_size = hidden_states.shape
+        if not 1 <= num_tokens <= _AR_NORM_FUSION_MAX_TOKENS:
+            return None
+        # Sequence-parallel rows reduce-scatter in the linears instead.
+        if get_forward().sp_active:
+            return None
+        if num_tokens * hidden_size * 2 > lease.request.push_slot_bytes:
+            return None
+        from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+            get_all_reduce_config,
+        )
+
+        config = get_all_reduce_config(lease.world_size)
+        return lease.get_communicator(
+            push_blocks=config.num_push_blocks, pull_blocks=config.num_pull_blocks
+        )
+
+    def _forward_ar_norm_fused(
+        self,
+        comm,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """The plain pre-norm layer loop with each o_proj / down_proj all-reduce and
+        the residual add + RMSNorm after it in one push kernel."""
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        cluster_size = hidden_states.shape[1] // 1024
+
+        def boundary(partial, residual, norm):
+            return push.all_reduce_residual_norm(
+                comm,
+                partial.contiguous(),
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                cluster_size=cluster_size,
+                two_shot=False,
+                residual_out=torch.empty_like(residual),
+            )
+
+        layers = self.layers
+        residual = hidden_states
+        x = layers[0].input_layernorm(hidden_states)
+        for i, layer in enumerate(layers):
+            attn = layer.self_attn
+            attn.skip_o_proj_all_reduce = True
+            try:
+                partial = attn(
+                    positions=positions, hidden_states=x, forward_batch=forward_batch
+                )
+            finally:
+                attn.skip_o_proj_all_reduce = False
+            x, residual = boundary(partial, residual, layer.post_attention_layernorm)
+            mlp = layer.mlp
+            mlp.skip_down_all_reduce = True
+            try:
+                partial = mlp(x)
+            finally:
+                mlp.skip_down_all_reduce = False
+            next_norm = (
+                layers[i + 1].input_layernorm if i + 1 < len(layers) else self.norm
+            )
+            x, residual = boundary(partial, residual, next_norm)
+        return x
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [

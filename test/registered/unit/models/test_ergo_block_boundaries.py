@@ -27,6 +27,21 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get())
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.get(), "")
+        self.assertFalse(envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get())
+
+
+class TestDFlashArNormComm(CustomTestCase):
+    def test_unfused_without_a_lease_or_outside_decode_sizes(self):
+        from sglang.srt.models.dflash import DFlashDraftModel
+
+        lease = SimpleNamespace(request=SimpleNamespace(push_slot_bytes=4 << 20))
+        rows = lambda n, dt=torch.bfloat16: torch.empty(n, 8192, dtype=dt)
+        comm = DFlashDraftModel._ar_norm_comm
+        self.assertIsNone(comm(SimpleNamespace(_ar_norm_lease=None), rows(4)))
+        with_lease = SimpleNamespace(_ar_norm_lease=lease)
+        self.assertIsNone(comm(with_lease, rows(0)))
+        self.assertIsNone(comm(with_lease, rows(65)))
+        self.assertIsNone(comm(with_lease, rows(4, torch.float32)))
 
 
 class TestErgoArNormCluster(CustomTestCase):

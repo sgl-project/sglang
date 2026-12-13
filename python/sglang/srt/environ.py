@@ -2228,6 +2228,10 @@ class Envs:
     # narrower cluster (VR c56: "96:2"). A size the row does not split into whole warps
     # of at most 1024 threads falls back to automatic.
     SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS = EnvStr("")
+    # DFlash / DSpark dense draft layers (models/dflash.py): each o_proj / down_proj
+    # TP all-reduce and the residual add + RMSNorm after it as one push kernel
+    # (decode-sized blocks, plain pre-norm layers, TP 2/4/8 on CUDA).
+    SGLANG_OPT_DFLASH_AR_NORM_FUSION = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
