@@ -343,9 +343,9 @@ class ResponseParser:
         * `best` is the earliest-starting delimiter we can safely commit *now*
           (longest on ties, opens before closes), or `None`.
         * `hold_start` is the leftmost buffer position occupied by a still-pending
-          match: a partial (incomplete) delimiter, or a complete one ending at the
-          buffer edge that more input could still grow. Bytes before it are safe to
-          emit; bytes from it onward must be held. It stays `len(self._buffer)` when
+          match: a partial (incomplete) delimiter, or a complete one that more
+          input could still grow. Bytes before it are safe to emit; bytes from
+          it onward must be held. It stays `len(self._buffer)` when
           nothing is pending, letting the caller flush the whole buffer.
 
         A complete match is committable only if it starts strictly before
@@ -438,23 +438,30 @@ class ResponseParser:
         )
 
     def _can_grow(self, kind: str, field: ResponseTemplateField, m: Any) -> bool:
-        r"""Whether a *complete* match ending at the current buffer edge could still
-        change as more input arrives -- in which case we defer rather than commit. A
-        match ending before the edge has already seen its terminating byte and is
-        final. At the edge: zero-width matches (`$` / `\Z`) are only real at true
-        EOS; a fully-present literal that no other literal in its set extends cannot
-        grow (the fast path that keeps literal delimiters zero-latency); anything
-        else (regex delimiters, prefix-overlapping literal lists) might."""
-        if m.end() != len(self._buffer):
-            return False
-        if m.start() == m.end():
-            return True
+        r"""Whether a complete match could still grow as more input arrives.
+
+        At the buffer edge, regex matches and overlapping literals may grow,
+        and zero-width matches (`$` / `\Z`) may require true EOS. Before the
+        edge, defer a short literal if the remaining text can still complete
+        a longer literal at the same start position.
+        """
         literals, can_extend = (
             (field.open_literals, field.open_literal_can_extend)
             if kind == "open"
             else (field.close_literals, field.close_literal_can_extend)
         )
-        return literals is None or can_extend
+        buffer_end = len(self._buffer)
+        if m.end() == buffer_end:
+            return m.start() == m.end() or literals is None or can_extend
+        if not can_extend or literals is None:
+            return False
+
+        start = m.start()
+        available = buffer_end - start
+        return any(
+            len(literal) > available and self._buffer.startswith(literal[:available], start)
+            for literal in literals
+        )
 
     def _accumulate(self, events: list[dict], text: str) -> None:
         """Route `text` into the currently active region. When the current
