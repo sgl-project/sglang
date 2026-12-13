@@ -51,9 +51,7 @@ class TritonSSUBackend(MambaSSUBackend):
         enable_stochastic_rounding: bool = False,
         cache_philox_rounds: int = 0,
     ) -> None:
-        from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import (
-            selective_state_update,
-        )
+        from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import selective_state_update
 
         self._kernel = selective_state_update
         self._enable_stochastic_rounding = enable_stochastic_rounding
@@ -277,6 +275,10 @@ def initialize_mamba_selective_state_update_backend(server_args: ServerArgs) -> 
     """
     global _mamba_ssu_backend
 
+    # Platform and model defaults can be resolved without changing the raw fields.
+    from sglang.srt.arg_groups.model_override_base import resolved_view
+
+    server_args = resolved_view(server_args)
     requested = server_args.mamba_backend or "triton"
     if str(server_args.device).split(":")[0] == "npu":
         if requested not in ("triton", "sgl_kernel_npu"):

@@ -7,6 +7,7 @@ import triton
 from sgl_kernel_npu.operators.mamba import (
     causal_conv1d,
     conv_state_rollback,
+    copy_tracked_conv_states,
     move_intermediate_cache,
 )
 
@@ -17,6 +18,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
@@ -259,6 +261,18 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
         config = mamba2_config(model_runner.model_config)
         self.conv_history_len = config.mamba2_cache_params.shape.conv_kernel - 1
         super().__init__(model_runner)
+        if self.topk > 1:
+            raise ValueError(
+                "Ascend Mamba2 supports only linear speculative decoding (topk <= 1)"
+            )
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        draft_token_num = max_num_tokens // max_bs
+        self._verify_accepted_tokens = torch.full(
+            (max_bs,), draft_token_num, dtype=torch.int32, device=self.device
+        )
+        self._verify_buffer_draft_token_num = draft_token_num
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 0  # Matches the Ascend full-attention graph padding.
@@ -313,13 +327,34 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
             raise NotImplementedError(
                 f"Unsupported Ascend Mamba2 activation: {activation}"
             )
+        if metadata.num_prefills:
+            raise NotImplementedError(
+                "Ascend Mamba2 does not support mixed prefill and verify"
+            )
+        pool_draft_tokens = conv_state.shape[-2] - self.conv_history_len + 1
+        if metadata.draft_token_num != pool_draft_tokens:
+            raise ValueError(
+                f"Verify draft length {metadata.draft_token_num} does not match "
+                f"the convolution state pool draft length {pool_draft_tokens}"
+            )
         start = metadata.num_prefills
         cache_indices = metadata.mamba_cache_indices[
             start : start + metadata.num_decodes
         ]
         if weight_t is None:
             weight_t = weight.T.contiguous()
-        num_accepted_tokens = torch.full_like(cache_indices, metadata.draft_token_num)
+        accepted_buffer = getattr(self, "_verify_accepted_tokens", None)
+        if (
+            accepted_buffer is not None
+            and self._verify_buffer_draft_token_num == metadata.draft_token_num
+            and accepted_buffer.numel() >= cache_indices.numel()
+            and accepted_buffer.dtype == cache_indices.dtype
+        ):
+            num_accepted_tokens = accepted_buffer[: cache_indices.numel()]
+        else:
+            num_accepted_tokens = torch.full_like(
+                cache_indices, metadata.draft_token_num
+            )
         return causal_conv1d(
             x.contiguous(),
             weight_t,
@@ -364,7 +399,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         - index_select kernel launches
         - nonzero kernel launches
         """
-        del req_pool_indices  # accepted for hook parity
         request_number = last_correct_step_indices.shape[0]
 
         if state_slots is None:
@@ -375,18 +409,29 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             assert state_slots.track is not None
             mamba_track_indices = state_slots.track[:request_number]
 
-        mamba_caches = self.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers()
+        mamba_pool = self.linear_attn_backend.state_pool
+        mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
 
         conv_states = mamba_caches.conv[0]
         ssm_states = mamba_caches.temporal
         intermediate_state_cache = mamba_caches.intermediate_ssm
         dst_indices_tensor = state_indices_tensor.to(torch.int64)  # [N]
-        src_indices_tensor = torch.arange(
-            dst_indices_tensor.shape[0],
-            device=dst_indices_tensor.device,
-            dtype=torch.int64,
+        # Read the same scratch rows that MambaMixer2 wrote during verify.
+        src_indices_tensor = verify_scratch_source_rows(
+            by_request_unit=mamba_pool.verify_scratch_by_request_unit,
+            state_slots=state_slots,
+            request_rows=req_pool_indices,
+            num_requests=request_number,
         )
+        if src_indices_tensor is None:
+            src_indices_tensor = torch.arange(
+                request_number, device=dst_indices_tensor.device, dtype=torch.int64
+            )
+        else:
+            src_indices_tensor = src_indices_tensor.to(torch.int64)
         last_steps = last_correct_step_indices.to(torch.int64)  # [N]
+        # The SSM move kernel masks by step, not by destination slot.
+        last_steps = torch.where(dst_indices_tensor >= 0, last_steps, -1)
 
         h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
 
@@ -404,6 +449,11 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             assert mamba_steps_to_track is not None
             mamba_track_indices = mamba_track_indices.to(torch.int64)
             mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+            mamba_steps_to_track = torch.where(
+                (mamba_track_indices >= 0) & (dst_indices_tensor >= 0),
+                mamba_steps_to_track,
+                -1,
+            )
 
             move_intermediate_cache(
                 ssm_states,
@@ -414,11 +464,13 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
-            # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            # Snapshot only valid tracking rows before rolling back the working slot.
+            copy_tracked_conv_states(
+                conv_states,
+                dst_indices_tensor,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
@@ -426,6 +478,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 dst_indices_tensor,
                 last_steps,
                 draft_token_num,
+                active_tail=self.linear_attn_backend.conv_history_len,
             )
 
         if mamba_track_indices is not None and mamba_track_indices.numel() > 0:
@@ -434,6 +487,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 mamba_track_indices,
                 mamba_steps_to_track,
                 draft_token_num,
+                active_tail=self.linear_attn_backend.conv_history_len,
             )
 
         return

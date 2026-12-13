@@ -38,6 +38,19 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             )
         )
 
+    def test_backend_uses_resolved_device(self):
+        args = SimpleNamespace(
+            device=None,
+            mamba_backend="sgl_kernel_npu",
+            enable_mamba_cache_stochastic_rounding=False,
+            mamba_cache_philox_rounds=0,
+            _resolved_overrides=[("platform", {"device": "npu"})],
+        )
+        self.dispatch.initialize_mamba_selective_state_update_backend(args)
+        self.assertIsInstance(
+            self.dispatch._mamba_ssu_backend, self.dispatch.SGLKernelNPUSSUBackend
+        )
+
     def test_packed_ssd_cold_and_warm(self):
         from sgl_kernel_npu.operators import mamba
 
@@ -140,6 +153,52 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 expected = reference(initial.cpu() if warm else None)
                 torch.testing.assert_close(actual, expected, atol=5e-3, rtol=1e-2)
 
+    def test_nano_and_super_full_head_shapes(self):
+        from sglang.kernels.ops.mamba.triton_ops import ssd_combined
+
+        for heads, dim, chunk in ((96, 80, 256), (128, 64, 128)):
+            with self.subTest(heads=heads, dim=dim, chunk=chunk):
+                groups, state_size, length = 8, 128, 2
+                x = self.rand(1, length, heads, dim)
+                dt = self.rand(1, length, heads, dtype=torch.float32)
+                a = -self.rand(heads, dtype=torch.float32).abs()
+                b = self.rand(1, length, groups, state_size)
+                c = self.rand(1, length, groups, state_size)
+                out = torch.empty_like(x)
+                final = ssd_combined.mamba_chunk_scan_combined(
+                    x,
+                    dt,
+                    a,
+                    b,
+                    c,
+                    chunk,
+                    out=out,
+                    dt_softplus=True,
+                    return_final_states=True,
+                    state_dtype=torch.float32,
+                )
+                x_cpu, dt_cpu = (
+                    x.cpu().float()[0],
+                    torch.nn.functional.softplus(dt.cpu()[0]),
+                )
+                a_cpu, b_cpu, c_cpu = a.cpu(), b.cpu().float()[0], c.cpu().float()[0]
+                state = torch.zeros(heads, dim, state_size)
+                expected = []
+                for token in range(length):
+                    b_head = b_cpu[token].repeat_interleave(heads // groups, dim=0)
+                    c_head = c_cpu[token].repeat_interleave(heads // groups, dim=0)
+                    decay = (dt_cpu[token] * a_cpu).exp()
+                    state = (
+                        state * decay[:, None, None]
+                        + (x_cpu[token] * dt_cpu[token, :, None])[:, :, None]
+                        * b_head[:, None, :]
+                    )
+                    expected.append((state * c_head[:, None, :]).sum(dim=-1))
+                torch.testing.assert_close(
+                    out.cpu().float()[0], torch.stack(expected), atol=1e-2, rtol=2e-2
+                )
+                torch.testing.assert_close(final.cpu()[0], state, atol=1e-2, rtol=2e-2)
+
     def test_conv_history_view_with_speculative_extra_window(self):
         from sgl_kernel_npu.operators.mamba import (
             causal_conv1d_fn,
@@ -176,8 +235,8 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             )
             return torch.nn.functional.silu(out[0].T).bfloat16()
 
-        # The public operator writes directly through the strided view when
-        # run with one kind of request per batch.
+        # Warm and cold requests share one packed prefill batch.
+        expected_prefill = []
         for slot, start, end, warm in ((4, 0, 2, True), (1, 2, 7, False)):
             initial = (
                 expected[slot, -history:]
@@ -185,25 +244,26 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 else torch.zeros_like(expected[slot, -history:])
             )
             sequence = torch.cat((initial, prefill_cpu[start:end]))
-            actual = causal_conv1d_fn(
-                prefill[start:end].T,
-                weights,
-                bias,
-                query_start_loc=torch.tensor([0, end - start], dtype=torch.int32).npu(),
-                cache_indices=torch.tensor([slot], dtype=torch.int32).npu(),
-                has_initial_state=torch.tensor([warm]).npu(),
-                conv_states=history_view,
-                activation="silu",
-            )
-            torch.testing.assert_close(
-                actual.T.cpu(), reference(sequence), atol=2e-3, rtol=1e-2
-            )
+            expected_prefill.append(reference(sequence))
             expected[slot, -history:] = sequence[-history:]
+        actual = causal_conv1d_fn(
+            prefill.T,
+            weights,
+            bias,
+            query_start_loc=torch.tensor([0, 2, 7], dtype=torch.int32).npu(),
+            cache_indices=torch.tensor([4, 1], dtype=torch.int32).npu(),
+            has_initial_state=torch.tensor([True, False]).npu(),
+            conv_states=history_view,
+            activation="silu",
+        )
+        torch.testing.assert_close(
+            actual.T.cpu(), torch.cat(expected_prefill), atol=2e-3, rtol=1e-2
+        )
         torch.testing.assert_close(conv.cpu(), expected, atol=0, rtol=0)
 
-        decode = self.rand(2, channels)
+        decode = self.rand(3, channels)
         expected_output = []
-        for row, slot in enumerate((1, 4)):
+        for row, slot in ((0, 1), (2, 4)):
             sequence = torch.cat(
                 (expected[slot, -history:], decode[row : row + 1].cpu())
             )
@@ -215,12 +275,150 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             weights,
             bias,
             "silu",
-            conv_state_indices=torch.tensor([1, 4], dtype=torch.int32).npu(),
+            conv_state_indices=torch.tensor([1, -1, 4], dtype=torch.int32).npu(),
         )
         torch.testing.assert_close(
-            actual.cpu(), torch.cat(expected_output), atol=2e-3, rtol=1e-2
+            actual.cpu()[[0, 2]], torch.cat(expected_output), atol=2e-3, rtol=1e-2
         )
         torch.testing.assert_close(conv.cpu(), expected, atol=0, rtol=0)
+
+    def test_mtp_tracking_skips_invalid_destinations(self):
+        from sglang.srt.hardware_backend.npu.attention import (
+            ascend_hybrid_linear_attn_backend as ascend,
+        )
+
+        conv = self.rand(2, 7, 6, 128)
+        temporal = self.rand(2, 7, 16, 64, 128, dtype=torch.float32)
+        snapshots = self.rand(2, 4, 4, 16, 64, 128, dtype=torch.float32)
+        cache = SimpleNamespace(
+            conv=[conv], temporal=temporal, intermediate_ssm=snapshots
+        )
+        hybrid = SimpleNamespace(
+            linear_attn_backend=SimpleNamespace(
+                conv_history_len=3,
+                state_pool=SimpleNamespace(
+                    verify_scratch_by_request_unit=False,
+                    get_speculative_mamba2_params_all_layers=lambda: cache,
+                ),
+            )
+        )
+        working = torch.tensor([0, 1, 2, -1], dtype=torch.int32).npu()
+        track = torch.tensor([4, -1, 5, 6], dtype=torch.int32).npu()
+        steps = torch.tensor([1, 1, -1, 2], dtype=torch.int32).npu()
+        # Reuse the working slots with new states. Slots 3, 5 and 6 are sentinels.
+        for by_unit in (False, True):
+            hybrid.linear_attn_backend.state_pool.verify_scratch_by_request_unit = (
+                by_unit
+            )
+            rows = [3, 1, 2] if by_unit else [0, 1, 2]
+            units = torch.tensor([3, 1, 2, -1], dtype=torch.int32).npu()
+            conv[:, :3].copy_(self.rand(2, 3, 6, 128))
+            snapshots.normal_()
+            before = conv.cpu()
+            expected = temporal.cpu()
+            expected[:, :3] = snapshots.cpu()[:, rows, 3]
+            expected[:, 4] = snapshots[:, rows[0], 1].cpu()
+            ascend.AscendHybridLinearAttnBackend.update_mamba_state_after_mtp_verify(
+                hybrid,
+                torch.full_like(steps, 3),
+                track,
+                steps,
+                None,
+                state_slots=SimpleNamespace(
+                    working=working, track=track, request_units=units
+                ),
+            )
+            torch.testing.assert_close(temporal.cpu(), expected, atol=0, rtol=0)
+            actual = conv.cpu()
+            torch.testing.assert_close(
+                actual[:, 4, -3:], before[:, 0, 1:4], atol=0, rtol=0
+            )
+            for slot in (0, 1, 2, 3, 5, 6):
+                torch.testing.assert_close(
+                    actual[:, slot], before[:, slot], atol=0, rtol=0
+                )
+
+    def test_tree_mtp_rejected(self):
+        from sglang.srt.hardware_backend.npu.attention import (
+            ascend_hybrid_linear_attn_backend as ascend,
+        )
+
+        cls = ascend.AscendMamba2AttnBackend
+        backend = object.__new__(cls)
+        backend.topk = 2
+        with (
+            patch.object(ascend, "mamba2_config") as config,
+            patch.object(cls.__bases__[0], "__init__", return_value=None),
+        ):
+            config.return_value.mamba2_cache_params.shape.conv_kernel = 4
+            with self.assertRaisesRegex(ValueError, "linear speculative"):
+                cls.__init__(backend, SimpleNamespace(model_config=None))
+
+    def test_verify_padding_and_draft_lengths(self):
+        from sgl_kernel_npu.operators.mamba import conv_state_rollback
+
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
+            AscendMamba2AttnBackend,
+        )
+
+        history, channels, batch = 3, 128, 4
+        backend = object.__new__(AscendMamba2AttnBackend)
+        backend.pad_slot_id = -1
+        backend.conv_history_len = history
+        layouts = [[0, -1, -1, -1], [0, 1, -1, -1], [0, 1, 2, -1], [0, 1, -1, 2]]
+        for draft, layout, step in (
+            (d, l, k) for d in (2, 4) for l in layouts for k in range(d)
+        ):
+            with self.subTest(draft=draft, layout=layout, step=step):
+                slots = torch.tensor(layout, dtype=torch.int32).npu()
+                conv = self.rand(4, history + draft - 1, channels)
+                before = conv.cpu().clone()
+                inputs = self.rand(batch, draft, channels)
+                weight = self.rand(channels, history + 1)
+                steps = torch.tensor(
+                    [(step + slot) % draft if slot >= 0 else -1 for slot in layout],
+                    dtype=torch.int32,
+                ).npu()
+                metadata = SimpleNamespace(
+                    retrieve_parent_token=None,
+                    num_prefills=0,
+                    num_decodes=batch,
+                    mamba_cache_indices=slots,
+                    draft_token_num=draft,
+                    query_start_loc=torch.arange(
+                        0, (batch + 1) * draft, draft, dtype=torch.int32
+                    ).npu(),
+                )
+                actual = backend.verify_causal_conv(
+                    inputs.flatten(0, 1), conv, weight, None, "silu", metadata
+                ).reshape(batch, draft, channels)
+                expected_conv = before.clone()
+                for row, slot in enumerate(layout):
+                    if slot < 0:
+                        continue
+                    seq = torch.cat((before[slot, -history:], inputs[row].cpu()))
+                    expected = torch.nn.functional.conv1d(
+                        seq.T[None].float(),
+                        weight.cpu().float()[:, None, :],
+                        groups=channels,
+                    )
+                    expected = torch.nn.functional.silu(expected[0].T).bfloat16()
+                    torch.testing.assert_close(
+                        actual[row].cpu(), expected, atol=2e-3, rtol=1e-2
+                    )
+                    committed = int(steps[row].cpu()) + 1
+                    expected_conv[slot, -history:] = seq[: history + committed][
+                        -history:
+                    ]
+                conv_state_rollback(
+                    conv[None], slots, steps, draft, active_tail=history
+                )
+                torch.testing.assert_close(
+                    conv.cpu()[:, -history:],
+                    expected_conv[:, -history:],
+                    atol=0,
+                    rtol=0,
+                )
 
     def test_linear_ssu_verify_and_commit(self):
         from sgl_kernel_npu.operators import mamba
@@ -291,11 +489,12 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         mixer = SimpleNamespace(conv1d=SimpleNamespace(weight=conv_weight))
         backend = object.__new__(AscendMamba2AttnBackend)
         backend.pad_slot_id = -1
+        backend.conv_history_len = history
         metadata = SimpleNamespace(
             is_target_verify=True,
-            num_prefills=1,
+            num_prefills=0,
             num_decodes=batch,
-            mamba_cache_indices=torch.cat((slots.new_tensor([0]), slots)),
+            mamba_cache_indices=slots,
             draft_token_num=draft,
             retrieve_parent_token=None,
             query_start_loc=torch.arange(
@@ -312,13 +511,30 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         conv_weight.weight_loader(conv_weight, replacement)
         self.assertIs(mixer.conv1d._ascend_verify_weight, cached)
         torch.testing.assert_close(cached.cpu(), replacement.squeeze(1).T.cpu())
-        verify(
-            draft_input.flatten(0, 1),
-            conv,
-            conv_weight.squeeze(1),
-            None,
-            "silu",
-            metadata,
+        args = (draft_input.flatten(0, 1), conv, conv_weight.squeeze(1), None, "silu")
+        metadata.num_prefills = 1
+        with self.assertRaisesRegex(NotImplementedError, "mixed prefill"):
+            verify(*args, metadata)
+        metadata.num_prefills = 0
+        metadata.draft_token_num = 2
+        with self.assertRaisesRegex(ValueError, "draft length"):
+            verify(*args, metadata)
+        metadata.draft_token_num = draft
+        backend._verify_accepted_tokens = torch.full(
+            (batch + 1,), draft, dtype=torch.int32, device="npu"
+        )
+        backend._verify_buffer_draft_token_num = draft
+        from sglang.srt.hardware_backend.npu.attention import (
+            ascend_hybrid_linear_attn_backend as ascend,
+        )
+
+        with patch.object(
+            ascend, "causal_conv1d", wraps=ascend.causal_conv1d
+        ) as causal:
+            verify(*args, metadata)
+        self.assertEqual(
+            causal.call_args.kwargs["num_accepted_tokens"].data_ptr(),
+            backend._verify_accepted_tokens.data_ptr(),
         )
         cache = SimpleNamespace(
             conv=[conv[None]],
@@ -327,9 +543,11 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         )
         hybrid = SimpleNamespace(
             linear_attn_backend=SimpleNamespace(
+                conv_history_len=history,
                 state_pool=SimpleNamespace(
-                    get_speculative_mamba2_params_all_layers=lambda: cache
-                )
+                    verify_scratch_by_request_unit=False,
+                    get_speculative_mamba2_params_all_layers=lambda: cache,
+                ),
             )
         )
         AscendHybridLinearAttnBackend.update_mamba_state_after_mtp_verify(
@@ -347,3 +565,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         torch.testing.assert_close(
             conv.cpu()[:, -history:], expected_conv[:, -history:], atol=0, rtol=0
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

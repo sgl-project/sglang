@@ -93,6 +93,7 @@ from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
     is_cuda,
+    is_npu,
     is_sm100_supported,
     is_sm120,
 )
@@ -299,7 +300,10 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            # The Ascend runner combines routed outputs without applying the scale.
+            apply_routed_scaling_factor_on_output=(
+                is_npu() or self.experts.should_fuse_routed_scaling_factor_in_topk
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,

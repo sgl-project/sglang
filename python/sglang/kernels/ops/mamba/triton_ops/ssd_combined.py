@@ -16,12 +16,14 @@ from packaging import version
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
+    from sgl_kernel_npu.operators.mamba import ssd_bmm_chunk_fwd as _bmm_chunk_fwd
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_cumsum_fwd as _chunk_cumsum_fwd
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_scan_fwd as _chunk_scan_fwd
+    from sgl_kernel_npu.operators.mamba import ssd_chunk_state_fwd as _chunk_state_fwd
     from sgl_kernel_npu.operators.mamba import (
-        ssd_bmm_chunk_fwd as _bmm_chunk_fwd,
-        ssd_chunk_cumsum_fwd as _chunk_cumsum_fwd,
-        ssd_chunk_scan_fwd as _chunk_scan_fwd,
-        ssd_chunk_state_fwd as _chunk_state_fwd,
         ssd_chunk_state_varlen as chunk_state_varlen,
+    )
+    from sgl_kernel_npu.operators.mamba import (
         ssd_state_passing_fwd as _state_passing_fwd,
     )
 else:
