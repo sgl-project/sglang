@@ -1,7 +1,7 @@
 """Automatic speculative limits must not consume the memory reserved for KV.
 
-With radix disabled, a default request limit must leave the configured KV
-share even when its state pool fits within the total cache budget.
+When the radix cache stores no Mamba state, a default request limit must leave
+the configured KV share even when its state pool fits within the total budget.
 """
 
 import unittest
@@ -21,6 +21,7 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateDType,
     Mamba2StateShape,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.runtime_context import get_schedule, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -34,13 +35,19 @@ class TestMambaSpeculativeBudget(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def _planner(self, request_limit=None, *, state_limit=None):
+    def _planner(
+        self, request_limit=None, *, state_limit=None, decode_extra_slots=None
+    ):
         reset_context()
+        state_free_decode = decode_extra_slots is not None
         args = ServerArgs(
             model_path="dummy",
             max_running_requests=request_limit,
             max_mamba_cache_size=state_limit,
-            disable_radix_cache=True,
+            disable_radix_cache=not state_free_decode,
+            disaggregation_mode="decode" if state_free_decode else "null",
+            disaggregation_decode_enable_radix_cache=state_free_decode,
+            disaggregation_decode_extra_slots=decode_extra_slots,
             speculative_algorithm="EAGLE",
             speculative_num_steps=5,
             speculative_eagle_topk=1,
@@ -91,6 +98,20 @@ class TestMambaSpeculativeBudget(CustomTestCase):
                 remaining = self._planner()._handle_max_mamba_cache(budget)
                 self.assertGreaterEqual(remaining, budget / (1 + 0.9))
                 self.assertGreater(get_schedule().max_mamba_cache_size, 0)
+
+    def test_state_free_radix_decode_preserves_kv_budget(self):
+        """The default decode pool can squeeze out KV even with radix enabled."""
+        # At 53 GiB the default pool fits until the in-transfer slots are counted.
+        for budget, extra_slots in ((10.0, 0), (10.0, 8), (53.0, 8)):
+            with (
+                self.subTest(budget=budget, extra_slots=extra_slots),
+                envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True),
+            ):
+                planner = self._planner(decode_extra_slots=extra_slots)
+                remaining = planner._handle_max_mamba_cache(budget)
+                self.assertGreaterEqual(remaining, budget / (1 + 0.9))
+                self.assertGreater(get_schedule().max_mamba_cache_size, 0)
+                self.assertLess(get_schedule().max_mamba_cache_size, 48)
 
     def test_fitting_automatic_limit_keeps_the_request_sized_pool(self):
         remaining = self._planner()._handle_max_mamba_cache(64.0)
