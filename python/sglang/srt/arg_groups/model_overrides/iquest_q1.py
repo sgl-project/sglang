@@ -20,12 +20,22 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
     allowed = (None, "ascend") if npu else (None, "fa3")
     default_backend = "ascend" if npu else "fa3"
     if npu:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
         if cfg.speculative_algorithm is not None:
             raise ValueError("IQuestQ1 Ascend LSE does not support speculative decoding yet.")
-        if not cfg.disable_cuda_graph and not (cfg.disable_decode_cuda_graph and cfg.disable_prefill_cuda_graph):
+        # Explicit graph backend settings outrank the disable flags, so judge
+        # the resolved per-phase backends. Resolved before model overrides.
+        graph = cfg.cuda_graph_config
+        if (
+            graph.decode.backend != Backend.DISABLED
+            or graph.prefill.backend != Backend.DISABLED
+        ):
             raise ValueError(
-                "IQuestQ1 Ascend LSE requires --disable-decode-cuda-graph "
-                "and --disable-prefill-cuda-graph."
+                "IQuestQ1 Ascend LSE requires disabled CUDA graphs on both phases: "
+                "pass --disable-decode-cuda-graph and --disable-prefill-cuda-graph, "
+                "or --cuda-graph-backend-decode=disabled "
+                "--cuda-graph-backend-prefill=disabled."
             )
     if any(backend not in allowed for backend in requested):
         raise ValueError(
