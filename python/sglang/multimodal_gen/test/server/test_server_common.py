@@ -1898,6 +1898,14 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         request_index: int,
     ):
         is_gt_gen_mode = os.environ.get("SGLANG_GEN_GT", "0") == "1"
+        if is_gt_gen_mode and case.id == "ltx_2_3_hq_pipeline":
+            # Independent reference for #51418, using main's unmodified runtime.
+            case = replace(
+                case,
+                sampling_params=replace(
+                    case.sampling_params, num_frames=17, expect_audio_output=True
+                ),
+            )
         generate_fn = get_generate_fn(
             model_path=case.server_args.model_path,
             modality=case.server_args.modality,
