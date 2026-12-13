@@ -2311,6 +2311,10 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_cuda_fp8_defaults_respect_kpool_tails(self):
         """FP8 KPool tails must not reach a fixed-width FlashMLA decode path."""
+        from sglang.kernels.ops.attention.flash_mla_sm120 import (
+            _validate_flashinfer_sparse_mla_backend,
+        )
+
         resolved = self._resolve("fp8_e4m3")
         self.assertEqual(
             resolved,
@@ -2328,11 +2332,19 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
             config = SimpleNamespace(architectures=[arch], index_kpool=4)
             for capability in ((9, 0), (12, 0)):
                 with self.subTest(arch=arch, capability=capability):
-                    self.assertEqual(
-                        self._resolve(
-                            "fp8_e4m3", hf_config=config, capability=capability
-                        ),
-                        explicit,
+                    resolved = self._resolve(
+                        "fp8_e4m3", hf_config=config, capability=capability
+                    )
+                    self.assertEqual(resolved, explicit)
+                    self.assertFalse(
+                        _validate_flashinfer_sparse_mla_backend(
+                            model_arch=arch,
+                            device_sm_major=capability[0],
+                            kv_cache_dtype=torch.float8_e4m3fn,
+                            prefill_impl=resolved["dsa_prefill_backend"],
+                            decode_impl=resolved["dsa_decode_backend"],
+                            index_kpool=config.index_kpool,
+                        )
                     )
             # A compatible explicit phase also supplies the missing phase's
             # default; a packed-FP8 backend must fail before pool allocation.
