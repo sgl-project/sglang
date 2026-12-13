@@ -18,7 +18,10 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageContent, CreateChatCompletionRequest, CreateChatCompletionResponse,
     CreateChatCompletionStreamResponse,
 };
-use sglang_processor::{ReasoningOptions, ToolCallOptions, dynamo_tool_choice};
+use sglang_processor::{
+    BeamReasoningOptions, BeamThinkingClosers, ReasoningOptions, ToolCallOptions,
+    dynamo_tool_choice,
+};
 use tonic::{Code, Status};
 
 use super::core::{CoreError, ReceivedAs};
@@ -43,6 +46,7 @@ pub(crate) struct Responses<'a> {
     pub(crate) core: &'a CoreHandle,
     pub(crate) chat_formatter: Option<&'a ChatFormatter>,
     pub(crate) server_args: &'a ServerArgs,
+    pub(crate) beam_thinking_closers: BeamThinkingClosers,
 }
 
 /// Python's Responses error: `{"error": {"message", "type", "param",
@@ -1227,6 +1231,10 @@ impl Responses<'_> {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
                     force_reasoning,
+                    beam: BeamReasoningOptions {
+                        thinking_closers: self.beam_thinking_closers,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -2157,6 +2165,7 @@ mod tests {
             core: &core,
             chat_formatter: Some(&ChatFormatter::KimiK3),
             server_args: &server_args,
+            beam_thinking_closers: Default::default(),
         };
         for (reasoning, expected_force, expected_require) in [
             (Some(json!({"effort": "none"})), Some(false), false),

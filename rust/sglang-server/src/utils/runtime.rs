@@ -419,6 +419,27 @@ fn notify_drained(name: &str) {
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
+    let beam_template =
+        if !cfg.server_args.skip_tokenizer_init && !cfg.server_args.tokenizer_path.is_empty() {
+            sglang_processor::validate_beam_response_template(
+                &cfg.server_args.tokenizer_path,
+                cfg.server_args.revision.as_deref(),
+            )
+        } else {
+            Ok(sglang_processor::BeamTemplateInfo::default())
+        };
+    if cfg.server_args.reasoning_parser.as_deref() == Some("beam")
+        || cfg.server_args.tool_call_parser.as_deref() == Some("beam")
+    {
+        let info = beam_template.as_ref().map_err(Clone::clone)?;
+        if cfg.server_args.tool_call_parser.as_deref() == Some("beam") && !info.has_tool_calls {
+            return Err(
+                "checkpoint response_template does not define tool_calls for the Rust Beam tool parser"
+                    .into(),
+            );
+        }
+    }
+    let beam_template = api_server::handlers::BeamTemplateSupport::from_result(beam_template);
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
     let mut threads = Vec::new();
@@ -733,6 +754,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 core.clone(),
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
+                beam_template.clone(),
             );
             let node_peer_ranks = listener.local_addr().ok().and_then(|addr| {
                 api_server::grpc::health::node_peer_ranks(
@@ -763,6 +785,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         fatal_failure_tx,
                         hicache_manager,
                         tokenizer.clone(),
+                        cfg.schema_validator.clone(),
+                        beam_template,
                     );
                     if let Some((listener, service, node_peer_ranks)) = grpc_server {
                         let kv_event_relay = cfg
@@ -885,6 +909,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         }
     }
 
@@ -1483,6 +1508,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1637,6 +1663,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1822,6 +1849,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -2548,6 +2576,7 @@ mod tests {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: None,
+            schema_validator: None,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),

@@ -33,6 +33,7 @@ fn adapter(state: &AppState) -> Anthropic<'_> {
         core: &state.core,
         chat_formatter: state.chat_formatter.as_ref(),
         server_args: &state.server_args,
+        beam_thinking_closers: state.beam_thinking_closers(),
     }
 }
 

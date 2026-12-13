@@ -109,6 +109,7 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         core: &state.core,
         chat_formatter: state.chat_formatter.as_ref(),
         server_args: &state.server_args,
+        beam_thinking_closers: state.beam_thinking_closers(),
     };
     let plan = match adapter.plan(&request, stream) {
         Ok(plan) => plan,

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
+    tool_model_dump,
 };
 use super::template_context::{
     decline_unrepresentable_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
@@ -34,7 +35,7 @@ pub(crate) fn render(
     let continuing = continues_final_message(request)?;
     let args = prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
     let tools = template_tools(request, input)?;
-    let mut messages = prepare_messages(messages)?;
+    let mut messages = prepare_messages(messages, input)?;
     let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -51,7 +52,7 @@ pub(crate) fn render(
     Ok((prompt, prefix))
 }
 
-fn prepare_messages(messages: &[Value]) -> Result<Vec<Value>, RenderError> {
+fn prepare_messages(messages: &[Value], input: ChatInput) -> Result<Vec<Value>, RenderError> {
     let mut messages: Vec<Value> = messages
         .iter()
         .map(engine_message)
@@ -59,18 +60,27 @@ fn prepare_messages(messages: &[Value]) -> Result<Vec<Value>, RenderError> {
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
-    messages.into_iter().map(template_message).collect()
+    messages
+        .into_iter()
+        .map(|message| template_message(message, input))
+        .collect()
 }
 
-fn template_message(mut message: Value) -> Result<Value, RenderError> {
+fn template_message(mut message: Value, input: ChatInput) -> Result<Value, RenderError> {
     let keep_tools = message["role"].as_str().is_some_and(|role| {
         role.eq_ignore_ascii_case("root")
             || role.eq_ignore_ascii_case("system")
             || role.eq_ignore_ascii_case("developer")
     });
-    if !(keep_tools && message.get("tools").is_some_and(Value::is_array))
-        && let Some(fields) = message.as_object_mut()
-    {
+    if keep_tools {
+        if let Some(tools) = message.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools.iter_mut() {
+                *tool = tool_model_dump(tool, input)?;
+            }
+        } else if let Some(fields) = message.as_object_mut() {
+            fields.remove("tools");
+        }
+    } else if let Some(fields) = message.as_object_mut() {
         fields.remove("tools");
     }
     let Some(parts) = message["content"].as_array() else {

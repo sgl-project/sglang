@@ -54,8 +54,14 @@ fn app_with(
     if lowering {
         assert!(formatter.supports_openai_lowering());
     }
-    settings.openai_chat =
-        lowering.then(|| OpenAiChat::new(&settings.server_args, &formatter, tokenizer.clone()));
+    settings.openai_chat = lowering.then(|| {
+        OpenAiChat::new(
+            &settings.server_args,
+            &formatter,
+            tokenizer.clone(),
+            Default::default(),
+        )
+    });
     settings.chat_formatter = Some(formatter);
     let encodes = Arc::new(AtomicUsize::new(0));
     let measured = encodes.clone();

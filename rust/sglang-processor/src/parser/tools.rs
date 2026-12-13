@@ -25,7 +25,8 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{tool_call_id, tool_detector};
+use crate::beam_format::BeamThinkingClosers;
+use crate::tool_call::{tool_call_id, tool_detector, tool_detector_with_prefix};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -714,6 +715,18 @@ pub async fn parse_tool_calls(
         .await
 }
 
+/// Parse a whole output with the checkpoint's validated Beam thinking closers.
+pub async fn parse_tool_calls_with_beam_closers(
+    parser: &str,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    thinking_closers: BeamThinkingClosers,
+) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+    ToolCallOptions::default()
+        .parse_with_closers(parser, text, tools, thinking_closers)
+        .await
+}
+
 impl ToolCallOptions {
     /// Parse a complete output using the same constraint and scanner as streaming.
     pub async fn parse_tool_calls(
@@ -721,6 +734,17 @@ impl ToolCallOptions {
         parser: &str,
         text: &str,
         tools: Option<&[ToolDefinition]>,
+    ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+        self.parse_with_closers(parser, text, tools, BeamThinkingClosers::Default)
+            .await
+    }
+
+    async fn parse_with_closers(
+        &self,
+        parser: &str,
+        text: &str,
+        tools: Option<&[ToolDefinition]>,
+        thinking_closers: BeamThinkingClosers,
     ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
         if matches!(self.choice, Some(ChatCompletionToolChoiceOption::None)) {
             return Ok((Vec::new(), Some(text.to_owned())));
@@ -754,7 +778,9 @@ impl ToolCallOptions {
                 .collect();
             return Ok((calls, Some(result.normal_text)));
         }
-        let Some(detector) = tool_detector(parser, &tool_values(tools))? else {
+        let Some(detector) =
+            tool_detector_with_prefix(parser, &tool_values(tools), false, "", thinking_closers)?
+        else {
             let parser = dynamo_tool_parser_name(parser);
             return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
                 .await

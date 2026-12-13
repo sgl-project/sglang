@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::beam_format::{
-    BeamGrammarStart, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES,
+    BeamGrammarStart, BeamThinkingClosers, CONTENT_CLOSES, CONTENT_OPEN, THINK_OPEN, TOOL_CLOSES,
     beam_assistant_tail, closer_prefix_at_eof, find_beam_tool_closer, find_earliest_literal,
     find_tool_opener, longest_literal_prefix_hold, partial_tool_opener_len,
 };
@@ -26,6 +26,7 @@ pub(crate) struct BeamThinkDetector {
     constrained: bool,
     json_keys: HashMap<String, HashSet<String>>,
     grammar_start: Option<BeamGrammarStart>,
+    thinking_closers: BeamThinkingClosers,
     #[cfg(feature = "openai")]
     answer_opened: bool,
     buffered_reasoning: String,
@@ -48,6 +49,7 @@ impl BeamThinkDetector {
             constrained: options.beam.constrained,
             json_keys: options.beam.json_keys.clone(),
             grammar_start: options.beam.grammar_start,
+            thinking_closers: options.beam.thinking_closers,
             #[cfg(feature = "openai")]
             answer_opened: false,
             buffered_reasoning: String::new(),
@@ -214,7 +216,8 @@ impl BeamThinkDetector {
     }
 
     fn step_thinking(&mut self, reasoning: &mut String) -> bool {
-        if let Some((pos, len)) = find_earliest_literal(&self.buf, THINK_CLOSES) {
+        let closers = self.thinking_closers.literals();
+        if let Some((pos, len)) = find_earliest_literal(&self.buf, closers) {
             let chunk = self.generated_slice(0, pos).to_owned();
             self.emit_thinking(&chunk, reasoning);
             if !self.stream_reasoning {
@@ -231,7 +234,7 @@ impl BeamThinkDetector {
             };
             return true;
         }
-        let keep = longest_literal_prefix_hold(&self.buf, THINK_CLOSES);
+        let keep = longest_literal_prefix_hold(&self.buf, closers);
         let emit_len = self.buf.len() - keep;
         if emit_len > 0 {
             let chunk = self.generated_slice(0, emit_len).to_owned();
@@ -308,7 +311,7 @@ impl BeamThinkDetector {
                 }
             }
             State::InThinking => {
-                let end = match closer_prefix_at_eof(&tail, THINK_CLOSES) {
+                let end = match closer_prefix_at_eof(&tail, self.thinking_closers.literals()) {
                     Some(cut) => tail.len() - cut,
                     None => tail.len(),
                 };

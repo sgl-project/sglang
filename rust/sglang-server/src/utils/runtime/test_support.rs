@@ -109,6 +109,7 @@ impl SchedulerlessServer {
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
             client_identity_extractor: extensions.client_identity_extractor,
+            schema_validator: None,
         };
         let runtime = start(cfg, extensions.http_layer)?;
         if let Some(processor) = extensions.mm_processor {

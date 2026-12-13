@@ -18,8 +18,11 @@ use serde::Deserialize;
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
 pub use chat::{
-    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
-    lower_chat, lower_chat_value, lower_chat_value_with_prompt, lower_chat_with_prompt,
+    ChatModel, ChatResponder, DeepSeekOutputError, LowerChatError, ReasoningToggle,
+    TokenizeValidationError, has_reasoning_alias, lower_chat, lower_chat_value,
+    lower_chat_value_with_prompt, lower_chat_value_with_prompt_and_validator,
+    lower_chat_with_prompt, lower_chat_with_prompt_and_validator, validate_tokenize_chat_request,
+    validate_tokenize_chat_request_with,
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;

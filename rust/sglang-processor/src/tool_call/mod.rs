@@ -4,9 +4,7 @@
 
 mod models;
 
-pub(crate) use self::models::tool_detector;
-#[cfg(feature = "openai")]
-pub(crate) use self::models::tool_detector_with_prefix;
+pub(crate) use self::models::{tool_detector, tool_detector_with_prefix};
 
 /// One parsed call: `ToolCallItem`.
 #[derive(Debug, Clone, PartialEq)]

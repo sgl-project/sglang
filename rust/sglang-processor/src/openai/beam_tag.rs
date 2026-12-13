@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use super::chat::is_python_truthy;
 use crate::ProcessorError;
 use crate::beam_format::{
-    BeamGrammarStart, BeamPrefixState, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN,
-    TOOL_CLOSES, TOOL_OPEN_PREFIX, TOOL_OPEN_SUFFIX, beam_any_parameters, beam_holds_calls,
-    beam_prefix_region_state_with_keys, beam_starts_message, st_any_text, st_const,
-    st_const_strings, st_json_schema, st_one_of, st_optional, st_sequence, st_tag,
-    strict_xml_arguments,
+    BeamGrammarStart, BeamPrefixState, BeamThinkingClosers, CONTENT_CLOSES, CONTENT_OPEN,
+    THINK_OPEN, TOOL_CLOSES, TOOL_OPEN_PREFIX, TOOL_OPEN_SUFFIX, beam_any_parameters,
+    beam_holds_calls, beam_prefix_region_state_with_keys_and_closers, beam_starts_message,
+    st_any_text, st_const, st_const_strings, st_json_schema, st_one_of, st_optional, st_sequence,
+    st_tag, strict_xml_arguments,
 };
 use crate::py::python_json;
 
@@ -32,14 +32,18 @@ fn escape_regex_literal(text: &str) -> String {
     out
 }
 
-fn beam_thinking_tag() -> Value {
+fn beam_thinking_tag(thinking_closers: BeamThinkingClosers) -> Value {
     st_tag(
         THINK_OPEN.to_owned(),
         st_sequence(vec![
             json!({"type": "regex", "pattern": "[^<]"}),
             st_any_text(Vec::new()),
         ]),
-        THINK_CLOSES.iter().map(|s| (*s).to_owned()).collect(),
+        thinking_closers
+            .literals()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
     )
 }
 
@@ -112,14 +116,57 @@ fn beam_tool_calls_elements_opt(
     Ok(Some(elements))
 }
 
-fn wrap_structural_tag(mut elements: Vec<Value>, include_thinking: bool) -> String {
-    if include_thinking {
-        elements.insert(0, beam_thinking_tag());
+/// Mirrors `xgrammar==0.2.9` `StructuralTag.model_dump(by_alias=True)` defaults (`AnyTextFormat` and `JSONSchemaFormat`).
+fn apply_xgrammar_structural_tag_defaults(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                apply_xgrammar_structural_tag_defaults(item);
+            }
+        }
+        Value::Object(map) => {
+            match map.get("type").and_then(Value::as_str) {
+                Some("any_text") => {
+                    if !map.contains_key("excludes") {
+                        map.insert("excludes".into(), json!([]));
+                    }
+                    map.insert("max_tokens".into(), Value::Null);
+                    map.insert("max_chars".into(), Value::Null);
+                    return;
+                }
+                Some("json_schema") => {
+                    map.insert("style".into(), json!("json"));
+                    map.insert("any_order".into(), json!(false));
+                    map.insert("max_whitespace_cnt".into(), Value::Null);
+                    map.insert("excludes".into(), json!([]));
+                    return;
+                }
+                _ => {}
+            }
+            for child in map.values_mut() {
+                apply_xgrammar_structural_tag_defaults(child);
+            }
+        }
+        _ => {}
     }
-    let tag = json!({
+}
+
+fn wrap_structural_tag(
+    mut elements: Vec<Value>,
+    include_thinking: bool,
+    thinking_closers: BeamThinkingClosers,
+    model_dump_defaults: bool,
+) -> String {
+    if include_thinking {
+        elements.insert(0, beam_thinking_tag(thinking_closers));
+    }
+    let mut tag = json!({
         "type": "structural_tag",
         "format": st_sequence(elements),
     });
+    if model_dump_defaults {
+        apply_xgrammar_structural_tag_defaults(&mut tag);
+    }
     python_json(&tag, true)
 }
 
@@ -127,17 +174,24 @@ pub(crate) fn beam_tool_choice_structural_tag_opt(
     tools: &[(&str, Option<&Value>, bool)],
     parallel_tool_calls: bool,
     include_thinking: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> Result<Option<String>, ProcessorError> {
     let Some(elements) = beam_tool_calls_elements_opt(tools, parallel_tool_calls)? else {
         return Ok(None);
     };
-    Ok(Some(wrap_structural_tag(elements, include_thinking)))
+    Ok(Some(wrap_structural_tag(
+        elements,
+        include_thinking,
+        thinking_closers,
+        true,
+    )))
 }
 
 pub(crate) fn beam_turn_structural_tag(
     tools: &[(&str, Option<&Value>, bool)],
     parallel_tool_calls: bool,
     include_thinking: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> Result<String, ProcessorError> {
     let reply = beam_reply_format();
     let elements = if tools.is_empty() {
@@ -150,7 +204,12 @@ pub(crate) fn beam_turn_structural_tag(
         };
         vec![st_one_of(vec![st_sequence(call_elems), reply])]
     };
-    Ok(wrap_structural_tag(elements, include_thinking))
+    Ok(wrap_structural_tag(
+        elements,
+        include_thinking,
+        thinking_closers,
+        true,
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +231,7 @@ pub struct BeamGrammarInput<'a> {
     pub enable_turn_grammar: bool,
     pub existing_json_schema: Option<&'a str>,
     pub has_other_constraint: bool,
+    pub thinking_closers: BeamThinkingClosers,
 }
 
 #[derive(Debug, Default)]
@@ -215,7 +275,12 @@ fn plan_forced_tool_grammar(
     }
     let include_thinking = input.thinking && input.is_beam_reasoning && starts_message;
     let xml_tag = if all_declared_tools_support_xml {
-        beam_tool_choice_structural_tag_opt(&selected, xml_parallel, include_thinking)?
+        beam_tool_choice_structural_tag_opt(
+            &selected,
+            xml_parallel,
+            include_thinking,
+            input.thinking_closers,
+        )?
     } else {
         None
     };
@@ -247,6 +312,7 @@ fn plan_json_answer_grammar(
         beam_tools,
         input.parallel_tool_calls,
         starts_message,
+        input.thinking_closers,
     )?;
     if let Some(tag) = tag {
         plan.grammar_start = Some(BeamGrammarStart::AtAnswer);
@@ -265,7 +331,9 @@ fn plan_turn_grammar(
     starts_message: bool,
     plan: &mut BeamGrammarPlan,
 ) -> Result<(), ProcessorError> {
-    if let Some(rest_tag) = beam_answer_rest_structural_tag_for_prefix(input.prompt_prefix) {
+    if let Some(rest_tag) =
+        beam_answer_rest_structural_tag_for_prefix(input.prompt_prefix, input.thinking_closers)
+    {
         plan.structural_tag = Some(rest_tag);
         plan.tool_grammar = true;
         plan.clear_require_reasoning = true;
@@ -277,6 +345,7 @@ fn plan_turn_grammar(
         beam_tools,
         input.parallel_tool_calls,
         include_thinking,
+        input.thinking_closers,
     )?);
     plan.tool_grammar = true;
     plan.reasoning_in_grammar = include_thinking;
@@ -338,6 +407,7 @@ pub(crate) fn beam_json_answer_structural_tag(
     tools: &[(&str, Option<&Value>, bool)],
     parallel_tool_calls: bool,
     include_thinking: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> Result<Option<String>, ProcessorError> {
     let schema: Value = serde_json::from_str(schema_json)
         .map_err(|error| ProcessorError::InvalidRequest(format!("invalid json_schema: {error}")))?;
@@ -350,18 +420,26 @@ pub(crate) fn beam_json_answer_structural_tag(
         };
         vec![st_one_of(vec![st_sequence(call_elems), reply])]
     };
-    Ok(Some(wrap_structural_tag(elements, include_thinking)))
+    Ok(Some(wrap_structural_tag(
+        elements,
+        include_thinking,
+        thinking_closers,
+        false,
+    )))
 }
 
-pub(crate) fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option<String> {
+pub(crate) fn beam_answer_rest_structural_tag_for_prefix(
+    prefix: &str,
+    thinking_closers: BeamThinkingClosers,
+) -> Option<String> {
     let empty = HashMap::new();
-    (beam_prefix_region_state_with_keys(prefix, &empty, false) == BeamPrefixState::InContent).then(
-        || {
+    (beam_prefix_region_state_with_keys_and_closers(prefix, &empty, false, thinking_closers)
+        == BeamPrefixState::InContent)
+        .then(|| {
             let tag = json!({
                 "type": "structural_tag",
                 "format": st_sequence(beam_answer_text()),
             });
             python_json(&tag, true)
-        },
-    )
+        })
 }
