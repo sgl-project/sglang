@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
@@ -477,7 +478,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_io_backend="kernel",
+                    hicache_mem_layout="page_first",
                 ),
             ),
             patch.object(
@@ -656,7 +660,6 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
                     regions={host: region},
-                    hosted=None,
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
@@ -672,6 +675,47 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                     bundle.storage.plan.sub_pool(host).spec.entry_bytes()
                     * bundle.token_to_kv_pool.page_size,
                 )
+
+    def test_registration_checks_every_sub_pool_holding_draft_parts(self):
+        """Each sub-pool holding draft parts, a draft-only band included, must
+        back up to a host pool that keeps its complete entry; a target sub-pool
+        holding no part is not checked."""
+        region = DenseDraftRegion(
+            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_64": [1]},
+            regions={"full": region, "window_64": region},
+            lifetimes={"window_64": WindowLifetime(window=64)},
+        )
+        storage = _build_unified_swa_pool(fused_draft=placement).storage
+        hosting = storage.draft_hosting_sub_pools()
+        self.assertEqual(set(hosting), {"full", "window_64"})
+        envelope = object.__new__(UnifiedPageEnvelopeHostPool)
+
+        def tree_cache(host_pool_of):
+            entries = {
+                storage.host_pool_name(name): SimpleNamespace(
+                    host_pool=host_pool_of(name)
+                )
+                for name in hosting
+            }
+            return SimpleNamespace(
+                kv_storage=lambda: storage,
+                cache_controller=SimpleNamespace(
+                    mem_pool_host=SimpleNamespace(entry_map=entries)
+                ),
+            )
+
+        validate_fused_hicache_draft(tree_cache=tree_cache(lambda name: envelope))
+        with self.assertRaisesRegex(
+            ValueError, "'window_64' must preserve the complete declared entry"
+        ):
+            validate_fused_hicache_draft(
+                tree_cache=tree_cache(
+                    lambda name: envelope if name == "full" else object()
+                )
+            )
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
@@ -968,6 +1012,7 @@ def _unified_memory(backend):
         hicache_storage_backend=backend,
         hicache_size=0,
         hicache_ratio=1.0,
+        hicache_io_backend="kernel",
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
     )
@@ -1022,6 +1067,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                             return_value=SimpleNamespace(
                                 hicache_ratio=1.0,
                                 hicache_size=0,
+                                hicache_io_backend="kernel",
                                 hicache_mem_layout=layout,
                             ),
                         ),
