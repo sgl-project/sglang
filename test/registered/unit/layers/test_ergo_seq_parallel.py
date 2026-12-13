@@ -430,6 +430,8 @@ class TestPrefillSeqShardDecision(CustomTestCase):
             envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.override(min_tokens),
             patch.object(sp, "get_parallel", return_value=parallel),
             patch.object(sp, "get_multimem_plane", return_value=None),
+            # Eager pass; patched so the test needs no CUDA device.
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
         ):
             return sp.prefill_seq_shard(batch, num_tokens, 8)
 
